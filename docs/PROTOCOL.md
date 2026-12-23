@@ -6,7 +6,7 @@ Start a connection with [HELLO 3](protocol/transport-and-greeting.md). Send one 
 
 Cross-table [COMMIT](protocol/transactions.md) returns a transaction ID and per-table revisions. SHOW STATUS includes the latest committed group ID. A pending group requires a writer restart for [recovery](reference/tables/recovery.md).
 
-For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, elections, membership changes and bounded fetches of committed log entries, snapshots and tables. It also lists the [replies to synchronous writes](protocol/replication-group.md#synchronous-writes).
+For managed groups, the [control protocol](protocol/replication-group.md) supports peer admission, elections, membership changes and bounded fetches of the leader's directory. It also lists the [replies to synchronous writes](protocol/replication-group.md#synchronous-writes).
 
 See [Users and rights](USERS.md) for access, [compatibility](COMPATIBILITY.md#protocol) for extension rules and [unknown column types](COMPATIBILITY.md#unknown-column-types), and [write acknowledgements](durability/write-acknowledgements.md) for durability.
 
@@ -19,7 +19,7 @@ See [Users and rights](USERS.md) for access, [compatibility](COMPATIBILITY.md#pr
 - <a name="session-controls"></a>[Session controls](protocol/session-controls.md)
 - <a name="backup-stream"></a>[Backup stream](protocol/backup-stream.md)
 - <a name="manual-promotion"></a>[Manual promotion](protocol/manual-promotion.md)
-- [Replication group membership, peer admission and committed log fetch](protocol/replication-group.md)
+- [Replication group membership, peer admission, elections and directory transfer](protocol/replication-group.md)
 - <a name="wal-archive-restore"></a>[WAL archive restore](protocol/wal-archive-restore.md)
 - <a name="parameters"></a>[Parameters](protocol/parameters.md)
 - <a name="read-metadata"></a>[Read metadata](protocol/read-metadata.md)

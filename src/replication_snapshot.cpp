@@ -655,7 +655,7 @@ struct StagedCut {
 // Stage the log last, guard the changed parts, and switch them. Without a
 // prepared cut only the log and its applied proof change.
 void SwitchCut(const Path& root, const DataDirManifest& manifest, ReplicationDirectoryLog& log,
-    const DirectoryLogSnapshot* received, const std::optional<StagedCut>& cut, const std::function<void()>& recheck) {
+    const DirectoryLogSnapshot* received, const std::optional<StagedCut>& cut) {
     const auto stage = Stage(root);
     const auto inventory = cut ? cut->inventory : log.inventory_digest();
     log.StageCut(stage, manifest.replication_membership.value(), inventory, received);
@@ -693,7 +693,6 @@ void SwitchCut(const Path& root, const DataDirManifest& manifest, ReplicationDir
     WriteLe32(guard, Crc32(guard));
     const auto path = root / kReplicationInstallName;
     AtomicWrite(path, guard, true, true, nullptr, nullptr, false, [&] {
-        if (recheck) recheck();
         const auto current = ReadDataDirManifest(root);
         if (!current || SerializeDataDirManifest(*current) != SerializeDataDirManifest(manifest) ||
             Present(path) || Present(root / kReplicationApplyName) || Present(root / kReplicationGenesisFileName))
@@ -723,7 +722,7 @@ void OpenStage(const Path& root) {
 }  // namespace
 
 void PublishReplicationCut(const Path& root, const DataDirManifest& manifest, ReplicationDirectoryLog& log,
-    const DirectoryLogSnapshot* received, const ReplicationCut& cut, const std::function<void()>& recheck) {
+    const DirectoryLogSnapshot* received, const ReplicationCut& cut) {
     OpenStage(root);
     const auto stage = Stage(root);
     const ReplicationInventoryTables tables{.records = StagedReplicationRecords(root, cut.tree),
@@ -741,13 +740,13 @@ void PublishReplicationCut(const Path& root, const DataDirManifest& manifest, Re
         .commits = commits};
     AtomicWrite(stage / kUsersFileName, Bytes(cut.users.begin(), cut.users.end()), true, true);
     AtomicWrite(stage / kCatalogRevisionFileName, Bytes(cut.catalog.begin(), cut.catalog.end()), true, true);
-    SwitchCut(root, manifest, log, received, staged, recheck);
+    SwitchCut(root, manifest, log, received, staged);
 }
 
 void PublishElectionBase(const Path& root, const DataDirManifest& manifest, ReplicationDirectoryLog& log,
     const DirectoryLogSnapshot& base) {
     OpenStage(root);
-    SwitchCut(root, manifest, log, &base, std::nullopt, {});
+    SwitchCut(root, manifest, log, &base, std::nullopt);
 }
 
 }  // namespace chunkdb

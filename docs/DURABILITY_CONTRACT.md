@@ -28,7 +28,7 @@ To save a [backup stream](durability/backup-and-name-changes.md), receive the te
 - [Durable slot frontier](durability/slot-handoffs.md#durable-slot-frontier)
 - <a name="secondary-indexes"></a>[Secondary index durability, recovery and read-only refresh](durability/secondary-indexes.md)
 - <a name="replication-and-loss-of-a-primary"></a>[Replication and loss of a primary](durability/primary-loss.md)
-- [Replication group bootstrap, directory replay, guarded snapshot installation, log compaction and running catch-up](durability/replication-group.md)
+- [Replication group bootstrap, directory replay, guarded directory installation and log compaction](durability/replication-group.md)
 - [Local replication term and vote durability](durability/replication-group.md#local-term-and-vote-durability)
 - [Synchronous writes of a replication group](durability/replication-group.md#synchronous-writes)
 - <a name="writer-ownership"></a>[Writer ownership](durability/writer-ownership.md)

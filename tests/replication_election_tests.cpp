@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -7,15 +8,19 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
 
+#include "checkpoint.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "durability_io.hpp"
@@ -404,7 +409,7 @@ void StaleConfirmationCannotFinishWrite() {
     assert(group[0].Status().state.term == 2);
 }
 
-void FailedPublicationAndPinnedImport() {
+void FailedPublicationFencesTheMember() {
     Cluster group;
     group.Expire(0);
     const auto vote = group[0].Request("b").value();
@@ -426,17 +431,7 @@ void FailedPublicationAndPinnedImport() {
     group.catalogs[2].reset();
     CatalogConfig config;
     config.data_dir = group.Path(2);
-    config.replication_transfer = [](const auto&, const auto&) {
-        assert(false);
-        return ReplicationTransfer{};
-    };
-    try {
-        TableCatalog refused(config);
-        assert(false);
-    } catch (const std::invalid_argument& error) {
-        assert(std::string_view(error.what()).find("authenticated current leader") != std::string_view::npos);
-    }
-    config.replication_transfer = {};
+    // Its election state is there, but this start does not take part.
     TableCatalog reader(config);
     assert(!reader.replication_group()->election->Status().enabled);
 }
@@ -528,25 +523,6 @@ void CompactedLeaderRestoresALaggingMember() {
     assert(VerifyDataDirectory(root, output).errors == 0);
 }
 
-void RunningCatchUpIsRefusedDuringElections() {
-    Cluster group;
-    group.ElectA();
-    UserRegistry users(group.Path(1), std::nullopt, std::array<std::uint8_t, 32>{}, true);
-    bool fetched = false;
-    bool refused = false;
-    try {
-        group.catalogs[1]->CatchUpReplication([&](const auto&, const auto&) {
-            fetched = true;
-            return ReplicationTransfer{};
-        }, users);
-    } catch (const std::invalid_argument& error) {
-        refused = std::string_view(error.what()).find("takes part in elections") != std::string_view::npos;
-    }
-    assert(refused && !fetched && group[1].Status().enabled);
-    const auto& source = *group.catalogs[0]->replication_group();
-    assert(!source.fetch_view && source.FetchLog(0, 0, 0).find("replication_fenced") != std::string::npos);
-}
-
 // The admitted peer session of D at another member.
 struct PeerSession {
     CommandEngine engine;
@@ -572,15 +548,26 @@ struct PeerSession {
     }
 };
 
+// What a test changes in the replies of the leader and in the snapshot.
+struct Damage {
+    std::function<void(std::string_view, ChunkReplyMap&)> reply{};
+    std::function<void(ReceivedSnapshot&)> snapshot{};
+};
+
 // D fetches the committed directory of `source` and installs it. `staged`
 // runs after the last transfer and before D checks the snapshot again.
 void TakeDirectory(const Cluster& group, std::size_t source, const ElectionDirectory& wanted,
-    const std::function<void()>& staged = {}) {
+    const std::function<void()>& staged = {}, const Damage& damage = {}) {
     PeerSession peer(group, source);
-    const ReplicationQuery query = [&](std::string_view statement) { return peer.Query(statement); };
+    const ReplicationQuery query = [&](std::string_view statement) {
+        auto reply = peer.Query(statement);
+        if (damage.reply) damage.reply(statement, reply);
+        return reply;
+    };
     auto observed = wanted.position.index;
     auto snapshot = ReceiveReplicationSnapshot(*group.catalogs[3]->replication_group()->membership, query,
         wanted.term, observed);
+    if (damage.snapshot) damage.snapshot(snapshot);
     UserRegistry users(group.Path(3), std::nullopt, std::array<std::uint8_t, 32>{}, true);
     group.catalogs[3]->InstallElectionDirectory(wanted, snapshot,
         [&](const ReplicationTree& tree, const TableNamespace& names) {
@@ -651,6 +638,110 @@ void RestoredLearnerReplacesALostVoter() {
     group.catalogs[3].reset();
     std::ostringstream report;
     assert(VerifyDataDirectory(group.Path(3), report).errors == 0);
+}
+
+// A damaged reply or snapshot ends the transfer. D keeps its cut, and the next
+// attempt continues from the pieces that arrived.
+void DamagedDirectoryIsRefused() {
+    Cluster group(true);
+    group.LeadWithB();
+    const auto wanted = OfferDirectory(group, 0);
+    const auto root = group.Path(3);
+    const auto catalog = ReadCatalogRevision(root);
+    const auto users = ReadUsersFileImage(root);
+    const auto tables = DescribeReplicationTree(root / "tables");
+    PeerSession peer(group, 0);
+    const auto unknown = peer.Query("REPLICATION FETCH TREE '" + std::string(64U, '0') + "'");
+    assert(unknown.at("state").text == "no_tree" && !unknown.contains("data"));
+    const auto& served = group.catalogs[0]->replication_group()->inventory->tables().records.tree;
+    const auto fetch = "REPLICATION FETCH TREE '" + ReplicationDigestHex(served.digest) + "'";
+    assert(peer.Query(fetch).at("data").text.size() == served.record_bytes);
+    for (const auto* outside : {" OFFSET 99999999", " FILE 99999999", " FILE 0 OFFSET 99999999"})
+        assert(peer.engine.Execute(peer.session, fetch + outside + "\r\n").find("INVALID_ARGUMENT") != std::string::npos);
+    SessionState stranger;
+    (void)peer.engine.Execute(stranger, "HELLO 3\r\n");
+    assert(peer.engine.Execute(stranger, fetch + "\r\n").find("peer_required") != std::string::npos);
+
+    const auto in_state = [](std::string_view state, auto change) {
+        return Damage{.reply = [state, change](std::string_view statement, ChunkReplyMap& reply) {
+            if (reply.at("state").text == state) change(statement, reply);
+        }};
+    };
+    const auto flip = [](ChunkReplyMap& reply) { reply.at("data").text.back() ^= 1; };
+    const std::pair<Damage, std::string_view> cases[]{
+        {in_state("snapshot", [&](std::string_view, ChunkReplyMap& reply) { flip(reply); }), "snapshot checksum"},
+        {in_state("snapshot", [](std::string_view, ChunkReplyMap& reply) {
+            reply.at("snapshot_size").text = std::to_string(kReplicationSnapshotBytes + 1U);
+        }), "snapshot header"},
+        {in_state("snapshot", [](std::string_view, ChunkReplyMap& reply) { reply.at("commit_term").text = "9"; }),
+            "another committed term"},
+        {in_state("tree", [&](std::string_view, ChunkReplyMap& reply) { flip(reply); }), "piece checksum"},
+        // A consistent piece with other bytes fails the checksum of its file.
+        {in_state("tree", [&](std::string_view statement, ChunkReplyMap& reply) {
+            if (statement.find(" FILE ") == std::string_view::npos) return;
+            flip(reply);
+            const auto checksum = crypto::Sha256Of(crypto::Bytes(reply.at("data").text));
+            reply.at("sha256").text.assign(checksum.begin(), checksum.end());
+        }), "artifact checksum"},
+        {in_state("tree", [](std::string_view statement, ChunkReplyMap& reply) {
+            if (statement.find(" FILE ") != std::string_view::npos) reply.at("state").text = "no_tree";
+        }), "replaced its tables"},
+        {Damage{.snapshot = [](ReceivedSnapshot& snapshot) { snapshot.catalog.back() ^= 1U; }},
+            "differs from its election record"},
+        {Damage{.snapshot = [](ReceivedSnapshot& snapshot) { snapshot.boundary.entry.payload = {42U}; }}, "superseded"},
+        {Damage{.snapshot = [](ReceivedSnapshot& snapshot) { snapshot.tables.begin()->second = NewStoreId(); }},
+            "table epoch"},
+    };
+    for (const auto& [damage, detail] : cases) {
+        std::string refusal;
+        try {
+            TakeDirectory(group, 0, wanted, {}, damage);
+        } catch (const std::exception& error) {
+            refusal = error.what();
+        }
+        assert(refusal.find(detail) != std::string::npos);
+        assert(!group.catalogs[3]->replication_group()->RecoveryRequired());
+        assert(!std::filesystem::exists(root / kReplicationInstallName));
+        assert(group[3].Status().enabled && group[3].Status().committed.index == 0);
+        assert(ReadCatalogRevision(root) == catalog && ReadUsersFileImage(root) == users);
+        assert(DescribeReplicationTree(root / "tables") == tables);
+    }
+    TakeDirectory(group, 0, wanted);
+    assert(group[3].Status().committed == wanted.position);
+    assert(group.Read(3, "blocks") == "*1\r\n:91\r\n");
+}
+
+// The old table is parked and the new one is not yet in place. That state
+// must stay private, although the name exists before and after the change.
+void ReadersWaitWhileADirectoryIsReplaced() {
+    Cluster group(true);
+    group.LeadWithB();
+    const auto wanted = OfferDirectory(group, 0);
+    const auto root = group.Path(3);
+    const auto before = ReadCatalogRevision(root);
+    std::barrier step(2);
+    bool paused = false;
+    struct ResetObserver {
+        ~ResetObserver() { SetDirectorySyncObserverForTests({}); }
+    } reset_observer;
+    SetDirectorySyncObserverForTests([&](const auto&) {
+        if (paused || std::filesystem::exists(root / "tables")) return;
+        paused = true;
+        step.arrive_and_wait();
+        step.arrive_and_wait();
+    });
+    std::thread receiver([&] { TakeDirectory(group, 0, wanted); });
+    step.arrive_and_wait();
+    // The catalog and the statement gate still belong to the previous cut.
+    assert(ReadCatalogRevision(root) == before);
+    assert(!group.catalogs[3]->replication_group()->publication.try_lock_shared());
+    std::string seen;
+    std::thread reader([&] { seen = group.Read(3, "blocks"); });
+    step.arrive_and_wait();
+    receiver.join();
+    reader.join();
+    assert(paused && seen == "*1\r\n:91\r\n");
+    assert(ReadCatalogRevision(root) != before);
 }
 
 // The leader's term ends while its snapshot waits in private storage.
@@ -755,6 +846,7 @@ void ElectionDirectoryCrashBoundaries(const std::string& executable) {
     const auto committed = group[0].Status().committed;
     for (auto& catalog : group.catalogs) catalog.reset();
     for (const auto* point : {
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_TREE_PIECE_ONCE",
             "CHUNKDB_FAILPOINT_CRASH_REPLICATION_TREE_STAGED_ONCE",
             "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_BEFORE_GUARD_ONCE",
             "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_GUARD_RENAME_ONCE",
@@ -770,7 +862,7 @@ void ElectionDirectoryCrashBoundaries(const std::string& executable) {
         const auto quoted = [](const std::string& text) { return '"' + text + '"'; };
         assert(Child(quoted(executable) + " --directory-child " + quoted(root.string()) + ' ' +
             quoted(group.Path(0).string()) + ' ' + point) == 86);
-        const bool before = std::string_view(point).ends_with("STAGED_ONCE") ||
+        const bool before = std::string_view(point).find("REPLICATION_TREE") != std::string_view::npos ||
             std::string_view(point).ends_with("BEFORE_GUARD_ONCE");
         const bool retired = std::string_view(point).ends_with("RETIRED_ONCE");
         assert(std::filesystem::exists(root / kReplicationInstallName) == (!before && !retired));
@@ -974,11 +1066,12 @@ int main(int argc, char** argv) {
     MembershipAndRestart();
     RestartDuringJointChange();
     StaleConfirmationCannotFinishWrite();
-    FailedPublicationAndPinnedImport();
+    FailedPublicationFencesTheMember();
     CompactedMembership();
     CompactedLeaderRestoresALaggingMember();
-    RunningCatchUpIsRefusedDuringElections();
     RestoredLearnerReplacesALostVoter();
+    DamagedDirectoryIsRefused();
+    ReadersWaitWhileADirectoryIsReplaced();
     SnapshotOfAnOldTermIsRefused();
     SnapshotBelowTheAppliedCutIsRefused();
     UncertainMembershipAppendFencesTheLeader();

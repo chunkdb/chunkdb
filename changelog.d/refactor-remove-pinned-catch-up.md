@@ -1,0 +1,2 @@
+- Remove manual catch-up from a chosen member of a replication group: the flags `--replication-catch-up-from`, `--replication-catch-up-term`, `--replication-catch-up-timeout-ms` and `--replication-catch-up-interval-ms`, the statement `REPLICATION FETCH` for log entries and the field `log_fetch` in the peer greeting. Members get what they miss from the elected leader. (#485)
+- Refuse `--replication-peer-password-file` and `--replication-peer-ca-file` without `--replication-elections on`. (#485)

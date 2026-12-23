@@ -1002,9 +1002,6 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_writes_process COMMAND chunkdb_server_process_test --replication-sync-writes
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_writes_process PROPERTIES TIMEOUT 180)
-            chunkdb_add_crash_test(replication_catch_up_crash chunkdb_server_process_test --replication-catch-up-crash
-                $<TARGET_FILE:chunkdb_server>)
-            set_tests_properties(replication_catch_up_crash PROPERTIES TIMEOUT 180)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
