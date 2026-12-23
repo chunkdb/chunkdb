@@ -441,8 +441,8 @@ bool CommandEngine::HasReplicationPeers() const {
 bool CommandEngine::PeerConnection(const SessionState& session) const {
     if (session.replication_peer) return true;
     return HasReplicationPeers() && session.greeted && !session.user.empty() &&
-        std::ranges::any_of(catalog_->replication_group()->membership->voters,
-            [&](const auto& voter) { return voter.user == session.user; });
+        std::ranges::any_of(catalog_->replication_group()->membership->founders,
+            [&](const auto& founder) { return founder.user == session.user; });
 }
 
 std::string CommandEngine::ExecutePlanned(

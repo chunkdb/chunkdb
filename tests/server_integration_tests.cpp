@@ -5093,7 +5093,7 @@ class PeerQueueHook final : public WorkerHandoffHook {
             // The worker owns the connection here.
             const auto connection = chunkdb::FeedDeliveryTestAccess::TransportConnection(*server, value);
             if (value == peer && !connection->session.replication_peer)
-                connection->session.replication_peer = std::make_shared<const chunkdb::ReplicationVoter>();
+                connection->session.replication_peer = std::make_shared<const chunkdb::MemberRecord>();
             {
                 std::lock_guard lock(order_mutex_);
                 order_.push_back(value);

@@ -804,17 +804,14 @@ std::vector<std::uint8_t> SerializeDataDirManifest(const DataDirManifest& manife
     RequireOwnerScope(manifest.features, manifest.commit_owner, manifest.data_dir_id, true);
     RequireNoRawOption(manifest.options, kDataDirOptionCommitOwnerScope);
     std::vector<std::uint8_t> membership;
-    if (manifest.replication_log_required && !manifest.replication_membership)
-        throw std::invalid_argument("replication directory log requires membership");
-    if (manifest.replication_term_vote && !manifest.replication_log_required)
-        throw std::invalid_argument("replication term and vote require a directory log");
+    if (manifest.replication_term_vote.has_value() != manifest.replication_membership.has_value())
+        throw std::invalid_argument("replication membership requires a term and vote");
     if ((manifest.features.incompat & kFeatureQuorumFailover) != 0U || manifest.replication_membership) {
         RequireNoRawOption(manifest.options, kDataDirOptionReplicationMembership);
         if (manifest.replication_membership) {
             if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U)
                 throw std::invalid_argument("replication membership requires quorum_failover");
-            membership = EncodeReplicationMembership(*manifest.replication_membership, manifest.replication_log_required,
-                manifest.replication_term_vote);
+            membership = EncodeReplicationMembership(*manifest.replication_membership, *manifest.replication_term_vote);
         }
     }
     if ((manifest.features.incompat & kFeatureChunkModel) == 0)
@@ -822,7 +819,7 @@ std::vector<std::uint8_t> SerializeDataDirManifest(const DataDirManifest& manife
     const auto owned_bytes = (manifest.commit_owner ? 44U : 0U) +
         (membership.empty() ? 0U : kOptionEntryHeaderSize + membership.size());
     if (manifest.options.size() > kDataDirManifestMaxSize - kDataDirManifestMinSize - owned_bytes) {
-        throw DataDirManifestOptionsTooLarge();
+        throw std::invalid_argument("data directory manifest options are too large");
     }
     const auto options_size = manifest.options.size() + owned_bytes;
     const std::size_t size = kDataDirManifestMinSize + options_size;
@@ -915,9 +912,10 @@ DataDirManifest ParseDataDirManifest(const std::vector<std::uint8_t>& bytes) {
         }
         if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U || manifest.replication_membership)
             throw std::runtime_error("unowned or repeated replication membership");
+        ReplicationTermVote state;
         manifest.replication_membership = DecodeReplicationMembership(
-            std::span(manifest.options).subspan(at + kOptionEntryHeaderSize, length), &manifest.replication_log_required,
-            &manifest.replication_term_vote);
+            std::span(manifest.options).subspan(at + kOptionEntryHeaderSize, length), &state);
+        manifest.replication_term_vote = state;
         manifest.options.erase(manifest.options.begin() + static_cast<std::ptrdiff_t>(at),
             manifest.options.begin() + static_cast<std::ptrdiff_t>(next));
     }
@@ -1005,7 +1003,6 @@ void SetDataDirReplicationOrigin(DataDirManifest* manifest, const ReplicationOri
 DataDirManifest StandaloneManifest(DataDirManifest manifest) {
     manifest.features.incompat &= ~kFeatureQuorumFailover;
     manifest.replication_membership.reset();
-    manifest.replication_log_required = false;
     manifest.replication_term_vote.reset();
     return manifest;
 }

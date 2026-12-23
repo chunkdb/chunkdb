@@ -1642,7 +1642,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     }
     config_.replication_transport_check = {};
     const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
-    if (directory.replication_log_required) {
+    if (directory.replication_membership) {
         if (!replication_serving_lease_ || !process_lock_ || activation)
             throw std::runtime_error("replication recovery requires exclusive admission and settled features");
         RecoverReplicationInstall(config_.data_dir, directory);
@@ -1706,7 +1706,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         startup_hook->Run(MigrationTestHook::Point::kBeforeReadOnlyTableInventory, {});
     // Existing members replay and switch their directory before opening any
     // store. A new seed must first pass normal table admission for bootstrap.
-    const bool open_after_replay = managed && directory.replication_log_required;
+    const bool open_after_replay = managed && directory.replication_membership.has_value();
     if (!open_after_replay) OpenExistingTables();
     if (managed || bootstrap_group) {
         if (!fenced_.empty()) throw std::runtime_error("replication genesis has a fenced table");

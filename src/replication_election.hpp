@@ -14,6 +14,7 @@
 
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
+#include "replication_members.hpp"
 
 namespace chunkdb {
 
@@ -32,10 +33,10 @@ struct ReplicationElectionOptions {
 };
 
 // A committed election record of the leader at the request's preceding
-// position. It carries the voter configuration and the digests of the applied
-// catalog. A receiver with another catalog needs the leader's directory. With
+// position. It carries the members and the digests of the applied catalog. A
+// receiver with another catalog needs the leader's directory. With
 // synchronous writes every receiver does: the record then only states the
-// configuration at that position, and the entry there can be a write.
+// members at that position, and the entry there can be a write.
 struct ElectionSnapshot {
     crypto::Sha256Digest preceding{};
     std::vector<std::uint8_t> payload{};
@@ -62,7 +63,7 @@ struct ElectionRequest {
 // A member of the election whose catalog is older than the leader's asks for
 // the complete directory of that leader, at `position` or above.
 struct ElectionDirectory {
-    std::string leader{};
+    MemberIdentity leader{};
     std::uint64_t term = 0;
     DirectoryLogPosition position{};
 };
@@ -72,22 +73,32 @@ struct ElectionReply {
     bool accepted = false;
     std::uint64_t index = 0;
     crypto::Sha256Digest prefix{};
+    // The last entry that the tables of the receiver have. Of an append only.
+    std::uint64_t applied = 0;
 };
 
 struct ElectionPeerStatus {
     std::string member{};
+    MemberIdentity identity{};
+    // This member has a session at the endpoint of the peer.
+    bool connected = false;
     std::uint64_t matched = 0;
+    std::uint64_t applied = 0;
     // Its log ends below this member's retained entries.
     bool needs_snapshot = false;
 };
 
 struct ElectionStatus {
     ReplicationTermVote state{};
+    // Name of the member that got the vote, or its identity in hex if it left.
+    std::string voted_for{};
     std::string_view role{};
     std::string leader{};
+    std::string leader_endpoint{};
     DirectoryLogPosition last{};
     DirectoryLogPosition committed{};
-    VoterConfiguration configuration{};
+    // The members at the committed position.
+    std::shared_ptr<const GroupMembers> members{};
     bool enabled = false;
     bool serving = false;
     ElectionClock::time_point deadline{};
@@ -95,8 +106,24 @@ struct ElectionStatus {
     std::uint64_t durable = 0;
     // The end of the log that a restart need not apply again.
     std::uint64_t applied_durable = 0;
-    // On the leader only.
+    // On the leader only, in name order.
     std::vector<ElectionPeerStatus> peers{};
+    // How many more voters can fail now without a stop of the writes. On the
+    // leader only.
+    std::optional<std::uint64_t> failures_tolerated{};
+};
+
+struct ElectionPeer {
+    MemberRecord record{};
+    // The version that began with it. A member that left and came back, or that
+    // has another endpoint now, needs a new connection.
+    std::uint64_t since = 0;
+};
+
+// The other members that this one has to reach.
+struct ElectionPeers {
+    std::uint64_t version = 0;
+    std::vector<ElectionPeer> members{};
 };
 
 // What the thread that applies committed writes has to act on.
@@ -129,10 +156,20 @@ class ReplicationElection {
     ReplicationElection& operator=(const ReplicationElection&) = delete;
 
     const std::string instance;
-    [[nodiscard]] std::string CatalogCut() const;
-    // Whether the two ends may differ in their catalog cut: one of them is
-    // not a voter in this member's latest configuration.
-    [[nodiscard]] bool MayHoldAnotherCatalog(std::string_view peer) const;
+    // The record of a member in the latest or in the committed configuration.
+    [[nodiscard]] std::optional<MemberRecord> Member(const MemberIdentity& identity) const;
+    // The record that this member shows to the others.
+    [[nodiscard]] MemberRecord Self() const;
+    // Whether the group took this member out: both configurations lack it,
+    // although its admission is committed here.
+    [[nodiscard]] bool Removed(const MemberRecord& member) const;
+    // Another member said so of this one, which then starts no election any
+    // more. Whether that is news.
+    bool NoteRemoved();
+    // Every member of both configurations but this one. The second call waits
+    // until they differ from a version that the caller has seen.
+    [[nodiscard]] ElectionPeers Peers() const;
+    [[nodiscard]] ElectionPeers WaitForPeers(std::uint64_t seen, std::stop_token stop);
     [[nodiscard]] ElectionStatus Status() const;
     void Tick();
 
@@ -141,16 +178,17 @@ class ReplicationElection {
     void RaiseVersionFloor(std::uint64_t floor);
 
     // Register the incarnation observed at the peer's configured TLS
-    // endpoint. Clear it when the outbound control connection closes.
-    void SetPeerInstance(std::string_view peer, std::string instance_id, bool synchronous = false);
-    [[nodiscard]] std::optional<ElectionRequest> Request(std::string_view peer);
-    [[nodiscard]] ElectionReply Receive(std::string_view peer, std::string_view instance_id,
+    // endpoint. Clear it when the outbound control connection closes. A peer
+    // that left the group has no part in any of these calls.
+    void SetPeerInstance(const MemberIdentity& peer, std::string instance_id, bool synchronous = false);
+    [[nodiscard]] std::optional<ElectionRequest> Request(const MemberIdentity& peer);
+    [[nodiscard]] ElectionReply Receive(const MemberIdentity& peer, std::string_view instance_id,
         const ElectionRequest& request);
-    void Observe(std::string_view peer, const ElectionRequest& request, const ElectionReply& reply);
+    void Observe(const MemberIdentity& peer, const ElectionRequest& request, const ElectionReply& reply);
     // A heartbeat on a second connection while an append is still on its way
     // to the peer, so that a large entry does not look like silence.
-    [[nodiscard]] std::optional<ElectionRequest> Pulse(std::string_view peer);
-    void ObservePulse(std::string_view peer, const ElectionRequest& request, const ElectionReply& reply);
+    [[nodiscard]] std::optional<ElectionRequest> Pulse(const MemberIdentity& peer);
+    void ObservePulse(const MemberIdentity& peer, const ElectionRequest& request, const ElectionReply& reply);
 
     // The last committed record while this member leads and serves its term.
     [[nodiscard]] std::optional<DirectoryLogSnapshot> CommittedCut() const;
@@ -177,6 +215,7 @@ class ReplicationElection {
     void FinishInstall();
 
     [[nodiscard]] std::string_view WriteFence(std::uint64_t session_term) const;
+    // Gives the learner of this name a vote, or takes the voter out.
     [[nodiscard]] MembershipProposal Propose(std::uint64_t session_term, bool add, std::string_view member);
     // The caller can poll or wait for commitment and a current-term quorum
     // confirming the final cut. A lost term leaves a staged outcome unknown.
@@ -196,7 +235,7 @@ class ReplicationElection {
     bool SyncLog();
     void WaitForLogWork(std::stop_token stop);
     // Until the peer has something to receive, or the deadline.
-    void WaitForPeerWork(std::string_view peer, ElectionClock::time_point deadline, std::stop_token stop);
+    void WaitForPeerWork(const MemberIdentity& peer, ElectionClock::time_point deadline, std::stop_token stop);
     [[nodiscard]] ElectionProgress Progress() const;
     [[nodiscard]] ElectionProgress WaitForProgress(const ElectionProgress& seen,
         std::optional<ElectionClock::time_point> deadline, std::stop_token stop);

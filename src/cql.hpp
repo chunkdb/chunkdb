@@ -456,18 +456,19 @@ struct ReplicationRpc {
     std::uint64_t previous_index = 0;
     std::string prefix{};
     std::uint64_t commit = 0;
-    std::uint64_t entry_term = 0;
-    // The digest preceding the leader's base. `payload` is then the base.
-    std::string snapshot{};
-    std::string payload{};
-    // A checked batch of entries after the preceding position.
-    Parameter entries{};
+    // A checked batch of entries after the preceding position. With `snapshot`
+    // an election record that states the members there.
+    Parameter payload{};
+    bool snapshot = false;
+    // The digest before that record, if the receiver can install it alone.
+    std::string preceding{};
 };
 struct ReplicationHello {
     std::string group;
-    std::string member;
+    std::string identity;
     std::string genesis;
-    std::string roster;
+    // The record that the sender has of itself.
+    Parameter member;
 };
 // A part of the leader's directory: its snapshot, or a piece of a table tree.
 struct ReplicationFetch {

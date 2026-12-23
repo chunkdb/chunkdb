@@ -9,18 +9,18 @@ A member with [synchronous writes](../reference/server/replication-group.md#take
 | Order | Field |
 |---|---|
 | 1 | `CKRL` (4 bytes), version `4` (`u16`), reserved zero (`u16`) |
-| 2 | Data-directory ID (16 bytes), SHA-256 of the version 1 membership encoding (32 bytes), SHA-256 of `chunkdb.replication.inventory` (32 bytes) |
+| 2 | Data-directory ID (16 bytes), [member digest](replication-membership.md) (32 bytes), SHA-256 of `chunkdb.replication.inventory` (32 bytes) |
 | 3 | Base index (`u64`) twice, reserved zero (`u32`), base term (`u64`) |
 | 4 | The preceding prefix digest, genesis users digest, catalog flag and genesis catalog digest of a version 3 base |
 | 5 | Length of the base record (`u32`), flag for a base that covers writes (`u8`), prefix digest at the base (32 bytes), number of the first segment (`u64`) |
 | 6 | The base record |
 | 7 | CRC32 of every preceding byte (`u32`) |
 
-Without the flag the base record is the entry at the base, as in version 3. With the flag it is an [election record](replication-membership.md#election-catalog-records) that holds the voter configuration at the base, and the entry itself is gone. A directory copy from the leader installs such a base with a new, empty segment.
+Without the flag the base record is the entry at the base, as in version 3. With the flag it is an [election record](replication-membership.md#election-catalog-records) that names the members at the base, and the entry itself is gone. A directory copy from the leader installs such a base with a new, empty segment.
 
 ## Segments
 
-`chunkdb.replication.segments/segment-<16 hex digits>` files are numbered without gaps from the first one that the header names. Each begins with `CKRS`, version `1` (`u16`), reserved zero (`u16`), the directory ID (16 bytes), the membership digest (32 bytes), its number (`u64`), the index that precedes its first batch (`u64`) and a CRC32 (`u32`). Batches follow until the file has about 16 MiB. A larger batch still goes into one segment.
+`chunkdb.replication.segments/segment-<16 hex digits>` files are numbered without gaps from the first one that the header names. Each begins with `CKRS`, version `1` (`u16`), reserved zero (`u16`), the directory ID (16 bytes), the member digest (32 bytes), its number (`u64`), the index that precedes its first batch (`u64`) and a CRC32 (`u32`). Batches follow until the file has about 16 MiB. A larger batch still goes into one segment.
 
 | Order | Batch field |
 |---|---|

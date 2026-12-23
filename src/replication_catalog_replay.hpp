@@ -49,37 +49,17 @@ struct ManagedCatalogEntry {
 
 [[nodiscard]] std::vector<std::uint8_t> EncodeManagedCatalogEntry(const ManagedCatalogEntry& entry);
 
-// The stable configuration has no incoming set. A joint configuration
-// requires a separate majority of each set, including during recovery.
-struct VoterConfiguration {
-    std::uint64_t voters = 0;
-    std::uint64_t incoming = 0;
-    std::uint64_t retired = 0;
-    [[nodiscard]] bool Quorum(std::uint64_t receipts) const;
-    [[nodiscard]] VoterConfiguration Final() const;
-    friend bool operator==(const VoterConfiguration&, const VoterConfiguration&) = default;
-};
-
-enum class ElectionRecord : std::uint16_t { kTermStart = 1, kJoint = 2, kFinal = 3 };
-struct ElectionCatalogEntry {
-    ElectionRecord kind{};
-    VoterConfiguration configuration{};
-    crypto::Sha256Digest users{};
-    crypto::Sha256Digest catalog{};
-};
-
-[[nodiscard]] VoterConfiguration BootstrapConfiguration(const ReplicationMembership& membership);
-[[nodiscard]] std::vector<std::uint8_t> EncodeElectionEntry(const ElectionCatalogEntry& entry);
+// Whether the payload is an election record (replication_members.hpp).
 [[nodiscard]] bool IsElectionEntry(const DirectoryLogEntry& entry);
-[[nodiscard]] ElectionCatalogEntry DecodeElectionEntry(const DirectoryLogEntry& entry,
-    const ReplicationMembership& membership);
-void CheckElectionTransition(const ElectionCatalogEntry& entry, DirectoryLogPosition position,
-    VoterConfiguration previous, DirectoryLogPosition preceding);
+// Checks every entry of the log of a member with synchronous writes: the ones
+// that change tables, and the members from one election record to the next.
+// Throws std::runtime_error.
+void CheckReplicatedHistory(const ReplicationMembership& membership, const ReplicationDirectoryLog& log);
 
 // The two steps of a complete directory from the elected leader. Staging
 // reads only the metadata files, so appends can continue. The install needs
 // exclusive publication admission, closed table stores and the election's
-// lock. The election compares the leader, the term and the voters itself. A
+// lock. The election compares the leader, the term and the members itself. A
 // cut through writes returns no inventory.
 void StageElectionDirectory(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage);
@@ -89,7 +69,7 @@ void StageElectionDirectory(const std::filesystem::path& root, const DataDirMani
 // Replace history through a committed election record supplied by the elected
 // leader. The catalog and tables stay as they are: the record names the
 // digests this member has already applied. The caller owns the election,
-// authenticates the leader and compares the voter configurations. After an
+// authenticates the leader and compares the members. After an
 // error the outcome is unknown and startup must recover the log.
 void InstallElectionBase(const std::filesystem::path& root, const DataDirManifest& manifest,
     ReplicationDirectoryLog& log, DirectoryLogSnapshot base);

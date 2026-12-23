@@ -15,6 +15,7 @@
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "durability_io.hpp"
+#include "migrations_records.hpp"
 #include "replication_catalog_replay.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
@@ -37,7 +38,12 @@ constexpr std::uint16_t kNamesSection = 2U;
 constexpr std::uint16_t kCatalogSection = 3U;
 constexpr std::size_t kTreeSectionBytes = 88U;
 constexpr std::uint16_t kSnapshot = 2U;
-constexpr std::uint16_t kSynchronousSnapshot = 3U;
+constexpr std::uint16_t kSynchronousSnapshot = 4U;
+// Sections of a snapshot through writes, in ascending order. A reader refuses
+// an unknown one that its writer marked as required.
+constexpr std::uint16_t kLedgerSection = 1U;
+constexpr std::uint16_t kFeaturesSection = 2U;
+constexpr std::uint16_t kRequiredSection = 1U;
 
 [[noreturn]] void Invalid(std::string_view reason) {
     throw std::runtime_error("replication snapshot: " + std::string(reason));
@@ -107,16 +113,51 @@ void PutCommits(Bytes& bytes, const RetainedCommits& commits) {
         WriteLe32(bytes, static_cast<std::uint32_t>(record.size()));
         Put(bytes, record);
     }
+    const auto section = [&](std::uint16_t type, View content) {
+        WriteLe16(bytes, type);
+        WriteLe16(bytes, kRequiredSection);
+        WriteLe32(bytes, static_cast<std::uint32_t>(content.size()));
+        Put(bytes, content);
+    };
+    section(kLedgerSection, commits.ledger);
+    Bytes features;
+    WriteLe32(features, commits.features);
+    section(kFeaturesSection, features);
 }
 
+// Reads to the end of the input.
 RetainedCommits TakeCommits(Reader& input) {
-    RetainedCommits commits{.last_txn = input.Number(8U)};
+    RetainedCommits commits;
+    commits.last_txn = input.Number(8U);
     const auto count = input.Length();
     for (std::uint32_t i = 0U; i < count; ++i) {
         const auto record = input.Take(input.Length());
         commits.requests.emplace_back(record.begin(), record.end());
     }
     if (commits.last_txn == 0U && count != 0U) Invalid("retained commits without a transaction");
+    std::uint64_t previous = 0U;
+    bool ledger = false;
+    bool features = false;
+    while (!input.Empty()) {
+        const auto type = input.Number(2U);
+        const auto flags = input.Number(2U);
+        const auto content = input.Take(input.Length());
+        if (type <= previous || flags > kRequiredSection) Invalid("invalid snapshot section");
+        previous = type;
+        if (type == kLedgerSection) {
+            if (content.size() > kMaxMigrationRecordsBytes) Invalid("the migration ledger is too large");
+            commits.ledger.assign(content.begin(), content.end());
+            ledger = true;
+        } else if (type == kFeaturesSection) {
+            if (content.size() != 4U) Invalid("invalid feature bits");
+            Reader section(content);
+            commits.features = section.Length();
+            features = true;
+        } else if (flags == kRequiredSection) {
+            Invalid("unknown required snapshot section");
+        }
+    }
+    if (!ledger || !features) Invalid("a required snapshot section is missing");
     return commits;
 }
 
@@ -287,6 +328,12 @@ std::optional<ManagedTableChange> DecodeManagedTables(const DirectoryLogEntry& e
     return change;
 }
 
+void ReadDirectoryRecords(const Path& root, RetainedCommits* commits) {
+    commits->ledger = ReadOptionalRegularFile(root / kMigrationsFileName, kMaxMigrationRecordsBytes,
+        "migration ledger").value_or(Bytes{});
+    commits->features = ReadDataDirManifest(root).value().features.incompat;
+}
+
 Bytes EncodeReplicationSnapshot(const Path& root, const ReplicationMembership& membership,
     const DirectoryLogSnapshot& boundary, const ReplicationInventoryTables& tables) {
     return EncodeReplicationSnapshot(root, membership, boundary, tables, ReadTableNamespace(root / "tables"), nullptr);
@@ -297,13 +344,12 @@ Bytes EncodeReplicationSnapshot(const Path& root, const ReplicationMembership& m
     const RetainedCommits* commits) {
     const auto& entry = boundary.entry;
     if (boundary.covered.has_value() != (commits != nullptr) || (commits && !IsElectionEntry(entry)))
-        throw std::logic_error("a snapshot that covers writes needs its configuration and its retained commits");
+        throw std::logic_error("a snapshot that covers writes needs its members and its retained commits");
     Bytes bytes{'C', 'K', 'R', 'S'};
     WriteLe16(bytes, commits ? kSynchronousSnapshot : kSnapshot);
     WriteLe16(bytes, 0U);
     Put(bytes, membership.group);
     Put(bytes, membership.genesis);
-    Put(bytes, crypto::Bytes(ReplicationRosterDigest(membership)));
     WriteLe64(bytes, entry.position.term);
     WriteLe64(bytes, entry.position.index);
     Put(bytes, boundary.covered ? *boundary.covered : boundary.preceding_prefix);
@@ -332,9 +378,8 @@ ReceivedSnapshot DecodeReplicationSnapshot(const Bytes& bytes, const Replication
     const auto version = input.Length();
     const bool synchronous = version == kSynchronousSnapshot;
     if (magic != "CKRS" || (version != kSnapshot && !synchronous) ||
-        !std::ranges::equal(input.Take(16U), membership.group) || input.Hash() != membership.genesis ||
-        input.Text(64U) != ReplicationRosterDigest(membership))
-        Invalid("snapshot membership or genesis differs");
+        !std::ranges::equal(input.Take(16U), membership.group) || input.Hash() != membership.genesis)
+        Invalid("snapshot version, group or genesis differs");
     ReceivedSnapshot result;
     auto& boundary = result.boundary;
     boundary.entry.position.term = input.Number(8U);
@@ -364,7 +409,7 @@ ReceivedSnapshot DecodeReplicationSnapshot(const Bytes& bytes, const Replication
         result.catalog.assign(catalog.begin(), catalog.end());
     }
     if (synchronous) {
-        if (!IsElectionEntry(boundary.entry)) Invalid("a snapshot through writes has no voter configuration");
+        if (!IsElectionEntry(boundary.entry)) Invalid("a snapshot through writes does not name the members");
         result.commits = TakeCommits(input);
     }
     if (!input.Empty()) Invalid("invalid snapshot length");
@@ -508,8 +553,7 @@ InstallPlan ReadPlan(const Path& root, const DataDirManifest& manifest, Replicat
     if (input.Text(4U) != "CKRI" ||
         input.Length() != (plan.synchronous ? kSynchronousGuard : plan.first == 0U ? kDirectoryGuard : kLogGuard) ||
         input.Hash() != crypto::Sha256Of(SerializeDataDirManifest(manifest)) ||
-        !manifest.replication_log_required || !manifest.replication_membership ||
-        Present(root / kReplicationGenesisFileName) ||
+        !manifest.replication_membership || Present(root / kReplicationGenesisFileName) ||
         // With synchronous writes it stays, and the cut covers its entry.
         (!plan.synchronous && Present(root / kReplicationApplyName)))
         Invalid("install guard has no matching membership or conflicts with recovery");
@@ -568,7 +612,13 @@ void PublishStagedCommits(const Path& root, const Path& stage, const DataDirMani
     const auto bytes = LoadFile(stage / kStagedCommits, kReplicationSnapshotBytes);
     Reader input(bytes);
     const auto commits = TakeCommits(input);
-    if (!input.Empty() || !manifest.commit_owner) Invalid("invalid staged commits");
+    if (!manifest.commit_owner) Invalid("invalid staged commits");
+    // A member that missed a migration would accept its name a second time.
+    const auto ledger = root / kMigrationsFileName;
+    CleanupAtomicTmpArtifacts(ledger, true);
+    if (!commits.ledger.empty() &&
+            commits.ledger != ReadOptionalRegularFile(ledger, kMaxMigrationRecordsBytes, "migration ledger"))
+        AtomicWrite(ledger, commits.ledger, true, true);
     if (commits.last_txn == 0U) return;
     SettleManagedTxnFiles(root, *manifest.commit_owner);
     PublishManagedTxnFiles(root, *manifest.commit_owner, commits.last_txn, commits.requests);

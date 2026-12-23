@@ -68,6 +68,7 @@
 #include "replication_push.hpp"
 #include "replication_group.hpp"
 #include "replication_election.hpp"
+#include "replication_members.hpp"
 #include "replication_tree.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
@@ -2554,10 +2555,17 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
                 {{"reason", "peer_required"}}));
         // A larger entry travels alone. The slack covers the batch framing.
         const auto limit = std::max(kReplicationAppendBytes, kMaxWriteEntryBytes) + 64U * 1024U;
-        if (rpc->entries.index != 1U || parsed.parameters != 1U)
-            return reject(Protocol::Error("SYNTAX", "ENTRIES takes $1"));
-        request.parameter_limits = {limit};
+        if (rpc->payload.index != 1U || parsed.parameters != 1U)
+            return reject(Protocol::Error("SYNTAX", "ENTRIES and SNAPSHOT take $1"));
+        request.parameter_limits = {rpc->snapshot ? kMaxMembersEntryBytes : limit};
         request.parameter_bytes_limit = limit;
+        request.plan = PayloadPlan::kParameters;
+        return request;
+    }
+    if (const auto* hello = std::get_if<cql::ReplicationHello>(&parsed.statement)) {
+        if (hello->member.index != 1U || parsed.parameters != 1U)
+            return reject(Protocol::Error("SYNTAX", "REPLICATION HELLO takes $1"));
+        request.parameter_limits = {kMaxMembersEntryBytes};
         request.plan = PayloadPlan::kParameters;
         return request;
     }
@@ -5037,7 +5045,7 @@ std::string CommandEngine::ExecuteStatement(
                     if (!group || !group->election || !group->election->Status().enabled)
                         return Protocol::Error("INVALID_ARGUMENT", "replication elections are fenced",
                             {{"reason", "replication_fenced"}});
-                    return HandleReplicationRpc(*group->election, session.replication_peer->member, rpc, parameters);
+                    return HandleReplicationRpc(*group->election, *session.replication_peer, rpc, parameters);
                 },
                 [&](const cql::ReplicationHello& hello) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
@@ -5047,9 +5055,14 @@ std::string CommandEngine::ExecuteStatement(
                             {{"reason", "replication_fenced"}});
                     std::string reply;
                     AppendReplicationGroup(reply, group, ReplicationGroupReply::kPeerHello);
+                    const auto& record = parameters[hello.member.index - 1U];
                     const auto admitted = group->AdmitPeer(session.user,
-                        config_.require_auth && session.channel_bound_login, hello.group, hello.member,
-                        hello.genesis, hello.roster, session.replication_peer);
+                        config_.require_auth && session.channel_bound_login, hello.group, hello.identity,
+                        hello.genesis, record ? crypto::Bytes(*record) : std::span<const std::uint8_t>{},
+                        session.replication_peer);
+                    if (admitted == ReplicationGroup::Admission::kRemoved)
+                        return Protocol::Error("AUTH_FAILED", "this member was removed from the group",
+                            {{"reason", "member_removed"}});
                     if (admitted == ReplicationGroup::Admission::kMismatch)
                         return Protocol::Error("AUTH_FAILED", "peer identity or bootstrap does not match",
                             {{"reason", "peer_mismatch"}});

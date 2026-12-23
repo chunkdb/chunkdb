@@ -267,14 +267,8 @@ ReplicationWrites::BackgroundScope::~BackgroundScope() { background_writer = pre
 
 void ReplicationWrites::Refuse(std::string_view reason) const {
     if (background_writer) throw ReplicationWriteRefused(reason, {}, {});
-    const auto status = election_->Status();
-    std::string endpoint;
-    if (const auto* group = catalog_.replication_group(); group && group->membership) {
-        const auto& members = group->membership->voters;
-        const auto leader = std::ranges::find(members, status.leader, &ReplicationVoter::member);
-        if (leader != members.end()) endpoint = leader->endpoint;
-    }
-    throw ReplicationWriteRefused(reason, status.leader, std::move(endpoint));
+    auto status = election_->Status();
+    throw ReplicationWriteRefused(reason, std::move(status.leader), std::move(status.leader_endpoint));
 }
 
 void ReplicationWrites::RequireLeader(std::uint64_t session_term) const {
@@ -1313,7 +1307,9 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
                 boundary = election_->CutAt(position);
                 if (!boundary) throw std::runtime_error("the leadership changed before the cut");
                 hold_.store(position.index);
-                commits = {.last_txn = catalog_.last_txn_.load(), .requests = catalog_.Requests().Records()};
+                commits.last_txn = catalog_.last_txn_.load();
+                commits.requests = catalog_.Requests().Records();
+                ReadDirectoryRecords(root, &commits);
                 version_floor = catalog_.version_floor_;
             });
             options.private_copy = true;
