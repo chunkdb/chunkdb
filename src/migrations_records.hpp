@@ -9,6 +9,9 @@
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
+#include "feed_slot_records.hpp"
+#include "store_manifest.hpp"
+#include "users.hpp"
 
 namespace chunkdb {
 
@@ -54,6 +57,28 @@ struct MigrationJournal {
     [[nodiscard]] bool cross_table() const noexcept { return !additional_tables.empty(); }
 };
 
+// What a migration of several steps leaves in the data directory, apart from
+// what makes its decision durable. An unset part does not change.
+struct MigrationImages {
+    struct Table {
+        StoreId epoch{};
+        std::optional<StoreManifest> manifest;
+        // Needs the manifest, which binds the slots to their table.
+        std::optional<FeedSlotRecords> slots;
+        // The empty chunk index of a table that the migration creates.
+        std::optional<std::vector<std::uint8_t>> created_index;
+    };
+    // Every record of the ledger afterwards; this migration is the last one.
+    std::vector<MigrationRecord> ledger;
+    // The table of the first step that is not a grant; empty for grants alone.
+    std::string first_table;
+    // Every table the steps name, also one that they leave as it was.
+    std::map<std::string, Table, std::less<>> tables;
+    // `.chunkdb.staging/<staged>` becomes first_table; empty without a CREATE.
+    std::string staged;
+    std::optional<Users> users;
+};
+
 void RequireValidMigrationName(std::string_view name);
 [[nodiscard]] std::vector<std::uint8_t> EncodeMigrationRecords(
     const StoreId& data_dir_id, const std::vector<MigrationRecord>& records);
@@ -61,6 +86,10 @@ void RequireValidMigrationName(std::string_view name);
     const std::vector<std::uint8_t>& bytes, const StoreId& data_dir_id);
 // Missing ledger is an empty list; malformed or foreign state is an error.
 [[nodiscard]] std::vector<MigrationRecord> ReadMigrationRecords(const std::filesystem::path& root);
+// The journal that publishes `images` over the files `root` holds now. The
+// caller keeps those files unchanged until it has committed the journal.
+[[nodiscard]] MigrationJournal MakeMigrationJournal(
+    const std::filesystem::path& root, const StoreId& data_dir_id, const MigrationImages& images);
 [[nodiscard]] std::vector<std::uint8_t> EncodeMigrationJournal(const MigrationJournal& journal);
 [[nodiscard]] MigrationJournal DecodeMigrationJournal(const std::vector<std::uint8_t>& bytes);
 [[nodiscard]] std::optional<MigrationJournal> ReadMigrationJournal(const std::filesystem::path& root);
