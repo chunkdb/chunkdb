@@ -152,6 +152,41 @@ void ValidateRecords(const FeedSlotRecords& records) {
 }
 }  // namespace
 
+bool ApplyFeedSlotDecisions(FeedSlotRecords& records, const std::vector<FeedSlotDecision>& decisions) {
+    bool changed = false;
+    auto& slots = records.slots;
+    // Decisions mostly come in record order, so each search starts at the slot
+    // of the one before it.
+    auto from = slots.begin();
+    for (const auto& decision : decisions) {
+        const auto named = [&](const FeedSlotRecord& slot) { return slot.name == decision.name; };
+        auto slot = std::find_if(from, slots.end(), named);
+        if (slot == slots.end()) {
+            slot = std::find_if(slots.begin(), from, named);
+            if (slot == from) continue;
+        }
+        from = slot;
+        if (slot->lost) continue;
+        if (decision.partition && (decision.lost || *decision.partition >= slot->partitions.size()))
+            throw std::runtime_error("a decision for feed slot " + slot->name + " names partition " +
+                                     std::to_string(*decision.partition) + ", which it cannot apply to");
+        if (decision.lost) {
+            MarkFeedSlotRecordLost(*slot);
+            changed = true;
+            continue;
+        }
+        if (decision.position > records.durable_watermark)
+            throw std::runtime_error("a decision moves feed slot " + slot->name + " to " +
+                                     std::to_string(decision.position) + ", above the frontier " +
+                                     std::to_string(records.durable_watermark));
+        std::vector<std::uint16_t> held;
+        if (decision.partition) held.push_back(*decision.partition);
+        // An acknowledgement past the position follows the resync a watch sent first.
+        changed = AdvanceFeedSlotRecord(*slot, held, decision.position) || changed;
+    }
+    return changed;
+}
+
 void RequireValidFeedSlotName(std::string_view name) {
     if (name.empty() || name.size() > 63U) throw std::invalid_argument("slot names are 1 to 63 bytes: [a-z_][a-z0-9_]*");
     for (std::size_t i = 0; i < name.size(); ++i) {

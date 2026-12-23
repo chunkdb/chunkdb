@@ -33,14 +33,15 @@ CatalogConfig SlotsConfig(const std::filesystem::path& path) {
     config.default_options.wal_group_commit_updates = 1000U;
     return config;
 }
-std::size_t Archives(const std::filesystem::path& root) {
-    const auto dir = root / "tables" / "default" / kFeedArchiveDirName;
+std::size_t TableArchives(const std::filesystem::path& table) {
+    const auto dir = table / kFeedArchiveDirName;
     if (!std::filesystem::exists(dir)) return 0U;
     std::size_t count = 0U;
     for (const auto& entry : std::filesystem::directory_iterator(dir))
         if (entry.path().extension() == ".wal") ++count;
     return count;
 }
+std::size_t Archives(const std::filesystem::path& root) { return TableArchives(root / "tables" / "default"); }
 void EqualEntry(const FeedEntry& expected, const FeedEntry& actual) {
     assert(expected.kind == actual.kind && expected.position == actual.position);
     assert(expected.commit_time_ms == actual.commit_time_ms && expected.schema_version == actual.schema_version);
@@ -1319,9 +1320,254 @@ void ChannelOwnerSpaceBeforeBaseline() {
     assert(watch->BindOwner(authorize) == user);
 }
 
+using Decisions = std::vector<FeedSlotDecision>;
+
+// Positions and losses that were decided elsewhere, on plain records.
+void DecisionsOnRecords() {
+    FeedSlotRecords records;
+    records.epoch[0] = 1U;
+    records.durable_watermark = 50U;
+    records.slots = {{"first", 10U}, {"parts", 10U}, {"gone", 10U}, {"last", 10U}};
+    records.slots[0].resync = true;
+    records.slots[1].partitions = {{10U, false}, {20U, false}};
+    MarkFeedSlotRecordLost(records.slots[2]);
+    // Any order, unknown and lost slots, and positions that would go back.
+    const Decisions decided{{"last", std::nullopt, 30U}, {"parts", std::uint16_t{0U}, 40U}, {"unknown", std::nullopt, 40U},
+        {"gone", std::nullopt, 40U}, {"first", std::nullopt, 20U}, {"first", std::nullopt, 15U}};
+    assert(ApplyFeedSlotDecisions(records, decided));
+    assert(records.slots[0].written == 20U && !records.slots[0].resync);
+    assert(records.slots[1].written == 20U && records.slots[1].partitions[0].written == 40U);
+    assert(records.slots[2].written == 10U && records.slots[2].lost && records.slots[3].written == 30U);
+    assert(!ApplyFeedSlotDecisions(records, decided));
+    // One without a partition moves every partition.
+    assert(ApplyFeedSlotDecisions(records, {{"parts", std::nullopt, 45U}}));
+    assert(records.slots[1].written == 45U && records.slots[1].partitions[1].written == 45U);
+    assert(ApplyFeedSlotDecisions(records, {{"first", std::nullopt, 0U, true}}) && records.slots[0].lost);
+    assert(!ApplyFeedSlotDecisions(records, {{"first", std::nullopt, 0U, true}}));
+    const std::vector<Decisions> refused{{{"last", std::nullopt, 51U}}, {{"last", std::uint16_t{0U}, 40U}},
+        {{"parts", std::uint16_t{2U}, 50U}}, {{"parts", std::uint16_t{0U}, 0U, true}}};
+    for (const auto& decisions : refused) {
+        try { (void)ApplyFeedSlotDecisions(records, decisions); assert(false); }
+        catch (const std::runtime_error&) {}
+    }
+    (void)SerializeFeedSlotRecords(records);
+}
+
+StoreConfig MemberConfig(const std::filesystem::path& root) {
+    auto config = txn_test::Config(root / "table", DurabilityMode::kRelaxed);
+    config.checkpoint_update_interval = 1'000'000;
+    config.checkpoint_wal_bytes = 1ULL << 30U;
+    return config;
+}
+// A table with the slots `single` and `parts`, two partitions, at the first
+// revision of the result, and one archived segment for each later one. Its
+// slot file still has the first frontier. The caller opens it as a member of a
+// replication group does.
+std::vector<std::uint64_t> SeedMember(const StoreConfig& config) {
+    ChunkStore store(config);
+    auto& slots = FeedSlotTestAccess::Slots(store);
+    std::vector<std::uint64_t> revisions{store.CompletedRevision().value()};
+    (void)slots.Create("single", revisions.front());
+    (void)slots.Create("parts", revisions.front(), false, {}, std::nullopt, 2U);
+    for (unsigned value = 1U; value <= 3U; ++value) {
+        store.SetBlockBits(0, 0, Bits(value));
+        store.CheckpointForTests(0, 0);
+        revisions.push_back(store.CompletedRevision().value());
+        assert(revisions.back() > revisions[value - 1U]);
+    }
+    assert(TableArchives(config.data_dir) == 3U);
+    return revisions;
+}
+struct StorageSteps final : FeedSlotTestHook {
+    std::mutex mutex;
+    std::condition_variable changed;
+    unsigned storage = 0U, retentions = 0U;
+    void Run(Point point, std::uint64_t) override {
+        std::lock_guard lock(mutex);
+        if (point == Point::kBeforeFlush || point == Point::kBeforeSync || point == Point::kBeforePersist ||
+            point == Point::kAfterAckPersist) ++storage;
+        if (point == Point::kAfterRetention) ++retentions;
+        changed.notify_all();
+    }
+};
+
+// The log keeps what a member applied, so its frontier follows without a sync
+// and without a write of the slot file.
+void MemberFrontierIsItsAppliedRevision() {
+    ScopedTempDir dir("chunkdb-member-slot-frontier");
+    auto config = MemberConfig(dir.path());
+    const auto revisions = SeedMember(config);
+    config.managed = true;
+    ChunkStore store(config);
+    auto& slots = FeedSlotTestAccess::Slots(store);
+    const auto file = store.data_dir() / kFeedSlotsFileName;
+    const auto before = LoadFile(file);
+    assert(slots.GetStatus("single").durable_watermark == revisions[0]);
+    StorageSteps steps;
+    FeedSlotTestAccess::SetHook(store, &steps);
+    assert(store.CompletedRevision() == revisions[3]);
+    slots.Sync(revisions[3]);
+    slots.Sync(revisions[1]);
+    FeedSlotTestAccess::SetHook(store, nullptr);
+    assert(slots.GetStatus("single").durable_watermark == revisions[3]);
+    assert(steps.storage == 0U && LoadFile(file) == before);
+    auto reader = slots.Reader({store.store_id(), revisions[0]});
+    for (std::size_t i = 1U; i < revisions.size(); ++i) {
+        const auto entry = reader.Next();
+        assert(entry && entry->position.revision == revisions[i]);
+    }
+    assert(!reader.Next());
+}
+
+// A decided position counts at once, but the archive behind it stays until the
+// slot file has the position: a restart continues from the file.
+void MemberTakesPositionsFromDecisions() {
+    ScopedTempDir dir("chunkdb-member-slot-positions");
+    auto config = MemberConfig(dir.path());
+    const auto revisions = SeedMember(config);
+    config.managed = true;
+    const auto file = config.data_dir / kFeedSlotsFileName;
+    const auto before = LoadFile(file);
+    const Decisions acknowledged{{"single", std::nullopt, revisions[2]}, {"parts", std::uint16_t{1U}, revisions[3]}};
+    {
+        ChunkStore store(config);
+        const auto epoch = store.store_id();
+        auto& slots = FeedSlotTestAccess::Slots(store);
+        slots.StageAck("single", {epoch, revisions[2]});
+        slots.StageAck("parts", {epoch, revisions[3]}, {1U});
+        assert(slots.DecideProgress().empty()); // Above the frontier.
+        slots.Sync(revisions[3]);
+        assert(slots.DecideProgress() == acknowledged && slots.DecideProgress() == acknowledged);
+        // Nothing moves a position on this member alone.
+        const auto refused = [&](const auto& call) {
+            try { call(); assert(false); }
+            catch (const std::logic_error& error) {
+                assert(std::string_view(error.what()).find("replication log") != std::string_view::npos);
+            }
+        };
+        refused([&] { (void)slots.FlushAcks(true); });
+        refused([&] { slots.Advance("single", {epoch, revisions[2]}); });
+        refused([&] { (void)slots.PersistMemberAck("parts", {epoch, revisions[3]}, {1U}); });
+        assert(slots.Get("single").position.revision == revisions[0]);
+        // A bad decision leaves all of its entry out.
+        try {
+            slots.ApplyProgress(revisions[3], {{"single", std::nullopt, revisions[1]}, {"parts", std::uint16_t{2U}, revisions[1]}});
+            assert(false);
+        } catch (const std::runtime_error&) {}
+        assert(slots.Get("single").position.revision == revisions[0]);
+
+        slots.ApplyProgress(revisions[3], acknowledged);
+        assert(slots.DecideProgress().empty());
+        slots.ApplyProgress(revisions[3], {{"single", std::nullopt, revisions[1]}, {"parts", std::nullopt, revisions[2]}});
+        assert(slots.Get("single").position.revision == revisions[2]);
+        const auto parts = slots.Get("parts");
+        assert(parts.partitions[0].written == revisions[2] && parts.partitions[1].written == revisions[3]);
+        slots.Retain();
+        assert(LoadFile(file) == before && TableArchives(config.data_dir) == 3U);
+    }
+    {
+        // As after a crash before the durability pass. The history is there.
+        ChunkStore store(config);
+        auto& slots = FeedSlotTestAccess::Slots(store);
+        assert(slots.Get("single").position.revision == revisions[0] && TableArchives(config.data_dir) == 3U);
+        slots.ApplyProgress(revisions[3], acknowledged);
+        // The first segment stays for partition 0, which has no position yet.
+        slots.MakeProgressDurable();
+        assert(TableArchives(config.data_dir) == 3U);
+        slots.ApplyProgress(revisions[3], {{"parts", std::uint16_t{0U}, revisions[2]}});
+        const auto saved = LoadFile(file);
+        {
+            txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_ATOMICWRITE_AFTER_TEMP_FLUSH_ONCE", "1");
+            assert(txn_test::Throws([&] { slots.MakeProgressDurable(); }));
+        }
+        slots.Retain();
+        assert(LoadFile(file) == saved && TableArchives(config.data_dir) == 3U);
+        slots.MakeProgressDurable();
+        assert(LoadFile(file) != saved && TableArchives(config.data_dir) == 1U);
+        slots.MakeProgressDurable(); // Nothing new.
+    }
+    ChunkStore store(config);
+    const auto& slots = FeedSlotTestAccess::Slots(store);
+    assert(slots.Get("single").position.revision == revisions[2]);
+    const auto parts = slots.Get("parts");
+    assert(parts.partitions[0].written == revisions[2] && parts.partitions[1].written == revisions[3]);
+}
+
+// A member keeps a slot over its size limit until the loss is decided. The
+// decision counts the acknowledgements that go with it.
+void MemberLosesSlotByDecision() {
+    ScopedTempDir dir("chunkdb-member-slot-loss");
+    auto config = MemberConfig(dir.path());
+    const auto revisions = SeedMember(config);
+    config.managed = true;
+    config.slot_max_bytes = 1U;
+    ChunkStore store(config);
+    auto& slots = FeedSlotTestAccess::Slots(store);
+    const auto file = store.data_dir() / kFeedSlotsFileName;
+    const auto before = LoadFile(file);
+    slots.Sync(revisions[3]);
+    slots.Retain();
+    assert(!slots.Get("single").lost && !slots.Get("parts").lost);
+    slots.StageAck("single", {store.store_id(), revisions[3]});
+    slots.StageAck("parts", {store.store_id(), revisions[3]}, {0U});
+    const Decisions expected{{"single", std::nullopt, revisions[3]}, {"parts", std::uint16_t{0U}, revisions[3]},
+        {"parts", std::nullopt, 0U, true}};
+    assert(slots.DecideProgress() == expected);
+    slots.ApplyProgress(revisions[3], expected);
+    try { (void)slots.GetStatus("parts"); assert(false); }
+    catch (const FeedSlotLostError& error) { assert(error.reason() == "retention_limit"); }
+    // The file still has the slot, so its archive stays for a restart.
+    slots.Retain();
+    assert(slots.active() && LoadFile(file) == before && TableArchives(store.data_dir()) == 3U);
+    slots.MakeProgressDurable();
+    assert(slots.active() && TableArchives(store.data_dir()) == 0U);
+    slots.ApplyProgress(revisions[3], {{"parts", std::nullopt, revisions[3]}, {"single", std::nullopt, 0U, true}});
+    assert(slots.active());
+    slots.MakeProgressDurable();
+    assert(!slots.active() && slots.List().empty() && slots.size() == 2U);
+}
+
+// The worker of a member moves the frontier and retains. It does not sync,
+// flush acknowledgements or give up a slot.
+void MemberWorkerDecidesNothing() {
+    ScopedTempDir dir("chunkdb-member-slot-worker");
+    auto config = MemberConfig(dir.path());
+    const auto revisions = SeedMember(config);
+    config.managed = true;
+    config.slot_max_bytes = 1U;
+    std::shared_ptr<ChangeFeed> feed;
+    StorageSteps steps;
+    ChunkStore store(config);
+    auto& slots = FeedSlotTestAccess::Slots(store);
+    const auto before = LoadFile(store.data_dir() / kFeedSlotsFileName);
+    FeedSlotTestAccess::SetHook(store, &steps);
+    slots.StageAck("single", {store.store_id(), revisions[3]});
+    feed = std::make_shared<ChangeFeed>(store.store_id(), 1U << 20U);
+    feed->Resume(store);
+    slots.Start(feed);
+    {
+        // A frontier pass is due before the second check of acknowledgements.
+        std::unique_lock lock(steps.mutex);
+        assert(steps.changed.wait_for(lock, 10s, [&] { return steps.retentions >= 2U; }));
+    }
+    slots.Stop();
+    feed->Pause();
+    FeedSlotTestAccess::SetHook(store, nullptr);
+    assert(steps.storage == 0U && LoadFile(store.data_dir() / kFeedSlotsFileName) == before);
+    assert(slots.GetStatus("single").durable_watermark == revisions[3]);
+    assert(slots.Get("single").position.revision == revisions[0] && !slots.Get("parts").lost);
+    const auto decided = slots.DecideProgress();
+    assert(decided.size() == 2U && decided[0].name == "single" && decided[1].name == "parts" && decided[1].lost);
+}
+
 }  // namespace
 
 int main() {
+    DecisionsOnRecords();
+    MemberFrontierIsItsAppliedRevision();
+    MemberTakesPositionsFromDecisions();
+    MemberLosesSlotByDecision();
+    MemberWorkerDecidesNothing();
     UnownedSlotBindsAtFirstAttach();
     PersistentFilters();
     ConditionalSlotChanges();
