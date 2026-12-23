@@ -130,6 +130,18 @@ class UserRegistry {
     void Revoke(const std::string& name, const std::string& table, std::optional<Right> right, std::uint8_t server_rights = 0U);
     // Removes the grants on a dropped table; prefix and `*` grants stay.
     void ForgetTable(const std::string& table);
+    // On a member of a replication group: `decide` takes each change of the
+    // methods above into the log of the group. It runs under the registry
+    // lock, once everything that can refuse the change is over and before the
+    // file is replaced. It must also enter the decision of the statement, so
+    // that no stop comes between the log and the file. When it throws, nothing
+    // changed here. A change that leaves every user as it is needs no decision.
+    // Readers do not wait for it. An empty function takes the step away.
+    using Decide = std::function<void(const UsersPatch&)>;
+    void SetDecide(Decide decide);
+    // Makes a change that is already decided, without `decide`. Does nothing
+    // when the file has it already. Throws like ApplyUsersPatch.
+    void Apply(const UsersPatch& patch);
     [[nodiscard]] const std::filesystem::path& data_dir() const noexcept { return data_dir_; }
     void SetMigrationHealth(std::shared_ptr<MigrationHealth> health);
     void SetMigrationTestHook(MigrationTestHook* hook) noexcept { test_hook_.store(hook, std::memory_order_release); }
@@ -139,7 +151,21 @@ class UserRegistry {
     friend struct UserRegistryTestAccess;
     std::atomic<MigrationTestHook*> test_hook_{nullptr};
     std::shared_ptr<MigrationHealth> migration_health_;
-    // Applies `change` to a copy, writes it, then publishes it.
+    // Everything a change needs, prepared before it is decided: what can
+    // still fail after that is only the write of the file.
+    struct Planned {
+        Users next;
+        std::vector<std::uint8_t> image;
+        UserPublication publication;
+        std::exception_ptr unknown;
+    };
+    // The rest of a change runs under mutex_.
+    [[nodiscard]] Planned Plan(Users next, std::vector<std::uint8_t> image) const;
+    void WriteAndPublish(Planned planned, Wakes& wakes);
+    // The users file, which holds users_.
+    [[nodiscard]] std::vector<std::uint8_t> CurrentImage() const;
+    void CheckWritable() const;
+    // Plans `change` on a copy, decides it, writes it, then publishes it.
     template <typename Change>
     void Update(Change&& change);
     template <typename Change>
@@ -170,6 +196,7 @@ class UserRegistry {
     mutable StatementMutex mutex_;
     Users users_;
     std::exception_ptr publication_unknown_;
+    Decide decide_;
     // Readers use one published image while the serialized writer performs I/O.
     mutable std::mutex published_mutex_;
     std::shared_ptr<const Users> published_;

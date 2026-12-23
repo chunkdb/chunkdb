@@ -2,6 +2,7 @@
 // rules of user changes, ordered grants, and that every change reaches
 // chunkdb.users.
 
+#include <algorithm>
 #include <cassert>
 #include <atomic>
 #include <barrier>
@@ -9,8 +10,10 @@
 #include <cstdio>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "admin.hpp"
@@ -396,6 +399,292 @@ void TestPublishedReadsDoNotWaitForWriter() {
     registry.SetMigrationTestHook(nullptr);
 }
 
+void ExpectDiverged(const std::function<void()>& action, const std::string& part) {
+    std::string error;
+    try { action(); }
+    catch (const std::runtime_error& e) { error = e.what(); }
+    if (error.find(part) == std::string::npos || error.empty()) {
+        std::fprintf(stderr, "expected '%s', got '%s'\n", part.c_str(), error.c_str());
+        assert(false);
+    }
+}
+
+using FileBytes = std::vector<std::uint8_t>;
+
+FileBytes UsersBytes(const chunkdb::test::ScopedTempDir& dir) {
+    return chunkdb::LoadFile(dir.path() / chunkdb::kUsersFileName);
+}
+
+// A log entry holds these bytes and digests cover them, so they never change.
+void TestUserRecordBytes() {
+    using namespace chunkdb;
+    User user{.verifier = {.iterations = 4096U, .salt = FileBytes(16U, 0x5a), .stored_key = {}, .server_key = {}},
+        .manages_users = true, .requires_channel_binding = true,
+        .grants = {{"world", Right::kWrite}, {"*", Right::kAdmin}},
+        .max_connections = 5U, .statements_per_sec = 6U,
+        .prefix_grants = {{"w", Right::kRead}}, .server_rights = kKnownServerRights};
+    user.verifier.stored_key.fill(0x11U);
+    user.verifier.server_key.fill(0x22U);
+    user.added_verifier = user.verifier;
+    user.added_verifier->stored_key.fill(0x33U);
+    user.added_verifier->server_key.fill(0x44U);
+
+    FileBytes expected;
+    expected.reserve(256U);
+    const auto fill = [&](std::size_t count, std::uint8_t value) { expected.insert(expected.end(), count, value); };
+    const auto put = [&](std::initializer_list<std::uint8_t> bytes) { expected.insert(expected.end(), bytes); };
+    put({0x1fU, 0x00U, 0x10U, 0x00U, 0x00U, 0x10U, 0x00U});
+    fill(16U, 0x5aU);
+    fill(32U, 0x11U);
+    fill(32U, 0x22U);
+    put({1U});
+    fill(32U, 0x33U);
+    fill(32U, 0x44U);
+    put({3U, 0U, 0U, 0U});
+    put({1U, 0U, '*', 3U});
+    put({5U, 0U, 'w', 'o', 'r', 'l', 'd', 2U});
+    put({2U, 0U, 'w', '*', 1U});
+    put({5U, 0U, 0U, 0U, 0U, 0U, 0U, 0U});
+    put({6U, 0U, 0U, 0U, 0U, 0U, 0U, 0U});
+    assert(EncodeUserRecord("bot", user) == expected);
+    assert(DecodeUserRecord("bot", expected) == user);
+
+    // The file holds the same bytes after the name.
+    Users users;
+    users.users["bot"] = user;
+    const auto file = EncodeUsers(users);
+    constexpr std::size_t kRecordAt = 4U + 4U + 32U + 4U + 2U + 3U;
+    assert(file.size() == kRecordAt + expected.size() + 4U);
+    assert(std::equal(expected.begin(), expected.end(), file.begin() + static_cast<std::ptrdiff_t>(kRecordAt)));
+
+    for (std::size_t size = 0U; size < expected.size(); ++size) {
+        const FileBytes cut(expected.begin(), expected.begin() + static_cast<std::ptrdiff_t>(size));
+        ExpectInvalid([&] { (void)DecodeUserRecord("bot", cut); }, "truncated");
+    }
+    auto damaged = expected;
+    damaged.push_back(0U);
+    ExpectInvalid([&] { (void)DecodeUserRecord("bot", damaged); }, "bytes after it");
+    damaged = expected;
+    damaged[0] |= 0x20U;
+    ExpectInvalid([&] { (void)DecodeUserRecord("bot", damaged); }, "unknown flags");
+    ExpectInvalid([&] { (void)DecodeUserRecord("Bot", expected); }, "invalid user name");
+    user.statements_per_sec = kMaxUserStatementsPerSecond + 1U;
+    ExpectInvalid([&] { (void)EncodeUserRecord("bot", user); }, "statements_per_sec");
+}
+
+void TestUsersPatch() {
+    using namespace chunkdb;
+    Users before;
+    before.secret = kSecret;
+    before.users["admin"] = User{.verifier = VerifierOf("admin"), .manages_users = true, .grants = {{"*", Right::kAdmin}}};
+    before.users["bot"] = User{.verifier = VerifierOf("bot"), .grants = {{"world", Right::kRead}}};
+    before.users["gone"] = User{.verifier = VerifierOf("gone"), .grants = {}};
+    auto after = before;
+    after.users.erase("gone");
+    after.users.at("bot").grants.clear();
+    after.users["added"] = User{.verifier = VerifierOf("added"), .grants = {}};
+    const auto old_image = EncodeUsers(before);
+    const auto new_image = EncodeUsers(after);
+
+    const auto patch = MakeUsersPatch(old_image, before, new_image, after);
+    assert(patch.before == crypto::Sha256Of(old_image) && patch.after == crypto::Sha256Of(new_image));
+    assert(patch.users.size() == 3U);
+    assert(patch.users[0].name == "added" && patch.users[0].record == EncodeUserRecord("added", after.users.at("added")));
+    assert(patch.users[1].name == "bot" && patch.users[1].record == EncodeUserRecord("bot", after.users.at("bot")));
+    assert(patch.users[2].name == "gone" && patch.users[2].record.empty());
+    const auto patched = ApplyUsersPatch(old_image, patch);
+    assert(patched && patched->users == after && patched->image == new_image);
+    assert(!ApplyUsersPatch(new_image, patch));
+    const auto back = ApplyUsersPatch(new_image, MakeUsersPatch(new_image, after, old_image, before));
+    assert(back && back->image == old_image);
+
+    // Users that are not the ones of the change, or do not become them.
+    auto other = before;
+    other.users.at("admin").max_connections = 1U;
+    ExpectDiverged([&] { (void)ApplyUsersPatch(EncodeUsers(other), patch); }, "not the file");
+    auto wrong = patch;
+    wrong.users.pop_back();
+    ExpectDiverged([&] { (void)ApplyUsersPatch(old_image, wrong); }, "another chunkdb.users");
+    wrong = patch;
+    std::swap(wrong.users[0], wrong.users[1]);
+    ExpectInvalid([&] { (void)ApplyUsersPatch(old_image, wrong); }, "out of order");
+    wrong = patch;
+    wrong.users[1] = wrong.users[0];
+    ExpectInvalid([&] { (void)ApplyUsersPatch(old_image, wrong); }, "out of order");
+    wrong = patch;
+    wrong.users[2].name = "zero";
+    ExpectInvalid([&] { (void)ApplyUsersPatch(old_image, wrong); }, "does not exist");
+    wrong = patch;
+    wrong.users[1].record.pop_back();
+    ExpectInvalid([&] { (void)ApplyUsersPatch(old_image, wrong); }, "truncated");
+    other = after;
+    other.secret[0] ^= 1U;
+    ExpectInvalid([&] { (void)MakeUsersPatch(old_image, before, EncodeUsers(other), other); }, "secret");
+
+    // The digest before covers the file as it is, also in version 2, which
+    // the change replaces by version 3.
+    Users one;
+    one.users["bot"] = User{.verifier = VerifierOf("bot"), .grants = {}};
+    auto version2 = EncodeUsers(one);
+    constexpr std::size_t kAddedVerifierCountAt = 4U + 4U + 32U + 4U + 2U + 3U + 1U + 4U + 2U + 16U + 64U;
+    assert(version2[kAddedVerifierCountAt] == 0U);
+    version2.erase(version2.begin() + static_cast<std::ptrdiff_t>(kAddedVerifierCountAt));
+    version2[4] = 2U;
+    const auto crc = Crc32(version2.data(), version2.size() - 4U);
+    for (std::size_t i = 0U; i < 4U; ++i)
+        version2[version2.size() - 4U + i] = static_cast<std::uint8_t>(crc >> (8U * i));
+    assert(DecodeUsers(version2) == one);
+    test::ScopedTempDir dir("chunkdb-users-patch-version2");
+    AtomicWrite(dir.path() / kUsersFileName, version2, true, true);
+    UserRegistry registry(dir.path(), std::nullopt, kSecret);
+    UsersPatch taken;
+    registry.SetDecide([&](const UsersPatch& change) { taken = change; });
+    registry.Grant("bot", "world", Right::kRead);
+    assert(taken.before == crypto::Sha256Of(version2) && taken.users.size() == 1U);
+    const auto upgraded = ApplyUsersPatch(version2, taken);
+    assert(upgraded && upgraded->image == UsersBytes(dir));
+}
+
+// A change is decided after everything that can refuse it, and before the
+// file, the published users or a reader notices it.
+void TestDecisionPrecedesChange() {
+    using namespace chunkdb;
+    test::ScopedTempDir dir("chunkdb-user-registry-decide");
+    UserRegistry registry(dir.path(), std::make_pair(std::string("admin"), VerifierOf("secret")), kSecret);
+    registry.Create("bot", VerifierOf("bot"), false);
+    std::vector<UsersPatch> decided;
+    registry.SetDecide([&](const UsersPatch& patch) {
+        assert(patch.before == crypto::Sha256Of(UsersBytes(dir)));
+        auto read = std::async(std::launch::async, [&] {
+            return registry.Find("bot")->grants.empty() && registry.Rights()->users.at("bot").grants.empty();
+        });
+        assert(read.wait_for(std::chrono::seconds(10)) == std::future_status::ready && read.get());
+        decided.push_back(patch);
+    });
+    int woken = 0;
+    const auto listener = registry.OnChange([&] { ++woken; });
+    registry.Grant("bot", "world", Right::kWrite);
+    assert(decided.size() == 1U && decided[0].users.size() == 1U && decided[0].users[0].name == "bot");
+    assert(DecodeUserRecord("bot", decided[0].users[0].record) == *registry.Find("bot"));
+    assert(decided[0].after == crypto::Sha256Of(UsersBytes(dir)) && woken == 1);
+
+    // Refused changes and those that change nothing are never decided.
+    const auto generation = registry.Generation();
+    ExpectInvalid([&] { registry.Drop("admin"); }, "last user");
+    ExpectInvalid([&] { registry.Create("bot", VerifierOf("x"), false); }, "already exists");
+    registry.Grant("bot", "world", Right::kRead);
+    registry.Create("bot", VerifierOf("x"), false, true);
+    assert(decided.size() == 1U && registry.Generation() == generation && woken == 1);
+
+    // A decision that fails leaves everything as it was.
+    const auto file = UsersBytes(dir);
+    const auto users = registry.Snapshot();
+    registry.SetDecide([](const UsersPatch&) { throw std::runtime_error("no quorum"); });
+    ExpectDiverged([&] { registry.Drop("bot"); }, "no quorum");
+    assert(UsersBytes(dir) == file && registry.Snapshot() == users && registry.Generation() == generation && woken == 1);
+
+    // A file that something else changed has no digest to decide on.
+    auto edited = users;
+    edited.users.at("bot").max_connections = 9U;
+    WriteUsersFile(dir.path(), edited);
+    bool asked = false;
+    registry.SetDecide([&](const UsersPatch&) { asked = true; });
+    ExpectDiverged([&] { registry.Drop("bot"); }, "changed outside the server");
+    assert(!asked && registry.Snapshot() == users && ReadUsersFile(dir.path()) == edited);
+    WriteUsersFile(dir.path(), users);
+
+    registry.SetDecide({});
+    registry.Drop("bot");
+    assert(!registry.Find("bot"));
+}
+
+// Another member reaches the same file, byte for byte, from the changes alone.
+void TestDecidedChangesFollow() {
+    using namespace chunkdb;
+    test::ScopedTempDir leader_dir("chunkdb-user-registry-leader");
+    test::ScopedTempDir member_dir("chunkdb-user-registry-member");
+    UserRegistry leader(leader_dir.path(), std::make_pair(std::string("admin"), VerifierOf("secret")), kSecret);
+    AtomicWrite(member_dir.path() / kUsersFileName, UsersBytes(leader_dir), true, true);
+    UserRegistry member(member_dir.path(), std::nullopt, kSecret);
+    member.SetDecide([](const UsersPatch&) { assert(false); });
+    std::vector<UsersPatch> log;
+    leader.SetDecide([&](const UsersPatch& patch) { log.push_back(patch); });
+    int woken = 0;
+    const auto listener = member.OnChange([&] { ++woken; });
+
+    const std::vector<std::function<void()>> changes{
+        [&] { leader.Create("bot", VerifierOf("bot"), false); },
+        [&] { leader.Grant("bot", "world", Right::kWrite); },
+        [&] { leader.Grant("bot", "wor*", Right::kRead, 0U); },
+        [&] { leader.Grant("bot", "*", std::nullopt, kKnownServerRights); },
+        [&] { leader.Revoke("bot", "world", Right::kWrite); },
+        [&] { leader.AddVerifier("bot", VerifierOf("next")); },
+        [&] { leader.DropOldVerifier("bot"); },
+        [&] { leader.SetLimits("bot", 3U, 4U); },
+        [&] { leader.SetRequiresChannelBinding("bot", true); },
+        [&] { leader.ForgetTable("world"); },
+        [&] { leader.SetManagesUsers("bot", true); },
+        [&] { leader.Drop("admin"); },
+    };
+    for (const auto& change : changes) {
+        const auto count = log.size();
+        change();
+        assert(log.size() == count + 1U);
+        member.Apply(log.back());
+        assert(UsersBytes(member_dir) == UsersBytes(leader_dir) && member.Snapshot() == leader.Snapshot());
+        // A repeat, as after a restart, finds the change made.
+        const auto generation = member.Generation();
+        member.Apply(log.back());
+        assert(member.Generation() == generation);
+    }
+    assert(woken == static_cast<int>(changes.size()));
+
+    const auto file = UsersBytes(member_dir);
+    ExpectDiverged([&] { member.Apply(log.front()); }, "not the file");
+    assert(UsersBytes(member_dir) == file && member.Snapshot() == leader.Snapshot());
+    UserRegistry read_only(member_dir.path(), std::nullopt, kSecret, true);
+    ExpectInvalid([&] { read_only.Apply(log.back()); }, "read-only");
+}
+
+// The decision stands when the file cannot follow it: the change is then
+// made again from the same patch.
+void TestDecidedChangeIsFinished() {
+    using namespace chunkdb;
+    test::ScopedTempDir dir("chunkdb-user-registry-finish");
+    UserRegistry registry(dir.path(), std::make_pair(std::string("admin"), VerifierOf("secret")), kSecret);
+    std::vector<UsersPatch> log;
+    registry.SetDecide([&](const UsersPatch& patch) { log.push_back(patch); });
+    const auto file = UsersBytes(dir);
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_ATOMICWRITE_TEMP_WRITE_FAIL_ONCE", "1");
+        bool failed = false;
+        try { registry.Create("bot", VerifierOf("bot"), false); }
+        catch (const std::exception&) { failed = true; }
+        assert(failed);
+    }
+    assert(log.size() == 1U && UsersBytes(dir) == file && !registry.Find("bot"));
+    registry.Apply(log.back());
+    assert(registry.Find("bot") && crypto::Sha256Of(UsersBytes(dir)) == log.back().after);
+
+    {
+        txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_FULL_SYNC_DIRECTORY_FAIL_ONCE", "1");
+        bool unknown = false;
+        try { registry.Drop("bot"); }
+        catch (const UsersOutcomeUnknownError&) { unknown = true; }
+        assert(unknown);
+    }
+    assert(log.size() == 2U && !registry.Find("bot"));
+    // The repeat only confirms the file, with a directory sync.
+    std::atomic<int> syncs{0};
+    const auto data_dir = std::filesystem::weakly_canonical(dir.path());
+    SetDirectorySyncObserverForTests([&](const std::filesystem::path& synced) {
+        if (synced == data_dir) ++syncs;
+    });
+    registry.Apply(log.back());
+    SetDirectorySyncObserverForTests({});
+    assert(syncs == 1 && crypto::Sha256Of(UsersBytes(dir)) == log.back().after);
+}
+
 }  // namespace
 
 // A user keeps its incarnation through changes and gets a new one when
@@ -444,5 +733,10 @@ int main() {
     TestCachedReadRightFollowsGrants();
     TestFormatRefusalPrecedesBookkeeping();
     TestPublishedReadsDoNotWaitForWriter();
+    TestUserRecordBytes();
+    TestUsersPatch();
+    TestDecisionPrecedesChange();
+    TestDecidedChangesFollow();
+    TestDecidedChangeIsFinished();
     return 0;
 }
