@@ -16,7 +16,7 @@ RESTORE TABLE table FROM 'backup' [AS name] [ALLOW SPLIT]
 
 ## Returns
 
-- BACKUP TO: `tables`, `files`, `bytes`, and `cuts`, in that order. The first three fields are counts. Each entry of `cuts` contains `table`, `epoch`, and `revision`. SKIP DAMAGED appends `skipped`, with one entry per omitted chunk containing `table`, `chunk` coordinates, damaged `file`, `code`, and `detail`.
+- BACKUP TO: `tables`, `files`, `bytes`, and `cuts`, in that order. The first three fields are counts. Each entry of `cuts` contains `table`, `epoch`, and `revision`. SKIP DAMAGED appends `skipped`, with one entry per omitted chunk containing `table`, `chunk` coordinates, damaged `file`, `code`, and `detail`. On a [replication group](replication-group.md) member the last field is `replication`, a map with `group_id`, `member_id`, `term`, and `index`: the last log entry that the backup holds.
 - BACKUP STREAM: the complete backup over the connection. See [backup stream framing](../../protocol/backup-stream.md#backup-stream).
 - RESTORE TABLE: the new `table`, its `epoch`, its `parent_epoch` and `fork_revision` (the backed-up epoch and cut), and the `files` and `bytes` copied. A restore that ALLOW SPLIT let through adds the transaction IDs as `split_transactions`.
 
@@ -31,6 +31,16 @@ For a table with `shared_durability_log`, a backup copies the native WAL of the 
 RESTORE TABLE never replaces a table. Use SWAP TABLES from [Table names](../tables/table-names.md) to put the restored table under the live name.
 
 CANCEL, KILL CONNECTION or a statement timeout stops RESTORE TABLE only before it publishes the table, and nothing is restored. While it copies, SHOW CONNECTIONS shows its `progress`: `files_done` of `files_total` and `bytes_done` of `bytes_total`. After the copy it stays at the totals while the table is checked and published. `progress` is null while the restore checks the backup before the copy, and once the statement completes.
+
+### Back up a replication group
+
+Every member with synchronous writes runs both backup forms: the leader, a follower and a member without a quorum. The backup holds what this member has applied, the same log entry for every table. Every later leader keeps these entries. A write acknowledged after the cut, or one that this member has not applied yet, is not in the backup. Compare `term` and `index` with `SHOW REPLICATION GROUP` on the leader to see how old the copy is.
+
+Prefer a follower. While files are linked, a write to a chunk with a full checkpoint backlog and the collection of empty chunks can wait. On the leader that can delay other writes.
+
+The copy is an ordinary backup. It has the users, rights and request IDs of the cut and no membership, so restore makes a standalone server. The group and the log entry stay recorded in the restored directory as its origin. A stream has no `replication` field, but its files record the same origin.
+
+A change of a table or a member that installs the leader's directory can delay the start of a backup. Once the files are linked, an installation goes on beside the copy, and the backup keeps its own cut.
 
 ## Limits
 

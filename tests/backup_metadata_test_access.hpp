@@ -3,11 +3,13 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,8 @@ struct BackupTestAccess {
         store.FinishEvictedChunks(removed, std::move(empty));
     }
     static auto FeedOwner(Table& table) { return table.feed_; }
+    // As a table of a directory that never enabled the feature.
+    static void ClearFeature(ChunkStore& store, std::uint32_t incompat) { store.features_.incompat &= ~incompat; }
     static void WaitForPinWaiter(Table& table) {
         std::unique_lock lock(table.mutex_);
         assert(table.cv_.wait_for(lock, std::chrono::seconds(10), [&] { return table.backup_pin_waiters_ != 0U; }));
@@ -83,6 +87,18 @@ struct BackupTestAccess {
     }
     static void WaitMetadata(TableCatalog& catalog, bool shared, const std::exception_ptr* failure = nullptr) {
         WaitGate(catalog.backup_metadata_gate_, shared, failure);
+    }
+    // Until a capture on a member waits for another one, at any gate.
+    static void WaitQueuedCapture(TableCatalog& catalog) {
+        const auto waits = [](BackupMaintenanceGate& gate) {
+            std::lock_guard lock(gate.mutex_);
+            return gate.exclusive_waiters_ != 0U;
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!waits(catalog.member_capture_gate_) && !waits(catalog.backup_metadata_gate_)) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
     }
     static void WaitFeatureMetadataReader(TableCatalog& catalog) {
         WaitGate(catalog.feature_metadata_gate_, true, nullptr);

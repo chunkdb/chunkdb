@@ -24,6 +24,7 @@ namespace chunkdb {
 
 class SharedFileInput;
 class SharedFileHandle;
+class UserRegistry;
 struct StatementLogInfo;
 struct ChunkFileContext;
 struct WalFrameBoundary;
@@ -99,7 +100,7 @@ struct BackupResult {
     std::uint64_t files_count = 0;
     std::uint64_t bytes = 0;
     std::vector<BackupSkippedChunk> skipped{};
-    // Set for a copy with BackupOptions::cut.
+    // Set for a copy of a member of a replication group.
     std::optional<BackupReplicationCut> replication{};
 };
 struct BackupStreamFragment {
@@ -142,8 +143,9 @@ using BackupCancel = std::stop_token;
 class BackupCut {
   public:
     virtual ~BackupCut() = default;
-    // Before the copy takes a catalog gate or a table pin, first and after
-    // each refused Pause: waits until no change of a whole table runs.
+    // Before the copy takes a metadata gate or a table pin, first and after
+    // each refused Pause: waits until no change of a whole table runs. No
+    // other capture has a metadata gate then.
     virtual void Await(const BackupCancel& cancelled) = 0;
     // With every table pinned: pauses application between two entries. False,
     // with application running, where a table changes as a whole or `current`
@@ -167,19 +169,24 @@ struct BackupOptions {
     // A private copy: the caller owns the existing target, no backup marker is
     // published, and it runs beside a backup.
     bool private_copy = false;
-    // How a member of a replication group takes the cut. Without it the tables
-    // pause their own admission.
+    // The cut of a member of a replication group for a private copy. A backup
+    // of a member makes its own. Without either the tables pause their own
+    // admission.
     BackupCut* cut = nullptr;
     // Called once every file is linked. From then on the copy reads only its
     // own staging and the record of the commit owner.
     std::function<void()> linked{};
+    // The served users, which a member reads at its cut without a file. Unset
+    // without a registry; the users file has them too.
+    const UserRegistry* users = nullptr;
 };
 struct BackupStreamRequest {
     BackupCancel cancelled{};
     BackupCopyProgress progress{};
     BackupCancel shutdown{};
-    // As BackupOptions::linked.
+    // As in BackupOptions.
     std::function<void()> linked{};
+    const UserRegistry* users = nullptr;
 };
 class BackupBusyError : public std::runtime_error {
   public:
