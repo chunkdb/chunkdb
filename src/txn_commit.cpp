@@ -1331,6 +1331,12 @@ const std::string* GroupTag(const std::vector<TxnGroupTable>& tables, const Writ
     if (source != nullptr) return tables.front().source_tag;
     return metadata != nullptr ? metadata->tag : nullptr;
 }
+
+// Whether the commit is a cross-table one. A commit that writes one table is
+// a group for its ID or its replication log only.
+bool WritesSeveralTables(const std::vector<TxnGroupTable>& tables) {
+    return std::count_if(tables.begin(), tables.end(), [](const TxnGroupTable& table) { return table.writer; }) > 1;
+}
 }  // namespace
 
 // Locks every chunk of the group and decides it: conditions, snapshots,
@@ -1395,6 +1401,16 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
         throw std::invalid_argument("cross-table transaction exceeds the written chunk limit");
 
     TxnStage::Lock(targets, group.locks, deadline);
+    // One time for the whole commit, so that a restore to a time never falls
+    // between two of its tables. Taken with every chunk locked, it is at or
+    // above the clock of each written table. A follower keeps the times of the
+    // source, and zero lets a commit of one table take its own time later.
+    std::uint64_t shared_time_ms = 0U;
+    if (source == nullptr && WritesSeveralTables(tables)) {
+        for (const auto& target : targets)
+            if (target.write != kNoWrite || target.sparse_write)
+                shared_time_ms = std::max(shared_time_ms, target.store->NextCommitTimeMs(*target.chunk));
+    }
     auto& parts = group.parts;
     parts.reserve(tables.size());
     auto& member_count = group.member_count;
@@ -1412,19 +1428,21 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
             if (target.whole) whole.push_back(target.coord);
         }
         plan.targets = std::span(targets).subspan(begin, offset - begin);
+        if (table.writer) plan.commit_time_ms = shared_time_ms;
         if (auto* edit = table.edit) {
             const auto& chunk = *plan.targets.front().chunk;
             auto& state = table.writes.front().state;
             state = {.version = chunk.version, .payload = chunk.payload, .presence_bitmap = chunk.presence_bitmap,
                 .vars = chunk.vars, .written = chunk.written, .commit_time_ms = chunk.commit_time_ms,
                 .chunk_columns = chunk.chunk_columns};
-            plan.commit_time_ms = store.NextCommitTimeMs(chunk);
+            if (shared_time_ms == 0U) plan.commit_time_ms = store.NextCommitTimeMs(chunk);
             edit->revision = store.ReportedVersion(chunk.version);
             if (!edit->apply(state, plan.commit_time_ms)) return false;
             store.ValidateTxnWrites(table.writes);
         }
         if (const auto* statement = table.statement) {
-            for (const auto& target : plan.targets) plan.commit_time_ms = store.NextCommitTimeMs(*target.chunk);
+            if (shared_time_ms == 0U)
+                for (const auto& target : plan.targets) plan.commit_time_ms = store.NextCommitTimeMs(*target.chunk);
             for (auto& target : std::span(targets).subspan(begin, offset - begin))
                 if (!store.PrepareStatementWrite(*statement, *target.chunk, plan.commit_time_ms, table.writes[target.write]))
                     target.write = kNoWrite;
@@ -1452,13 +1470,22 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
         member_count += plan.changes.size();
     }
     if (offset != targets.size()) throw std::logic_error("unordered transaction tables");
+    // Before any table takes its revision: no later commit of a changed table
+    // gets an earlier time. A refused commit leaves the clocks of the other
+    // tables alone.
+    for (std::size_t i = 0U; i < tables.size(); ++i) {
+        if (parts[i]->plan.changes.empty()) continue;
+        auto& clock = tables[i].store->last_commit_time_ms_;
+        auto last = clock.load(std::memory_order_relaxed);
+        while (last < shared_time_ms && !clock.compare_exchange_weak(
+                last, shared_time_ms, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    }
     return true;
 }
 
 std::vector<std::uint8_t> ChunkStore::TransactionGroupIdentity(const TxnGroupPlan& group,
     const std::vector<TxnGroupTable>& tables, std::uint64_t txn) {
-    if (std::count_if(tables.begin(), tables.end(), [](const TxnGroupTable& table) { return table.writer; }) <= 1)
-        return {};
+    if (!WritesSeveralTables(tables)) return {};
     CommitTxn identity{.id = txn};
     for (std::size_t i = 0; i < tables.size(); ++i)
         if (!group.parts[i]->plan.changes.empty())

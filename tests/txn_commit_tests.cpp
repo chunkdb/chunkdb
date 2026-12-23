@@ -26,12 +26,14 @@
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/engine.hpp"
 #include "wait_test_hook.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "catalog_test_utils.hpp"
 #include "checkpoint.hpp"
 #include "chunk_coordinate_index.hpp"
+#include "chunk_store_internal.hpp"
 #include "txn_history.hpp"
 #include "store_manifest.hpp"
 #include "txn_snapshot_test_access.hpp"
@@ -1083,6 +1085,108 @@ void TestScanDoesNotWaitForPostCommitWork() {
     assert(ReadCounter(store, kA) == 2U && ReadCounter(store, kB) == 3U);
 }
 
+std::atomic<std::uint64_t> clock_ms{0U};
+std::uint64_t TestClock() { return clock_ms.load(); }
+
+// One open data directory with two sessions.
+struct Directory {
+    std::shared_ptr<chunkdb::TableCatalog> catalog;
+    chunkdb::CommandEngine engine;
+    std::array<chunkdb::SessionState, 2> sessions{};
+    unsigned int writes = 0U;
+
+    explicit Directory(const std::filesystem::path& path)
+        : catalog(std::make_shared<chunkdb::TableCatalog>(CatalogAt(path))),
+          engine(chunkdb::EngineConfig{.require_auth = false, .txn_max_duration = kTxnDuration}, catalog) {
+        for (std::size_t session = 0; session < sessions.size(); ++session) Expect("HELLO 3", "%", session);
+    }
+    static chunkdb::CatalogConfig CatalogAt(const std::filesystem::path& path) {
+        chunkdb::CatalogConfig config;
+        config.data_dir = path;
+        return config;
+    }
+    void Expect(const std::string& line, const std::string& start, std::size_t session = 0) {
+        const auto reply = engine.Execute(sessions[session], line + "\r\n");
+        if (reply.starts_with(start)) return;
+        std::fprintf(stderr, "%s: expected '%s', got '%s'\n", line.c_str(), start.c_str(), reply.c_str());
+        std::abort();
+    }
+    // The wall clock steps back after a write of this table.
+    void RunAhead(const std::string& table, std::uint64_t time_ms) {
+        const auto wall = clock_ms.exchange(time_ms);
+        Expect("SET BLOCK 40 0 IN " + table + " n = " + std::to_string(time_ms % 10'000U), ":");
+        clock_ms.store(wall);
+    }
+    // The commit time of a new write of the table.
+    std::uint64_t NextTime(const std::string& table) {
+        Expect("SET BLOCK 44 0 IN " + table + " n = " + std::to_string(++writes), ":");
+        return ChunkTime(table, 11);
+    }
+    [[nodiscard]] std::uint64_t ChunkTime(const std::string& table, std::int64_t chunk_x) const {
+        const auto lease = catalog->Require(table)->Acquire();
+        return lease->store().ChunkCommitTimeForTests(chunk_x, 0);
+    }
+};
+
+// The tables of a commit share one time, whichever clock is ahead, and none
+// of them gives a later commit an earlier one.
+void TestCrossTableCommitTime() {
+    constexpr std::uint64_t kNow = 1'800'000'000'000U;
+    clock_ms.store(kNow);
+    chunkdb::SetUnixMillisClockForTests(&TestClock);
+    ScopedTempDir dir("chunkdb-txn-commit-time");
+    {
+        Directory f(dir.path());
+        f.Expect("CREATE TABLE plain (n u16) CHUNK 4 x 4", "+OK");
+        f.Expect("CREATE TABLE stamped (n u16, updated u64 DEFAULT COMMIT_TIME) CHUNK 4 x 4", "+OK");
+        f.Expect("CREATE TABLE source (n u16) CHUNK 4 x 4", "+OK");
+        for (const std::string table : {"plain", "stamped", "source"}) f.Expect("SET BLOCK 0 0 IN " + table + " n = 1", ":");
+        // The random epochs decide which table comes first, so each written
+        // table is ahead once.
+        std::uint64_t time = kNow;
+        for (const std::string ahead : {"plain", "stamped"}) {
+            time += 1000U;
+            f.RunAhead(ahead, time);
+            f.Expect("BEGIN", "+OK");
+            f.Expect("GET BLOCK 0 0 FROM source", "*1\r\n:1\r\n");
+            // One table as a whole chunk, the other as single blocks.
+            f.Expect("SET AREA 0 0 TO 0 0 IN plain n = n + 1", "%3");
+            f.Expect("SET BLOCK 0 0 IN stamped n = n + 1", "_");
+            f.Expect("SET BLOCK 4 0 IN stamped n = " + std::to_string(time - kNow), "_");
+            f.Expect("COMMIT", "%2");
+            assert(f.ChunkTime("plain", 0) == time);
+            assert(f.ChunkTime("stamped", 0) == time && f.ChunkTime("stamped", 1) == time);
+            f.Expect("GET BLOCK 0 0 FROM stamped COLUMNS updated", "*1\r\n:" + std::to_string(time) + "\r\n");
+            assert(f.NextTime("plain") == time && f.NextTime("stamped") == time);
+            // A table that the commit only read keeps its own clock.
+            assert(f.NextTime("source") == kNow);
+        }
+
+        // A refused commit does not carry a clock over to the other table.
+        f.RunAhead("plain", time + 1000U);
+        f.Expect("BEGIN", "+OK");
+        f.Expect("SET BLOCK 0 0 IN plain n = n + 1", "_");
+        f.Expect("SET BLOCK 0 0 IN stamped n = n + 1", "_");
+        f.Expect("SET BLOCK 0 0 IN stamped n = 50", ":", 1);
+        f.Expect("COMMIT", "-ERR CONFLICT ");
+        assert(f.NextTime("stamped") == time);
+    }
+    {
+        // After a restart only a changed chunk knows the time that was ahead,
+        // and it holds for the other table too.
+        Directory f(dir.path());
+        constexpr auto kLast = kNow + 2000U;
+        assert(f.ChunkTime("plain", 0) == kLast && f.ChunkTime("stamped", 0) == kLast);
+        assert(f.NextTime("source") == kNow);
+        f.Expect("BEGIN", "+OK");
+        f.Expect("SET BLOCK 0 0 IN source n = 2", "_");
+        f.Expect("SET BLOCK 0 0 IN stamped n = n + 1", "_");
+        f.Expect("COMMIT", "%2");
+        assert(f.ChunkTime("source", 0) == kLast && f.ChunkTime("stamped", 0) == kLast);
+    }
+    chunkdb::SetUnixMillisClockForTests(nullptr);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1112,5 +1216,6 @@ int main(int argc, char** argv) {
     TestTransactionPublishesBlockTotalTogether();
     TestFewWalStreams();
     TestFailureAfterCommitPoint();
+    TestCrossTableCommitTime();
     return 0;
 }

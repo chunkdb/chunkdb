@@ -1,0 +1,1 @@
+- A transaction that writes several tables has one commit time in all of them. Before, each table took its own time, so the pushes of one commit and its DEFAULT COMMIT_TIME columns could differ between tables. (#488)

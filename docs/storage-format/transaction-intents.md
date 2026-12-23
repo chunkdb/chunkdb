@@ -10,6 +10,8 @@ An exclusive catalog writer serializes cross-table commits, and every commit wit
 
 Writer startup validates all names, epochs, revisions, bases, prefix certificates and surviving member frames before repair. Phase 1 restores every pre-append boundary, including an absent WAL at length zero. Phase 2 installs every remaining grouped frame. An already installed frame must reproduce the expected grouped digest when the reference is reattached. An invalid decision or missing committed member stops recovery. Both repairs can resume after interruption. A read-only opener can start beside the live writer that owns a pending decision: the snapshot generation of every changed table stays odd from before the first append until its native WALs are installed. If that writer stopped, the tables refuse read-only opening until a writer recovers them.
 
+The native frames of one commit carry one commit time in every changed table, unless APPLY GROUP supplies the times of its source.
+
 ## Table intents
 
 Intents live under `.chunkdb.intents/`. Writers sync intent publication and removal in every durability mode.
