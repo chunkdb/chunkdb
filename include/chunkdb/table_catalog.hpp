@@ -1162,6 +1162,8 @@ class TableCatalog {
     // Named schema operations cannot straddle backup metadata capture.
     // Ordinary table DDL retains its per-table admission. Copying holds no gate.
     BackupMaintenanceGate backup_metadata_gate_;
+    // Captures that take their cut from the replication log, one at a time.
+    BackupMaintenanceGate member_capture_gate_;
     std::atomic<BackupTestHook*> backup_hook_{nullptr};
     std::shared_ptr<MigrationHealth> migration_health_ = std::make_shared<MigrationHealth>();
     // The data directory's version floor (see DataDirVersionFloor); changed

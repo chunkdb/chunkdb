@@ -61,6 +61,33 @@ A WAL whose accepted frames all lie through S can retain its whole captured cras
 Hard links retain old inodes after normal checkpoint/GC resumes.
 On Windows, copy readers open the staged hard-link names with delete sharing. Source handles used to capture a table close under its capture hold.
 
+## Members of a replication group
+
+A member's tables change through its log, and a writer keeps its lease until its entry is applied. A pause of table admission could then wait for an entry that has no quorum. A member therefore takes its cut between two applied entries, as for the [copy of a directory](SYNCHRONOUS_WRITES.md#copying-the-directory). It needs no leader, no quorum and no log entry.
+
+1. Prepare the destination and the staging directory. Wait until no other capture runs on this member, then until no change of a table runs.
+2. Take the feature and metadata gates, read the table inventory and pin every table. Pause application. If a table changes, or the set of tables is another one by then, release everything and wait for that change.
+3. Take the maintenance hold of each table. Sample its revision, and read the request IDs, the transaction counter, the users, the migration ledger and the root manifest. All of them belong to the same entry.
+4. Resume application, then link and copy as on a standalone server.
+
+| Event | Effect |
+|---|---|
+| The leadership changes before or after the cut | None. The cut is committed, and every later leader keeps it. |
+| A table changes while the backup pins | The change goes first. The backup starts its capture again. |
+| An entry fails to apply while the backup waits | The backup is refused with `replication_fenced`, since a table can have a part of the entry. |
+| A directory installation starts during the capture | It waits until the files are linked. |
+| A directory installation starts during the copy | It goes on. The staged links keep the old files. |
+
+The statement holds the member's directory, which an installation needs alone, only until every file is linked. After that the backup reads its own staging and the record of the commit owner, which is the same on every member. It must not use a served table then.
+
+Users come from the published registry, so a change that waits for its disk does not hold the cut. Every request ID that the member knows at the cut is in the backup, also one whose table was dropped: the log applied each ID with its write.
+
+A copy with a membership could start as a second member of its group. The copied root manifest loses the membership, term and vote and names the group, the log position and the prefix digest as [origin](../storage-format/data-directory-manifest.md). Completion, verification and restore refuse a manifest that still has `quorum_failover`. A restored directory gets a new directory ID, so its genesis differs from that of the old group, and no old member accepts it as a peer.
+
+A table without `table_lineage` cannot be restored, and a group cannot enable the feature. The backup is refused before it links a file.
+
+The copy for a member that is behind does not count as a running backup, and it does not remove the staging of one. A backup and such a copy can run at the same time, but only one of them captures. The other waits until the files of the first are linked. It holds up no table change while it waits, so `CREATE TABLE` still runs on the leader.
+
 ## Intents and publication
 
 Rollback intents <=S must finish repair before their write bounds clear; failed repair poisons the store.

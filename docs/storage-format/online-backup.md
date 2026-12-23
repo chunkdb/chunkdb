@@ -15,11 +15,12 @@ A backup without skipped chunks or an archive anchor keeps version 1.
 Readers refuse versions they do not support.
 
 The record is at most 1 GiB: the writer refuses a larger one, and readers check the file size before they read it.
-BACKUP TO and BACKUP STREAM sample all table revisions at one common cut. Each backup record version stores the resulting revision per table. Restore validates each table against its recorded cut.
+BACKUP TO and BACKUP STREAM sample all table revisions at one common cut. On a replication group member that cut is the state after one applied log entry. Each backup record version stores the resulting revision per table. Restore validates each table against its recorded cut.
 
 Inventory paths use canonical `/` separators; absolute roots, drive names, backslashes, NUL, empty components, `.` and `..` are invalid before path conversion/access.
 Backup file reads pin regular files and refuse symlink or reparse-point leaves. Hard-linked staging files remain valid inputs.
 RESTORE TABLE opens each copied source file relative to its pinned directory and checks the inventoried length and CRC on that handle.
+A backup of a replication group member rewrites the root manifest: it clears `quorum_failover`, the membership, the log flag, the term and the vote, and writes the [replication origin](data-directory-manifest.md) of the cut. A backup whose manifest has `quorum_failover` is invalid. The inventory never holds files of the replication log or applied positions.
 The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
 It also includes initialized markers, stable snapshot generations, slots, images, and bounded WAL copies.
 When commits within the cuts have [retained request IDs](request-ids.md#backup), it includes their inventory and an idle transaction slot with its owner marker.

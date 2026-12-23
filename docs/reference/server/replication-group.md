@@ -1,6 +1,6 @@
 # Replication group membership
 
-Managed members serve reads from a durable directory cut. With elections they choose a leader, change voting membership and bring a member that has fallen behind up to date. With [synchronous writes](#take-writes-with-a-quorum) the leader also takes application writes. Without them a member answers statements as a read-only server does, so BEGIN, WATCH and FLUSH WAL are refused too. BACKUP is refused in both cases. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
+Managed members serve reads from a durable directory cut. With elections they choose a leader, change voting membership and bring a member that has fallen behind up to date. With [synchronous writes](#take-writes-with-a-quorum) the leader also takes application writes. Without them a member answers statements as a read-only server does, so BEGIN, WATCH, FLUSH WAL and BACKUP are refused too. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
 
 ## Bootstrap a group
 
@@ -78,7 +78,7 @@ Create the indexes, users and grants before bootstrapping the group, and drop fe
 chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-password-file ./peer-password --replication-sync-writes on
 ```
 
-The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. A group has no online backup and no way back to standalone tables, so take a [backup](backup-and-restore.md) of the seed first, and keep enough members to lose one. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
+The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. The way back to standalone tables is a [backup of a member](backup-and-restore.md#back-up-a-replication-group) and its restore. Take a backup of the seed first, and keep enough members to lose one. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
 
 Send writes, including area writes and `SET CHUNKS`, to the leader, and `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` too. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
 

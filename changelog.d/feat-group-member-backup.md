@@ -1,0 +1,1 @@
+- `BACKUP TO` and `BACKUP STREAM` run on every member of a replication group with synchronous writes, on the leader and on followers, also without a quorum. The backup holds the state after one applied log entry and restores as a standalone server. The reply of `BACKUP TO` adds `replication` with the group ID, the member ID and the term and index of that entry. (#484)

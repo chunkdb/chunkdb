@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <stdexcept>
 #include <span>
 #include <stop_token>
@@ -22,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "chunkdb/backup_gate.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/change_feed.hpp"
 #include "chunkdb/metrics.hpp"
@@ -543,6 +545,8 @@ class CommandEngine {
     [[nodiscard]] static std::string ErrorReply(const std::exception& error);
     // A protocol 3 statement (engine_cql.cpp); sets `command_class` for the
     // metrics once the statement is known, and fills `info` when not null.
+    // BACKUP unlocks `publication`, the hold of a member's directory, once it
+    // needs the served tables no longer.
     [[nodiscard]] std::string ExecuteStatement(
         SessionState& session,
         std::string_view line,
@@ -553,7 +557,8 @@ class CommandEngine {
         const std::function<void(std::size_t)>* reserve_reply,
         BackupStreamTransport* backup_stream,
         const cql::Parsed* planned,
-        std::string* payload_rejection = nullptr);
+        std::string* payload_rejection = nullptr,
+        std::shared_lock<BackupMaintenanceGate>* publication = nullptr);
     // Writes the audit and slow-statement lines of a finished statement.
     void LogStatement(
         const SessionState& session,

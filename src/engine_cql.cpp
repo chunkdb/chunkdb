@@ -1502,14 +1502,14 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 }
 
 // What every member of a group with synchronous writes runs besides writes:
-// it reads the member's applied cut or changes only the connection. The rest
-// changes state that the replication log does not carry yet, or that a new
-// leader would not have.
+// it reads or copies the member's applied cut, or changes only the connection.
+// The rest changes state that the replication log does not carry yet, or that
+// a new leader would not have.
 [[nodiscard]] bool ManagedMember(const cql::Statement& statement) {
     return (AvailableReadOnly(statement) && !std::holds_alternative<cql::Ack>(statement)) ||
            std::holds_alternative<cql::Begin>(statement) || std::holds_alternative<cql::Watch>(statement) ||
            std::holds_alternative<cql::ShowCommit>(statement) || std::holds_alternative<cql::FlushWal>(statement) ||
-           std::holds_alternative<cql::CheckTable>(statement);
+           std::holds_alternative<cql::CheckTable>(statement) || std::holds_alternative<cql::Backup>(statement);
 }
 
 [[nodiscard]] std::size_t NonVariableStateBytes(const ChunkState& state) {
@@ -2650,7 +2650,8 @@ std::string CommandEngine::ExecuteStatement(
     const std::function<void(std::size_t)>* reserve_reply,
     BackupStreamTransport* backup_stream,
     const cql::Parsed* planned,
-    std::string* payload_rejection) {
+    std::string* payload_rejection,
+    std::shared_lock<BackupMaintenanceGate>* publication) {
     try {
         CheckStatementCancellation();
         // The statements of BEGIN ID, also those that fail: COMMIT compares
@@ -2705,8 +2706,9 @@ std::string CommandEngine::ExecuteStatement(
             }
             if (!AvailableReadOnly(parsed.statement)) {
                 if (const auto* group = catalog_->replication_group()) {
-                    const auto fence = group->election ? group->election->WriteFence(session.replication_term)
-                                                       : std::string_view{};
+                    // BACKUP needs no leader, so leadership is not its reason.
+                    const auto fence = group->election && !std::holds_alternative<cql::Backup>(parsed.statement)
+                        ? group->election->WriteFence(session.replication_term) : std::string_view{};
                     return Protocol::Error("INVALID_ARGUMENT", "managed replication has fenced writes",
                         {{"reason", fence.empty() ? "replication_fenced" : fence}});
                 }
@@ -4528,6 +4530,11 @@ std::string CommandEngine::ExecuteStatement(
                         if (const User* user = CurrentUser(session); user == nullptr || !user->manages_users)
                             throw PermissionDeniedError("BACKUP or MANAGES USERS");
                     }
+                    // An installed directory waits for this hold, and reads
+                    // wait behind it, so a long copy must not keep it.
+                    const auto linked = [publication] {
+                        if (publication && publication->owns_lock()) publication->unlock();
+                    };
                     try {
                         if (!backup.path) {
                             if (!backup_stream) throw std::invalid_argument("BACKUP STREAM requires a streaming connection");
@@ -4542,6 +4549,8 @@ std::string CommandEngine::ExecuteStatement(
                                             hook->Run(CommandEngineTestHook::Point::kAfterBackupStreamProgress, {});
                                     },
                                     .shutdown = session.backup_cancelled,
+                                    .linked = linked,
+                                    .users = config_.users.get(),
                                 });
                             });
                             return std::string{};
@@ -4557,6 +4566,8 @@ std::string CommandEngine::ExecuteStatement(
                         options.cancelled = cancelled.get_token();
                         options.backup_directory = config_.backup_dir;
                         options.skip_damaged = backup.skip_damaged;
+                        options.linked = linked;
+                        options.users = config_.users.get();
                         std::string reply;
                         options.before_publish = [&](const BackupResult& result) {
                             if (reserve_reply) {
@@ -4575,9 +4586,10 @@ std::string CommandEngine::ExecuteStatement(
                                     add(chunk.code.size());
                                     add(chunk.detail.size());
                                 }
+                                if (result.replication) reply_bound += 256U + result.replication->member.size();
                                 (*reserve_reply)(reply_bound);
                             }
-                            Protocol::AppendMapHeader(reply, backup.skip_damaged ? 5U : 4U);
+                            Protocol::AppendMapHeader(reply, 4U + (backup.skip_damaged ? 1U : 0U) + (result.replication ? 1U : 0U));
                             Protocol::AppendBulk(reply, "tables");
                             Protocol::AppendInteger(reply, static_cast<std::uint64_t>(result.tables.size()));
                             Protocol::AppendBulk(reply, "files");
@@ -4595,9 +4607,10 @@ std::string CommandEngine::ExecuteStatement(
                                 Protocol::AppendBulk(reply, "revision");
                                 Protocol::AppendInteger(reply, cut.revision);
                             }
-                            if (!backup.skip_damaged) return;
-                            Protocol::AppendBulk(reply, "skipped");
-                            Protocol::AppendArrayHeader(reply, result.skipped.size());
+                            if (backup.skip_damaged) {
+                                Protocol::AppendBulk(reply, "skipped");
+                                Protocol::AppendArrayHeader(reply, result.skipped.size());
+                            }
                             for (const auto& chunk : result.skipped) {
                                 Protocol::AppendMapHeader(reply, 5U);
                                 Protocol::AppendBulk(reply, "table");
@@ -4614,9 +4627,26 @@ std::string CommandEngine::ExecuteStatement(
                                 Protocol::AppendBulk(reply, "detail");
                                 Protocol::AppendBulk(reply, chunk.detail);
                             }
+                            if (!result.replication) return;
+                            Protocol::AppendBulk(reply, "replication");
+                            Protocol::AppendMapHeader(reply, 4U);
+                            Protocol::AppendBulk(reply, "group_id");
+                            Protocol::AppendBulk(reply, StoreIdHex(result.replication->group));
+                            Protocol::AppendBulk(reply, "member_id");
+                            Protocol::AppendBulk(reply, result.replication->member);
+                            Protocol::AppendBulk(reply, "term");
+                            Protocol::AppendInteger(reply, result.replication->term);
+                            Protocol::AppendBulk(reply, "index");
+                            Protocol::AppendInteger(reply, result.replication->index);
                         };
                         (void)catalog_->BackupTo(target, options);
                         return reply;
+                    } catch (const ReplicationWriteRefused& refused) {
+                        // Its text is about a write, which a backup is not.
+                        ReportBackupFailure(refused);
+                        CheckStatementCancellation();
+                        throw TableArgumentError(refused.reason(), "no backup was made: this member could not apply its "
+                            "replication log, so its tables are no cut of it; restart the server or back up another member");
                     } catch (const std::exception& error) {
                         ReportBackupFailure(error);
                         CheckStatementCancellation();

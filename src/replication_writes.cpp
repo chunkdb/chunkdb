@@ -1100,7 +1100,7 @@ std::shared_ptr<const DirectoryCopy> ReplicationWrites::CurrentCopy() {
     return copy_;
 }
 
-// Two copies exclude each other until their cuts, and each excludes the
+// The catalog lets one copy at a time in here. Until its cut it excludes the
 // statements that close a table for their own entry.
 class ReplicationWrites::CopyCut final : public BackupCut {
   public:

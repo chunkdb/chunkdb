@@ -16,6 +16,8 @@
 | INVALID_ARGUMENT `reason=backup_invalid` | RESTORE TABLE finds the backup incomplete, damaged, changed or of an unsupported version. Nothing was restored. | Check the server log and run `chunkdb_verify` on the backup, then use another backup. |
 | INVALID_ARGUMENT `reason=backup_stream_pipeline` | Another request was already sent behind BACKUP STREAM. The connection closes. | Wait for the complete stream before the next request. |
 | INVALID_ARGUMENT `reason=feature_disabled` | RESTORE TABLE needs the feature named by `feature`: `table_lineage` on the backed-up table, or `secondary_indexes` in this directory. | [Enable the feature](../tables/feature-activation.md). For `table_lineage`, take another backup afterwards. |
+| INVALID_ARGUMENT `reason=feature_disabled` | A replication group member cannot back up a table without `table_lineage`, because no restore would accept it. No backup was made. | Enable the feature on the standalone seed before you bootstrap the group. |
+| INVALID_ARGUMENT `reason=replication_fenced` | BACKUP runs on a replication group member that failed to apply its log, or that has no synchronous writes. | Restart the failed member, or back up another member with synchronous writes. |
 | INVALID_ARGUMENT `reason=split_transactions` | RESTORE TABLE would restore one table's part of transactions that also changed other tables of the backup. | Restore the whole backup, or add ALLOW SPLIT. |
 | OUT_OF_RANGE `reason=response_limit` | The SHOW CONNECTIONS listing is larger than 1048576 bytes. | List with a user that sees fewer connections. |
 | OUTCOME_UNKNOWN `stage=barrier_sync` | A FLUSH WAL sync failed. The error names the `table`. | Recover that table. See [Make earlier writes durable](../../durability/flush-wal.md). |

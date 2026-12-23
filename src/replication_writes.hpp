@@ -127,6 +127,7 @@ class WriteGate {
     };
 
   private:
+    friend struct ReplicationWritesTestAccess;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     // The owner first, then who waits.
@@ -184,12 +185,13 @@ struct DirectoryCopy {
 // member applies committed entries in log order. A change of a whole table
 // runs beside it, one at a time, while entries of other tables go on.
 //
-// Lock order: the exclusive gate, the pins of a copy, the durable mutex, the
-// apply gate, the maintenance gates of tables, table leases, claims, chunk
-// locks, the order mutex, this object's mutex, the election's mutex. No disk
-// or network wait holds one of the last four. The applying thread waits under
-// its gate for a change of a table, and that change for the pins, so nobody
-// waits for the apply gate with pins while such a change runs.
+// Lock order: the catalog's gate for captures, the exclusive gate, the pins of
+// a copy, the durable mutex, the apply gate, the maintenance gates of tables,
+// table leases, claims, chunk locks, the order mutex, this object's mutex, the
+// election's mutex. No disk or network wait holds one of the last four. The
+// applying thread waits under its gate for a change of a table, and that change
+// for the pins, so nobody waits for the apply gate with pins while such a
+// change runs.
 class ReplicationWrites {
   public:
     ReplicationWrites(TableCatalog& catalog, std::shared_ptr<ReplicationElection> election,
@@ -314,6 +316,7 @@ class ReplicationWrites {
 
   private:
     friend class ChunkStore;
+    friend struct ReplicationWritesTestAccess;
     // The identity of the next commit. The order mutex is held from the first
     // of these until Stage, so log order is revision order in each table.
     [[nodiscard]] std::uint64_t NextTxn() noexcept { return next_txn_++; }
