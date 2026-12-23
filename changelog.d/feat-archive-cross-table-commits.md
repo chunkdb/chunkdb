@@ -1,2 +1,2 @@
-- Cross-table transactions and `APPLY GROUP` over several followers now work while WAL archiving is on. Writes with a request ID still need archiving off. (#488)
+- Cross-table transactions and `APPLY GROUP` over several followers now work while WAL archiving is on. (#488)
 - `chunkdb_restore --archive` restores each cross-table transaction completely or not at all and prints every table cut that it moves. It refuses to leave out a table of a transaction unless you add `--allow-split`. (#488)

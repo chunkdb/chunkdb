@@ -151,6 +151,8 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
         std::map<StoreId, ChainPosition> previous;
         std::map<std::filesystem::path, WalArchiveFile> files;
         std::set<std::filesystem::path> metadata;
+        // With the last transaction of each ID file, zero for a damaged one.
+        std::map<std::filesystem::path, std::pair<WalArchiveFile, std::uint64_t>> requests;
         std::map<std::filesystem::path, std::pair<StoreId, std::uint64_t>> manifests;
         std::map<StoreId, StoreManifest> definitions;
         std::map<StoreId, ChainTransactions> chains;
@@ -170,6 +172,22 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
                 if (prior != previous.end() && (seal.commits.last_txn < prior->second.last_txn ||
                         seal.commits.request_txn < prior->second.request_txn))
                     throw std::runtime_error("seal transactions fall below the previous seal of the chain");
+                // A result reaches the chain only in an ID file.
+                if (seal.commits.request_files.empty() && (prior != previous.end() || seal.predecessor_ms == 0U) &&
+                        seal.commits.request_txn != (prior == previous.end() ? 0U : prior->second.request_txn))
+                    throw std::runtime_error("seal has request ID results without their file");
+                for (const auto& file : seal.commits.request_files) {
+                    const auto [listed, added] = requests.try_emplace(directory / file.name, file, 0U);
+                    if (added) ++counters.checked;
+                    else if (listed->second.first != file) throw std::runtime_error("conflicting WAL archive inventory for " + file.name);
+                    try {
+                        if (added) listed->second.second = ReadWalArchiveRequests(directory, file, seal.directory);
+                        if (listed->second.second != 0U && listed->second.second != seal.commits.request_txn)
+                            throw std::runtime_error("the ID file ends at another transaction than its seal");
+                    } catch (const std::exception& error) {
+                        report("wal_archive_file_invalid", listed->first, error.what());
+                    }
+                }
                 previous[seal.chain] = {capture, seal.commits.last_txn, seal.commits.request_txn};
                 chains[seal.chain].Add(seal, archive);
                 if (!seal.users.empty()) {

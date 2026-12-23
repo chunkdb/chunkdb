@@ -42,8 +42,9 @@ SHOW STATUS returns INTERNAL while a migration or a feature activation needs a w
 | --- | --- |
 | `mode` | `dir` or `command`. |
 | `last_seal_ms` | The capture time of the last seal in Unix milliseconds, 0 before the first. |
+| `last_txn` | The last transaction ID at that time, 0 before the first. Every table in `tables` has all commits through it. |
 | `error` | The error of the last pass, or null after a successful one. |
-| `staged_bytes` | Bytes that wait to ship. |
+| `staged_bytes` | Bytes that wait to ship, including results of request IDs. |
 | `tables` | Maps with `name`, the seal's `revision` and `time_bound_ms`. |
 
 A positive `time_bound_ms` certifies WAL commit times strictly below it. Zero means that the seal certifies only the revision.

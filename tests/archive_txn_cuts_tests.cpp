@@ -303,12 +303,17 @@ struct Change {
     std::int64_t x = 0;
     std::uint32_t value = 0U;
     std::uint64_t time_ms = 0U;
+    // Empty for a commit without a request ID.
+    std::string id{};
 };
 
 struct Server {
     std::shared_ptr<TableCatalog> catalog;
     CommandEngine engine;
     SessionState session;
+    // Set to give each commit of Write an ID.
+    bool with_ids = false;
+    std::uint64_t next_id = 0U;
 
     explicit Server(const CatalogConfig& config)
         : catalog(std::make_shared<TableCatalog>(config)), engine(EngineConfig{.require_auth = false}, catalog) {
@@ -327,15 +332,18 @@ struct Server {
         Change change;
         change.x = x;
         change.value = value;
+        if (with_ids) change.id = "id-" + std::to_string(++next_id);
+        const Parameters id = with_ids ? Parameters{change.id} : Parameters{};
+        const std::string suffix = with_ids ? " ID $1" : "";
         const auto set = [&](const std::string& name) {
-            return Run("SET BLOCK " + std::to_string(x) + " 0 IN " + name + " n = " + std::to_string(value));
+            return "SET BLOCK " + std::to_string(x) + " 0 IN " + name + " n = " + std::to_string(value);
         };
         if (names.size() == 1U) {
-            change.revisions.emplace(names.front(), feed_test::VersionReply(set(names.front())));
+            change.revisions.emplace(names.front(), feed_test::VersionReply(Run(set(names.front()) + suffix, id)));
             return change;
         }
-        feed_test::ExpectReply(Run("BEGIN"), "+OK\r\n");
-        for (const auto& name : names) feed_test::ExpectReply(set(name), "_\r\n");
+        feed_test::ExpectReply(Run("BEGIN" + suffix, id), "+OK\r\n");
+        for (const auto& name : names) feed_test::ExpectReply(Run(set(name)), "_\r\n");
         const auto reply = Run("COMMIT");
         change.txn = Field(reply, "txn");
         for (const auto& name : names) change.revisions.emplace(name, Field(reply, name));
@@ -408,6 +416,14 @@ TableCuts CheckRestored(const std::filesystem::path& target, const Names& names,
             if (revision.second <= cut->second) ++present;
         }
         assert(present == 0U || present == tables);
+        if (change.id.empty()) continue;
+        // The result of an ID comes back exactly with all changes of its commit.
+        const Parameters id{change.id};
+        const auto reply = restored.Run("SHOW COMMIT $1", id);
+        const bool held = present == change.revisions.size();
+        test::RequireReply((reply != "_\r\n") == held, reply, held ? "a known ID" : "an unknown ID");
+        if (!held) continue;
+        for (const auto& revision : change.revisions) assert(Field(reply, revision.first) == revision.second);
     }
     return cuts;
 }
@@ -448,6 +464,7 @@ void SealKeepsWholeCommits() {
     const auto root = std::filesystem::canonical(temporary.path());
     const Names names{"a", "b", "c"};
     Server server(ArchiveConfig(root));
+    server.with_ids = true;
     server.Create(names);
     std::vector<Change> history;
     for (const auto& name : names) history.push_back(server.Write({name}, 0, 1U));
@@ -502,6 +519,7 @@ void EverySealMatchesTheHistory() {
         const Names names{"a", "b", "c"};
         std::mt19937 random(seed);
         Server server(ArchiveConfig(root));
+        server.with_ids = true;
         server.Create(names);
         std::vector<Change> history;
         std::uint32_t value = 0U;
@@ -770,6 +788,7 @@ void EveryTimeMatchesTheHistory() {
     const Names names{"a", "b", "c"};
     std::mt19937 random(4U);
     Server server(TimeArchiveConfig(root));
+    server.with_ids = true;
     server.Create(names);
     std::vector<Change> history;
     std::uint32_t value = 0U;
@@ -920,6 +939,10 @@ void FeatureEnabledAfterTheSeal() {
 // ends the process. Each session logs what the server acknowledged.
 constexpr std::size_t kSessions = 2U;
 
+std::string LoadId(std::size_t session, std::uint64_t value) {
+    return std::to_string(session) + "-" + std::to_string(value);
+}
+
 std::filesystem::path LogPath(const std::filesystem::path& root, std::size_t session) {
     return root / ("log-" + std::to_string(session));
 }
@@ -937,7 +960,8 @@ int RunLoad(const std::filesystem::path& root, std::uint32_t first) {
             assert(run("HELLO 3").starts_with('%'));
             std::ofstream log(LogPath(root, i), std::ios::app);
             for (auto value = first;; ++value) {
-                feed_test::ExpectReply(run("BEGIN"), "+OK\r\n");
+                const Parameters id{LoadId(i, value)};
+                feed_test::ExpectReply(engine.Execute(session, "BEGIN ID $1\r\n", id), "+OK\r\n");
                 for (const auto* name : {"a", "b"})
                     feed_test::ExpectReply(run("SET BLOCK " + std::to_string(i) + " 0 IN " + name + " n = " + std::to_string(value)), "_\r\n");
                 log << Field(run("COMMIT"), "txn") << ' ' << value << '\n' << std::flush;
@@ -988,8 +1012,14 @@ void KilledUnderLoad(const std::string& executable) {
             const std::uint64_t value = row == "_\r\n" ? 0U : std::stoull(row.substr(row.find(':') + 1U));
             std::ifstream log(LogPath(root, i));
             std::uint64_t txn = 0U, acknowledged = 0U, covered = 0U;
-            while (log >> txn >> acknowledged)
-                if (txn <= last.commits.last_txn) covered = std::max(covered, acknowledged);
+            while (log >> txn >> acknowledged) {
+                if (txn > last.commits.last_txn) continue;
+                covered = std::max(covered, acknowledged);
+                // The seal has the result of each commit that it covers.
+                const Parameters id{LoadId(i, acknowledged)};
+                const auto reply = restored.Run("SHOW COMMIT $1", id);
+                test::RequireReply(reply != "_\r\n" && Field(reply, "txn") == txn, reply, "the result of an ID");
+            }
             assert(covered != 0U && value >= covered);
         }
         ExpectHealthyArchive(root);

@@ -10,7 +10,7 @@ The server commits every cross-table group and every commit with a request ID th
 - A conditional chunk write is a group with one member whose [WAL frame is its decision](PERSISTENCE.md#conditional-chunk-writes). It carries no group metadata.
 - Other writes allocate no transaction ID and take no directory lock for the group machinery.
 
-The slot serializes the commits that use it in their directory. While WAL archiving is on, the server refuses commits with a request ID with `INVALID_ARGUMENT reason=archive_enabled`. The writer retires each decision before it releases the table leases, so checkpoints, feeds, archives and backups only see ordinary WAL frames.
+The slot serializes the commits that use it in their directory. The writer retires each decision before it releases the table leases, so checkpoints, feeds, archives and backups only see ordinary WAL frames.
 
 The `commit_groups` feature (incompatibility bit `0x40`) owns the slot, the GROUP and TXN WAL TLVs and the owner file. New directories and tables have it. `ENABLE FEATURE 'commit_groups'` adds it to an existing directory and all its tables in one checked decision.
 
@@ -35,7 +35,7 @@ A request ID is 1 to 64 bytes and belongs to the authenticated user. A repeated 
 The fingerprint hashes a fixed domain, then each statement's text and parameters with their lengths, then the effective tag. NULL differs from an empty value, and an absent tag from an empty one.
 For BEGIN ID the fingerprint covers the BEGIN options and every statement of the transaction, including refused ones. COMMIT compares it before it can commit.
 A duplicate that arrives while the first request runs waits for its outcome. Cancelling the waiter does not cancel the first request.
-Results stay known for `--request-id-window-ms` (600000) and `--request-id-max-bytes` (67108864). See [retained request IDs](../storage-format/request-ids.md) for the file.
+Results stay known for `--request-id-window-ms` (600000) and `--request-id-max-bytes` (67108864). See [retained request IDs](../storage-format/request-ids.md) for the file. A [WAL archive](WAL_ARCHIVE.md#results-of-request-ids) holds them too.
 
 A tag is at most 256 bytes and travels in the [WRITE_TAG TLV](../storage-format/wal-tlvs.md). An explicit TAG on a standalone write or BEGIN overrides the HELLO default. A tag on a statement inside a transaction must equal the transaction's tag.
 
