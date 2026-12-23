@@ -24,7 +24,9 @@
 #include <vector>
 
 #include "commit_group_format.hpp"
+#include "crypto.hpp"
 #include "replication_election.hpp"
+#include "replication_log_entry.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_tree.hpp"
 #include "replication_write_entry.hpp"
@@ -214,15 +216,20 @@ class ReplicationWrites {
     // Waits for the decision of a staged commit with this ID.
     void AwaitRequest(const std::pair<std::string, std::string>& key, std::chrono::steady_clock::time_point deadline);
 
-    // CREATE, ALTER or DROP TABLE on the leader. `change` runs the statement,
-    // which calls DecideDefinition at the last point where it can still fail
-    // without a change.
+    // A statement on the leader that changes definitions. `change` runs it and
+    // calls DecideDefinition at the last point where it can still fail without
+    // a change.
     void ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change);
-    // On the statement's thread: stages the entry and waits until every member
-    // may apply it and this one has applied everything before it. On the
-    // applying thread the entry is decided already. `store` is the closed
-    // table, null for a new one. The entry's revision.
-    [[nodiscard]] static std::uint64_t DecideDefinition(const ChunkStore* store, DefinitionEntry entry);
+    // The last step before the first effect of a change, on every member. The
+    // tables of the entry are closed and their writes durable, except those
+    // that it creates or drops. On the statement's thread this stages the entry
+    // and waits until every member may apply it and this one has applied
+    // everything before it. On an applying thread the entry is decided already.
+    // Then the directory durably names the entry, so that a restart finishes
+    // exactly this change. The decided entry, in which every altered table has
+    // the next revision of its store in `stores`. After an exception nothing
+    // may change here.
+    [[nodiscard]] static ChangeEntry DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry);
     // This thread applies a definition that the leader checked.
     [[nodiscard]] static bool ApplyingDefinition() noexcept;
     // `observer` runs before (true) and after (false) the applying thread
@@ -237,8 +244,11 @@ class ReplicationWrites {
     // Waits until no change of a whole table runs beside the applying thread.
     // False if `stop` ended the wait.
     bool AwaitTableChange(std::stop_token stop = {});
-    // Runs in the thread that makes such a change, before its first step.
+    // Runs in the thread that makes such a change, before its first step. The
+    // name is that of its first table, if it has one.
     void SetTableChangeHookForTests(std::function<void(const std::string& table)> hook);
+    // Runs in the applying thread between taking an entry and applying it.
+    void SetEntryHookForTests(std::function<void(DirectoryLogPosition)> hook);
     // COMPACT TOMBSTONES on the leader: collects the empty chunks of the
     // table, then compacts on every member at one revision. The new floor.
     [[nodiscard]] std::uint64_t CompactTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
@@ -307,8 +317,9 @@ class ReplicationWrites {
     };
     [[nodiscard]] static std::vector<RepairedChunk> RepairTables(const std::filesystem::path& root,
         const ReplicationDirectoryLog& log);
-    // Startup, with open tables: applies the committed entries the tables
-    // miss, makes them durable and records the new applied position.
+    // Startup, with open tables: finishes the change that the directory names,
+    // applies the committed entries the tables miss, makes them durable and
+    // records the new applied position.
     static void Recover(TableCatalog& catalog, ReplicationDirectoryLog& log,
         std::span<const RepairedChunk> repaired);
 
@@ -336,11 +347,11 @@ class ReplicationWrites {
         ~Turn();
         Turn(const Turn&) = delete;
         Turn& operator=(const Turn&) = delete;
-        // Stages the entry that `encode` makes for the next revision of
-        // `store`, and returns that revision once it is this entry's turn.
-        // After an exception nothing may change here.
-        [[nodiscard]] std::uint64_t Take(const ChunkStore* store,
-            const std::function<std::vector<std::uint8_t>(std::uint64_t)>& encode);
+        // Stages the entry that `encode` makes under the order mutex, waits
+        // for its turn and marks it as begun. `scope` has the tables that the
+        // statement holds closed. After an exception nothing may change here.
+        void Take(const ChangeScope& scope, const std::function<std::vector<std::uint8_t>()>& encode);
+        [[nodiscard]] ReplicationWrites& owner() const noexcept { return owner_; }
         [[nodiscard]] bool taken() const noexcept { return pending_ != nullptr; }
         // The change is made, or this member failed as the statement did.
         void Finish(std::exception_ptr failure) noexcept;
@@ -370,22 +381,30 @@ class ReplicationWrites {
     [[nodiscard]] WriteGate::Hold EnterExclusive();
     // The applying thread's part of one entry.
     void Apply(const DirectoryLogEntry& entry);
-    // The tables of these names hold the entry, durably or not.
-    void NoteDirty(std::span<const std::string> names, std::size_t bytes);
+    // These tables hold the entry, durably or not.
+    void NoteDirty(std::span<const StoreId> tables, std::size_t bytes);
     // Under mutex_: completes the waiter of an applied entry.
     void CompleteLocked(DirectoryLogPosition position) noexcept;
-    // Makes a change of a whole table beside the applying thread: its
-    // statement here, or a thread that does the same work.
-    void BeginTableChange(const DirectoryLogEntry& entry, std::string table, std::function<void()> work);
+    // Names a change as begun, after the last step that may fail without it.
+    using Mark = std::function<void()>;
+    // Replaces chunkdb.replication.apply, durably.
+    static void MarkChange(const TableCatalog& catalog, DirectoryLogPosition position, const crypto::Sha256Digest& payload);
+    // The same for the change that this thread makes, unless this member failed.
+    void MarkOwnChange() const;
+    // Makes a change of whole tables beside the applying thread: its statement
+    // here, or a thread that does the same work. `name` is for messages.
+    void BeginTableChange(const DirectoryLogEntry& entry, ChangeScope scope, std::string name,
+        std::function<void(const Mark&)> work);
     void EndTableChange(std::exception_ptr failure) noexcept;
     static void ApplyEntry(TableCatalog& catalog, const WriteEntry& entry, bool redo,
         std::vector<WriteClaims::Key>* emptied = nullptr);
-    // Also after a restart: it changes nothing where its effect is there.
-    static void ApplyMaintenance(TableCatalog& catalog, const MaintenanceEntry& entry);
-    static void ApplyDefinition(TableCatalog& catalog, const DefinitionEntry& entry);
+    static void ApplyCollection(TableCatalog& catalog, const MaintenanceEntry& entry);
+    // Also after a restart: they change nothing where their effect is there.
+    static void ApplyCompaction(TableCatalog& catalog, const MaintenanceEntry& entry, const Mark& mark);
+    static void ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry, const Mark& mark);
     // So much is applied and not durable that the applying thread waits.
     [[nodiscard]] bool TablesFallBehind();
-    static void MakeTablesDurable(TableCatalog& catalog, const std::set<std::string>& tables);
+    static void MakeTablesDurable(TableCatalog& catalog, const std::set<StoreId>& tables);
     void OpenSequence(std::uint64_t term);
     void LoseLeadership(std::string_view reason) noexcept;
     void Fail(const std::exception& error) noexcept;
@@ -429,7 +448,9 @@ class ReplicationWrites {
     // entry, and the last index that it passed.
     struct TableChange {
         DirectoryLogPosition position{};
-        std::string table{};
+        crypto::Sha256Digest payload{};
+        ChangeScope scope{};
+        std::string name{};
         std::size_t bytes = 0U;
     };
     std::optional<TableChange> change_{};
@@ -438,6 +459,7 @@ class ReplicationWrites {
     std::stop_source cut_abort_{std::nostopstate};
     std::uint64_t passed_ = 0U;
     std::function<void(const std::string&)> change_hook_{};
+    std::function<void(DirectoryLogPosition)> entry_hook_{};
     // The work of an entry that no statement here waits for.
     std::jthread change_thread_{};
 
@@ -454,7 +476,7 @@ class ReplicationWrites {
     std::size_t undurable_bytes_ = 0U;
     // Statements whose turn the applying thread has to reach.
     std::atomic<std::size_t> turns_{0U};
-    std::set<std::string> dirty_{};
+    std::set<StoreId> dirty_{};
     std::size_t dirty_bytes_ = 0U;
     std::size_t dirty_entries_ = 0U;
     std::chrono::steady_clock::time_point dirty_since_{};

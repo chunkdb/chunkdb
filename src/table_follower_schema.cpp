@@ -10,6 +10,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "replication_push.hpp"
 #include "replication_write_entry.hpp"
+#include "replication_writes.hpp"
 #include "store_manifest.hpp"
 
 namespace chunkdb {
@@ -66,52 +67,58 @@ bool TableCatalog::ApplyReplicatedSchema(const std::shared_ptr<Table>& table, co
     return true;
 }
 
-void TableCatalog::ApplyReplicatedDefinition(const DefinitionEntry& entry) {
-    using Action = DefinitionEntry::Action;
-    if (entry.action == Action::kCreate) {
-        if (FindByEpoch(entry.epoch)) return;
-        const auto image = std::make_shared<const StoreManifest>(ParseStoreManifest(entry.manifest));
-        if (image->store_id != entry.epoch) throw std::runtime_error("a replicated table has another epoch");
-        (void)Create(entry.name, [&] {
+void TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry) {
+    using Action = ChangeTable::Action;
+    RequireApplicable(entry);
+    if (entry.version_floor != 0U) {
+        // The leader's floor, so that every member can lead with a later table
+        // of a name that this change frees.
+        const std::lock_guard operations(operations_mutex_);
+        RaiseVersionFloor(entry.version_floor);
+    }
+    const auto& change = entry.tables.front();
+    if (change.action == Action::kCreate) {
+        if (FindByEpoch(change.epoch)) return;
+        const auto image = std::make_shared<const StoreManifest>(ParseStoreManifest(change.manifest));
+        if (image->store_id != change.epoch) throw std::runtime_error("a replicated table has another epoch");
+        (void)Create(change.name, [&] {
             return TableDefinition{.geometry = image->geometry, .options = DecodeTableOptions(image->options),
                 .schema = image->schema, .chunk_schema = image->chunk_schema, .replicated = image};
         });
         return;
     }
-    if (entry.action == Action::kDrop) {
-        {
-            // The leader's floor, so that every member can lead with a later
-            // table of this name.
-            const std::lock_guard operations(operations_mutex_);
-            RaiseVersionFloor(entry.revision);
-        }
-        ThrowIfFenced(entry.name);
-        const auto table = Find(entry.name);
-        if (table && table->store_id() == entry.epoch) Drop(entry.name);
+    if (change.action == Action::kDrop) {
+        ThrowIfFenced(change.name);
+        const auto table = Find(change.name);
+        if (table && table->store_id() == change.epoch) Drop(change.name);
         return;
     }
 
-    const auto table = Require(entry.name);
-    if (table->store_id() != entry.epoch)
-        throw std::runtime_error("a replicated change names another table '" + entry.name + "'");
-    const auto image = ParseStoreManifest(entry.manifest);
+    const auto table = Require(change.name);
+    if (table->store_id() != change.epoch)
+        throw std::runtime_error("a replicated change names another table '" + change.name + "'");
+    const auto image = ParseStoreManifest(change.manifest);
     const auto options = DecodeTableOptions(image.options);
     auto metadata = LockFeatureMetadataShared();
     const std::lock_guard ddl(table->ddl_mutex_);
     const auto info = table->Info();
-    if (image.schema.version != entry.schema_after || !image.chunk_schema ||
-            (info.schema.version < entry.schema_before))
-        throw std::runtime_error("a replicated change does not continue the columns of table '" + entry.name + "'");
-    // A later change is there, or this very one.
-    if (info.schema.version > entry.schema_after || (info.schema.version == entry.schema_after &&
-            EncodeTableOptions(info.options) == EncodeTableOptions(options))) {
-        // A restart can find a replacement that nothing synced. The change
-        // has its revision in the table even if it changed nothing.
+    // Changes run one after another, so the table is right before this one or
+    // right after it.
+    if (image.schema.version != change.schema_after || !image.chunk_schema ||
+            (info.schema.version != change.schema_before && info.schema.version != change.schema_after))
+        throw std::runtime_error("a replicated change does not continue the columns of table '" + change.name + "'");
+    if (info.schema.version == change.schema_after && EncodeTableOptions(info.options) == EncodeTableOptions(options)) {
+        // A restart can find a replacement that nothing synced, and a change
+        // can leave everything as it was. It is decided like any other, so
+        // that the table is durable before the next change, and it has its
+        // revision in the table.
         SyncFilePath(StoreManifestPath(table->dir_));
         SyncDirectoryPath(table->dir_);
         auto lease = table->AcquireForApply();
-        if (!lease) throw std::runtime_error("table '" + entry.name + "' closed under a replicated change");
-        (void)lease->store().ApplyReplicatedProgress(entry.revision);
+        if (!lease) throw std::runtime_error("table '" + change.name + "' closed under a replicated change");
+        lease->store().WalBarrier();
+        (void)ReplicationWrites::DecideDefinition({}, entry);
+        (void)lease->store().ApplyReplicatedProgress(change.revision);
         return;
     }
     RewriteManifest(

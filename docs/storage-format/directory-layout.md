@@ -19,7 +19,7 @@ data_dir/
   chunkdb.replication.segments/       entries of a version 4 directory log, from the first start with synchronous writes
   chunkdb.replication.inventory       sealed artifact inventory, including the applied table cut
   chunkdb.replication.install         checked snapshot, table or log installation decision
-  chunkdb.replication.apply           checked managed catalog apply decision, until replay settles
+  chunkdb.replication.apply           checked managed catalog apply decision, until replay settles; with synchronous writes the last table change begun, keep with the directory log
   chunkdb.replication.applied         checked applied position bound to the committed prefix, keep with the directory log
   .chunkdb.lock/                      process locks and writer diagnostics
   .chunkdb.lock/serving.lock          shared live-reader lease, exclusive for managed replication

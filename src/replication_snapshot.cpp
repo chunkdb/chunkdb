@@ -509,7 +509,9 @@ InstallPlan ReadPlan(const Path& root, const DataDirManifest& manifest, Replicat
         input.Length() != (plan.synchronous ? kSynchronousGuard : plan.first == 0U ? kDirectoryGuard : kLogGuard) ||
         input.Hash() != crypto::Sha256Of(SerializeDataDirManifest(manifest)) ||
         !manifest.replication_log_required || !manifest.replication_membership ||
-        Present(root / kReplicationGenesisFileName) || Present(root / kReplicationApplyName))
+        Present(root / kReplicationGenesisFileName) ||
+        // With synchronous writes it stays, and the cut covers its entry.
+        (!plan.synchronous && Present(root / kReplicationApplyName)))
         Invalid("install guard has no matching membership or conflicts with recovery");
     DirectoryLogPosition previous;
     previous.term = input.Number(8U);
@@ -695,7 +697,8 @@ void SwitchCut(const Path& root, const DataDirManifest& manifest, ReplicationDir
     AtomicWrite(path, guard, true, true, nullptr, nullptr, false, [&] {
         const auto current = ReadDataDirManifest(root);
         if (!current || SerializeDataDirManifest(*current) != SerializeDataDirManifest(manifest) ||
-            Present(path) || Present(root / kReplicationApplyName) || Present(root / kReplicationGenesisFileName))
+            Present(path) || (!(cut && cut->commits) && Present(root / kReplicationApplyName)) ||
+            Present(root / kReplicationGenesisFileName))
             Invalid("membership or publication admission changed");
         // The election owns a segmented log and holds its lock here. The file
         // has the commit index only as a hint.

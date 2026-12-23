@@ -13,6 +13,7 @@
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_write_entry.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 #include "users.hpp"
@@ -29,6 +30,9 @@ constexpr std::size_t kUsersDigestOffset = 8U;
 constexpr std::size_t kBeforeCatalogOffset = kUsersDigestOffset + Digest{}.size();
 constexpr std::size_t kAfterCatalogOffset = kBeforeCatalogOffset + kCatalogRevisionFileSize;
 constexpr std::size_t kUsersOffset = kAfterCatalogOffset + kCatalogRevisionFileSize;
+constexpr std::size_t kGuardTermOffset = 24U;
+constexpr std::size_t kGuardIndexOffset = 32U;
+constexpr std::size_t kGuardPayloadOffset = 40U;
 constexpr std::size_t kGuardBytes = 76U;
 
 [[noreturn]] void BadReplay(const char* detail) {
@@ -89,17 +93,7 @@ Change Decode(const DirectoryLogEntry& entry, const ReplicationMembership& membe
 }
 
 Bytes Guard(const DataDirManifest& manifest, const DirectoryLogEntry& entry) {
-    Bytes bytes(kGuardMagic.begin(), kGuardMagic.end());
-    bytes.reserve(kGuardBytes);
-    WriteLe16(bytes, 1U);
-    WriteLe16(bytes, 0U);
-    bytes.insert(bytes.end(), manifest.data_dir_id.begin(), manifest.data_dir_id.end());
-    WriteLe64(bytes, entry.position.term);
-    WriteLe64(bytes, entry.position.index);
-    const auto digest = crypto::Sha256Of(entry.payload);
-    bytes.insert(bytes.end(), digest.begin(), digest.end());
-    WriteLe32(bytes, Crc32(bytes));
-    return bytes;
+    return EncodeApplyDecision(manifest.data_dir_id, entry.position, crypto::Sha256Of(entry.payload));
 }
 
 struct ReplayPlan {
@@ -117,7 +111,7 @@ ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manife
     const auto base = snapshot.entry.position.index;
     if (const auto guard = ReadOptionalRegularFile(root / kReplicationApplyName, kGuardBytes, "replication apply decision")) {
         if (guard->size() != kGuardBytes) BadReplay("invalid apply decision length");
-        plan.pending = ReadLe64(*guard, 32U);
+        plan.pending = ReadLe64(*guard, kGuardIndexOffset);
         if (plan.pending <= base || plan.pending < log.applied() || plan.pending - log.applied() > 1U ||
                 plan.pending > log.committed() || IsElectionEntry(log.entries()[plan.pending - base - 1U]) ||
                 *guard != Guard(manifest, log.entries()[plan.pending - base - 1U]))
@@ -271,6 +265,39 @@ void Retire(const std::filesystem::path& root) {
 }
 
 }  // namespace
+
+Bytes EncodeApplyDecision(const StoreId& directory, DirectoryLogPosition position, const Digest& payload) {
+    Bytes bytes(kGuardMagic.begin(), kGuardMagic.end());
+    bytes.reserve(kGuardBytes);
+    WriteLe16(bytes, 1U);
+    WriteLe16(bytes, 0U);
+    bytes.insert(bytes.end(), directory.begin(), directory.end());
+    WriteLe64(bytes, position.term);
+    WriteLe64(bytes, position.index);
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    WriteLe32(bytes, Crc32(bytes));
+    return bytes;
+}
+
+std::optional<std::uint64_t> ReadChangeMarker(const std::filesystem::path& root, const StoreId& directory,
+    const ReplicationDirectoryLog& log) {
+    const auto marker = ReadOptionalRegularFile(root / kReplicationApplyName, kGuardBytes, "replication change marker");
+    if (!marker) return std::nullopt;
+    if (marker->size() != kGuardBytes) BadReplay("invalid apply decision length");
+    const DirectoryLogPosition position{ReadLe64(*marker, kGuardTermOffset), ReadLe64(*marker, kGuardIndexOffset)};
+    Digest payload{};
+    std::ranges::copy(std::span(*marker).subspan(kGuardPayloadOffset, payload.size()), payload.begin());
+    // An entry has one encoding, so this covers the header, the directory and
+    // the checksum too.
+    if (*marker != EncodeApplyDecision(directory, position, payload)) BadReplay("invalid apply decision");
+    if (position.index <= log.applied()) return std::nullopt;
+    if (position.index > log.last().index) BadReplay("the log lacks the last change that began here");
+    const auto& entry = log.entries()[static_cast<std::size_t>(
+        position.index - log.snapshot().entry.position.index - 1U)];
+    if (entry.position != position || crypto::Sha256Of(entry.payload) != payload || !ScopeOfChange(entry))
+        BadReplay("the log has another entry in place of the last change that began here");
+    return position.index;
+}
 
 bool VoterConfiguration::Quorum(std::uint64_t receipts) const {
     const auto majority = [receipts](std::uint64_t set) {

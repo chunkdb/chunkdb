@@ -1729,6 +1729,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
                 throw std::invalid_argument("replication group: startup membership differs from the recorded bootstrap");
             CleanupAtomicTmpArtifacts(config_.data_dir / kReplicationDirectoryLogName, /*exclusively_owned=*/true);
             CleanupAtomicTmpArtifacts(config_.data_dir / kReplicationAppliedName, /*exclusively_owned=*/true);
+            CleanupAtomicTmpArtifacts(config_.data_dir / kReplicationApplyName, /*exclusively_owned=*/true);
             log = ReplicationDirectoryLog::Read(config_.data_dir, directory, std::nullopt);
             if (!log) throw std::runtime_error("synchronous writes require the replication directory log");
             log->Confirm();
@@ -2043,16 +2044,16 @@ void TableCatalog::RaiseVersionFloor(std::uint64_t floor) {
     version_floor_ = floor;
 }
 
-void TableCatalog::RecordNameFloor(const std::filesystem::path& dir, bool* uncertain) {
+void TableCatalog::RecordNameFloor(const std::filesystem::path& dir, std::uint64_t floor, bool* uncertain) {
     if (uncertain) *uncertain = false;
     auto manifest = ReadOpenableManifest(dir);
     // APPLY and follower reads use the primary's revision space.
     if (manifest.follower) return;
-    ChunkStore::RequireWritableNameFloor(std::max(version_floor_, manifest.name_floor));
-    if (version_floor_ <= manifest.name_floor) {
+    ChunkStore::RequireWritableNameFloor(std::max(floor, manifest.name_floor));
+    if (floor <= manifest.name_floor) {
         return;
     }
-    manifest.name_floor = version_floor_;
+    manifest.name_floor = floor;
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_NAME_FLOOR_WRITE_FAIL_ONCE")) {
         throw std::runtime_error("injected name floor write failure");
     }
@@ -2807,9 +2808,12 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
             throw std::runtime_error("table manifest appeared in " + staging.string());
         }
         if (commit_owner_context_) owner_admission = commit_owner_context_->ForStagedTable(staging.filename().string(), manifest.store_id);
-        if (managed_writes_)
-            (void)ReplicationWrites::DecideDefinition(nullptr, {.action = DefinitionEntry::Action::kCreate, .epoch = epoch,
-                .name = table_name, .manifest = SerializeStoreManifest(manifest)});
+        if (managed_writes_) {
+            ChangeEntry decision;
+            decision.tables.push_back({.action = ChangeTable::Action::kCreate, .epoch = epoch, .name = table_name,
+                .manifest = SerializeStoreManifest(manifest)});
+            (void)ReplicationWrites::DecideDefinition({}, std::move(decision));
+        }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_CREATE_BEFORE_PUBLISH_ONCE");
         EnterStatementDecision();
         const auto moved = MoveDirectoryNoReplace(staging, target);
@@ -3155,9 +3159,14 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     // durably before the drop. Failing here fails the drop.
     const auto version_floor = store->version_clock_ceiling_.load(std::memory_order_acquire);
     RaiseVersionFloor(version_floor);
-    if (managed_writes_)
-        (void)ReplicationWrites::DecideDefinition(store.get(), {.action = DefinitionEntry::Action::kDrop,
-            .epoch = table->store_id_, .name = table->name_, .revision = std::max<std::uint64_t>(version_floor, 1U)});
+    if (managed_writes_) {
+        // The earlier writes need no sync: nothing of the table is needed
+        // after this.
+        ChangeEntry decision;
+        decision.version_floor = std::max<std::uint64_t>(version_floor, 1U);
+        decision.tables.push_back({.action = ChangeTable::Action::kDrop, .epoch = table->store_id_, .name = table->name_});
+        (void)ReplicationWrites::DecideDefinition({}, std::move(decision));
+    }
     // The grant removal is part of the drop: journaled before the move that
     // commits both, it is completed by this statement or by the next writer
     // start, and dropped with the journal when the move does not happen.
@@ -3818,8 +3827,8 @@ void TableCatalog::RewriteManifest(
     // Acknowledged writes still in group-commit batches reach the WAL now,
     // while a failure can still leave everything as it was.
     store->FlushWalBatchesForReopen();
-    // A restart that finds the new definition takes every earlier write of
-    // the table for durable.
+    // The decision names this change in the directory, and a restart then takes
+    // every earlier write of the table for durable.
     if (managed_writes_) store->WalBarrier();
     std::optional<std::uint64_t> replicated;
     store->PreserveFeedRecoveryCutBeforeModeChange(options.durability_mode);
@@ -3864,9 +3873,12 @@ void TableCatalog::RewriteManifest(
         if (index_ddl)
             committed_indexes = std::make_shared<const std::vector<TableIndexDefinition>>(manifest->indexes);
         if (managed_writes_) {
-            replicated = ReplicationWrites::DecideDefinition(store.get(), {.action = DefinitionEntry::Action::kAlter,
+            ChangeEntry decision;
+            decision.tables.push_back({.action = ChangeTable::Action::kAlter, .aspects = kChangeColumns,
                 .epoch = table.store_id_, .name = table.name_, .schema_before = previous_schema.version,
                 .schema_after = manifest->schema.version, .manifest = SerializeStoreManifest(*manifest)});
+            const std::array<const ChunkStore*, 1U> stores{store.get()};
+            replicated = ReplicationWrites::DecideDefinition(stores, std::move(decision)).tables.front().revision;
             store->ReserveReplicatedRevision(*replicated);
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_ALTER_BEFORE_RENAME_ONCE");
         }

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -190,31 +191,24 @@ struct ChangeEntry {
 [[nodiscard]] std::vector<std::uint8_t> EncodeChangeEntry(const ChangeEntry& entry);
 [[nodiscard]] ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload);
 
-// The change of one table by CREATE TABLE, ALTER TABLE or DROP TABLE, the only
-// change entry that this version writes and applies.
-struct DefinitionEntry {
-    using Action = ChangeTable::Action;
-    Action action = Action::kCreate;
-    StoreId epoch{};
-    std::string name{};
-    // Of an ALTER in the table's feed, and the version floor of a DROP. 0 for
-    // a CREATE.
-    std::uint64_t revision = 0U;
-    // The schema versions around an ALTER. They are equal when it changes only
-    // options.
-    std::uint64_t schema_before = 0U;
-    std::uint64_t schema_after = 0U;
-    // The resulting table manifest, empty for a DROP. An ALTER takes only its
-    // columns and options.
-    std::vector<std::uint8_t> manifest{};
-    friend bool operator==(const DefinitionEntry&, const DefinitionEntry&) = default;
-};
-
-[[nodiscard]] std::vector<std::uint8_t> EncodeDefinitionEntry(const DefinitionEntry& entry);
-// Throws also for a change entry with any other part.
-[[nodiscard]] DefinitionEntry DecodeDefinitionEntry(std::span<const std::uint8_t> payload);
+// Throws std::runtime_error for a part that this version cannot apply. A
+// member that applied only the parts it knows would differ from the rest.
+void RequireApplicable(const ChangeEntry& entry);
 // Any change entry.
 [[nodiscard]] bool IsDefinitionEntry(const DirectoryLogEntry& entry) noexcept;
+
+// The tables that an entry changes as a whole. Such an entry runs alone, but
+// entries of other tables go on beside it.
+struct ChangeScope {
+    // Every table of the directory. `tables` is empty then.
+    bool all = false;
+    // Empty also for a change that touches no table.
+    std::set<StoreId> tables{};
+    [[nodiscard]] bool Contains(const StoreId& epoch) const { return all || tables.contains(epoch); }
+};
+[[nodiscard]] ChangeScope ScopeOf(const ChangeEntry& entry);
+// Of any change entry and of a compaction. Nothing for the other entries.
+[[nodiscard]] std::optional<ChangeScope> ScopeOfChange(const DirectoryLogEntry& entry);
 
 // Positions that slots reached. Members keep the higher one.
 inline constexpr std::size_t kMaxSlotProgressBytes = 64U * 1024U;

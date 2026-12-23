@@ -610,45 +610,41 @@ ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload) {
     return entry;
 }
 
-namespace {
-bool SkipsSchemaVersion(std::uint64_t before, std::uint64_t after) noexcept {
-    return after > before && after - before > 1U;
-}
-}  // namespace
-
-std::vector<std::uint8_t> EncodeDefinitionEntry(const DefinitionEntry& entry) {
-    using Action = DefinitionEntry::Action;
-    if (SkipsSchemaVersion(entry.schema_before, entry.schema_after)) Refuse("schema versions are out of range");
-    const bool drop = entry.action == Action::kDrop;
-    ChangeEntry change;
-    change.version_floor = drop ? entry.revision : 0U;
-    change.tables.push_back({.action = entry.action,
-        .aspects = entry.action == Action::kAlter ? kChangeColumns : std::uint16_t{0U}, .epoch = entry.epoch,
-        .name = entry.name, .revision = drop ? 0U : entry.revision, .schema_before = entry.schema_before,
-        .schema_after = entry.schema_after, .manifest = entry.manifest});
-    return EncodeChangeEntry(change);
-}
-
-DefinitionEntry DecodeDefinitionEntry(std::span<const std::uint8_t> payload) {
-    using Action = DefinitionEntry::Action;
-    auto change = DecodeChangeEntry(payload);
-    // A member that applied only the part it knows would differ from the rest.
-    if (change.tables.size() != 1U || !change.names.empty() || !change.slots.empty() || change.users ||
-            change.migration || change.features != 0U)
+void RequireApplicable(const ChangeEntry& entry) {
+    if (entry.tables.size() != 1U || !entry.names.empty() || !entry.slots.empty() || entry.users || entry.migration ||
+            entry.features != 0U)
         Damaged("this version applies only the change of one table");
-    auto& table = change.tables.front();
-    const bool drop = table.action == Action::kDrop;
+    const auto& table = entry.tables.front();
     if ((table.aspects & kChangeIndexes) != 0) Damaged("this version applies no change of indexes");
-    if (!drop && change.version_floor != 0U) Damaged("this version raises the version floor only for a DROP");
-    if (SkipsSchemaVersion(table.schema_before, table.schema_after)) Damaged("schema versions are out of range");
-    return {.action = table.action, .epoch = table.epoch, .name = std::move(table.name),
-        .revision = drop ? change.version_floor : table.revision, .schema_before = table.schema_before,
-        .schema_after = table.schema_after, .manifest = std::move(table.manifest)};
+    if (table.schema_after > table.schema_before && table.schema_after - table.schema_before > 1U)
+        Damaged("this version applies one schema version at a time");
 }
 
 bool IsDefinitionEntry(const DirectoryLogEntry& entry) noexcept {
     return entry.payload.size() >= kDefinitionMagic.size() &&
         std::ranges::equal(kDefinitionMagic, std::span(entry.payload).first(kDefinitionMagic.size()));
+}
+
+ChangeScope ScopeOf(const ChangeEntry& entry) {
+    ChangeScope scope;
+    if (entry.features != 0U) {
+        scope.all = true;
+        return scope;
+    }
+    for (const auto& table : entry.tables) scope.tables.insert(table.epoch);
+    for (const auto& name : entry.names) scope.tables.insert(name.epoch);
+    for (const auto& slot : entry.slots) scope.tables.insert(slot.epoch);
+    return scope;
+}
+
+std::optional<ChangeScope> ScopeOfChange(const DirectoryLogEntry& entry) {
+    if (IsDefinitionEntry(entry)) return ScopeOf(DecodeChangeEntry(entry.payload));
+    if (!IsMaintenanceEntry(entry)) return std::nullopt;
+    const auto maintenance = DecodeMaintenanceEntry(entry.payload);
+    if (!maintenance.chunks.empty()) return std::nullopt;
+    ChangeScope scope;
+    scope.tables.insert(maintenance.epoch);
+    return scope;
 }
 
 namespace {
@@ -736,7 +732,7 @@ bool IsSlotProgressEntry(const DirectoryLogEntry& entry) noexcept {
 void CheckTableEntry(const DirectoryLogEntry& entry) {
     if (IsSlotProgressEntry(entry)) Damaged("this version applies no slot progress");
     if (IsMaintenanceEntry(entry)) (void)DecodeMaintenanceEntry(entry.payload);
-    else if (IsDefinitionEntry(entry)) (void)DecodeDefinitionEntry(entry.payload);
+    else if (IsDefinitionEntry(entry)) RequireApplicable(DecodeChangeEntry(entry.payload));
     else (void)DecodeWriteEntry(entry.payload);
 }
 

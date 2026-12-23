@@ -1,0 +1,2 @@
+- A member of a replication group with synchronous writes names each `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE` and `COMPACT TOMBSTONES` in `chunkdb.replication.apply` before its first step. A restart then finishes exactly that change, and it refuses to start if the replication log does not hold it. (#483)
+- `chunkdb_verify` prints the replication group, term and index that a directory was copied from as `replication_origin`. (#483)

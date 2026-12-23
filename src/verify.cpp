@@ -43,6 +43,7 @@
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_write_entry.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
@@ -1247,6 +1248,10 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 (void)chunkdb::CommitOwnerBootstrap::ReadInactiveRoot(data_dir, *pending->commit_owner);
             }
             ReportFeatures(counters, manifest_path, manifest->features);
+            if (const auto origin = chunkdb::DataDirReplicationOrigin(*manifest))
+                ReportInfo(counters, "replication_origin", manifest_path,
+                    "copied from group=" + chunkdb::StoreIdHex(origin->group) + " term=" +
+                        std::to_string(origin->position.term) + " index=" + std::to_string(origin->position.index));
             const auto unknown = chunkdb::UnknownFeatures(manifest->features, chunkdb::kCommonOpenFeatures);
             if (unknown.incompat != 0U) {
                 Report(
@@ -1396,17 +1401,25 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             // After the first synchronous write the tables no longer equal the
             // genesis. Reading the log checked every batch of it.
             const bool written = manifest->replication_term_vote && manifest->replication_term_vote->synchronous;
-            if (log) {
-                if (!written) chunkdb::VerifyManagedCatalog(data_dir, *manifest, *log);
-            } else
+            if (!log) {
                 Report(counters, false, "replication_inventory_pending", replication_inventory_path,
                     "genesis inventory requires a managed server start to finish publication");
-            if (log && written && log->committed() != log->applied()) {
-                Report(counters, false, "replication_apply_pending", replication_log_path,
-                    "the next start applies the replicated writes that the tables miss");
-            } else if (log && (log->committed() != log->applied() || Present(replication_apply_path))) {
-                Report(counters, false, "replication_apply_pending", replication_log_path,
-                    "managed server startup must finish committed catalog replay");
+            } else if (written) {
+                for (const auto& entry : log->entries())
+                    if (chunkdb::IsTableEntry(entry)) chunkdb::CheckTableEntry(entry);
+                // The marker stays in place, so only one above the applied
+                // position means unfinished work.
+                if (chunkdb::ReadChangeMarker(data_dir, manifest->data_dir_id, *log))
+                    Report(counters, false, "replication_apply_pending", replication_apply_path,
+                        "the next start finishes the replicated change that began here");
+                else if (log->committed() != log->applied())
+                    Report(counters, false, "replication_apply_pending", replication_log_path,
+                        "the next start applies the replicated writes that the tables miss");
+            } else {
+                chunkdb::VerifyManagedCatalog(data_dir, *manifest, *log);
+                if (log->committed() != log->applied() || Present(replication_apply_path))
+                    Report(counters, false, "replication_apply_pending", replication_log_path,
+                        "managed server startup must finish committed catalog replay");
             }
         } catch (const std::exception& error) {
             Report(counters, true, "replication_log_invalid", replication_log_path, error.what());

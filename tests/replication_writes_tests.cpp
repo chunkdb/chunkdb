@@ -141,36 +141,6 @@ void MaintenanceCodec() {
     assert(refused([](MaintenanceEntry& e) { e.chunks.clear(); e.before = 10U; }));
 }
 
-void DefinitionCodec() {
-    using Action = DefinitionEntry::Action;
-    DefinitionEntry create{.action = Action::kCreate, .epoch = {}, .name = "one", .manifest = {1U, 2U, 3U}};
-    create.epoch[15] = 1U;
-    const DefinitionEntry alter{.action = Action::kAlter, .epoch = create.epoch, .name = "one", .revision = 9U,
-        .schema_before = 2U, .schema_after = 3U, .manifest = {4U}};
-    const DefinitionEntry drop{.action = Action::kDrop, .epoch = create.epoch, .name = "one", .revision = 100U};
-    for (const auto& entry : {create, alter, drop}) {
-        const auto bytes = EncodeDefinitionEntry(entry);
-        assert(DecodeDefinitionEntry(bytes) == entry);
-        const DirectoryLogEntry logged{{1U, 1U}, bytes};
-        assert(IsDefinitionEntry(logged) && IsTableEntry(logged) && !IsWriteEntry(logged) && !IsMaintenanceEntry(logged));
-        CheckTableEntry(logged);
-        for (std::size_t size = 0U; size < bytes.size(); ++size)
-            assert(Throws([&] { (void)DecodeDefinitionEntry(std::span(bytes).first(size)); }));
-        auto unknown = bytes;
-        unknown[6] = 4U;
-        assert(Throws([&] { (void)DecodeDefinitionEntry(unknown); }));
-    }
-    const auto refused = [](DefinitionEntry entry, auto&& change) {
-        change(entry);
-        return Throws([&] { (void)EncodeDefinitionEntry(entry); });
-    };
-    assert(refused(create, [](DefinitionEntry& e) { e.manifest.clear(); }));
-    assert(refused(create, [](DefinitionEntry& e) { e.revision = 1U; }));
-    assert(refused(alter, [](DefinitionEntry& e) { e.schema_after = 4U; }));
-    assert(refused(alter, [](DefinitionEntry& e) { e.revision = 0U; }));
-    assert(refused(drop, [](DefinitionEntry& e) { e.manifest = {1U}; }));
-}
-
 void SegmentedLog() {
     test::ScopedTempDir dir("chunkdb-segments");
     const StoreId directory{1U};
@@ -555,9 +525,8 @@ void ExpectSameTable(const Cluster& group, std::size_t member, const std::string
     assert(leader.chunk_schema == other.chunk_schema && leader.options == other.options);
 }
 
-// The deletion floor on disk is the only trace of the last compaction. It
-// also dropped what an earlier entry would need, so a restart must know that
-// the compaction was committed.
+// The compaction dropped what an earlier entry would need, so a restart must
+// know that it was committed.
 void ACompactionProvesItsOwnCommit() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -2022,7 +1991,10 @@ void InstallCrashBoundaries(const std::string& executable) {
     Cluster group;
     group.Elect(0U, 1U);
     Session s(group.catalogs[0]);
+    // It leaves its marker in the directory of C.
+    Expect(group.Write(0U, 1U, s, "ALTER TABLE words SET checkpoint_updates = 77"), "+OK\r\n");
     group.CatchUp(0U, 2U);
+    const auto held = group[2].Status().committed.index;
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 40"));
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 4 0 IN other n = 41 ID $1", {"installed"}));
     (void)group.Writes(0U).RequestCopy(group[0].Status().state.term, 1U);
@@ -2037,6 +2009,7 @@ void InstallCrashBoundaries(const std::string& executable) {
     const auto cut = copied->position;
     s.Close();
     group.catalogs[2].reset();
+    assert(std::filesystem::exists(group.Path(2U) / kReplicationApplyName));
     for (const std::string point : {
             "CHUNKDB_FAILPOINT_CRASH_REPLICATION_TREE_STAGED_ONCE",
             "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_BEFORE_GUARD_ONCE",
@@ -2072,7 +2045,7 @@ void InstallCrashBoundaries(const std::string& executable) {
         }
         const auto member = std::make_shared<TableCatalog>(SingleConfig(root));
         const auto status = member->replication_group()->election->Status();
-        assert(before ? status.committed.index == 1U : status.committed == cut);
+        assert(before ? status.committed.index == held : status.committed == cut);
         assert(status.last == status.committed && status.configuration.voters == 7U);
         Session session(member);
         Expect(session.Run("GET BLOCK 0 0 FROM t"), before ? Row(1U) : Row(40U));
@@ -2216,7 +2189,6 @@ int main(int argc, char** argv) {
     }
     EntryCodec();
     MaintenanceCodec();
-    DefinitionCodec();
     SegmentedLog();
     CommitNeedsAQuorum();
     WritersShareOneRound();
