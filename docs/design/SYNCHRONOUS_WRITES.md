@@ -127,6 +127,8 @@ A standalone server replaces an empty chunk with a tombstone at its next checkpo
 
 An `ALTER` has its own revision, so the feeds of all members carry the new columns at the same position. Catalog watches run on every member and keep the catalog epoch of their server.
 
+The entry of an index change has the resulting manifest too, and a member takes only the index definitions from it. No statement writes such an entry yet. A member uses a scan for this index that it has prepared, or scans first while reads go on, and closes the table only for the cut. A dropped index closes the table for a reopen. A scan keeps its table pinned, so every change that closes the table first stops a scan for an index there. The installation of a directory stops all scans, also that of an entry which the member applies, because the new directory has the effect of the entry. If the installation is given up, the member makes the change again. The end of a server stops such a scan too, and the next start makes the change from the log. Only a build at a reopen runs to its end.
+
 Entries find their tables by epoch. The name in an entry is the one that the table had when the entry was staged.
 
 `DROP TABLE` raises the version floor in `chunkdb.manifest`. The vote is in the same file, so the election writes both under its lock.

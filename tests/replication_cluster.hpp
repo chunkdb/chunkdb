@@ -118,8 +118,10 @@ struct Cluster {
     ReplicationWriteOptions options{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U};
     std::vector<std::shared_ptr<TableCatalog>> catalogs{};
 
-    // The last `learners` members start without a vote.
-    explicit Cluster(std::size_t count = 3U, std::size_t learners = 0U) : members(count), catalogs(count) {
+    // The last `learners` members start without a vote. `seeding` runs in the
+    // directory that every member starts from.
+    explicit Cluster(std::size_t count = 3U, std::size_t learners = 0U, const std::vector<std::string>& seeding = {})
+        : members(count), catalogs(count) {
         for (std::size_t i = 0U; i < members; ++i) names.push_back(std::string(1U, static_cast<char>('a' + i)));
         const auto seed = temp.path() / "seed";
         {
@@ -133,6 +135,7 @@ struct Cluster {
                 Expect(session.Run("CREATE TABLE words (n u16 DEFAULT 0, w text(64) NULL) CHUNK 4 x 4"), "+OK\r\n");
                 Expect(session.Run("CREATE TABLE mortal (n u16, until u64 NULL) CHUNK 4 x 4 WITH expire_column = until"), "+OK\r\n");
                 (void)Revision(session.Run("SET BLOCK 0 0 IN t n = 1"));
+                for (const auto& statement : seeding) Expect(session.Run(statement), "+OK\r\n");
             }
             const auto verifier = scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations);
             UserRegistry users(seed, std::make_pair(std::string("admin"), verifier), std::array<std::uint8_t, 32>{});

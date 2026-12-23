@@ -645,10 +645,13 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_secondary_index_test PRIVATE chunkdb_core chunkdb_tools)
     target_include_directories(chunkdb_secondary_index_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     # Give the seeded layer models, large spill, and online cases separate smoke budgets.
-    foreach(group IN ITEMS component layers_2d layers_3d lookup read_only read_only_cache writes spill online)
+    foreach(group IN ITEMS component layers_2d layers_3d lookup read_only read_only_cache writes spill online prepared)
         add_test(NAME secondary_index_${group} COMMAND chunkdb_secondary_index_test --group ${group})
         set_tests_properties(secondary_index_${group} PROPERTIES TIMEOUT 60 LABELS "smoke")
     endforeach()
+    # Index changes from the log of a replication group.
+    add_test(NAME secondary_index_replicated COMMAND chunkdb_secondary_index_test --group replicated)
+    set_tests_properties(secondary_index_replicated PROPERTIES TIMEOUT 300 LABELS "smoke")
 
     # Its crash children verify the recovered directory.
     target_link_libraries(chunkdb_table_tombstones_test PRIVATE chunkdb_tools)
@@ -657,7 +660,9 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(chunk_coordinate_index_crash chunkdb_chunk_coordinate_index_test --crash-boundaries)
     chunkdb_add_crash_test(table_tombstones_crash chunkdb_table_tombstones_test --crash-children)
     chunkdb_add_crash_test(secondary_index_crash chunkdb_secondary_index_test --crash-boundaries)
-    set_tests_properties(chunk_coordinate_index_crash table_tombstones_crash secondary_index_crash PROPERTIES TIMEOUT 300)
+    chunkdb_add_crash_test(secondary_index_replicated_crash chunkdb_secondary_index_test --replicated-crash-boundaries)
+    set_tests_properties(chunk_coordinate_index_crash table_tombstones_crash secondary_index_crash
+        secondary_index_replicated_crash PROPERTIES TIMEOUT 300)
 
     add_test(NAME cql_chunk_model_3d COMMAND chunkdb_cql_chunk_model_test --3d)
     add_test(NAME feed_chunk_model_3d COMMAND chunkdb_feed_chunk_model_test --3d)
