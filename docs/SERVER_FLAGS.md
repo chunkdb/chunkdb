@@ -122,7 +122,7 @@ See [Cache and memory](server/cache-and-memory.md) for sizing `--max-loaded-chun
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--archive-dir` | unset | Copies every table's sealed WAL segments, manifests, users file and migrations ledger to this directory, which must not contain or lie in `--data-dir`. |
+| `--archive-dir` | unset | Copies every table's sealed WAL segments, manifests, users file, migrations ledger and request ID results to this directory, which must not contain or lie in `--data-dir`. |
 | `--archive-command` | unset | Instead of `--archive-dir`, runs this command through the system shell for each file: `%p` is its local path, `%f` its name in the archive, `%%` a `%`; exit status 0 means archived. The command must contain `%p`; any other `%` sequence is refused. |
 | `--archive-interval-ms` | `60000` | 100 to 86400000; how often the server attempts a seal and ships its files. |
 | `--archive-retention-ms` | `0` | 0–9223372036854775807 ms. With `--archive-dir`, the newest seal in the current chain older than this age is the pruning boundary. Earlier seals are eligible for pruning, and a segment stays while any retained seal lists it. Zero disables pruning. A positive value is refused with `--archive-command`. |
@@ -133,7 +133,7 @@ A pass also runs when the server starts and at clean shutdown; see [WAL archive]
 Busy and fenced tables appear in the seal record with their last published positions when available; other tables continue to receive new seal points.
 `--archive-command` must leave the source file unchanged and succeed again for a file it already archived with the same bytes.
 Substitutions are inserted as shell text, so quote them as your shell and paths require, for example `--archive-command 'aws s3 cp "%p" "s3://bucket/chunkdb/%f"'` in a POSIX shell.
-If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory.
+If a pass fails, SHOW STATUS reports `archive` with the error and `staged_bytes`; files waiting to ship stay in the data directory. The results of request IDs stay in `chunkdb.requests`, also past their window, until a seal has them.
 A table needs the `feed_slots` feature. It is enabled by default in a fresh directory. If it is disabled, start without the archive flags, run `ENABLE FEATURE 'feed_slots'` and restart.
 Starting a writer without the archive flags ends the archive's chain of seal records; the next start with them begins a new chain.
 See [WAL archive compatibility](compatibility/wal-archive.md) for the requirements for resuming a chain.

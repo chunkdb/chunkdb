@@ -528,17 +528,24 @@ std::string TxnGroupReply(const CommitGroupDecision& decision) {
 }
 
 void AppendTxnVersions(std::string& reply, const CommitGroupDecision& decision) {
-    Protocol::AppendMapHeader(reply, decision.versions.size());
-    for (const auto& result : decision.versions) {
-        Protocol::AppendBulk(reply, result.table_name);
-        if (result.revision) Protocol::AppendInteger(reply, result.revision);
+    // The decision has them in epoch order. A restore changes the epochs, and a
+    // repeat still gets the same reply.
+    std::vector<const CommitTableResult*> by_name;
+    by_name.reserve(decision.versions.size());
+    for (const auto& result : decision.versions) by_name.push_back(&result);
+    std::sort(by_name.begin(), by_name.end(),
+        [](const auto* left, const auto* right) { return left->table_name < right->table_name; });
+    Protocol::AppendMapHeader(reply, by_name.size());
+    for (const auto* result : by_name) {
+        Protocol::AppendBulk(reply, result->table_name);
+        if (result->revision) Protocol::AppendInteger(reply, result->revision);
         else Protocol::AppendNull(reply);
     }
 }
 
 TxnGroupFiles BuildTxnGroupFiles(const CommitOwnerScope& scope, std::uint64_t last_txn, std::uint64_t last_request,
     const std::vector<std::vector<std::uint8_t>>& records) {
-    if (last_request == 0U || last_request > last_txn || records.empty() ||
+    if (last_request > last_txn || records.empty() != (last_request == 0U) ||
         last_txn == std::numeric_limits<std::uint64_t>::max())
         throw std::logic_error("retained IDs without their transactions");
     CommitCounterRecord counter{scope, scope.owner_id};
@@ -546,7 +553,7 @@ TxnGroupFiles BuildTxnGroupFiles(const CommitOwnerScope& scope, std::uint64_t la
     counter.exclusive_ceiling = last_txn + 1U;
     counter.generation = counter.exclusive_ceiling;
     return {.slot = Encode(counter, last_txn, last_request, Phase::kIdle), .owner = Bytes(owner.begin(), owner.end()),
-        .requests = EncodeTxnRequests(scope.directory_id, records)};
+        .requests = records.empty() ? Bytes{} : EncodeTxnRequests(scope.directory_id, records)};
 }
 
 namespace {
@@ -611,18 +618,27 @@ bool CheckTxnGroupFiles(const fs::path& root, const std::optional<CommitOwnerSco
     return slot.has_value();
 }
 
-void RebindTxnGroupFiles(const fs::path& root, const CommitOwnerScope& source, const CommitOwnerScope& target) {
+void RebindTxnGroupFiles(const fs::path& root, const CommitOwnerScope& source, const CommitOwnerScope& target,
+    const std::map<CommitGroupId, CommitGroupId>& epochs) {
     const auto slot = ReadSlot(root / kTxnGroupFile, source);
     if (!slot) return;
     std::vector<Bytes> records;
     const auto extent = ReadTxnRequests(root / kTxnRequestsFile, source.directory_id,
         [&](Bytes&&, CommitGroupDecision&& result) {
             result.directory_id = target.directory_id;
+            // A table that is not restored keeps its old epoch, which no table has.
+            for (auto& version : result.versions)
+                if (const auto epoch = epochs.find(version.table_epoch); epoch != epochs.end())
+                    version.table_epoch = epoch->second;
+            std::sort(result.versions.begin(), result.versions.end(),
+                [](const auto& left, const auto& right) { return left.table_epoch < right.table_epoch; });
             records.push_back(SerializeCommitGroupDecision(result));
         });
-    if (!extent) Damage("a backup has no retained IDs");
-    const auto files = BuildTxnGroupFiles(target, slot->previous, extent->last_txn, records);
-    AtomicWrite(root / kTxnRequestsFile, files.requests, true, true);
+    // A restore from an archive can keep the counter and no result.
+    if (!extent && slot->last_request != 0U) Damage("a backup has no retained IDs");
+    const auto files = BuildTxnGroupFiles(target, slot->previous, extent ? extent->last_txn : 0U, records);
+    if (files.requests.empty()) fs::remove(root / kTxnRequestsFile);
+    else AtomicWrite(root / kTxnRequestsFile, files.requests, true, true);
     AtomicWrite(root / kTxnGroupOwner, files.owner, true, true);
     AtomicWrite(root / kTxnGroupFile, files.slot, true, true);
 }
@@ -638,10 +654,6 @@ std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std:
     if (replication_group_ && replication_group_->writes)
         throw std::logic_error("a managed directory commits through its replication log");
     const auto deadline = std::chrono::steady_clock::now() + remaining;
-    // The archived frames of a commit over several tables name all of them, so
-    // a restore finds its parts. No archived file has the result of an ID yet.
-    if (request && config_.wal_archive.enabled())
-        throw TableArgumentError("archive_enabled", "request IDs require WAL archiving to be off");
     if (!commit_owner_context_)
         throw FeatureAdmissionError("feature_disabled", "commit_groups",
             "feature 'commit_groups' is disabled; use ENABLE FEATURE 'commit_groups'");

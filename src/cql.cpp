@@ -1836,24 +1836,27 @@ class Parser {
                 rpc.prefix = text();
                 if (!vote) {
                     rpc.commit = Unsigned("a committed index", limit);
-                    if (Accept("entry")) {
-                        rpc.entry_term = Unsigned("an entry term", limit);
-                        rpc.payload = text();
-                        if (!rpc.entry_term || rpc.payload.size() != 192U)
-                            Fail(Peek().column, "expected a positive term and 96-byte election entry in hex");
-                    } else if (Accept("snapshot")) {
-                        rpc.snapshot = text();
-                        rpc.payload = text();
-                        if (rpc.snapshot.size() != 64U || rpc.payload.size() != 192U)
-                            Fail(Peek().column, "expected a 32-byte digest and 96-byte election entry in hex");
+                    if (Accept("snapshot")) {
+                        rpc.snapshot = true;
+                        if (Peek().kind == TokenKind::kText) {
+                            const auto column = Peek().column;
+                            rpc.preceding = text();
+                            if (rpc.preceding.size() != 64U) Fail(column, "expected a 32-byte digest in hex");
+                        }
+                        rpc.payload = IdParameter("SNAPSHOT");
                     } else if (Accept("entries")) {
-                        rpc.entries = IdParameter("ENTRIES");
+                        rpc.payload = IdParameter("ENTRIES");
                     }
                 }
                 return rpc;
             }
             Expect("hello");
-            return ReplicationHello{text(), text(), text(), text()};
+            ReplicationHello hello;
+            hello.group = text();
+            hello.identity = text();
+            hello.genesis = text();
+            hello.member = IdParameter("REPLICATION HELLO");
+            return hello;
         }
         if (Accept("show")) {
             if (Accept("connections")) return ShowConnections{};

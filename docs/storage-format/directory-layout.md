@@ -15,7 +15,7 @@ data_dir/
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.feature.pending             decided feature activation, until it completes
   chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
-  chunkdb.replication.log             checked managed directory log, required by membership versions 2 through 5
+  chunkdb.replication.log             checked managed directory log, required once membership is published
   chunkdb.replication.segments/       entries of a version 4 directory log, from the first start with synchronous writes
   chunkdb.replication.inventory       sealed artifact inventory, including the applied table cut
   chunkdb.replication.install         checked snapshot, table or log installation decision

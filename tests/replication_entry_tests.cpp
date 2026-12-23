@@ -436,6 +436,9 @@ void MembersStoreOnlyWhatTheyApply() {
     auto indexes = alter;
     indexes.aspects = kChangeColumns | kChangeIndexes;
     assert(!stores({.tables = {indexes}}));
+    indexes.aspects = kChangeIndexes;
+    indexes.schema_after = indexes.schema_before;
+    assert(stores({.tables = {indexes}}));
     auto steps = alter;
     steps.schema_after = 4U;
     assert(!stores({.tables = {steps}}));

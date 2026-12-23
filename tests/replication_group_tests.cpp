@@ -44,6 +44,7 @@
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_test_members.hpp"
 #include "replication_tree.hpp"
 #include "scram.hpp"
 #include "shared_file_input.hpp"
@@ -56,9 +57,10 @@
 
 namespace {
 using namespace chunkdb;
+using chunkdb::replication_test::Id;
 using Parameters = std::vector<std::optional<std::string>>;
 
-constexpr std::string_view kGroup = "a0123456789abcdef0123456789abcde";
+constexpr std::string_view kGroup = chunkdb::replication_test::kTestGroup;
 constexpr std::string_view kRoster = "voter a chunks://a.example:4242/ peer_a\n"
     "voter b chunks://b.example:4242/ peer_b\n"
     "voter c chunks://c.example:4242/ peer_c\n";
@@ -161,10 +163,47 @@ struct Fixture {
     }
 };
 
-std::string PeerHello(std::string_view member, std::string_view genesis, std::string_view roster,
-    std::string_view group = kGroup) {
-    return "REPLICATION HELLO '" + std::string(group) + "' '" + std::string(member) + "' '" +
-        std::string(genesis) + "' '" + std::string(roster) + "'";
+MemberRecord Founder(std::string_view name) {
+    MemberRecord member;
+    member.identity = Id(name);
+    member.voter = true;
+    member.admitted = 1U;
+    member.name = name;
+    member.endpoint = "chunks://" + member.name + ".example:4242/";
+    return member;
+}
+
+struct PeerHello {
+    std::string line;
+    Parameters parameters;
+};
+
+PeerHello Hello(const MemberRecord& sender, std::string_view genesis, std::string_view group = kGroup) {
+    const auto record = EncodeMemberRecord(sender);
+    return {"REPLICATION HELLO '" + std::string(group) + "' '" + StoreIdHex(sender.identity) + "' '" +
+        std::string(genesis) + "' $1", {std::string(record.begin(), record.end())}};
+}
+PeerHello Hello(std::string_view name, std::string_view genesis, std::string_view group = kGroup) {
+    return Hello(Founder(name), genesis, group);
+}
+
+std::string Run(CommandEngine& engine, SessionState& session, const PeerHello& hello) {
+    return Run(engine, session, hello.line, hello.parameters);
+}
+
+// The state of an interrupted bootstrap: decided, and not published yet.
+DataDirManifest WriteDecision(const std::filesystem::path& root, const ReplicationMembership& membership) {
+    auto manifest = *ReadDataDirManifest(root);
+    manifest.replication_membership.reset();
+    manifest.replication_term_vote.reset();
+    std::vector<std::uint8_t> decision{'C', 'K', 'R', 'G', 1U, 0U, 0U, 0U};
+    decision.insert(decision.end(), manifest.data_dir_id.begin(), manifest.data_dir_id.end());
+    const auto bytes = EncodeReplicationMembership(membership);
+    decision.insert(decision.end(), bytes.begin(), bytes.end());
+    WriteLe32(decision, Crc32(decision));
+    AtomicWrite(root / kReplicationGenesisFileName, decision, true, true);
+    AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(manifest), true, true);
+    return manifest;
 }
 
 void AssertFenced(CommandEngine& engine, SessionState& session) {
@@ -206,7 +245,7 @@ void CopySeedToAnotherHost() {
     assert(std::string(std::istreambuf_iterator<char>(unchanged), std::istreambuf_iterator<char>()) == foreign);
 }
 
-void PeerDecision(CommandEngine& engine, const std::string& peer) {
+void PeerDecision(CommandEngine& engine, const PeerHello& peer) {
     static StatementControl::Clock::time_point now;
     const auto clock = []() noexcept { return now; };
     SessionState refused;
@@ -235,7 +274,7 @@ void PeerDecision(CommandEngine& engine, const std::string& peer) {
         bool entered = false;
         ScopedStatementControl control(&submitted);
         ScopedDecisionHook decision({}, entered);
-        assert(Run(engine, accepted, peer).starts_with("%7\r\n"));
+        assert(Run(engine, accepted, peer).starts_with("%8\r\n"));
         assert(entered && submitted.decision_entered() && accepted.replication_peer);
         now += std::chrono::milliseconds(1);
         assert(!submitted.RequestStop(StatementStopReason::kCancelled));
@@ -259,7 +298,7 @@ void BootstrapAndPeerAdmission() {
         auto independent = fixture.Config(fixture.root);
         independent.access_mode = AccessMode::kReadOnly;
         Reject([&] { TableCatalog refused(independent); }, "replication serving lease is held");
-        assert(group->roster_digest == second->replication_group()->roster_digest);
+        assert(FoundingMembers(*group->membership) == FoundingMembers(*second->replication_group()->membership));
         assert(group->membership->genesis == second->replication_group()->membership->genesis);
         auto users = std::make_shared<UserRegistry>(fixture.root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
         CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
@@ -268,8 +307,12 @@ void BootstrapAndPeerAdmission() {
         assert(hello.find("quorum_failover") != std::string::npos);
         assert(hello.find("bootstrapped") != std::string::npos);
         const auto show = Run(engine, admin, "SHOW REPLICATION GROUP");
-        assert(show.starts_with("%11\r\n") && show.find(fixture.genesis) != std::string::npos &&
-            show.find(group->roster_digest) != std::string::npos && show.find("chunks://b.example:4242/") != std::string::npos);
+        assert(show.starts_with("%12\r\n") && show.find(fixture.genesis) != std::string::npos &&
+            show.find("$19\r\nconfiguration_index\r\n:1\r\n") != std::string::npos);
+        assert(show.find("$6\r\nvoters\r\n*3\r\n%3\r\n$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
+        assert(show.find("$9\r\nmember_id\r\n$1\r\nb\r\n$8\r\nidentity\r\n$32\r\n" + StoreIdHex(Id("b")) +
+            "\r\n$8\r\nendpoint\r\n$24\r\nchunks://b.example:4242/\r\n") != std::string::npos);
+        assert(show.find("peer_user") == std::string::npos && show.find("roster_digest") == std::string::npos);
         assert(show.find("$13\r\nwrites_fenced\r\n#t\r\n") != std::string::npos);
         assert(show.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
         assert(show.find("$4\r\nterm\r\n:0\r\n") != std::string::npos);
@@ -281,7 +324,7 @@ void BootstrapAndPeerAdmission() {
 
         SessionState unbound;
         (void)Login(engine, unbound, "peer_b", false);
-        const auto peer = PeerHello("b", fixture.genesis, group->roster_digest);
+        const auto peer = Hello("b", fixture.genesis);
         assert(Run(engine, unbound, peer).find("peer_mismatch") != std::string::npos);
         SessionState foreign;
         (void)Login(engine, foreign, "observer", true);
@@ -293,17 +336,21 @@ void BootstrapAndPeerAdmission() {
         {
             SessionState live;
             (void)Login(engine, live, "peer_b", true);
-            for (const auto& refused : {
-                PeerHello("b", fixture.genesis, group->roster_digest, std::string(32U, 'f')),
-                PeerHello("b", std::string(64U, 'f'), group->roster_digest),
-                PeerHello("b", fixture.genesis, std::string(64U, 'f')),
-                PeerHello("c", fixture.genesis, group->roster_digest),
-                PeerHello("missing", fixture.genesis, group->roster_digest),
-                PeerHello("a", fixture.genesis, group->roster_digest)}) {
+            // The group dials the endpoint that it knows.
+            auto moved = Founder("b");
+            moved.endpoint = "chunks://elsewhere.example:4242/";
+            auto borrowed = Hello("b", fixture.genesis);
+            borrowed.parameters = Hello("c", fixture.genesis).parameters;
+            auto cut = Hello("b", fixture.genesis);
+            cut.parameters.front()->pop_back();
+            const std::vector<PeerHello> refusals{
+                Hello("b", fixture.genesis, std::string(32U, 'f')), Hello("b", std::string(64U, 'f')),
+                Hello(moved, fixture.genesis), borrowed, cut, Hello("c", fixture.genesis),
+                Hello("missing", fixture.genesis), Hello("a", fixture.genesis)};
+            for (const auto& refused : refusals)
                 assert(Run(engine, live, refused).find("peer_mismatch") != std::string::npos);
-            }
             const auto reply = Run(engine, live, peer);
-            assert(reply.starts_with("%7\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
+            assert(reply.starts_with("%8\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
             assert(reply.find("log_fetch") == std::string::npos);
             // The log has no statement of its own, and only an election has a
             // leader that serves its directory.
@@ -316,13 +363,13 @@ void BootstrapAndPeerAdmission() {
             assert(Run(engine, live, "SHOW REPLICATION GROUP").find("peer_connection") != std::string::npos);
             assert(Run(engine, duplicate, peer).find("duplicate_peer") != std::string::npos);
         }
-        assert(Run(engine, duplicate, peer).starts_with("%7\r\n"));
+        assert(Run(engine, duplicate, peer).starts_with("%8\r\n"));
         duplicate.replication_peer.reset();
         PeerDecision(engine, peer);
     }
     const auto disk = *ReadDataDirManifest(fixture.root);
     assert(disk.replication_membership && disk.replication_membership->local_member == "a");
-    assert(disk.replication_log_required);
+    assert(disk.replication_membership->identity == Id("a") && disk.replication_term_vote == ReplicationTermVote{});
     assert(!ReadReplicationDecision(fixture.root, disk));
     const auto check_restart = [&](CatalogConfig config) {
         TableCatalog restarted(std::move(config));
@@ -554,10 +601,10 @@ void BootstrapRefusals() {
     assert(!ReadFeatureActivationJournal(fixture.root));
     fixture.SaveBootstrap(kGroup, fixture.genesis,
         "voter a chunks://[::1]:4242/ peer_a\nvoter b chunks://[0:0:0:0:0:0:0:1]:4242/ peer_b\n");
-    Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate peer endpoint");
+    Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate endpoint");
     fixture.SaveBootstrap(kGroup, fixture.genesis,
         "voter a chunks://[::ffff:10.0.0.1]:4242/ peer_a\nvoter b chunks://10.0.0.1:4242/ peer_b\n");
-    Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate peer endpoint");
+    Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate endpoint");
 }
 
 void BootstrapComments() {
@@ -566,34 +613,75 @@ void BootstrapComments() {
         << "\n # voters\r\ngroup " << kGroup << " # group ID\n\n"
         << "genesis " << fixture.genesis << "\n\t\n" << kRoster << "\n# done\n\n";
     TableCatalog member(fixture.Config(fixture.root, "a"));
-    assert(member.replication_group()->membership->voters.size() == 3U);
+    assert(member.replication_group()->membership->founders.size() == 3U);
 }
 
-void UpgradeMembership() {
-    Fixture fixture;
-    const auto root = fixture.root;
-    auto legacy = *ReadDataDirManifest(root);
-    {
-        const ProcessLock lock(root);
-        ActivateReplicationGroup(root, legacy, lock);
-    }
-    legacy = *ReadDataDirManifest(root);
-    legacy.replication_membership = ReadReplicationBootstrap(fixture.bootstrap, "a");
-    AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(legacy), true, true);
-    assert(!ReadDataDirManifest(root)->replication_log_required);
-    const auto changed = root / "wrong-cut";
-    std::ofstream(changed) << "wrong cut";
-    Reject([&] { TableCatalog member(fixture.Config(root)); }, "differs from the sealed genesis cut");
-    assert(!std::filesystem::exists(root / kReplicationDirectoryLogName));
-    assert(std::filesystem::remove(changed));
-    {
-        TableCatalog member(fixture.Config(root));
-        assert(member.replication_group()->membership == legacy.replication_membership);
-    }
-    const auto current = *ReadDataDirManifest(root);
-    assert(current.replication_log_required && current.replication_membership == legacy.replication_membership);
-    const auto log = ReplicationDirectoryLog::Read(root, current, std::nullopt);
-    assert(log && log->last() == DirectoryLogPosition{} && log->committed() == 0U);
+// Option 3 of the root manifest, version 6.
+void MembershipCodec() {
+    Fixture fixture(false);
+    const auto membership = ReadReplicationBootstrap(fixture.bootstrap, "b");
+    assert(membership.identity == Id("b") && membership.endpoint == "chunks://b.example:4242/" && !membership.joined);
+    const auto members = FoundingMembers(membership);
+    assert(members.index == 1U && members.members.size() == 3U && *members.Find(Id("c")) == Founder("c"));
+    const ReplicationTermVote voted{7U, Id("c")};
+    const auto encoded = EncodeReplicationMembership(membership, voted);
+    ReplicationTermVote state;
+    assert(DecodeReplicationMembership(encoded, &state) == membership && state == voted);
+    const ReplicationTermVote empty{};
+    assert(EncodeReplicationMembership(membership, empty).size() == encoded.size());
+    const auto refuse = [](const std::vector<std::uint8_t>& bytes, std::string_view detail) {
+        Reject([&] { (void)DecodeReplicationMembership(bytes, nullptr); }, detail);
+    };
+    auto older = encoded;
+    older.front() = 5U;
+    refuse(older, "unknown membership version; create the group again");
+    auto shorter = encoded;
+    shorter.pop_back();
+    refuse(shorter, "truncated membership");
+    auto longer = encoded;
+    longer.push_back(0U);
+    refuse(longer, "trailing membership bytes");
+    const ReplicationTermVote no_term{0U, Id("b")};
+    Reject([&] { (void)EncodeReplicationMembership(membership, no_term); }, "invalid persisted replication vote");
+    const ReplicationTermVote no_elections{1U, {}, false, true};
+    Reject([&] { (void)EncodeReplicationMembership(membership, no_elections); }, "require elections");
+
+    // A later version adds a section. An optional one survives every rewrite.
+    const auto at = 92U + membership.local_member.size() + membership.endpoint.size();
+    const auto with_section = [&](std::uint8_t flags) {
+        auto bytes = encoded;
+        const auto length = static_cast<std::uint16_t>(ReadLe16(bytes, at) + 9U);
+        bytes[at] = static_cast<std::uint8_t>(length & 0xffU);
+        bytes[at + 1U] = static_cast<std::uint8_t>(length >> 8U);
+        bytes.insert(bytes.end(), {9U, 0U, flags, 0U, 1U, 0U, 0U, 0U, 42U});
+        return bytes;
+    };
+    const auto extended = with_section(0U);
+    const auto kept = DecodeReplicationMembership(extended, &state);
+    assert(kept.unknown.size() == 9U && EncodeReplicationMembership(kept, state) == extended);
+    refuse(with_section(1U), "unknown required membership section");
+
+    // Without a bootstrap roster the only founder is the member itself, and a
+    // joined member knows nobody before its first directory.
+    auto alone = membership;
+    alone.founders.clear();
+    const ReplicationTermVote synchronous{3U, Id("b"), true, true};
+    Reject([&] { (void)EncodeReplicationMembership(alone, empty); }, "has synchronous writes");
+    assert(DecodeReplicationMembership(EncodeReplicationMembership(alone, synchronous), &state) == alone);
+    assert(state == synchronous);
+    const auto founder = FoundingMembers(alone);
+    assert(founder.members.size() == 1U && founder.members.front() == Founder("b"));
+    alone.joined = true;
+    assert(DecodeReplicationMembership(EncodeReplicationMembership(alone, synchronous), nullptr) == alone);
+    assert(FoundingMembers(alone).members.empty() && FoundingMembers(alone).index == 0U);
+    auto confused = membership;
+    confused.joined = true;
+    Reject([&] { (void)EncodeReplicationMembership(confused); }, "a joined member has no bootstrap roster");
+
+    // The digest names the group and this member, whoever the others are.
+    alone.joined = false;
+    assert(ReplicationMemberDigest(alone) == ReplicationMemberDigest(membership));
+    assert(ReplicationMemberDigest(ReadReplicationBootstrap(fixture.bootstrap, "c")) != ReplicationMemberDigest(membership));
 }
 
 void RejectLegacyLogVersion() {
@@ -618,51 +706,6 @@ void RejectLegacyLogVersion() {
     assert(ReadTestFile(log_path) == legacy);
 }
 
-void UpgradeLegacyEndpointAliases() {
-    for (const bool pending : {false, true}) {
-        Fixture fixture;
-        auto legacy = *ReadDataDirManifest(fixture.root);
-        {
-            const ProcessLock lock(fixture.root);
-            ActivateReplicationGroup(fixture.root, legacy, lock);
-        }
-        legacy = *ReadDataDirManifest(fixture.root);
-        auto roster = ReadReplicationBootstrap(fixture.bootstrap, "a");
-        roster.voters[0].endpoint = "chunks://[::ffff:10.0.0.1]:4242/";
-        roster.voters[1].endpoint = "chunks://10.0.0.1:4242/";
-        if (pending) {
-            std::vector<std::uint8_t> decision{'C', 'K', 'R', 'G', 1U, 0U, 0U, 0U};
-            decision.insert(decision.end(), legacy.data_dir_id.begin(), legacy.data_dir_id.end());
-            const auto bytes = EncodeReplicationMembership(roster);
-            decision.insert(decision.end(), bytes.begin(), bytes.end());
-            WriteLe32(decision, Crc32(decision));
-            AtomicWrite(fixture.root / kReplicationGenesisFileName, decision, true, true);
-        } else {
-            legacy.replication_membership = roster;
-            AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(legacy), true, true);
-        }
-        for (unsigned start = 0; start != 2U; ++start) {
-            const auto catalog = std::make_shared<TableCatalog>(fixture.Config(fixture.root));
-            const auto* group = catalog->replication_group();
-            assert(group->membership == roster && catalog->access_mode() == AccessMode::kReadOnly);
-            auto users = std::make_shared<UserRegistry>(fixture.root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
-            CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
-            SessionState session;
-            (void)Login(engine, session, "peer_b", true);
-            AssertFenced(engine, session);
-            const auto greeting = Run(engine, session, PeerHello("b", fixture.genesis, group->roster_digest));
-            assert(greeting.starts_with("%7\r\n"));
-            assert(Run(engine, session, "PING") == "+PONG\r\n");
-        }
-        const auto current = *ReadDataDirManifest(fixture.root);
-        assert(current.replication_log_required && !ReadReplicationDecision(fixture.root, current));
-        const ProcessLock lock(fixture.root);
-        auto log = ReplicationDirectoryLog::Read(fixture.root, current, std::nullopt).value();
-        const std::array batch{DirectoryLogEntry{{1U, 1U}, {10U}}};
-        Reject([&] { (void)log.Append({}, batch, 1U); }, "distinct peer endpoints");
-    }
-}
-
 void AssertAppendFenced(const std::filesystem::path& root, const DataDirManifest& manifest,
     const std::optional<ReplicationMembership>& pending) {
     const ProcessLock lock(root);
@@ -674,16 +717,15 @@ void AssertAppendFenced(const std::filesystem::path& root, const DataDirManifest
     assert(log.last() == DirectoryLogPosition{} && log.committed() == 0U && ReadTestFile(path) == before);
 }
 
-void InterruptedUpgradeFencesAppend() {
+void InterruptedBootstrapFencesAppend() {
     Fixture fixture;
     { TableCatalog member(fixture.Config(fixture.root, "a")); }
-    auto legacy = *ReadDataDirManifest(fixture.root);
-    legacy.replication_log_required = false;
-    legacy.replication_term_vote.reset();
-    AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(legacy), true, true);
-    AssertAppendFenced(fixture.root, legacy, std::nullopt);
+    const auto membership = ReadDataDirManifest(fixture.root)->replication_membership;
+    const auto undecided = WriteDecision(fixture.root, *membership);
+    AssertAppendFenced(fixture.root, undecided, membership);
     TableCatalog member(fixture.Config(fixture.root));
-    assert(ReadDataDirManifest(fixture.root)->replication_log_required);
+    assert(member.replication_group()->membership == membership);
+    assert(ReadDataDirManifest(fixture.root)->replication_membership == membership);
 }
 
 void LogSyncErrorFencesInstance() {
@@ -1236,12 +1278,11 @@ void ReplayLegacyCatalogBaseline() {
             const auto genesis = ReplicationDigestHex(ReplicationGenesis::Digest(fixture.root, manifest, false));
             fixture.SaveBootstrap(kGroup, genesis, kRoster);
             ActivateReplicationGroup(fixture.root, manifest, lock);
-            manifest = *ReadDataDirManifest(fixture.root);
-            manifest.replication_membership = ReadReplicationBootstrap(fixture.bootstrap, "a");
-            assert(!manifest.replication_log_required);
-            AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(manifest), true, true);
+            // A decision is final, so its cut is not checked for a settled
+            // baseline again.
+            (void)WriteDecision(fixture.root, ReadReplicationBootstrap(fixture.bootstrap, "a"));
         }
-        { TableCatalog upgrade(fixture.Config(fixture.root)); }
+        { TableCatalog decided(fixture.Config(fixture.root)); }
         auto after = before.value_or(CatalogRevisionRecord{.epoch = NewStoreId()});
         after.in_progress = false;
         ++after.revision;
@@ -1353,11 +1394,8 @@ void StartupRefusesAppliedPositionBeyondCommit() {
 void StartupRefusesApplyDecisionWithoutLog() {
     Fixture fixture(false);
     { TableCatalog member(fixture.Config(fixture.root, "a")); }
-    auto manifest = *ReadDataDirManifest(fixture.root);
-    // Version 1 membership permits a missing directory log during upgrade.
-    manifest.replication_log_required = false;
-    manifest.replication_term_vote.reset();
-    AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(manifest), true, true);
+    // Only an undecided bootstrap can lack its log.
+    (void)WriteDecision(fixture.root, *ReadDataDirManifest(fixture.root)->replication_membership);
     assert(std::filesystem::remove(fixture.root / kReplicationDirectoryLogName));
     AtomicWrite(fixture.root / kReplicationApplyName, {1U}, true, true);
     RejectReplayWithoutChanges(fixture, "apply decision requires a committed directory log");
@@ -1375,14 +1413,12 @@ void ReplicationTermVoteStorage() {
     Fixture fixture;
     { TableCatalog member(fixture.Config(fixture.root, "a")); }
     const auto path = DataDirManifestPath(fixture.root);
-    auto legacy = *ReadDataDirManifest(fixture.root);
-    assert(legacy.replication_term_vote == ReplicationTermVote{});
-    legacy.replication_term_vote.reset();
+    const auto bootstrapped = *ReadDataDirManifest(fixture.root);
+    assert(bootstrapped.replication_term_vote == ReplicationTermVote{});
     {
         const ProcessLock writer(fixture.root);
         const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
-        AtomicWrite(path, SerializeDataDirManifest(legacy), true, true);
-        auto log = ReplicationDirectoryLog::Read(fixture.root, legacy, std::nullopt).value();
+        auto log = ReplicationDirectoryLog::Read(fixture.root, bootstrapped, std::nullopt).value();
         const std::array tail{DirectoryLogEntry{{7U, 1U}, {42U}}};
         assert(log.Append({}, tail, 0U) == tail.back().position);
     }
@@ -1397,20 +1433,6 @@ void ReplicationTermVoteStorage() {
         assert(show.find("$4\r\nterm\r\n:7\r\n") != std::string::npos);
         assert(show.find("$11\r\ncommit_term\r\n:0\r\n") != std::string::npos);
     }
-    const auto& roster = *legacy.replication_membership;
-    const auto encoded = EncodeReplicationMembership(roster, true, ReplicationTermVote{7U, "b"});
-    bool requires_log = false;
-    Reject([&] { (void)DecodeReplicationMembership(encoded, &requires_log); }, "unknown membership version");
-    std::optional<ReplicationTermVote> decoded;
-    assert(DecodeReplicationMembership(encoded, &requires_log, &decoded) == roster);
-    assert((requires_log && decoded == ReplicationTermVote{7U, "b"}));
-    auto malformed = encoded;
-    malformed.back() = 'x';
-    Reject([&] { (void)DecodeReplicationMembership(malformed, &requires_log, &decoded); }, "invalid persisted replication vote");
-    malformed.pop_back();
-    Reject([&] { (void)DecodeReplicationMembership(malformed, &requires_log, &decoded); }, "truncated membership");
-    Reject([&] { (void)EncodeReplicationMembership(roster, true, ReplicationTermVote{0U, "b"}); },
-        "invalid persisted replication vote");
     {
         const ProcessLock writer(fixture.root);
         const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
@@ -1427,28 +1449,28 @@ void ReplicationTermVoteStorage() {
             } reset_observer;
             SetDirectorySyncObserverForTests([&](const auto& synced) {
                 if (synced != fixture.root ||
-                        ReadDataDirManifest(fixture.root)->replication_term_vote != ReplicationTermVote{7U, "b"}) return;
+                        ReadDataDirManifest(fixture.root)->replication_term_vote != ReplicationTermVote{7U, Id("b")}) return;
                 assert(admitted.replication_term_vote == ReplicationTermVote{.term = 7U});
                 parent_synced = true;
             });
-            PersistReplicationTermVote(fixture.root, admitted, {7U, "b"});
+            PersistReplicationTermVote(fixture.root, admitted, {7U, Id("b")});
             assert(parent_synced);
         }
         assert(DataDirVersionFloor(admitted) == floor);
         assert(DataDirVersionFloor(*ReadDataDirManifest(fixture.root)) == floor);
         // Restore the genesis-bound options for the following restart.
-        admitted.options = legacy.options;
+        admitted.options = bootstrapped.options;
         AtomicWrite(path, SerializeDataDirManifest(admitted), true, true);
         const auto before = ReadTestFile(path);
-        PersistReplicationTermVote(fixture.root, admitted, {7U, "b"});
-        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {7U, "c"}); }, "vote already recorded");
+        PersistReplicationTermVote(fixture.root, admitted, {7U, Id("b")});
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {7U, Id("c")}); }, "vote already recorded");
         Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {.term = 7U}); }, "vote already recorded");
-        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {6U, "b"}); }, "term cannot regress");
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {6U, Id("b")}); }, "term cannot regress");
         assert(ReadTestFile(path) == before);
     }
     {
         TableCatalog member(fixture.Config(fixture.root));
-        assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{7U, "b"}));
+        assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{7U, Id("b")}));
     }
     {
         const ProcessLock writer(fixture.root);
@@ -1456,28 +1478,31 @@ void ReplicationTermVoteStorage() {
         auto admitted = *ReadDataDirManifest(fixture.root);
         txn_test::ScopedEnv failpoint("CHUNKDB_FAILPOINT_REPLICATION_TERM_SYNC_FAIL_ONCE", "1");
         try {
-            PersistReplicationTermVote(fixture.root, admitted, {8U, "c"});
+            PersistReplicationTermVote(fixture.root, admitted, {8U, Id("c")});
             assert(false);
         } catch (const SyncFailedError& error) {
             assert(std::string_view(error.what()).find("directory") != std::string_view::npos);
         }
-        assert((admitted.replication_term_vote == ReplicationTermVote{7U, "b"}));
-        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, "b"}); }, "restart required");
+        assert((admitted.replication_term_vote == ReplicationTermVote{7U, Id("b")}));
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, Id("b")}); }, "restart required");
     }
     {
         TableCatalog member(fixture.Config(fixture.root));
         assert(member.replication_group()->term == 8U);
-        assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{8U, "c"}));
+        assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{8U, Id("c")}));
     }
 }
 
-void ReplicationTermUpgradeReclaimsManifestTemporary() {
+void AdoptedTermReclaimsManifestTemporary() {
     Fixture fixture;
     { TableCatalog member(fixture.Config(fixture.root, "a")); }
     const auto path = DataDirManifestPath(fixture.root);
-    auto legacy = *ReadDataDirManifest(fixture.root);
-    legacy.replication_term_vote.reset();
-    AtomicWrite(path, SerializeDataDirManifest(legacy), true, true);
+    {
+        const ProcessLock writer(fixture.root);
+        auto directory_log = ReplicationDirectoryLog::Read(fixture.root, *ReadDataDirManifest(fixture.root), std::nullopt).value();
+        const std::array tail{DirectoryLogEntry{{7U, 1U}, {42U}}};
+        assert(directory_log.Append({}, tail, 0U) == tail.back().position);
+    }
     // The interrupted process ID now belongs to a live process, this one.
     const auto stale = path.string() + ".tmp." + std::to_string(CurrentProcessIdValue()) + ".456.789.1";
     std::filesystem::copy_file(path, stale);
@@ -1491,11 +1516,11 @@ void ReplicationTermUpgradeReclaimsManifestTemporary() {
         if (std::filesystem::weakly_canonical(synced) != log) return;
         checked = true;
         assert(!std::filesystem::exists(stale));
-        assert(!ReadDataDirManifest(fixture.root)->replication_term_vote);
+        assert(ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{});
     });
     { TableCatalog member(fixture.Config(fixture.root)); }
     assert(checked && !std::filesystem::exists(stale));
-    assert(ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{});
+    assert(ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{.term = 7U});
 }
 
 void RestartConfirmsTermAndVoteBeforeAdmission() {
@@ -1506,7 +1531,7 @@ void RestartConfirmsTermAndVoteBeforeAdmission() {
         const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
         auto admitted = *ReadDataDirManifest(fixture.root);
         txn_test::ScopedEnv failpoint("CHUNKDB_FAILPOINT_REPLICATION_TERM_SYNC_FAIL_ONCE", "1");
-        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, "b"}); }, "directory");
+        Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, Id("b")}); }, "directory");
     }
     const auto root = std::filesystem::weakly_canonical(fixture.root);
     const auto manifest = std::filesystem::weakly_canonical(DataDirManifestPath(fixture.root));
@@ -1542,19 +1567,20 @@ void RestartConfirmsTermAndVoteBeforeAdmission() {
     assert(file_synced && confirmed && member.replication_group()->term == 8U);
 }
 
-void ReplicationTermVoteManifestCapacity() {
-    constexpr std::size_t empty_vote_bytes = 9U;
-    for (const std::size_t spare : {empty_vote_bytes - 1U, empty_vote_bytes, std::size_t{0U}}) {
+// A vote always has its place in the root manifest, so one that takes the
+// membership takes every later term too.
+void AFullManifestTakesEveryVote() {
+    for (const bool fits : {true, false}) {
         Fixture fixture(false);
         auto seed = *ReadDataDirManifest(fixture.root);
-        auto legacy = seed;
-        legacy.features.incompat |= kFeatureQuorumFailover;
-        legacy.replication_membership = ReadReplicationBootstrap(fixture.bootstrap, "a");
-        legacy.replication_log_required = true;
-        const auto unpadded_size = SerializeDataDirManifest(legacy).size();
+        auto member = seed;
+        member.features.incompat |= kFeatureQuorumFailover;
+        member.replication_membership = ReadReplicationBootstrap(fixture.bootstrap, "a");
+        member.replication_term_vote = ReplicationTermVote{};
+        const auto unpadded_size = SerializeDataDirManifest(member).size();
         // Make an unknown TLV owned by a synthetic compatible extension.
         seed.features.compat |= 0x80000000U;
-        const auto option_bytes = kDataDirManifestMaxSize - spare - unpadded_size;
+        const auto option_bytes = kDataDirManifestMaxSize - unpadded_size + (fits ? 0U : 1U);
         WriteLe16(seed.options, 0xffffU);
         WriteLe16(seed.options, static_cast<std::uint16_t>(option_bytes - 4U));
         seed.options.resize(seed.options.size() + option_bytes - 4U, 0x5aU);
@@ -1562,26 +1588,23 @@ void ReplicationTermVoteManifestCapacity() {
         AtomicWrite(path, SerializeDataDirManifest(seed), true, true);
         fixture.genesis = PrintReplicationGenesis(fixture.root);
         fixture.SaveBootstrap(kGroup, fixture.genesis, kRoster);
-        const bool upgraded = spare == empty_vote_bytes;
-        const auto check = [&](CatalogConfig config) {
-            auto member = std::make_shared<TableCatalog>(std::move(config));
-            assert(member->access_mode() == AccessMode::kReadOnly && member->replication_group()->committed);
-            assert(member->replication_group()->term.has_value() == upgraded);
-            CommandEngine engine(EngineConfig{.require_auth = false}, member);
-            SessionState monitor;
-            (void)Run(engine, monitor, "HELLO 3");
-            const auto show = Run(engine, monitor, "SHOW REPLICATION GROUP");
-            assert(show.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
-            assert((show.find("$4\r\nterm\r\n:0\r\n") != std::string::npos) == upgraded);
-        };
-        check(fixture.Config(fixture.root, "a"));
-        const auto before = ReadTestFile(path);
-        assert(before.size() == kDataDirManifestMaxSize - spare + (upgraded ? empty_vote_bytes : 0U));
-        const auto disk = ReadDataDirManifest(fixture.root).value();
-        assert(disk.replication_log_required && disk.replication_term_vote.has_value() == upgraded);
-        assert(disk.options == seed.options && disk.features.compat == seed.features.compat);
-        check(fixture.Config(fixture.root));
-        assert(ReadTestFile(path) == before);
+        if (!fits) {
+            Reject([&] { TableCatalog refused(fixture.Config(fixture.root, "a")); }, "options are too large");
+            assert((ReadDataDirManifest(fixture.root)->features.incompat & kFeatureQuorumFailover) == 0U);
+            continue;
+        }
+        { TableCatalog bootstrapped(fixture.Config(fixture.root, "a")); }
+        assert(ReadTestFile(path).size() == kDataDirManifestMaxSize);
+        {
+            const ProcessLock writer(fixture.root);
+            const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
+            auto admitted = *ReadDataDirManifest(fixture.root);
+            assert(admitted.options == seed.options);
+            PersistReplicationTermVote(fixture.root, admitted, {7U, Id("b")});
+        }
+        assert(ReadTestFile(path).size() == kDataDirManifestMaxSize);
+        TableCatalog restarted(fixture.Config(fixture.root));
+        assert(restarted.replication_group()->term == 7U);
     }
 }
 
@@ -1604,18 +1627,18 @@ void ReplicationTermVoteCrashBoundaries(const std::filesystem::path& executable)
         const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
         auto admitted = *ReadDataDirManifest(fixture.root);
         if (point.replaced) {
-            assert((admitted.replication_term_vote == ReplicationTermVote{8U, "b"}));
-            PersistReplicationTermVote(fixture.root, admitted, {8U, "b"});
-            Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, "c"}); }, "vote already recorded");
+            assert((admitted.replication_term_vote == ReplicationTermVote{8U, Id("b")}));
+            PersistReplicationTermVote(fixture.root, admitted, {8U, Id("b")});
+            Reject([&] { PersistReplicationTermVote(fixture.root, admitted, {8U, Id("c")}); }, "vote already recorded");
         } else {
             assert(admitted.replication_term_vote == ReplicationTermVote{});
-            PersistReplicationTermVote(fixture.root, admitted, {8U, "c"});
-            assert((admitted.replication_term_vote == ReplicationTermVote{8U, "c"}));
+            PersistReplicationTermVote(fixture.root, admitted, {8U, Id("c")});
+            assert((admitted.replication_term_vote == ReplicationTermVote{8U, Id("c")}));
         }
         PersistReplicationTermVote(fixture.root, admitted, {.term = 9U});
         assert(admitted.replication_term_vote == ReplicationTermVote{.term = 9U});
-        PersistReplicationTermVote(fixture.root, admitted, {9U, "a"});
-        assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{9U, "a"}));
+        PersistReplicationTermVote(fixture.root, admitted, {9U, Id("a")});
+        assert((ReadDataDirManifest(fixture.root)->replication_term_vote == ReplicationTermVote{9U, Id("a")}));
     }
 }
 
@@ -1691,22 +1714,13 @@ void VerifyPendingDecision(const Fixture& fixture, const DataDirManifest& manife
 
     auto unowned = manifest;
     unowned.replication_membership.reset();
-    unowned.replication_log_required = false;
     unowned.replication_term_vote.reset();
     unowned.features.incompat &= ~kFeatureQuorumFailover;
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(unowned), true, true);
     verify("replication_pending_invalid", "requires quorum_failover", true);
 
-    auto membership = manifest.replication_membership.value();
-    membership.local_member = "b";
-    const DataDirManifest mismatch{
-        .features = manifest.features,
-        .data_dir_id = manifest.data_dir_id,
-        .options = manifest.options,
-        .commit_owner = manifest.commit_owner,
-        .replication_membership = std::move(membership),
-        .replication_log_required = manifest.replication_log_required,
-    };
+    auto mismatch = manifest;
+    mismatch.replication_membership = ReadReplicationBootstrap(fixture.bootstrap, "b");
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(mismatch), true, true);
     verify("replication_pending_invalid", "differs from published membership", true);
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(manifest), true, true);
@@ -1786,14 +1800,14 @@ void CrashBoundaries(const std::filesystem::path& executable) {
             assert(status.find("$13\r\nwrites_fenced\r\n#t\r\n") != std::string::npos);
             assert(status.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
             AssertFenced(engine, monitor);
-            assert(Run(engine, monitor, PeerHello("b", fixture.genesis, std::string(64U, '0')))
+            assert(Run(engine, monitor, Hello("b", fixture.genesis))
                 .find(bootstrapped ? "peer_mismatch" : "replication_fenced") != std::string::npos);
         }
         const auto after = *ReadDataDirManifest(fixture.root);
         assert(!ReadReplicationDecision(fixture.root, after));
         TableCatalog explicit_restart(fixture.Config(fixture.root, "a"));
         assert(explicit_restart.replication_group()->membership->local_member == "a");
-        assert(ReadDataDirManifest(fixture.root)->replication_log_required);
+        assert(ReadDataDirManifest(fixture.root)->replication_membership);
     }
 }
 
@@ -2216,7 +2230,7 @@ int main(int argc, char** argv) {
         const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
         auto admitted = *ReadDataDirManifest(root);
         txn_test::ScopedEnv failpoint(argv[3], "1");
-        PersistReplicationTermVote(root, admitted, {8U, "b"});
+        PersistReplicationTermVote(root, admitted, {8U, Id("b")});
         return 3;
     }
     if (argc == 5 && std::string_view(argv[1]) == "--child") {
@@ -2247,10 +2261,9 @@ int main(int argc, char** argv) {
     StreamedGenesisInventory();
     ArchivedGenesisIsCheckedOffline();
     OrphanedLogFencesWrites();
-    UpgradeMembership();
+    MembershipCodec();
     RejectLegacyLogVersion();
-    UpgradeLegacyEndpointAliases();
-    InterruptedUpgradeFencesAppend();
+    InterruptedBootstrapFencesAppend();
     LogSyncErrorFencesInstance();
     LogPrefixReconciliation();
     StartupReplaysTableNamespaces();
@@ -2271,7 +2284,7 @@ int main(int argc, char** argv) {
     CopySeedToAnotherHost();
     BootstrapRefusesUngrouped();
     ReplicationTermVoteStorage();
-    ReplicationTermUpgradeReclaimsManifestTemporary();
+    AdoptedTermReclaimsManifestTemporary();
     RestartConfirmsTermAndVoteBeforeAdmission();
-    ReplicationTermVoteManifestCapacity();
+    AFullManifestTakesEveryVote();
 }

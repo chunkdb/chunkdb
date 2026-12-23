@@ -1,0 +1,2 @@
+- Keep the members of a replication group as records in its log, each with its own identity, name and endpoint. A removed member is told so and shows the role `removed`. Group directories of earlier development builds must be created again. (#485)
+- `SHOW REPLICATION GROUP` and the HELLO reply report `identity` and `configuration_index` and no longer `roster_digest`. SHOW drops `peer_user` and adds `connected` and `applied_index` for each member and `failures_tolerated` on the leader. (#485)

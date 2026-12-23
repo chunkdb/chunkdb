@@ -230,9 +230,14 @@ void ReplicationWrites::Stop() noexcept {
     for (auto& thread : threads_) thread.request_stop();
     // The background thread can wait for an entry of its own.
     LoseLeadership("leader_changed");
+    StopTableChange();
     threads_.clear();
     LoseLeadership("leader_changed");
-    AwaitTableChange();
+    if (!AwaitTableChangeOrStop()) {
+        // The applied position stays before it, so a restart makes it.
+        std::lock_guard lock(mutex_);
+        DropStoppedChangeLocked();
+    }
     if (change_thread_.joinable()) change_thread_.join();
     {
         std::lock_guard lock(background_mutex_);
@@ -267,14 +272,8 @@ ReplicationWrites::BackgroundScope::~BackgroundScope() { background_writer = pre
 
 void ReplicationWrites::Refuse(std::string_view reason) const {
     if (background_writer) throw ReplicationWriteRefused(reason, {}, {});
-    const auto status = election_->Status();
-    std::string endpoint;
-    if (const auto* group = catalog_.replication_group(); group && group->membership) {
-        const auto& members = group->membership->voters;
-        const auto leader = std::ranges::find(members, status.leader, &ReplicationVoter::member);
-        if (leader != members.end()) endpoint = leader->endpoint;
-    }
-    throw ReplicationWriteRefused(reason, status.leader, std::move(endpoint));
+    auto status = election_->Status();
+    throw ReplicationWriteRefused(reason, std::move(status.leader), std::move(status.leader_endpoint));
 }
 
 void ReplicationWrites::RequireLeader(std::uint64_t session_term) const {
@@ -596,7 +595,8 @@ void ReplicationWrites::ApplyCompaction(TableCatalog& catalog, const Maintenance
     });
 }
 
-void ReplicationWrites::ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry, const Mark& mark) {
+bool ReplicationWrites::ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry, const Mark& mark,
+    std::stop_token stop) {
     struct Applying {
         explicit Applying(const AppliedDefinition& value) noexcept { applying_definition = &value; }
         ~Applying() { applying_definition = nullptr; }
@@ -605,7 +605,7 @@ void ReplicationWrites::ApplyDefinition(TableCatalog& catalog, const ChangeEntry
     };
     const AppliedDefinition applied{entry, mark};
     const Applying scope(applied);
-    catalog.ApplyReplicatedDefinition(entry);
+    return catalog.ApplyReplicatedDefinition(entry, std::move(stop));
 }
 
 bool ReplicationWrites::ApplyingDefinition() noexcept { return applying_definition != nullptr; }
@@ -747,6 +747,45 @@ bool ReplicationWrites::AwaitTableChange(std::stop_token stop) {
     return change_done_.wait(lock, stop, [&] { return !change_; });
 }
 
+void ReplicationWrites::StopTableChange() noexcept {
+    std::stop_source stop{std::nostopstate};
+    {
+        std::lock_guard lock(mutex_);
+        stop_changes_ = true;
+        if (change_) stop = change_->stop;
+    }
+    (void)stop.request_stop();
+}
+
+bool ReplicationWrites::AwaitTableChangeOrStop() {
+    std::unique_lock lock(mutex_);
+    change_done_.wait(lock, [&] { return !change_ || change_->stopped; });
+    return !change_;
+}
+
+bool ReplicationWrites::AwaitRepeat() {
+    std::unique_lock lock(mutex_);
+    change_->stopped = true;
+    change_done_.notify_all();
+    // The next change joins this thread before it takes the place.
+    change_done_.wait(lock, [&] { return !change_ || !change_->stopped; });
+    return change_.has_value();
+}
+
+void ReplicationWrites::RepeatStoppedChange() noexcept {
+    std::lock_guard lock(mutex_);
+    stop_changes_ = false;
+    if (!change_ || !change_->stopped) return;
+    change_->stop = std::stop_source{};
+    change_->stopped = false;
+    change_done_.notify_all();
+}
+
+void ReplicationWrites::DropStoppedChangeLocked() noexcept {
+    change_.reset();
+    change_done_.notify_all();
+}
+
 void ReplicationWrites::SetTableChangeHookForTests(std::function<void(const std::string& table)> hook) {
     change_hook_ = std::move(hook);
 }
@@ -774,7 +813,7 @@ void ReplicationWrites::CompleteLocked(DirectoryLogPosition position) noexcept {
 }
 
 void ReplicationWrites::BeginTableChange(const DirectoryLogEntry& entry, ChangeScope scope, std::string name,
-    std::function<void(const Mark&)> work) {
+    ChangeWork work) {
     // The previous one is over, so its thread is about to end.
     if (change_thread_.joinable()) change_thread_.join();
     TableChange change;
@@ -785,6 +824,7 @@ void ReplicationWrites::BeginTableChange(const DirectoryLogEntry& entry, ChangeS
     change.bytes = entry.payload.size();
     {
         std::lock_guard lock(mutex_);
+        if (stop_changes_) (void)change.stop.request_stop();
         change_.emplace(std::move(change));
         // A copy has pins that this change may need.
         (void)cut_abort_.request_stop();
@@ -799,9 +839,10 @@ void ReplicationWrites::BeginTableChange(const DirectoryLogEntry& entry, ChangeS
         change_thread_ = std::jthread([this, run = std::move(work)] {
             std::exception_ptr failure;
             try {
-                // Only this thread ends the change.
+                // Only this thread ends the change, unless it stopped.
                 if (change_hook_) change_hook_(change_->name);
-                run([this] { MarkOwnChange(); });
+                while (!run([this] { MarkOwnChange(); }, change_->stop.get_token()))
+                    if (!AwaitRepeat()) return;
             } catch (const std::exception&) {
                 failure = std::current_exception();
             }
@@ -838,65 +879,71 @@ void ReplicationWrites::EndTableChange(std::exception_ptr failure) noexcept {
     dirty_changed_.notify_all();
 }
 
-void ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
+bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
     // Entries of one table keep their order, and only one entry at a time
     // changes tables as a whole. Without `tables` this waits for any such
-    // change.
+    // change. False if that change stopped.
     const auto await = [&](std::span<const StoreId> tables) {
         bool running = false;
         {
             std::lock_guard lock(mutex_);
             running = change_.has_value();
             if (running && !tables.empty() && std::ranges::none_of(tables,
-                    [&](const StoreId& epoch) { return change_->scope.Contains(epoch); })) return;
+                    [&](const StoreId& epoch) { return change_->scope.Contains(epoch); })) return true;
         }
-        if (running) AwaitTableChange();
+        if (running && !AwaitTableChangeOrStop()) return false;
         // Also of a change that ended before this looked: it fails first and
         // goes away second.
         if (Failed()) throw std::runtime_error("a change of a whole table failed");
+        return true;
     };
     const bool changes = IsTableEntry(entry);
     std::optional<MaintenanceEntry> maintenance;
     if (IsMaintenanceEntry(entry)) maintenance = DecodeMaintenanceEntry(entry.payload);
     if (IsDefinitionEntry(entry)) {
-        await({});
+        if (!await({})) return false;
         auto decoded = DecodeChangeEntry(entry.payload);
         auto scope = ScopeOf(decoded);
         auto name = decoded.tables.empty() ? std::string() : decoded.tables.front().name;
         BeginTableChange(entry, std::move(scope), std::move(name),
-            [this, definition = std::move(decoded)](const Mark& mark) {
+            [this, definition = std::move(decoded)](const Mark& mark, std::stop_token stop) {
                 const auto names = ChangedNames(definition);
                 const auto notify = [&](bool before) {
                     for (const auto& changed : names) NotifyDefinitions(changed, before);
                 };
                 notify(true);
+                bool done = false;
                 try {
-                    ApplyDefinition(catalog_, definition, mark);
+                    done = ApplyDefinition(catalog_, definition, mark, std::move(stop));
                 } catch (const std::exception&) {
                     notify(false);
                     throw;
                 }
                 notify(false);
+                return done;
             });
     } else if (maintenance && maintenance->chunks.empty()) {
-        await({});
+        if (!await({})) return false;
         ChangeScope scope;
         scope.tables.insert(maintenance->epoch);
         auto name = maintenance->name;
         BeginTableChange(entry, std::move(scope), std::move(name),
-            [this, compaction = std::move(*maintenance)](const Mark& mark) { ApplyCompaction(catalog_, compaction, mark); });
+            [this, compaction = std::move(*maintenance)](const Mark& mark, std::stop_token) {
+                ApplyCompaction(catalog_, compaction, mark);
+                return true;
+            });
     } else if (changes) {
         std::vector<StoreId> tables;
         std::vector<WriteClaims::Key> emptied;
         if (maintenance) {
             tables.push_back(maintenance->epoch);
-            await(tables);
+            if (!await(tables)) return false;
             ApplyCollection(catalog_, *maintenance);
         } else {
             const auto write = DecodeWriteEntry(entry.payload);
             for (const auto& table : write.tables)
                 if (!table.chunks.empty()) tables.push_back(table.epoch);
-            await(tables);
+            if (!await(tables)) return false;
             ApplyEntry(catalog_, write, /*redo=*/false, &emptied);
         }
         if (!emptied.empty()) {
@@ -924,6 +971,7 @@ void ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         if (!change_ || change_->position != entry.position) CompleteLocked(entry.position);
     }
     if (changes) dirty_changed_.notify_all();
+    return true;
 }
 
 bool ReplicationWrites::Step() {
@@ -954,7 +1002,8 @@ bool ReplicationWrites::Step() {
             if (cursor_.index >= progress.ready || TablesFallBehind()) break;
             const auto entry = election_->ReadyEntry(cursor_.index + 1U);
             if (entry_hook_) entry_hook_(entry.position);
-            Apply(entry);
+            // Whoever stopped the change needs this gate.
+            if (!Apply(entry)) return true;
             worked = true;
         } catch (const std::exception& error) {
             // The tables can have a part of the entry. A copy that waits for
@@ -968,8 +1017,7 @@ bool ReplicationWrites::Step() {
     // and claims never start over ones in flight.
     if (progress.leading && serving == 0U && cursor.term == progress.term &&
             cursor == election_->Status().last) {
-        AwaitTableChange();
-        if (!Failed()) OpenSequence(progress.term);
+        if (AwaitTableChangeOrStop() && !Failed()) OpenSequence(progress.term);
         worked = true;
     }
     return worked;
@@ -1001,8 +1049,9 @@ void ReplicationWrites::MakeTablesDurable(TableCatalog& catalog, const std::set<
 
 void ReplicationWrites::MakeAppliedDurable() {
     const std::lock_guard once(durable_mutex_);
-    // The position waits for it, and so would what is counted here.
-    AwaitTableChange();
+    // The position waits for it, and so would what is counted here. Behind a
+    // stopped change the position stays before its entry, which holds too.
+    (void)AwaitTableChangeOrStop();
     if (Failed()) throw std::runtime_error("this member could not apply its log");
     // Before the set: see Apply.
     const auto applied = Applied();
@@ -1042,10 +1091,13 @@ ReplicationWrites::Pause ReplicationWrites::PauseApplication() {
     // A member that installs a directory follows. The applying thread can
     // still have to notice that, and it stops here.
     LoseLeadership("leader_changed");
-    Pause pause{.durable = std::unique_lock(durable_mutex_), .apply = {}};
+    // Before the gates, because their owners can wait for a change.
+    StopTableChange();
+    Pause pause{.durable = {}, .apply = {}, .change = decltype(Pause::change)(this)};
+    pause.durable = std::unique_lock(durable_mutex_);
     (void)apply_.Enter();
     pause.apply = WriteGate::Hold(apply_);
-    AwaitTableChange();
+    (void)AwaitTableChangeOrStop();
     return pause;
 }
 
@@ -1054,6 +1106,8 @@ void ReplicationWrites::Resume(const Pause& pause, DirectoryLogPosition applied)
     cursor_ = applied;
     {
         std::lock_guard lock(mutex_);
+        // The directory has the effect of a change that stopped.
+        DropStoppedChangeLocked();
         passed_ = applied.index;
         applied_.store(applied.index, std::memory_order_release);
     }
@@ -1313,7 +1367,9 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
                 boundary = election_->CutAt(position);
                 if (!boundary) throw std::runtime_error("the leadership changed before the cut");
                 hold_.store(position.index);
-                commits = {.last_txn = catalog_.last_txn_.load(), .requests = catalog_.Requests().Records()};
+                commits.last_txn = catalog_.last_txn_.load();
+                commits.requests = catalog_.Requests().Records();
+                ReadDirectoryRecords(root, &commits);
                 version_floor = catalog_.version_floor_;
             });
             options.private_copy = true;
@@ -1363,6 +1419,11 @@ void ReplicationWrites::RunLog(std::stop_token stop) {
 
 void ReplicationWrites::RunApply(std::stop_token stop) {
     while (!stop.stop_requested() && !Failed()) {
+        {
+            // Nothing goes on before the end of the pause that stopped it.
+            std::unique_lock lock(mutex_);
+            (void)change_done_.wait(lock, stop, [&] { return !change_ || !change_->stopped; });
+        }
         const auto seen = election_->Progress();
         if (Step()) continue;
         std::unique_lock lock(dirty_mutex_);
@@ -1606,7 +1667,7 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
                 for (const auto& table : definition.tables)
                     if (table.action == ChangeTable::Action::kAlter) pass(table.epoch, table.revision);
             } else {
-                ApplyDefinition(catalog, definition, mark);
+                (void)ApplyDefinition(catalog, definition, mark);
             }
             const auto scope = ScopeOf(definition);
             tables.insert(scope.tables.begin(), scope.tables.end());

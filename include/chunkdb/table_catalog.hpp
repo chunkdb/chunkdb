@@ -513,7 +513,9 @@ class Table : public std::enable_shared_from_this<Table> {
         explicit AdmissionPause(std::shared_ptr<Table> table) noexcept : table_(std::move(table)) {}
         std::shared_ptr<Table> table_;
     };
-    [[nodiscard]] AdmissionPause PauseAdmission(std::stop_token cancelled);
+    // The thread that applies a replication log writes to a paused table too,
+    // unless `application` holds it back. A copy stops that thread itself.
+    [[nodiscard]] AdmissionPause PauseAdmission(std::stop_token cancelled, bool application = false);
     [[nodiscard]] std::optional<Lease> TryAcquireForTransaction();
     [[nodiscard]] std::optional<Lease> AcquireUntil(
         std::chrono::steady_clock::time_point deadline, std::stop_token cancelled);
@@ -600,6 +602,8 @@ class Table : public std::enable_shared_from_this<Table> {
     using DdlMutex = StatementMutex;
     DdlMutex ddl_mutex_;
     std::size_t backup_pins_ = 0;
+    // Under mutex_, only during an admission pause.
+    bool application_paused_ = false;
     std::size_t backup_pin_waiters_ = 0;
     // Written only while state_ is kBusy and no lease is active.
     std::shared_ptr<ChunkStore> store_;
@@ -607,6 +611,9 @@ class Table : public std::enable_shared_from_this<Table> {
     std::shared_ptr<const std::vector<TableIndexDefinition>> indexes_{};
     // Index DDL changes this under both ddl_mutex_ and mutex_.
     std::shared_ptr<TableIndexBuild> index_build_{};
+    // Requested before the table closes for good without its DDL mutex. A scan
+    // for an index has a pin, and the close would wait for its end.
+    std::stop_source index_scan_stop_{};
     // Changes to expire_column reset these under mutex_ with no leases active.
     // A sweep updates its counters and frontier while holding a lease.
     std::uint64_t expiry_generation_ = 0U;
@@ -675,6 +682,15 @@ struct CatalogTxnLease {
     Table::Lease lease;
 };
 
+// An index that no definition names yet. Its table captures every write for it
+// until TableCatalog::PublishIndex or DiscardIndex ends the build, so each one
+// needs one of them.
+struct PreparedIndex {
+    std::shared_ptr<Table> table{};
+    std::shared_ptr<TableIndexBuild> build{};
+    [[nodiscard]] explicit operator bool() const noexcept { return build != nullptr; }
+};
+
 // The tables of one data directory (docs/storage-format/directory-layout.md):
 // `chunkdb.manifest`, the writer lock, and one store per `tables/<name>/`.
 // Tables share one StoreResources, so the cache and WAL-stream budgets cover
@@ -699,8 +715,14 @@ class TableCatalog {
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
     // CREATE, ALTER or DROP TABLE from the log of a replication group. Changes
-    // nothing where a restart finds the change done.
-    void ApplyReplicatedDefinition(const ChangeEntry& entry);
+    // nothing where a restart finds the change done. False if `stop` ended a
+    // scan or the wait for one. The table is then as before.
+    [[nodiscard]] bool ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop = {});
+    // Publishes the one index that `image` has beyond the table, from a scan
+    // beside reads. False if the change is another one, if only a reopen can
+    // give the index a directory, or after `stop`.
+    [[nodiscard]] bool PublishReplicatedIndex(const std::shared_ptr<Table>& table, const StoreManifest& image,
+        std::stop_token stop);
     [[nodiscard]] bool ApplyReplicatedCompaction(const std::shared_ptr<Table>& table, std::uint64_t before,
         std::uint64_t revision);
     // With `replicated`, std::nullopt when the follower is not below it.
@@ -840,6 +862,24 @@ class TableCatalog {
     void SetOptions(std::string_view name, const TableOptions& options);
     void CreateIndex(std::string_view table, std::string name, std::string_view column, bool if_not_exists,
         const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U);
+    // The steps of CREATE INDEX. A replication group prepares the index on its
+    // members, and publishes it only once they are ready. PrepareIndex checks
+    // the statement, captures the writes from then on and scans the chunks. No
+    // index if `if_not_exists` finds it or its build. A failed scan is reported
+    // by PublishIndex, and before that by the state of the build. `refresh`
+    // runs as in CreateIndex, but not for an index that is returned.
+    [[nodiscard]] PreparedIndex PrepareIndex(std::string_view table, std::string name, std::string_view column,
+        bool if_not_exists, const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U);
+    // The same for a definition with an ID, which another member chose.
+    [[nodiscard]] PreparedIndex PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition);
+    // Closes the table for the cut and adds the definition. In a replication
+    // group this is a change of the log. After an exception the build is gone.
+    void PublishIndex(const PreparedIndex& index, const std::function<void(bool)>& refresh = {});
+    // Ends a build without an index, also while another thread still scans for
+    // it. Nothing happens if it is over, or if a replicated change took it.
+    void DiscardIndex(const PreparedIndex& index);
+    // The build that the table captures for, if there is one.
+    [[nodiscard]] static PreparedIndex CurrentIndexBuild(const std::shared_ptr<Table>& table);
     void DropIndex(std::string_view table, std::string_view name, bool if_exists,
         const std::function<void(bool)>& refresh = {});
     // Changes the table's columns (docs/design/COLUMNS_DESIGN.md): writes the next
@@ -1063,6 +1103,21 @@ class TableCatalog {
         const char* dir_sync_failpoint,
         const std::optional<TableSchema>& chunk_schema = std::nullopt, bool* index_uncertain = nullptr,
         const std::function<void(ChunkStore&)>& admit = {});
+    // Captures the writes to `table` for a new index and scans its chunks. The
+    // caller holds both locks. They are free again when the scan starts.
+    [[nodiscard]] PreparedIndex BuildIndex(const std::shared_ptr<Table>& table, TableIndexDefinition definition,
+        std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl,
+        std::stop_token stop = {});
+    // The ready build of a definition that the replication log publishes: one
+    // that this member prepared, or a new one. Nothing if the index cannot have
+    // its directory while the table is open, or after `stop`.
+    [[nodiscard]] PreparedIndex TakeIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
+        const std::stop_token& stop);
+    void EndIndexBuild(const PreparedIndex& index, bool publish, const std::function<void(bool)>& refresh);
+    // In a replication group, before a change closes the table, under its DDL
+    // mutex. The build has a pin during its scan, and the change would hold up
+    // the log until the scan ends.
+    void StopIndexBuild(Table& table) const;
     // Reads every stored value of the column the table's recorded narrowing
     // names, under a lease and without catalog admission; the narrowing keeps
     // writes from adding values that do not fit meanwhile. Returns the first

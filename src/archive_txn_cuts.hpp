@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -75,6 +76,8 @@ struct ArchiveTxnReport {
     std::vector<ArchiveMovedCut> moved{};
     // Commits whose other tables the restore leaves out.
     std::set<std::uint64_t> split{};
+    // The results of request IDs that the restored directory still answers.
+    std::size_t request_ids = 0U;
 };
 
 // What a commit is without a table that the restore does not have.

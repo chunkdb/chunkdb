@@ -282,6 +282,8 @@ GroupMembers GroupMembers::Final(std::uint64_t at) const {
     return result;
 }
 
+void CheckGroupMembers(const GroupMembers& group) { Check(group); }
+
 Bytes EncodeMemberRecord(const MemberRecord& member) {
     (void)CheckMember(member);
     Bytes out;
