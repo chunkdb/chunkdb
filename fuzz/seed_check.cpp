@@ -9,6 +9,7 @@
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
 #include "populated_index_format.hpp"
+#include "replication_members.hpp"
 #include "replication_push.hpp"
 #include "secondary_index.hpp"
 #include "txn_intent_format.hpp"
@@ -284,6 +285,23 @@ void Replication() {
     Seed("replication", "deleted-3d", push(3U, 1U));
     Seed("replication", "rows-3d", push(3U, 1U));
     Seed("replication", "progress", push(2U, 0U));
+    Seed("replication", "member", [](const Bytes& bytes) {
+        const auto member = DecodeMemberRecord(bytes);
+        if (member.name != "chunkdb-0" || member.extensions.size() != 1U)
+            throw std::runtime_error("seed member does not hold its fields");
+    });
+    const auto members = [](MembersEntry::Kind kind, std::uint64_t index, std::size_t count) {
+        return [=](const Bytes& bytes) {
+            const auto record = DecodeMembersEntry({{1U, index}, bytes});
+            if (record.kind != kind || record.members.index != index || record.members.members.size() != count)
+                throw std::runtime_error("seed election record does not hold its members");
+        };
+    };
+    using Kind = MembersEntry::Kind;
+    Seed("replication", "members-term-start", members(Kind::kTermStart, 1U, 2U));
+    Seed("replication", "members-learners", members(Kind::kLearners, 7U, 3U));
+    Seed("replication", "members-joint", members(Kind::kJoint, 8U, 3U));
+    Seed("replication", "members-final", members(Kind::kFinal, 9U, 2U));
 }
 }  // namespace
 

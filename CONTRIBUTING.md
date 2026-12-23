@@ -277,7 +277,7 @@ Use a compiler with those runtimes (Linux Clang if the macOS toolchain lacks lib
 | `coordinate_index` | Coordinate index shard log, inventory and count file, with two and three axes. |
 | `commit_group` | Commit group decision, receipt and seal records, journal header, journal inventory and ID inventory. |
 | `commit_owner` | Commit owner scope, root, pages, tree keys, member, coverage, group, observation and edge values, counter record. |
-| `replication` | Replication push decoder and reader (`APPLY`). |
+| `replication` | Replication push decoder and reader (`APPLY`), member records and election records of a group. |
 
 ```bash
 scripts/ci/fuzz.sh 60 [TARGET...]
