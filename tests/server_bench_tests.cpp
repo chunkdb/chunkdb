@@ -789,15 +789,15 @@ void TestParseArgsExplicitFlagsOverrideUri() {
 
 #ifndef _WIN32
     using std::filesystem::perms;
-    std::filesystem::permissions(password_file, perms::owner_read | perms::owner_write | perms::group_read);
+    std::filesystem::permissions(password_file, perms::owner_read | perms::owner_write | perms::others_read);
     assert(chunkdb::ReadFirstLineSecret(password_file.string(), "password") == "flag-password");
-    bool refused_group_read = false;
+    bool refused_shared = false;
     try {
         (void)chunkdb::ReadFirstLineSecret(password_file.string(), "password", true);
     } catch (const std::invalid_argument& error) {
-        refused_group_read = std::string(error.what()).find("accessible by group or others") != std::string::npos;
+        refused_shared = std::string(error.what()).find("accessible by group or others") != std::string::npos;
     }
-    assert(refused_group_read);
+    assert(refused_shared);
     std::filesystem::permissions(password_file, perms::owner_read | perms::owner_write);
     assert(chunkdb::ReadFirstLineSecret(password_file.string(), "password", true) == "flag-password");
 #endif
@@ -854,7 +854,7 @@ void TestPasswordPermissionsFollowOpenedFile() {
         std::ofstream out(path, std::ios::binary);
         out << "old-password\n";
     }
-    std::filesystem::permissions(path, perms::owner_read | perms::owner_write | perms::group_read);
+    std::filesystem::permissions(path, perms::owner_read | perms::owner_write | perms::others_read);
     const auto close = [](std::FILE* file) { (void)std::fclose(file); };
     const std::unique_ptr<std::FILE, decltype(close)> opened(std::fopen(path.c_str(), "rb"), close);
     assert(opened);

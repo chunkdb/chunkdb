@@ -837,6 +837,11 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME file_permissions COMMAND chunkdb_file_permissions_test)
     set_tests_properties(file_permissions PROPERTIES TIMEOUT 120)
 
+    add_executable(chunkdb_secret_file_test tests/secret_file_tests.cpp)
+    target_link_libraries(chunkdb_secret_file_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_secret_file_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME secret_file COMMAND chunkdb_secret_file_test)
+
     add_executable(chunkdb_users_file_test tests/users_file_tests.cpp)
     target_link_libraries(chunkdb_users_file_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_users_file_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1695,6 +1700,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_schema_versions_test
         chunkdb_scram_test
         chunkdb_secondary_index_test
+        chunkdb_secret_file_test
         chunkdb_sectioned_chunk_form_test
         chunkdb_security_regression_test
         chunkdb_server_backup_protocol_test
@@ -1873,6 +1879,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunk_write_memory
         crypto
         scram
+        secret_file
         users_file
         file_permissions
         user_registry

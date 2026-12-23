@@ -74,7 +74,7 @@ A successful login from a source address clears the failures of its own user nam
 | `--replication-catch-up-term` | unset | Expected positive term of the source's committed end. Use `commit_term` from the source's `SHOW REPLICATION GROUP` reply. |
 | `--replication-catch-up-timeout-ms` | 30000 | Deadline in milliseconds, from 1 to 3600000. Covers connection setup, login and the log. Each table piece and the final snapshot confirmation get it anew. |
 | `--replication-catch-up-interval-ms` | unset | Repeat [catch-up while serving reads](reference/server/replication-group.md#keep-a-running-member-caught-up) after each interval of 1 to 3600000 milliseconds. Requires the source, term and password file. A failed round keeps the current cut in service and retries after a longer pause. |
-| `--replication-peer-password-file` | unset | First line supplies the local roster user's SCRAM password for catch-up or elections. POSIX requires an owner-only file. |
+| `--replication-peer-password-file` | unset | First line supplies the local roster user's SCRAM password for catch-up or elections. On Linux and macOS only its owner may have access. If root owns the file, its group may also read it, as with mode 0440. |
 | `--replication-peer-ca-file` | system trust store | CA certificates for TLS verification of peer endpoints. |
 | `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. |
 

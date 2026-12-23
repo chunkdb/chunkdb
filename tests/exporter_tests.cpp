@@ -214,7 +214,7 @@ void TestFlags(const std::string& exporter) {
 #ifndef _WIN32
     const auto shared = dir.path() / "shared.password";
     WriteFile(shared, "secret\n");
-    std::filesystem::permissions(shared, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
+    std::filesystem::permissions(shared, std::filesystem::perms::others_read, std::filesystem::perm_options::add);
     refused({"--uri", "chunk://m@127.0.0.1:4242/", "--password-file", shared.string()}, 2, "accessible by group or others");
 #endif
 }
