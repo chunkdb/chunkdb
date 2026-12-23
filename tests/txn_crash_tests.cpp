@@ -31,6 +31,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "backup.hpp"
 #include "checkpoint.hpp"
+#include "child_process.hpp"
 #include "chunk_store_internal.hpp"
 #include "feed_archive.hpp"
 #include "migrations_records.hpp"
@@ -243,6 +244,98 @@ void TestGroupCrash(const std::string& executable) {
             assert(run("SET BLOCK 0 0 IN a n = 9") == "_\r\n");
             assert(run("SET BLOCK 0 0 -1 IN b n = 9") == "_\r\n");
             assert(run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:2\r\n"));
+        }
+    }
+}
+
+std::shared_ptr<chunkdb::TableCatalog> OpenArchivedCatalog(const std::filesystem::path& root, DurabilityMode mode) {
+    chunkdb::CatalogConfig config;
+    config.data_dir = root / "data";
+    config.default_options.durability_mode = mode;
+    config.default_options.checkpoint_update_interval = 1000U;
+    config.wal_archive.directory = root / "archive";
+    config.wal_archive.interval = std::chrono::hours(24);
+    return std::make_shared<chunkdb::TableCatalog>(config);
+}
+
+std::string CommitBoth(chunkdb::CommandEngine& engine, chunkdb::SessionState& session, int value) {
+    const auto run = [&](const std::string& line) { return engine.Execute(session, line + "\r\n"); };
+    assert(run("BEGIN") == "+OK\r\n");
+    assert(run("SET BLOCK 0 0 IN a n = " + std::to_string(value)) == "_\r\n");
+    assert(run("SET BLOCK 0 0 -1 IN b n = " + std::to_string(value)) == "_\r\n");
+    return run("COMMIT");
+}
+
+int RunArchivedGroupChild(const std::filesystem::path& root, DurabilityMode mode, const char* failpoint, const char* value) {
+    const auto catalog = OpenArchivedCatalog(root, mode);
+    chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+    chunkdb::SessionState session;
+    assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+    chunkdb::txn_test::ScopedEnv armed(failpoint, value);
+    const auto reply = CommitBoth(engine, session, 3);
+    std::fprintf(stderr, "archived group COMMIT unexpectedly returned %s\n", reply.c_str());
+    return 3;
+}
+
+// The archive gets a commit only after its decision: a restore from the next
+// seal has what the restarted server has.
+void TestArchivedGroupCrash(const std::string& executable) {
+    struct Case {
+        const char* failpoint;
+        const char* value;
+        bool committed;
+    };
+    const Case cases[] = {
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_INTENT_PUBLISH_ONCE", "1", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "1", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_FRAMES", "2", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_COMMIT_PUBLISH_ONCE", "1", false},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_AFTER_INSTALL_ONCE", "1", true},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true},
+    };
+    const auto child_binary = std::filesystem::absolute(executable).string();
+    for (const auto mode : kModes) {
+        for (const auto& item : cases) {
+            ScopedTempDir dir("chunkdb-txn-archived-crash");
+            const auto root = std::filesystem::canonical(dir.path());
+            {
+                const auto catalog = OpenArchivedCatalog(root, mode);
+                chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+                chunkdb::SessionState session;
+                assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+                assert(engine.Execute(session, "CREATE TABLE a (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+                assert(engine.Execute(session, "CREATE TABLE b (n u8) CHUNK 2 x 2 x 2\r\n") == "+OK\r\n");
+                assert(CommitBoth(engine, session, 1).starts_with("%"));
+                catalog->RunArchivePass();
+                (void)catalog->BackupTo(root / "backup", {});
+                assert(CommitBoth(engine, session, 2).starts_with("%"));
+            }
+            chunkdb::test::ChildProcess child(child_binary,
+                {"--archived-group-child", root.string(), ModeArg(mode), item.failpoint, item.value});
+            const auto code = child.Wait();
+            chunkdb::test::RequireReply(code == kCrashExit, child.Output(), "a crash inside the commit");
+
+            const auto expected = item.committed ? "*1\r\n:3\r\n" : "*1\r\n:2\r\n";
+            const auto holds = [&](const std::shared_ptr<chunkdb::TableCatalog>& catalog) {
+                chunkdb::CommandEngine engine(chunkdb::EngineConfig{.require_auth = false}, catalog);
+                chunkdb::SessionState session;
+                assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
+                assert(engine.Execute(session, "GET BLOCK 0 0 FROM a\r\n") == expected);
+                assert(engine.Execute(session, "GET BLOCK 0 0 -1 FROM b\r\n") == expected);
+            };
+            std::uint64_t seal = 0U;
+            {
+                const auto catalog = OpenArchivedCatalog(root, mode);
+                holds(catalog);
+                catalog->RunArchivePass();
+                assert(!catalog->ArchiveStatus()->error);
+                seal = catalog->ArchiveStatus()->last_seal_ms;
+            }
+            std::ostringstream findings;
+            assert(chunkdb::VerifyWalArchive(root / "archive", findings).errors == 0U);
+            assert(chunkdb::RestoreArchiveSeal(root / "backup", root / "restored", root / "archive", seal).empty());
+            holds(OpenSparseCatalog(root / "restored", mode));
         }
     }
 }
@@ -1189,6 +1282,8 @@ void TestRelaxedInputDurability(const std::string& executable) {
 int main(int argc, char** argv) {
     if (argc == 6 && std::string_view(argv[1]) == "--group-child")
         return RunGroupChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
+    if (argc == 6 && std::string_view(argv[1]) == "--archived-group-child")
+        return RunArchivedGroupChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
     if (argc == 6 && std::string_view(argv[1]) == "--statement-group-child")
         return RunStatementGroupChild(argv[2], ParseMode(argv[3]), argv[4], argv[5]);
     if (argc == 4 && std::string_view(argv[1]) == "--group-recovery-child") {
@@ -1232,6 +1327,7 @@ int main(int argc, char** argv) {
     TestCrashAtEveryFailpoint(argv[0]);
     TestSparseCommitCrash(argv[0]);
     TestGroupCrash(argv[0]);
+    TestArchivedGroupCrash(argv[0]);
     TestStatementGroupCrash(argv[0]);
     TestIdCrash(argv[0]);
     TestRecoveredGroupBackup(argv[0]);

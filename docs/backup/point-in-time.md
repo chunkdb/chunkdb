@@ -74,6 +74,12 @@ chunkdb_restore ./backups/snapshot ./restored-at-seal --archive ./archive --seal
 
 Restore prints a diagnostic for every busy, fenced or otherwise unsealed table it omits, with its last sealed revision when known.
 
+## Transactions over several tables
+
+Restore keeps each transaction that changed several tables in all of its restored tables or in none. A seal can cover such a transaction in one table and not yet in another. `--seal-ms` and `--until-time` then end the first table before that transaction, and restore prints the table, both revisions and the transaction. The later changes of this table are left out too. Choose a later restore point to include them.
+
+A restore that leaves out a table of a transaction is refused and names the transactions. This happens with `--table`, with `--until-revision`, and with `--seal-ms` when the seal omits a table. Restore the whole catalog with `--until-time` instead, or add `--allow-split` to restore the part anyway. Restore then prints the transactions that it split. A transaction that a checkpoint has absorbed into the chunk images of the backup is not found. A table that was dropped before the restore point does not count.
+
 ## If restore stops
 
 A broken chain, a missing archive file or a mismatched chunk base stops the restore, and the server refuses the incomplete destination. Correct the error and run the same command again. If the generation was already installed, the retry can finish publication even after retention pruned the seals. Keep the original backup for that retry.

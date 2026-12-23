@@ -1,6 +1,6 @@
 # WAL archive and point-in-time restore
 
-The server and `chunkdb_restore` implement this design. While archiving is on, the server refuses commits that write several tables and commits with a request ID, with `INVALID_ARGUMENT reason=archive_enabled`.
+The server and `chunkdb_restore` implement this design. While archiving is on, the server refuses commits with a request ID, with `INVALID_ARGUMENT reason=archive_enabled`, because the archive does not hold their results.
 
 A writer started with `--archive-dir <path>` or `--archive-command <cmd>` copies every sealed WAL segment of every table to an archive, with a retention bound.
 `chunkdb_restore <backup-directory> <target> --archive <path> --seal-ms <capture-ms>` rolls a BACKUP TO directory forward to a chosen seal. `--until-revision` restores one table through a chosen revision. `--until-time` restores a catalog or one table through a chosen WAL commit time.
@@ -112,6 +112,35 @@ Transactions within a table have one revision and commit timestamp across their 
 
 A table manifest at the selected seal can precede write-tag activation even when a later time certificate covers a tagged frame at or before the restored cut. Restore validates the frame under the certifier's feature mask and enables `write_tags` in the restored catalog and its table manifests if the installed prefix needs it.
 
+### Commits over several tables
+
+A commit over several tables takes no other path while archiving is on, and the archive has no file for it. The first frame of each changed table carries the TXN TLV: the transaction ID and the name and epoch of every changed table. A commit retires its decision before it releases its chunks, so a sealed segment has only frames of decided commits. All tables of a commit have one commit time.
+
+A pass seals the tables one after another, so one seal can hold a commit in one table and lack it in another. Restore therefore aligns the cuts. It starts with the cut that the restore point selects for each table and reads the archived frames above the backup cut through the certifying seal. Then it repeats one rule until no cut changes: if a table holds a commit that another table of the commit cannot hold, the cut of the first table moves to the revision before that commit. The result has every commit in all of its restored tables or in none, and it is the largest one that does. A cut never moves below the backup, because a backup holds whole commits. The tool prints each moved cut. Ordinary commits of the table after the new cut are left out too, and a later restore point contains them.
+
+For a table that a kept commit names, restore decides as follows. The catalog seal is the seal that supplies the table names.
+
+| Table | Result |
+|---|---|
+| Restored, with a frame of the commit at or below its cut | The commit is whole. |
+| Restored, with the frame above its cut, or certified by a seal whose `last_txn` is below the commit | The commit goes. |
+| Restored, without a frame, and certified by a seal whose `last_txn` covers the commit | The archive is damaged. Restore refuses. |
+| Named by the catalog seal, but not restored | The restore would split the commit. It is refused with `split_transactions`, or allowed with `--allow-split`. |
+| Not named by the catalog seal, and the commit is at or below its `last_txn` | The table was dropped before. The commit is whole. |
+| Not named by the catalog seal, and the commit is above its `last_txn` | The table is newer than the catalog. The commit goes. In a restore of one table, the restore would split the commit. |
+
+A restore of one table leaves out a newer table in any case. A lower cut would not make the commit whole, so `--table` with `--until-time` refuses it, or keeps it with `--allow-split`.
+
+The last two rows hold because a commit keeps its leases until the directory has stored its transaction ID, and a table joins or leaves the catalog under the same mutex under which a pass reads `last_txn`. After a failed rename the seal can have a fenced name without an epoch. A table that the seal does not name can then be that one, so it counts as left out.
+
+The frames of a follower table carry the transactions of the source, so `last_txn` says nothing about them. If no frame shows that another follower has the commit, the commit goes. A table that no seal of the chain names was never mirrored, and the commit is whole without it. A table that only a later seal names is newer than the catalog.
+
+With `--until-revision` the cut is exact and never moves. A commit that names any other table of the catalog, or a newer one, is split. The split check also covers the frames that only the WALs of the backup hold. A commit that a checkpoint absorbed into images has no TLV left and is not reported.
+
+A time cut can end before `commit_groups` was enabled in the selected catalog. Restore then removes the TLV from the frames that it appends. The new epoch would drop it in any case.
+
+`chunkdb_verify --archive` reports `wal_archive_transaction_split` for a commit above the `last_txn` of the oldest kept seal if a table has no frame of it through the first seal that covers the commit and seals the table. It does not check follower tables.
+
 ## Backup scope
 
 BACKUP STREAM sends the full catalog in a single container, which ordinary offline restore accepts. It cannot select tables.
@@ -127,4 +156,6 @@ Archive roll-forward takes a BACKUP TO directory.
 - After staging the record, before or after shipping it, and before `chain` names it: the start ships it again as equal, points `chain` at it, and the next record names it as predecessor; no fork.
 - After the record, before staged removal: the next pass ships them again as equal and lists them again; a record may repeat a file.
 - During retention: the record is gone first; its remaining files are listed by no record and never read.
+- During a commit over several tables: the start settles its decision before any table opens and before the archiver starts, so no segment has a frame of an undecided commit.
+- After some tables of a commit are sealed and before the record: the staged links stay, and the next record lists them. Until a seal covers the other tables, restore leaves the commit out.
 - During revision restore, the claimed destination stays guarded through staging, rebinding and installation. A rerun replaces owned incomplete contents or finishes publication of the matching installed generation. Exact-seal restore uses guarded temporary-directory publication.

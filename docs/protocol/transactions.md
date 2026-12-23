@@ -23,7 +23,7 @@ For example, `{"txn": 7, "versions": {"terrain": 42, "entities": 15}}` shows the
 
 [Change, chunks and replication pushes](watch-and-durable-slots.md) of a transaction that wrote several tables carry the same `txn` and list its changed tables. One transaction changes at most 512 tables.
 
-Writing several tables, or any table after BEGIN ID, needs the `commit_groups` feature. Without it COMMIT returns `INVALID_ARGUMENT reason=feature_disabled feature=commit_groups`. While WAL archiving is on it returns `INVALID_ARGUMENT reason=archive_enabled`.
+Writing several tables, or any table after BEGIN ID, needs the `commit_groups` feature. Without it COMMIT returns `INVALID_ARGUMENT reason=feature_disabled feature=commit_groups`. While WAL archiving is on, COMMIT after BEGIN ID returns `INVALID_ARGUMENT reason=archive_enabled`.
 
 ## Conflicts and unknown outcomes
 

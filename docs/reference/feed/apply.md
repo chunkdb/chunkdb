@@ -44,7 +44,6 @@ A second table of an epoch is refused with `INVALID_ARGUMENT reason=epoch_in_use
 | INTERNAL | The follower is fenced. Run RECOVER TABLE or restart the writer before resending the push. |
 | INVALID_ARGUMENT | `txn` is null and `txn_tables` is neither null nor a list naming only the follower selected by `epoch`. |
 | INVALID_ARGUMENT | The push is malformed, NULL, or of a kind APPLY does not take, such as `resync`, or a schema push does not continue the follower's history, or a collected chunk is not the follower's deletion at that version. |
-| INVALID_ARGUMENT `reason=archive_enabled` | APPLY GROUP writes several followers of a server with WAL archiving on. |
 | INVALID_ARGUMENT `reason=feature_disabled feature=commit_groups` | The push carries a `txn` and the follower's directory lacks `commit_groups`. |
 | INVALID_ARGUMENT `reason=feature_disabled feature=write_tags` | The push carries a `tag` and the follower's directory lacks `write_tags`. |
 | INVALID_ARGUMENT `reason=group_required` | APPLY received one part of a transaction that changed several tables. |
@@ -64,7 +63,7 @@ A validation failure leaves the follower unchanged. Retry a confirmed rollback w
 
 `WATCH t REPLICATION` sends one `replication` push per commit, including transactions that read several tables and write several chunks of `t`. Pass that push unchanged as the binary parameter of `APPLY GROUP $1`. Use `APPLY $1` for progress, schema, collection and compaction.
 
-A transaction that changed several tables sends one push per table with the same `txn` and `txn_tables`. Collect the push of each listed epoch from the tables' streams and send them in one statement, such as `APPLY GROUP $1 $2`, in any order. The followers are found by epoch, so their local names can differ. All of them take their source revisions together or none does, also after a crash. The commit is durable in every mode. It needs `commit_groups` and WAL archiving off. Follower pushes keep the source's `txn` and `txn_tables`, while SHOW STATUS counts the follower directory's own group decisions.
+A transaction that changed several tables sends one push per table with the same `txn` and `txn_tables`. Collect the push of each listed epoch from the tables' streams and send them in one statement, such as `APPLY GROUP $1 $2`, in any order. The followers are found by epoch, so their local names can differ. All of them take their source revisions together or none does, also after a crash. The commit is durable in every mode. It needs `commit_groups`. Follower pushes keep the source's `txn` and `txn_tables`, while SHOW STATUS counts the follower directory's own group decisions.
 
 The receiver checks the pushes against `txn_tables`. A declared table that this directory holds and the statement leaves out is refused with `reason=group_incomplete`. Leave a push out only for a table that you do not mirror or that the source dropped before you received it, and apply the [catalog](#apply-catalog) drop first. A push whose epoch no table has returns NO_TABLE, which means the catalog stream is behind.
 

@@ -88,6 +88,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/txn_intent_format.cpp
     src/populated_index_format.cpp
     src/archive_base_format.cpp
+    src/archive_txn_cuts.cpp
     src/commit_group_identity.cpp
     src/commit_group_format.cpp
     src/commit_request_fingerprint.cpp
@@ -1541,6 +1542,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME wal_archive COMMAND chunkdb_wal_archive_test)
     set_tests_properties(wal_archive PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_archive_txn_cuts_test tests/archive_txn_cuts_tests.cpp)
+    target_link_libraries(chunkdb_archive_txn_cuts_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_archive_txn_cuts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_dependencies(chunkdb_archive_txn_cuts_test chunkdb_restore)
+    chunkdb_add_crash_test(archive_txn_cuts chunkdb_archive_txn_cuts_test $<TARGET_FILE:chunkdb_restore>)
+    set_tests_properties(archive_txn_cuts PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_wal_archive_crash_test tests/wal_archive_crash_tests.cpp)
     target_link_libraries(chunkdb_wal_archive_crash_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_wal_archive_crash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1595,6 +1603,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_aggregate_test
         chunkdb_alter_column_test
         chunkdb_archive_base_format_test
+        chunkdb_archive_txn_cuts_test
         chunkdb_area_cursor_test
         chunkdb_area_paging_test
         chunkdb_area_scale_test

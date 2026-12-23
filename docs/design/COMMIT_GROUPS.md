@@ -10,7 +10,7 @@ The server commits every cross-table group and every commit with a request ID th
 - A conditional chunk write is a group with one member whose [WAL frame is its decision](PERSISTENCE.md#conditional-chunk-writes). It carries no group metadata.
 - Other writes allocate no transaction ID and take no directory lock for the group machinery.
 
-The slot serializes the commits that use it in their directory. While WAL archiving is on, the server refuses such commits with `INVALID_ARGUMENT reason=archive_enabled`. The writer retires each decision before it releases the table leases, so checkpoints, feeds, archives and backups only see ordinary WAL frames.
+The slot serializes the commits that use it in their directory. While WAL archiving is on, the server refuses commits with a request ID with `INVALID_ARGUMENT reason=archive_enabled`. The writer retires each decision before it releases the table leases, so checkpoints, feeds, archives and backups only see ordinary WAL frames.
 
 The `commit_groups` feature (incompatibility bit `0x40`) owns the slot, the GROUP and TXN WAL TLVs and the owner file. New directories and tables have it. `ENABLE FEATURE 'commit_groups'` adds it to an existing directory and all its tables in one checked decision.
 
@@ -42,7 +42,7 @@ A tag is at most 256 bytes and travels in the [WRITE_TAG TLV](../storage-format/
 ## Backup and restore
 
 A backup drains table leases before it samples its cut, so the cut holds whole groups. A whole restore needs no group check.
-Restoring one table reads the TXN TLVs in its WAL frames. If a frame names another table of the backup, the restore is refused with `reason=split_transactions` unless `ALLOW SPLIT` or `--allow-split` is given. A group that a checkpoint absorbed into images has no TLV left and is not reported.
+Restoring one table reads the TXN TLVs in its WAL frames. If a frame names another table of the backup, the restore is refused with `reason=split_transactions` unless `ALLOW SPLIT` or `--allow-split` is given. A group that a checkpoint absorbed into images has no TLV left and is not reported. [Archive restore](WAL_ARCHIVE.md#commits-over-several-tables) uses the same TLVs to keep each group whole.
 
 ## The retained journal
 

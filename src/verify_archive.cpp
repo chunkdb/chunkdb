@@ -3,17 +3,23 @@
 
 #include "verify.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <map>
+#include <optional>
 #include <ostream>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "archive_base_format.hpp"
+#include "archive_txn_cuts.hpp"
 #include "backup.hpp"
 #include "backup_directory.hpp"
 #include "chunk_store_internal.hpp"
@@ -36,6 +42,90 @@ struct ChainPosition {
     std::uint64_t last_txn = 0U;
     std::uint64_t request_txn = 0U;
 };
+
+// The seals of one chain, as the check of its commits needs them.
+struct ChainTransactions {
+    struct Seal {
+        std::uint64_t captured_ms = 0U;
+        std::uint64_t last_txn = 0U;
+    };
+    // The seals [first, end) that seal a table without a pause.
+    struct Run {
+        std::size_t first = 0U;
+        std::size_t end = 0U;
+    };
+    struct SealedTable {
+        std::string name{};
+        std::vector<Run> runs{};
+    };
+    std::vector<Seal> seals{};
+    std::map<StoreId, SealedTable> tables{};
+    // The first seal that lists each segment.
+    std::map<std::filesystem::path, std::size_t> segments{};
+
+    void Add(const WalArchiveRecord& record, const std::filesystem::path& archive) {
+        const auto index = seals.size();
+        seals.push_back({record.captured_ms, record.commits.last_txn});
+        for (const auto& table : record.tables) {
+            for (const auto& file : table.files)
+                if (file.name.ends_with(".wal")) segments.try_emplace(archive / WalArchiveTableDirName(table.epoch) / file.name, index);
+            if (table.state != WalArchiveTableState::kSealed) continue;
+            auto& sealed = tables[table.epoch];
+            sealed.name = table.name;
+            if (sealed.runs.empty() || sealed.runs.back().end != index) sealed.runs.push_back({index, index});
+            sealed.runs.back().end = index + 1U;
+        }
+    }
+
+    // The first seal through which `table` must have its frame of `txn`.
+    [[nodiscard]] std::optional<std::size_t> FirstSeal(const SealedTable& table, std::uint64_t txn) const {
+        const auto seal = static_cast<std::size_t>(std::distance(seals.begin(), std::lower_bound(seals.begin(), seals.end(), txn,
+            [](const Seal& entry, std::uint64_t value) { return entry.last_txn < value; })));
+        const auto run = std::upper_bound(table.runs.begin(), table.runs.end(), seal,
+            [](std::size_t value, const Run& entry) { return value < entry.end; });
+        if (run == table.runs.end()) return std::nullopt;
+        return std::max(seal, run->first);
+    }
+};
+
+// One commit over several tables, as a segment of one of them names it.
+struct SegmentCommit {
+    std::uint64_t txn = 0U;
+    StoreId table{};
+    const ArchiveTxnTables* tables = nullptr;
+    const std::filesystem::path* segment = nullptr;
+};
+
+// Reports each commit that a seal should hold in all its tables, but that has
+// no frame in one of them. Commits through the oldest seal are not checked:
+// the chain or the retention can start between their tables.
+template <typename Report>
+void CheckArchivedTransactions(const ChainTransactions& chain, const std::vector<SegmentCommit>& commits,
+    const std::filesystem::path& directory, const Report& report) {
+    if (chain.seals.empty()) return;
+    // The first seal with the frame of each table.
+    std::map<std::pair<std::uint64_t, StoreId>, std::size_t> found;
+    std::map<std::uint64_t, const ArchiveTxnTables*> checked;
+    for (const auto& commit : commits) {
+        const auto listed = chain.segments.find(*commit.segment);
+        if (listed == chain.segments.end() || commit.txn <= chain.seals.front().last_txn) continue;
+        const auto [it, added] = found.try_emplace({commit.txn, commit.table}, listed->second);
+        if (!added) it->second = std::min(it->second, listed->second);
+        checked.try_emplace(commit.txn, commit.tables);
+    }
+    for (const auto& [txn, tables] : checked) {
+        for (const auto& epoch : *tables) {
+            const auto table = chain.tables.find(epoch);
+            if (table == chain.tables.end()) continue;
+            const auto seal = chain.FirstSeal(table->second, txn);
+            if (!seal) continue;
+            const auto frame = found.find({txn, epoch});
+            if (frame != found.end() && frame->second <= *seal) continue;
+            report("wal_archive_transaction_split", directory / WalArchiveRecordName(chain.seals[*seal].captured_ms),
+                "table '" + table->second.name + "' has no frame of transaction " + std::to_string(txn));
+        }
+    }
+}
 
 }  // namespace
 
@@ -63,6 +153,12 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
         std::set<std::filesystem::path> metadata;
         std::map<std::filesystem::path, std::pair<StoreId, std::uint64_t>> manifests;
         std::map<StoreId, StoreManifest> definitions;
+        std::map<StoreId, ChainTransactions> chains;
+        ArchiveTxnLists lists;
+        std::vector<SegmentCommit> commits;
+        // A damaged seal or segment has its own finding. Without it, the
+        // commits cannot be compared.
+        bool complete = true;
         for (const auto& [capture, path] : seals) {
             ++counters.checked;
             try {
@@ -75,6 +171,7 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
                         seal.commits.request_txn < prior->second.request_txn))
                     throw std::runtime_error("seal transactions fall below the previous seal of the chain");
                 previous[seal.chain] = {capture, seal.commits.last_txn, seal.commits.request_txn};
+                chains[seal.chain].Add(seal, archive);
                 if (!seal.users.empty()) {
                     const auto users = directory / seal.users;
                     if (!metadata.contains(users)) {
@@ -118,6 +215,7 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
                     }
                 }
             } catch (const std::exception& error) {
+                complete = false;
                 report("wal_archive_seal_invalid", path, error.what());
             }
         }
@@ -170,13 +268,24 @@ VerifyCounters VerifyWalArchive(const std::filesystem::path& source, std::ostrea
                     if (!files.contains(path.parent_path() /
                             ArchiveBaseFileName(segment->coord, geometry.dims(), segment->first)))
                         throw std::runtime_error("archive WAL does not list its replay descriptor");
-                    const auto range = InspectWalStream(*input, entry.size, geometry, segment->coord, epoch, manifest.features);
+                    // The transactions of a follower are those of its source.
+                    const bool own = !manifest.follower.has_value();
+                    const auto* source_segment = &path;
+                    const auto range = VisitWalStream(*input, entry.size, geometry, segment->coord, epoch, manifest.features,
+                        [&](const FeedFrameInfo& frame, std::span<const std::uint8_t>) {
+                            if (own && frame.txn) commits.push_back({frame.txn->id, epoch, lists.Intern(*frame.txn), source_segment});
+                        });
                     if (range.first != segment->first || range.last != segment->last)
                         throw std::runtime_error("archive WAL range differs from its name");
                 }
             }
-            catch (const std::exception& error) { report("wal_archive_file_invalid", path, error.what()); }
+            catch (const std::exception& error) {
+                complete = false;
+                report("wal_archive_file_invalid", path, error.what());
+            }
         }
+        if (!complete) continue;
+        for (const auto& [_, chain] : chains) CheckArchivedTransactions(chain, commits, directory, report);
     }
     return counters;
 }
