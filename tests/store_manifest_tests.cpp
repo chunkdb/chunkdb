@@ -7,6 +7,7 @@
 // argv[1] is the chunkdb_server binary and argv[2] the chunkdb_verify binary;
 // both are run as child processes to check the command-line behavior.
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include <sys/wait.h>
 #endif
 
+#include "backup.hpp"
 #include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
@@ -850,6 +852,149 @@ void TestDataDirVersionFloorOption() {
     }
 }
 
+chunkdb::ReplicationOrigin TestOrigin() {
+    chunkdb::ReplicationOrigin origin{.position = {0x0102030405060708U, 0x1112131415161718U}};
+    for (std::size_t i = 0; i < origin.group.size(); ++i) origin.group[i] = static_cast<std::uint8_t>(0x20U + i);
+    for (std::size_t i = 0; i < origin.genesis.size(); ++i) {
+        origin.genesis[i] = static_cast<std::uint8_t>(0x40U + i);
+        origin.prefix[i] = static_cast<std::uint8_t>(0x80U + i);
+    }
+    return origin;
+}
+
+// The replication origin has a fixed layout that may only grow at its end.
+void TestDataDirReplicationOriginOption() {
+    chunkdb::DataDirManifest manifest{.features = {.incompat = chunkdb::kFeatureChunkModel}, .data_dir_id = chunkdb::NewStoreId(), .options = {}};
+    assert(!chunkdb::DataDirReplicationOrigin(manifest));
+    const auto origin = TestOrigin();
+    auto earlier = origin;
+    earlier.position = {};  // a copy from before the first entry
+    chunkdb::SetDataDirReplicationOrigin(&manifest, earlier);
+    assert(chunkdb::DataDirReplicationOrigin(chunkdb::ParseDataDirManifest(chunkdb::SerializeDataDirManifest(manifest))) == earlier);
+    chunkdb::SetDataDirReplicationOrigin(&manifest, origin);
+
+    std::vector<std::uint8_t> entry{4, 0, 100, 0, 1, 0, 0, 0};
+    entry.insert(entry.end(), origin.group.begin(), origin.group.end());
+    entry.insert(entry.end(), origin.genesis.begin(), origin.genesis.end());
+    const std::vector<std::uint8_t> position{8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11};
+    entry.insert(entry.end(), position.begin(), position.end());
+    entry.insert(entry.end(), origin.prefix.begin(), origin.prefix.end());
+    assert(entry.size() == 104U);
+    assert(manifest.options == entry);
+
+    // Neither option replaces the other.
+    chunkdb::SetDataDirVersionFloor(&manifest, 16385);
+    chunkdb::SetDataDirReplicationOrigin(&manifest, origin);
+    chunkdb::SetDataDirVersionFloor(&manifest, 32769);
+    const auto parsed = chunkdb::ParseDataDirManifest(chunkdb::SerializeDataDirManifest(manifest));
+    assert(chunkdb::DataDirReplicationOrigin(parsed) == origin && chunkdb::DataDirVersionFloor(parsed) == 32769U);
+
+    // A longer value of the same format keeps its unknown end.
+    auto longer = entry;
+    longer[2] = 103;
+    longer.insert(longer.end(), {7, 8, 9});
+    manifest.options = longer;
+    const auto extended = chunkdb::ParseDataDirManifest(chunkdb::SerializeDataDirManifest(manifest));
+    assert(chunkdb::DataDirReplicationOrigin(extended) == origin && extended.options == longer);
+
+    const auto refuse = [&](const std::vector<std::uint8_t>& options, const std::string& reason) {
+        manifest.options = options;
+        const auto bytes = chunkdb::SerializeDataDirManifest(manifest);
+        const auto message = ExpectRefused([&] { (void)chunkdb::ParseDataDirManifest(bytes); });
+        assert(Contains(message, reason));
+    };
+    const auto with = [&](std::size_t first, std::size_t count, std::uint8_t value) {
+        auto changed = entry;
+        std::fill_n(changed.begin() + static_cast<std::ptrdiff_t>(first), count, value);
+        return changed;
+    };
+    auto shorter = entry;
+    shorter[2] = 99;
+    shorter.pop_back();
+    refuse(shorter, "replication origin has length 99");
+    refuse({4, 0, 0, 0}, "replication origin has length 0");
+    auto twice = entry;
+    twice.insert(twice.end(), entry.begin(), entry.end());
+    refuse(twice, "replication origin appears twice");
+    refuse(with(4U, 1U, 2U), "unsupported replication origin format 2");
+    refuse({4, 0, 4, 0, 2, 0, 0, 0}, "unsupported replication origin format 2");
+    refuse(with(6U, 1U, 1U), "reserved field is not zero");
+    refuse(with(8U, 16U, 0U), "zero group ID");
+    refuse(with(56U, 8U, 0U), "only one of term and index");
+    refuse(with(64U, 8U, 0U), "only one of term and index");
+    manifest.options.clear();
+    (void)ExpectRefused([&] { chunkdb::SetDataDirReplicationOrigin(&manifest, chunkdb::ReplicationOrigin{}); });
+    assert(manifest.options.empty());
+}
+
+// The standalone form has nothing of the group but the recorded origin.
+void TestStandaloneManifest() {
+    chunkdb::DataDirManifest manifest{.features = chunkdb::kDefaultFeatures, .data_dir_id = chunkdb::NewStoreId(), .options = {}};
+    manifest.commit_owner = chunkdb::CommitOwnerScope{manifest.data_dir_id, chunkdb::NewStoreId(), chunkdb::CommitOwnerRole::kCatalog};
+    chunkdb::SetDataDirVersionFloor(&manifest, 16385);
+    chunkdb::SetDataDirReplicationOrigin(&manifest, TestOrigin());
+    const auto standalone = chunkdb::SerializeDataDirManifest(manifest);
+    assert(chunkdb::SerializeDataDirManifest(chunkdb::StandaloneManifest(manifest)) == standalone);
+
+    auto member = manifest;
+    member.features.incompat |= chunkdb::kFeatureQuorumFailover;
+    member.replication_membership = chunkdb::ReplicationMembership{
+        .group = chunkdb::NewStoreId(),
+        .genesis = TestOrigin().genesis,
+        .local_member = "a",
+        .voters = {{"a", "chunks://a.test:4242/", "peer_a"}, {"b", "chunks://b.test:4242/", "peer_b"}},
+    };
+    member.replication_log_required = true;
+    member.replication_term_vote = chunkdb::ReplicationTermVote{.term = 7U, .voted_for = "b", .participating = true, .synchronous = true};
+    member = chunkdb::ParseDataDirManifest(chunkdb::SerializeDataDirManifest(member));
+    assert(member.replication_membership && member.replication_term_vote);
+    assert(chunkdb::SerializeDataDirManifest(chunkdb::StandaloneManifest(member)) == standalone);
+}
+
+// A directory with an origin is an ordinary one. Manifest rewrites, a backup
+// and its restore keep the origin.
+void TestReplicationOriginIsKept(const std::string& verify) {
+    ScopedTempDir dir("chunkdb-manifest-origin");
+    const auto root = std::filesystem::canonical(dir.path());
+    const auto data_dir = root / "data", backup = root / "backup", restored = root / "restored";
+    (void)CreateDataDir(data_dir);
+    const auto origin = TestOrigin();
+    auto manifest = chunkdb::ReadDataDirManifest(data_dir).value();
+    chunkdb::SetDataDirReplicationOrigin(&manifest, origin);
+    WriteBytes(chunkdb::DataDirManifestPath(data_dir), chunkdb::SerializeDataDirManifest(manifest));
+    {
+        chunkdb::TableCatalog catalog(chunkdb::CatalogConfigFromStoreConfig(Config(data_dir)));
+        (void)catalog.Create("scratch", kDefaultGeometry, catalog.default_options());
+        {
+            auto lease = *catalog.Find("scratch")->Acquire();
+            lease.store().SetBlockBits(3, 4, "1010101010101010");
+        }
+        catalog.Drop("scratch");
+        (void)catalog.BackupTo(backup, chunkdb::BackupOptions{});
+    }
+    chunkdb::RestoreBackup(backup, restored);
+    const auto log = root / "verify.log";
+    std::string output;
+    for (const auto& path : {data_dir, backup, restored}) {
+        const auto kept = chunkdb::ReadDataDirManifest(path).value();
+        assert(chunkdb::DataDirReplicationOrigin(kept) == origin);
+        assert(chunkdb::DataDirVersionFloor(kept) != 0U);  // the drop rewrote the manifest
+        assert(Run(verify, "--data-dir \"" + path.string() + "\"", log, &output) == 0);
+        assert(Contains(output, " errors=0"));
+    }
+    {
+        chunkdb::TableCatalog opened(chunkdb::CatalogConfigFromStoreConfig(Config(restored)));
+        assert(opened.Find("default"));
+    }
+
+    auto damaged = chunkdb::ReadDataDirManifest(restored).value();
+    damaged.options.insert(damaged.options.end(), {4, 0, 4, 0, 2, 0, 0, 0});
+    WriteBytes(chunkdb::DataDirManifestPath(restored), chunkdb::SerializeDataDirManifest(damaged));
+    assert(Run(verify, "--data-dir \"" + restored.string() + "\"", log, &output) == 1);
+    assert(Contains(output, "VERIFY error data_dir_manifest_invalid"));
+    assert(Contains(output, "replication origin appears twice"));
+}
+
 void TestPublishNewFileNeverReplaces() {
     ScopedTempDir dir("chunkdb-manifest-publish");
     const auto target = dir.path() / "chunkdb.manifest";
@@ -1326,6 +1471,9 @@ int main(int argc, char** argv) {
     TestUndecidedCreationTemporaryRefused();
     TestInterruptedRecordReplacementsAreRemoved();
     TestDataDirVersionFloorOption();
+    TestDataDirReplicationOriginOption();
+    TestStandaloneManifest();
+    TestReplicationOriginIsKept(argv[2]);
     TestPublishNewFileNeverReplaces();
     TestServerUsesStoredTableGeometry(argv[1]);
     TestUnknownFeatureFlags(argv[1], argv[2]);
