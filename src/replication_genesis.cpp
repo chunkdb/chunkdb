@@ -90,8 +90,8 @@ std::vector<CutName> CutNames(const std::filesystem::path& root) {
     return entries;
 }
 
-// Live chunk images and WALs are checked at load. The managed member
-// serves no feed archive. Durable indexes are checked at open.
+// Live chunk images and WALs are checked at load, and a feed archive by the
+// reader that replays it. Durable indexes are checked at open.
 bool DeferredPayload(const std::filesystem::path& relative) {
     const auto extension = relative.extension();
     if (extension != ".wal" && extension != ".chk") return false;

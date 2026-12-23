@@ -150,6 +150,14 @@ class FeedSlots {
     [[nodiscard]] FeedSlotStatus GetStatus(std::string_view name, const std::vector<std::uint16_t>& held = {}) const;
     // Slots, lost ones included.
     [[nodiscard]] std::size_t size() const;
+    // The records in memory, which on a managed table can be ahead of the file.
+    // With `keep_archive` and a slot that is not lost, retention removes
+    // nothing while `archive` lives, so what these records need stays.
+    struct Capture {
+        FeedSlotRecords records{};
+        std::shared_ptr<void> archive{};
+    };
+    [[nodiscard]] Capture CaptureRecords(bool keep_archive) const;
     [[nodiscard]] FeedArchiveReader Reader(FeedPosition after);
     [[nodiscard]] FeedArchiveReader ReaderCompletedPrefix(std::string_view slot_name, FeedPosition after);
     [[nodiscard]] FeedWalPrefixIndex& prefix_index() noexcept { return prefix_index_; }

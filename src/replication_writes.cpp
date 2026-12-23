@@ -1373,6 +1373,9 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
                 version_floor = catalog_.version_floor_;
             });
             options.private_copy = true;
+            // The member that installs this copy can become the leader, which
+            // delivers the slots.
+            options.feed_archive = true;
             options.cut = cut.get();
             for (const auto& table : catalog_.BackupTo(copy->directory, options).tables)
                 AtomicWrite(copy->directory / "tables" / table.name / kTablePositionFileName,
