@@ -60,21 +60,42 @@ Chunks ascend by coordinate. Each one after the first takes the next revision. A
 
 ## Definition entries
 
-An entry of CREATE TABLE, ALTER TABLE or DROP TABLE begins with `CKMD`, version `1` (`u16`) and the change (`u16`): 1 creates, 2 alters and 3 drops.
+An entry of a statement that changes definitions begins with `CKMD`, version `2` (`u16`) and reserved zero (`u16`). Version 1 was never released, and no reader accepts it. Sections follow as in a write entry, in ascending type, and those below are marked as required. All of them take effect together, and an entry has at least one besides the header. It has at most 20 MiB.
 
-| Order | Field |
+| Type | Count | Contents |
+|---|---|---|
+| 1, header | 1 | Creation time in Unix milliseconds or 0 (`u64`), version floor or 0 (`u64`), user or empty (text) |
+| 2, table | 0 to 64, by epoch | Change (`u16`: 1 creates, 2 alters, 3 drops), aspects of an ALTER (`u16`: bit 0 columns, checks and options, bit 1 indexes), epoch (16 bytes), revision of an ALTER (`u64`), schema version before and after an ALTER (`u64` each), name (text), length (`u32`) and bytes of the resulting [table manifest](table-manifest.md), empty for a DROP |
+| 3, name | 0 to 2, by epoch | Epoch (16 bytes), old name and new name (text). Two tables exchange their names |
+| 4, slot | 0 to 64, by epoch and name | Epoch (16 bytes), change (`u16`: 1 creates, 2 drops, 3 sets the owner), position (`u64`), name (text), length (`u32`) and bytes of a [`chunkdb.slots`](feed-slots.md) image with this slot alone, empty for a drop |
+| 5, users | 0 or 1 | SHA-256 of [`chunkdb.users`](users.md) before and after (32 bytes each), count (`u32`), then each user by name: name (text), flag (`u8`: 1 for a record, 0 for a removed user), length (`u32`) and bytes of the user's complete record as it follows the name in that file |
+| 6, migration | 0 or 1 | Count of [ledger](named-migrations.md) records before this one (`u32`), application time in Unix milliseconds (`u64`), name and user (text), length (`u32`) and bytes of the statement |
+| 7, features | 0 or 1 | Incompatible [feature bits](feature-flags.md) to set (`u32`), nonzero |
+
+Fields that a table's change does not use are 0. The schema versions are equal when only options or indexes change. The position of a slot change is the table revision that it takes, or 0. A new slot starts at that revision, so a creation always has one. A slot that one statement drops and creates again has only the creation.
+
+The version floor lies above every version of a table that is dropped or renamed. An entry with such a change always has one. Each member raises the version floor of its [data directory](data-directory-manifest.md) to it before the name is free.
+
+A created table has exactly its manifest on every member. An ALTER takes from it only what its aspects name.
+
+CREATE TABLE, ALTER TABLE and DROP TABLE write the header and one table section without the index aspect. A member refuses to append an entry with any other part, because it cannot apply one.
+
+## Slot progress entries
+
+An entry that moves the positions of slots begins with `CKMS`, version `1` (`u16`), reserved zero (`u16`) and a table count (`u32`). It has at most 64 KiB.
+
+| Order | Field of each table |
 |---|---|
-| 1 | Table epoch (16 bytes) |
-| 2 | Revision (`u64`): of the change in the table's feed for an ALTER, a version floor for a DROP, 0 for a CREATE |
-| 3 | Schema version before and after an ALTER (`u64` each), equal when only options change. 0 for the others |
-| 4 | Table name (text) |
-| 5 | Length (`u32`) and bytes of the resulting [table manifest](table-manifest.md), empty for a DROP |
+| 1 | Epoch (16 bytes) |
+| 2 | Name (text) |
+| 3 | Position count (`u32`), nonzero |
+| 4 | Positions, each with the slot name (text), partition (`u16`, `0xffff` for the whole slot), flags (`u16`) and revision (`u64`) |
 
-A created table has exactly this manifest on every member. An ALTER takes the columns, checks and options from it. The floor of a DROP lies above every version of the dropped table, and each member raises the version floor of its [data directory](data-directory-manifest.md) to it before the table goes.
+Tables ascend by epoch, positions by slot name and partition. Flag bit 0 marks a whole slot as lost by its size limit, and only then can the revision be 0. No statement writes this entry yet, and a member refuses to append one.
 
 ## Prefix digest
 
-The prefix digest of a write, maintenance or definition entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. Other entries keep the version 1 digest.
+The prefix digest of a write, maintenance, definition or slot progress entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. Other entries keep the version 1 digest.
 
 ## Applied position
 

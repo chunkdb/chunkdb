@@ -5,9 +5,11 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include "chunk_store_internal.hpp"
+#include "chunkdb/feed_slots.hpp"
 #include "replication_directory_log.hpp"
 
 namespace chunkdb {
@@ -18,12 +20,24 @@ using Bytes = std::vector<std::uint8_t>;
 constexpr std::array<std::uint8_t, 4> kMagic{'C', 'K', 'M', 'W'};
 constexpr std::array<std::uint8_t, 4> kMaintenanceMagic{'C', 'K', 'M', 'X'};
 constexpr std::array<std::uint8_t, 4> kDefinitionMagic{'C', 'K', 'M', 'D'};
+constexpr std::array<std::uint8_t, 4> kSlotProgressMagic{'C', 'K', 'M', 'S'};
 constexpr std::uint16_t kVersion = 1U;
+// Version 1 held one table and was never released.
+constexpr std::uint16_t kDefinitionVersion = 2U;
 constexpr std::uint16_t kRequired = 1U;
 constexpr std::size_t kChunkHeaderBytes = 32U;
 constexpr std::size_t kMaxTextBytes = 255U;
 
 enum class Section : std::uint16_t { kCommit = 1U, kTable = 2U, kChunk = 3U };
+enum class ChangeSection : std::uint16_t {
+    kHeader = 1U,
+    kTable = 2U,
+    kName = 3U,
+    kSlot = 4U,
+    kUsers = 5U,
+    kMigration = 6U,
+    kFeatures = 7U,
+};
 
 [[noreturn]] void Refuse(const char* detail) {
     throw std::invalid_argument(std::string("replicated write: ") + detail);
@@ -60,8 +74,8 @@ void Check(const WriteEntry& entry) {
     if (!changed) Refuse("the commit changes nothing");
 }
 
-template <class Fill>
-void AddSection(Bytes& out, Section type, const Fill& fill) {
+template <class Type, class Fill>
+void AddSection(Bytes& out, Type type, const Fill& fill) {
     WriteLe16(out, static_cast<std::uint16_t>(type));
     WriteLe16(out, kRequired);
     const auto at = out.size();
@@ -312,51 +326,399 @@ bool IsMaintenanceEntry(const DirectoryLogEntry& entry) noexcept {
 }
 
 namespace {
-void Check(const DefinitionEntry& entry) {
-    using Action = DefinitionEntry::Action;
-    if (entry.name.empty() || entry.name.size() > kMaxTextBytes) Refuse("table name is out of range");
-    if (entry.action != Action::kCreate && entry.action != Action::kAlter && entry.action != Action::kDrop)
+constexpr auto kLastRevision = std::numeric_limits<std::uint64_t>::max();
+
+void CheckName(std::string_view name, const char* detail) {
+    if (name.empty() || name.size() > kMaxTextBytes) Refuse(detail);
+}
+
+void PutEpoch(Bytes& out, const StoreId& epoch) { out.insert(out.end(), epoch.begin(), epoch.end()); }
+
+void PutBlock(Bytes& out, std::span<const std::uint8_t> bytes) {
+    WriteLe32(out, static_cast<std::uint32_t>(bytes.size()));
+    out.insert(out.end(), bytes.begin(), bytes.end());
+}
+
+StoreId TakeEpoch(Reader& input) {
+    StoreId epoch{};
+    std::ranges::copy(input.Take(epoch.size()), epoch.begin());
+    return epoch;
+}
+
+Bytes TakeBlock(Reader& input) {
+    const auto raw = input.Take(input.U32());
+    return {raw.begin(), raw.end()};
+}
+
+void Check(const ChangeTable& table) {
+    using Action = ChangeTable::Action;
+    CheckName(table.name, "table name is out of range");
+    if (table.action != Action::kCreate && table.action != Action::kAlter && table.action != Action::kDrop)
         Refuse("unknown definition change");
-    if ((entry.revision == 0U) != (entry.action == Action::kCreate) ||
-            entry.revision == std::numeric_limits<std::uint64_t>::max())
-        Refuse("definition revision is out of range");
-    if (entry.manifest.empty() != (entry.action == Action::kDrop) || entry.manifest.size() > kMaxWriteEntryBytes / 2U)
-        Refuse("table manifest is out of range");
-    const bool versions = entry.schema_before != 0U &&
-        (entry.schema_after == entry.schema_before || entry.schema_after == entry.schema_before + 1U);
-    if (entry.action == Action::kAlter ? !versions : entry.schema_before != 0U || entry.schema_after != 0U)
+    if (table.manifest.empty() != (table.action == Action::kDrop)) Refuse("table manifest is out of range");
+    if (table.action != Action::kAlter) {
+        if (table.aspects != 0U || table.revision != 0U || table.schema_before != 0U || table.schema_after != 0U)
+            Refuse("only an ALTER has aspects, a revision and schema versions");
+        return;
+    }
+    if (table.aspects == 0U || (table.aspects & ~(kChangeColumns | kChangeIndexes)) != 0)
+        Refuse("unknown aspect of an ALTER");
+    if (table.revision == 0U || table.revision == kLastRevision) Refuse("definition revision is out of range");
+    if (table.schema_before == 0U || table.schema_after < table.schema_before ||
+            (table.schema_after != table.schema_before && (table.aspects & kChangeColumns) == 0))
         Refuse("schema versions are out of range");
+}
+
+void Check(const ChangeSlot& slot) {
+    using Action = ChangeSlot::Action;
+    CheckName(slot.name, "slot name is out of range");
+    if (slot.action != Action::kCreate && slot.action != Action::kDrop && slot.action != Action::kOwner)
+        Refuse("unknown slot change");
+    if (slot.record.empty() != (slot.action == Action::kDrop)) Refuse("slot record is out of range");
+    if ((slot.position == 0U && slot.action == Action::kCreate) || slot.position == kLastRevision)
+        Refuse("slot position is out of range");
+}
+
+void Check(const ChangeEntry& entry) {
+    if (entry.user.size() > kMaxTextBytes) Refuse("user is too long");
+    if (entry.tables.empty() && entry.names.empty() && entry.slots.empty() && !entry.users && !entry.migration &&
+            entry.features == 0U)
+        Refuse("the entry changes nothing");
+    if (entry.tables.size() > kMaxChangeTables) Refuse("too many tables");
+    if (entry.slots.size() > kMaxChangeSlots) Refuse("too many slots");
+    if (entry.names.size() > 2U) Refuse("too many names");
+    bool frees_name = !entry.names.empty();
+    for (std::size_t i = 0U; i < entry.tables.size(); ++i) {
+        const auto& table = entry.tables[i];
+        if (i != 0U && !(entry.tables[i - 1U].epoch < table.epoch)) Refuse("tables are out of order");
+        Check(table);
+        if (table.action == ChangeTable::Action::kDrop) frees_name = true;
+    }
+    for (const auto& name : entry.names) {
+        CheckName(name.old_name, "table name is out of range");
+        CheckName(name.new_name, "table name is out of range");
+        if (name.old_name == name.new_name) Refuse("a table keeps its name");
+    }
+    if (entry.names.size() == 2U) {
+        const auto& first = entry.names[0];
+        const auto& second = entry.names[1];
+        if (!(first.epoch < second.epoch)) Refuse("names are out of order");
+        if (first.old_name != second.new_name || first.new_name != second.old_name)
+            Refuse("two tables do not exchange their names");
+    }
+    if ((frees_name && entry.version_floor == 0U) || entry.version_floor == kLastRevision)
+        Refuse("version floor is out of range");
+    for (std::size_t i = 0U; i < entry.slots.size(); ++i) {
+        const auto& slot = entry.slots[i];
+        if (i != 0U && !(std::tie(entry.slots[i - 1U].epoch, entry.slots[i - 1U].name) < std::tie(slot.epoch, slot.name)))
+            Refuse("slots are out of order");
+        Check(slot);
+    }
+    if (entry.users) {
+        const auto& users = entry.users->users;
+        if (users.empty()) Refuse("no user changes");
+        for (std::size_t i = 0U; i < users.size(); ++i) {
+            CheckName(users[i].name, "user name is out of range");
+            if (i != 0U && !(users[i - 1U].name < users[i].name)) Refuse("users are out of order");
+            if (users[i].record && users[i].record->empty()) Refuse("a user has no record");
+        }
+    }
+    if (entry.migration) {
+        CheckName(entry.migration->name, "migration name is out of range");
+        if (entry.migration->user.size() > kMaxTextBytes) Refuse("user is too long");
+        if (entry.migration->applied_ms == 0U || entry.migration->statement.empty())
+            Refuse("the migration has no time or statement");
+    }
+}
+
+// Without the fixed fields. It keeps every length below 32 bits and refuses a
+// large entry before it is copied.
+std::size_t VariableBytes(const ChangeEntry& entry) {
+    std::size_t bytes = 0U;
+    for (const auto& table : entry.tables) bytes += table.manifest.size();
+    for (const auto& slot : entry.slots) bytes += slot.record.size();
+    if (entry.users)
+        for (const auto& user : entry.users->users) bytes += user.name.size() + (user.record ? user.record->size() : 0U);
+    if (entry.migration) bytes += entry.migration->statement.size();
+    return bytes;
+}
+}  // namespace
+
+std::vector<std::uint8_t> EncodeChangeEntry(const ChangeEntry& entry) {
+    Check(entry);
+    const auto variable = VariableBytes(entry);
+    if (variable > kMaxWriteEntryBytes) Refuse("entry is too large");
+    Bytes out;
+    out.reserve(variable + 1024U);
+    out.insert(out.end(), kDefinitionMagic.begin(), kDefinitionMagic.end());
+    WriteLe16(out, kDefinitionVersion);
+    WriteLe16(out, 0U);
+    AddSection(out, ChangeSection::kHeader, [&] {
+        WriteLe64(out, entry.created_ms);
+        WriteLe64(out, entry.version_floor);
+        PutText(out, entry.user);
+    });
+    for (const auto& table : entry.tables)
+        AddSection(out, ChangeSection::kTable, [&] {
+            WriteLe16(out, static_cast<std::uint16_t>(table.action));
+            WriteLe16(out, table.aspects);
+            PutEpoch(out, table.epoch);
+            WriteLe64(out, table.revision);
+            WriteLe64(out, table.schema_before);
+            WriteLe64(out, table.schema_after);
+            PutText(out, table.name);
+            PutBlock(out, table.manifest);
+        });
+    for (const auto& name : entry.names)
+        AddSection(out, ChangeSection::kName, [&] {
+            PutEpoch(out, name.epoch);
+            PutText(out, name.old_name);
+            PutText(out, name.new_name);
+        });
+    for (const auto& slot : entry.slots)
+        AddSection(out, ChangeSection::kSlot, [&] {
+            PutEpoch(out, slot.epoch);
+            WriteLe16(out, static_cast<std::uint16_t>(slot.action));
+            WriteLe64(out, slot.position);
+            PutText(out, slot.name);
+            PutBlock(out, slot.record);
+        });
+    if (entry.users)
+        AddSection(out, ChangeSection::kUsers, [&] {
+            out.insert(out.end(), entry.users->before.begin(), entry.users->before.end());
+            out.insert(out.end(), entry.users->after.begin(), entry.users->after.end());
+            WriteLe32(out, static_cast<std::uint32_t>(entry.users->users.size()));
+            for (const auto& user : entry.users->users) {
+                PutText(out, user.name);
+                out.push_back(user.record ? 1U : 0U);
+                PutBlock(out, user.record ? std::span<const std::uint8_t>(*user.record) : std::span<const std::uint8_t>());
+            }
+        });
+    if (entry.migration)
+        AddSection(out, ChangeSection::kMigration, [&] {
+            WriteLe32(out, entry.migration->ledger_count);
+            WriteLe64(out, entry.migration->applied_ms);
+            PutText(out, entry.migration->name);
+            PutText(out, entry.migration->user);
+            PutBlock(out, crypto::Bytes(entry.migration->statement));
+        });
+    if (entry.features != 0U) AddSection(out, ChangeSection::kFeatures, [&] { WriteLe32(out, entry.features); });
+    if (out.size() > kMaxWriteEntryBytes) Refuse("entry is too large");
+    return out;
+}
+
+ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload) {
+    if (payload.size() > kMaxWriteEntryBytes) Damaged("entry is too large");
+    Reader input(payload);
+    if (!std::ranges::equal(input.Take(kDefinitionMagic.size()), kDefinitionMagic) ||
+            input.U16() != kDefinitionVersion || input.U16() != 0U)
+        Damaged("invalid definition header");
+    ChangeEntry entry;
+    std::uint16_t previous = 0U;
+    while (input.left() != 0U) {
+        const auto type = input.U16();
+        const auto flags = input.U16();
+        Reader body(input.Take(input.U32()));
+        if (flags > kRequired) Damaged("unknown section flag");
+        const auto section = static_cast<ChangeSection>(type);
+        if ((previous == 0U) != (section == ChangeSection::kHeader) || type < previous)
+            Damaged("sections are out of order");
+        const bool repeated = type == std::exchange(previous, type);
+        if (type > static_cast<std::uint16_t>(ChangeSection::kFeatures)) {
+            // A newer writer marks what an older member may ignore.
+            if (flags == kRequired) Damaged("unknown required section");
+            continue;
+        }
+        if (flags != kRequired) Damaged("a known section is not required");
+        if (repeated && section != ChangeSection::kTable && section != ChangeSection::kName &&
+                section != ChangeSection::kSlot)
+            Damaged("repeated section");
+        switch (section) {
+            case ChangeSection::kHeader:
+                entry.created_ms = body.U64();
+                entry.version_floor = body.U64();
+                entry.user = body.Text();
+                break;
+            case ChangeSection::kTable: {
+                if (entry.tables.size() == kMaxChangeTables) Damaged("too many tables");
+                auto& table = entry.tables.emplace_back();
+                table.action = static_cast<ChangeTable::Action>(body.U16());
+                table.aspects = body.U16();
+                table.epoch = TakeEpoch(body);
+                table.revision = body.U64();
+                table.schema_before = body.U64();
+                table.schema_after = body.U64();
+                table.name = body.Text();
+                table.manifest = TakeBlock(body);
+                break;
+            }
+            case ChangeSection::kName: {
+                if (entry.names.size() == 2U) Damaged("too many names");
+                auto& name = entry.names.emplace_back();
+                name.epoch = TakeEpoch(body);
+                name.old_name = body.Text();
+                name.new_name = body.Text();
+                break;
+            }
+            case ChangeSection::kSlot: {
+                if (entry.slots.size() == kMaxChangeSlots) Damaged("too many slots");
+                auto& slot = entry.slots.emplace_back();
+                slot.epoch = TakeEpoch(body);
+                slot.action = static_cast<ChangeSlot::Action>(body.U16());
+                slot.position = body.U64();
+                slot.name = body.Text();
+                slot.record = TakeBlock(body);
+                break;
+            }
+            case ChangeSection::kUsers: {
+                auto& users = entry.users.emplace();
+                std::ranges::copy(body.Take(users.before.size()), users.before.begin());
+                std::ranges::copy(body.Take(users.after.size()), users.after.begin());
+                const auto count = body.U32();
+                for (std::size_t i = 0U; i < count; ++i) {
+                    auto& user = users.users.emplace_back();
+                    user.name = body.Text();
+                    const auto present = body.Integer(1U);
+                    auto record = TakeBlock(body);
+                    if (present > 1U || (present == 0U && !record.empty())) Damaged("invalid user flag");
+                    if (present == 1U) user.record = std::move(record);
+                }
+                break;
+            }
+            case ChangeSection::kMigration: {
+                auto& migration = entry.migration.emplace();
+                migration.ledger_count = static_cast<std::uint32_t>(body.U32());
+                migration.applied_ms = body.U64();
+                migration.name = body.Text();
+                migration.user = body.Text();
+                const auto statement = body.Take(body.U32());
+                migration.statement.assign(statement.begin(), statement.end());
+                break;
+            }
+            case ChangeSection::kFeatures:
+                entry.features = static_cast<std::uint32_t>(body.U32());
+                if (entry.features == 0U) Damaged("no feature bits");
+                break;
+        }
+        body.End();
+    }
+    try {
+        Check(entry);
+    } catch (const std::invalid_argument& error) {
+        Damaged(error.what());
+    }
+    return entry;
+}
+
+namespace {
+bool SkipsSchemaVersion(std::uint64_t before, std::uint64_t after) noexcept {
+    return after > before && after - before > 1U;
 }
 }  // namespace
 
 std::vector<std::uint8_t> EncodeDefinitionEntry(const DefinitionEntry& entry) {
-    Check(entry);
-    Bytes out(kDefinitionMagic.begin(), kDefinitionMagic.end());
-    WriteLe16(out, kVersion);
-    WriteLe16(out, static_cast<std::uint16_t>(entry.action));
-    out.insert(out.end(), entry.epoch.begin(), entry.epoch.end());
-    WriteLe64(out, entry.revision);
-    WriteLe64(out, entry.schema_before);
-    WriteLe64(out, entry.schema_after);
-    PutText(out, entry.name);
-    WriteLe32(out, static_cast<std::uint32_t>(entry.manifest.size()));
-    out.insert(out.end(), entry.manifest.begin(), entry.manifest.end());
-    return out;
+    using Action = DefinitionEntry::Action;
+    if (SkipsSchemaVersion(entry.schema_before, entry.schema_after)) Refuse("schema versions are out of range");
+    const bool drop = entry.action == Action::kDrop;
+    ChangeEntry change;
+    change.version_floor = drop ? entry.revision : 0U;
+    change.tables.push_back({.action = entry.action,
+        .aspects = entry.action == Action::kAlter ? kChangeColumns : std::uint16_t{0U}, .epoch = entry.epoch,
+        .name = entry.name, .revision = drop ? 0U : entry.revision, .schema_before = entry.schema_before,
+        .schema_after = entry.schema_after, .manifest = entry.manifest});
+    return EncodeChangeEntry(change);
 }
 
 DefinitionEntry DecodeDefinitionEntry(std::span<const std::uint8_t> payload) {
+    using Action = DefinitionEntry::Action;
+    auto change = DecodeChangeEntry(payload);
+    // A member that applied only the part it knows would differ from the rest.
+    if (change.tables.size() != 1U || !change.names.empty() || !change.slots.empty() || change.users ||
+            change.migration || change.features != 0U)
+        Damaged("this version applies only the change of one table");
+    auto& table = change.tables.front();
+    const bool drop = table.action == Action::kDrop;
+    if ((table.aspects & kChangeIndexes) != 0) Damaged("this version applies no change of indexes");
+    if (!drop && change.version_floor != 0U) Damaged("this version raises the version floor only for a DROP");
+    if (SkipsSchemaVersion(table.schema_before, table.schema_after)) Damaged("schema versions are out of range");
+    return {.action = table.action, .epoch = table.epoch, .name = std::move(table.name),
+        .revision = drop ? change.version_floor : table.revision, .schema_before = table.schema_before,
+        .schema_after = table.schema_after, .manifest = std::move(table.manifest)};
+}
+
+bool IsDefinitionEntry(const DirectoryLogEntry& entry) noexcept {
+    return entry.payload.size() >= kDefinitionMagic.size() &&
+        std::ranges::equal(kDefinitionMagic, std::span(entry.payload).first(kDefinitionMagic.size()));
+}
+
+namespace {
+constexpr std::uint16_t kSlotLost = 1U;
+
+void Check(const SlotProgressEntry& entry) {
+    if (entry.tables.empty()) Refuse("no slot moves");
+    for (std::size_t i = 0U; i < entry.tables.size(); ++i) {
+        const auto& table = entry.tables[i];
+        if (i != 0U && !(entry.tables[i - 1U].epoch < table.epoch)) Refuse("tables are out of order");
+        CheckName(table.name, "table name is out of range");
+        if (table.positions.empty()) Refuse("no slot of a table moves");
+        for (std::size_t p = 0U; p < table.positions.size(); ++p) {
+            const auto& at = table.positions[p];
+            CheckName(at.slot, "slot name is out of range");
+            if (p != 0U && !(std::tie(table.positions[p - 1U].slot, table.positions[p - 1U].partition) <
+                    std::tie(at.slot, at.partition)))
+                Refuse("slot positions are out of order");
+            if (at.partition != kWholeSlot && (at.partition >= kMaxFeedSlotPartitions || at.lost))
+                Refuse("slot partition is out of range");
+            if ((at.position == 0U && !at.lost) || at.position == kLastRevision) Refuse("slot position is out of range");
+        }
+    }
+}
+}  // namespace
+
+std::vector<std::uint8_t> EncodeSlotProgressEntry(const SlotProgressEntry& entry) {
+    Check(entry);
+    Bytes out(kSlotProgressMagic.begin(), kSlotProgressMagic.end());
+    WriteLe16(out, kVersion);
+    WriteLe16(out, 0U);
+    WriteLe32(out, static_cast<std::uint32_t>(entry.tables.size()));
+    for (const auto& table : entry.tables) {
+        PutEpoch(out, table.epoch);
+        PutText(out, table.name);
+        WriteLe32(out, static_cast<std::uint32_t>(table.positions.size()));
+        for (const auto& at : table.positions) {
+            PutText(out, at.slot);
+            WriteLe16(out, at.partition);
+            WriteLe16(out, at.lost ? kSlotLost : std::uint16_t{0U});
+            WriteLe64(out, at.position);
+        }
+        if (out.size() > kMaxSlotProgressBytes) Refuse("slot progress is too large");
+    }
+    return out;
+}
+
+SlotProgressEntry DecodeSlotProgressEntry(std::span<const std::uint8_t> payload) {
+    if (payload.size() > kMaxSlotProgressBytes) Damaged("slot progress is too large");
     Reader input(payload);
-    if (!std::ranges::equal(input.Take(kDefinitionMagic.size()), kDefinitionMagic) || input.U16() != kVersion)
-        Damaged("invalid definition header");
-    DefinitionEntry entry;
-    entry.action = static_cast<DefinitionEntry::Action>(input.U16());
-    std::ranges::copy(input.Take(entry.epoch.size()), entry.epoch.begin());
-    entry.revision = input.U64();
-    entry.schema_before = input.U64();
-    entry.schema_after = input.U64();
-    entry.name = input.Text();
-    const auto manifest = input.Take(input.U32());
-    entry.manifest.assign(manifest.begin(), manifest.end());
+    if (!std::ranges::equal(input.Take(kSlotProgressMagic.size()), kSlotProgressMagic) || input.U16() != kVersion ||
+            input.U16() != 0U)
+        Damaged("invalid slot progress header");
+    SlotProgressEntry entry;
+    const auto tables = input.U32();
+    for (std::size_t i = 0U; i < tables; ++i) {
+        auto& table = entry.tables.emplace_back();
+        table.epoch = TakeEpoch(input);
+        table.name = input.Text();
+        const auto positions = input.U32();
+        for (std::size_t p = 0U; p < positions; ++p) {
+            auto& at = table.positions.emplace_back();
+            at.slot = input.Text();
+            at.partition = input.U16();
+            const auto flags = input.U16();
+            if (flags > kSlotLost) Damaged("unknown slot flag");
+            at.lost = flags == kSlotLost;
+            at.position = input.U64();
+        }
+    }
     input.End();
     try {
         Check(entry);
@@ -366,12 +728,13 @@ DefinitionEntry DecodeDefinitionEntry(std::span<const std::uint8_t> payload) {
     return entry;
 }
 
-bool IsDefinitionEntry(const DirectoryLogEntry& entry) noexcept {
-    return entry.payload.size() >= kDefinitionMagic.size() &&
-        std::ranges::equal(kDefinitionMagic, std::span(entry.payload).first(kDefinitionMagic.size()));
+bool IsSlotProgressEntry(const DirectoryLogEntry& entry) noexcept {
+    return entry.payload.size() >= kSlotProgressMagic.size() &&
+        std::ranges::equal(kSlotProgressMagic, std::span(entry.payload).first(kSlotProgressMagic.size()));
 }
 
 void CheckTableEntry(const DirectoryLogEntry& entry) {
+    if (IsSlotProgressEntry(entry)) Damaged("this version applies no slot progress");
     if (IsMaintenanceEntry(entry)) (void)DecodeMaintenanceEntry(entry.payload);
     else if (IsDefinitionEntry(entry)) (void)DecodeDefinitionEntry(entry.payload);
     else (void)DecodeWriteEntry(entry.payload);

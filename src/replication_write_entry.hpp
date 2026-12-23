@@ -8,7 +8,9 @@
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
+#include "chunkdb/types.hpp"
 #include "commit_group_format.hpp"
+#include "crypto.hpp"
 
 namespace chunkdb {
 
@@ -91,15 +93,112 @@ struct MaintenanceEntry {
 [[nodiscard]] MaintenanceEntry DecodeMaintenanceEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsMaintenanceEntry(const DirectoryLogEntry& entry) noexcept;
 
-// The decided effect of CREATE TABLE, ALTER TABLE or DROP TABLE. Every member
+// The decided effect of one change of definitions: tables, names, slots,
+// users, a migration and features, all applied together. A statement has one
+// entry, because a crash between two would leave half of it. Every member
 // makes the change by itself, so no entry names a file.
-struct DefinitionEntry {
+inline constexpr std::size_t kMaxChangeTables = 64U;
+inline constexpr std::size_t kMaxChangeSlots = 64U;
+// What an ALTER takes from its manifest.
+inline constexpr std::uint16_t kChangeColumns = 1U;  // Columns, checks and options.
+inline constexpr std::uint16_t kChangeIndexes = 2U;
+
+struct ChangeTable {
     enum class Action : std::uint16_t { kCreate = 1U, kAlter = 2U, kDrop = 3U };
+    Action action = Action::kCreate;
+    // Of an ALTER, 0 for the others.
+    std::uint16_t aspects = 0U;
+    StoreId epoch{};
+    std::string name{};
+    // Of an ALTER in the table's feed, 0 for the others.
+    std::uint64_t revision = 0U;
+    // The schema versions around an ALTER, 0 for the others. They are equal
+    // when only options or indexes change.
+    std::uint64_t schema_before = 0U;
+    std::uint64_t schema_after = 0U;
+    // The resulting table manifest, empty for a DROP.
+    std::vector<std::uint8_t> manifest{};
+    friend bool operator==(const ChangeTable&, const ChangeTable&) = default;
+};
+
+// Two of them exchange their names.
+struct ChangeName {
+    StoreId epoch{};
+    std::string old_name{};
+    std::string new_name{};
+    friend bool operator==(const ChangeName&, const ChangeName&) = default;
+};
+
+struct ChangeSlot {
+    enum class Action : std::uint16_t { kCreate = 1U, kDrop = 2U, kOwner = 3U };
     Action action = Action::kCreate;
     StoreId epoch{};
     std::string name{};
-    // Of an ALTER in the table's feed. A DROP has a version floor for the next
-    // table of the name, above every version of this one. 0 for a CREATE.
+    // The table revision that the change takes, or 0. A new slot starts there.
+    std::uint64_t position = 0U;
+    // A chunkdb.slots image with this slot alone, because its header says how
+    // to read the record. Empty for a drop.
+    std::vector<std::uint8_t> record{};
+    friend bool operator==(const ChangeSlot&, const ChangeSlot&) = default;
+};
+
+struct ChangeUser {
+    std::string name{};
+    // The complete record as it follows the name in chunkdb.users. None
+    // removes the user.
+    std::optional<std::vector<std::uint8_t>> record{};
+    friend bool operator==(const ChangeUser&, const ChangeUser&) = default;
+};
+
+struct ChangeUsers {
+    // Of chunkdb.users around the change.
+    crypto::Sha256Digest before{};
+    crypto::Sha256Digest after{};
+    std::vector<ChangeUser> users{};
+    friend bool operator==(const ChangeUsers&, const ChangeUsers&) = default;
+};
+
+struct ChangeMigration {
+    // Records in the ledger before this one. Another count is another ledger.
+    std::uint32_t ledger_count = 0U;
+    std::uint64_t applied_ms = 0U;
+    std::string name{};
+    std::string user{};
+    std::string statement{};
+    friend bool operator==(const ChangeMigration&, const ChangeMigration&) = default;
+};
+
+struct ChangeEntry {
+    std::uint64_t created_ms = 0U;
+    // For the next table of a name that a DROP or a move leaves, above every
+    // version of the table that had it. 0 for none.
+    std::uint64_t version_floor = 0U;
+    std::string user{};
+    // Tables and names in ascending epoch order, slots by epoch and name,
+    // users by name.
+    std::vector<ChangeTable> tables{};
+    std::vector<ChangeName> names{};
+    std::vector<ChangeSlot> slots{};
+    std::optional<ChangeUsers> users{};
+    std::optional<ChangeMigration> migration{};
+    // Incompatible feature bits to set, 0 for none.
+    std::uint32_t features = 0U;
+    friend bool operator==(const ChangeEntry&, const ChangeEntry&) = default;
+};
+
+// They throw as the functions of a write entry do.
+[[nodiscard]] std::vector<std::uint8_t> EncodeChangeEntry(const ChangeEntry& entry);
+[[nodiscard]] ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload);
+
+// The change of one table by CREATE TABLE, ALTER TABLE or DROP TABLE, the only
+// change entry that this version writes and applies.
+struct DefinitionEntry {
+    using Action = ChangeTable::Action;
+    Action action = Action::kCreate;
+    StoreId epoch{};
+    std::string name{};
+    // Of an ALTER in the table's feed, and the version floor of a DROP. 0 for
+    // a CREATE.
     std::uint64_t revision = 0U;
     // The schema versions around an ALTER. They are equal when it changes only
     // options.
@@ -112,12 +211,47 @@ struct DefinitionEntry {
 };
 
 [[nodiscard]] std::vector<std::uint8_t> EncodeDefinitionEntry(const DefinitionEntry& entry);
+// Throws also for a change entry with any other part.
 [[nodiscard]] DefinitionEntry DecodeDefinitionEntry(std::span<const std::uint8_t> payload);
+// Any change entry.
 [[nodiscard]] bool IsDefinitionEntry(const DirectoryLogEntry& entry) noexcept;
 
-// Any of the three kinds. Only members with synchronous writes have them.
+// Positions that slots reached. Members keep the higher one.
+inline constexpr std::size_t kMaxSlotProgressBytes = 64U * 1024U;
+inline constexpr std::uint16_t kWholeSlot = 0xffffU;
+
+struct SlotProgress {
+    std::string slot{};
+    std::uint16_t partition = kWholeSlot;
+    // The whole slot is lost by its size limit.
+    bool lost = false;
+    // 0 only for a lost slot.
+    std::uint64_t position = 0U;
+    friend bool operator==(const SlotProgress&, const SlotProgress&) = default;
+};
+
+struct SlotProgressTable {
+    StoreId epoch{};
+    std::string name{};
+    // In ascending order of slot and partition.
+    std::vector<SlotProgress> positions{};
+    friend bool operator==(const SlotProgressTable&, const SlotProgressTable&) = default;
+};
+
+struct SlotProgressEntry {
+    // In ascending epoch order.
+    std::vector<SlotProgressTable> tables{};
+    friend bool operator==(const SlotProgressEntry&, const SlotProgressEntry&) = default;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> EncodeSlotProgressEntry(const SlotProgressEntry& entry);
+[[nodiscard]] SlotProgressEntry DecodeSlotProgressEntry(std::span<const std::uint8_t> payload);
+[[nodiscard]] bool IsSlotProgressEntry(const DirectoryLogEntry& entry) noexcept;
+
+// Any of the four kinds. Only members with synchronous writes have them.
 [[nodiscard]] inline bool IsTableEntry(const DirectoryLogEntry& entry) noexcept {
-    return IsWriteEntry(entry) || IsMaintenanceEntry(entry) || IsDefinitionEntry(entry);
+    return IsWriteEntry(entry) || IsMaintenanceEntry(entry) || IsDefinitionEntry(entry) ||
+        IsSlotProgressEntry(entry);
 }
 // Throws for a table entry that this version cannot apply.
 void CheckTableEntry(const DirectoryLogEntry& entry);
