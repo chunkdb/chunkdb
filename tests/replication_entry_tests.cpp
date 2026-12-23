@@ -1,0 +1,550 @@
+// The entries of definitions and of slot progress in the replication log
+// (docs/storage-format/replication-log.md). They are pure codecs, so no test
+// needs a directory or a member.
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "crypto.hpp"
+#include "replication_directory_log.hpp"
+#include "replication_log_entry.hpp"
+#include "replication_write_entry.hpp"
+
+namespace {
+using namespace chunkdb;
+using Bytes = std::vector<std::uint8_t>;
+
+StoreId Epoch(std::uint8_t last) {
+    StoreId epoch{};
+    epoch[15] = last;
+    return epoch;
+}
+
+// A codec refuses with one type, so another exception is a defect.
+template <class Error, class Call>
+bool Refuses(Call&& call) {
+    try {
+        call();
+    } catch (const Error&) {
+        return true;
+    }
+    return false;
+}
+
+bool Damaged(std::span<const std::uint8_t> bytes) {
+    return Refuses<std::runtime_error>([&] { (void)DecodeChangeEntry(bytes); });
+}
+
+bool DamagedProgress(std::span<const std::uint8_t> bytes) {
+    return Refuses<std::runtime_error>([&] { (void)DecodeSlotProgressEntry(bytes); });
+}
+
+void Add(Bytes& out, std::uint64_t value, std::size_t width) {
+    for (std::size_t i = 0U; i < width; ++i) out.push_back(static_cast<std::uint8_t>(value >> (8U * i)));
+}
+
+void AddText(Bytes& out, std::string_view text) {
+    Add(out, text.size(), 2U);
+    out.insert(out.end(), text.begin(), text.end());
+}
+
+void AddId(Bytes& out, const StoreId& epoch) { out.insert(out.end(), epoch.begin(), epoch.end()); }
+
+void AddSection(Bytes& out, std::uint16_t type, const Bytes& body, std::uint16_t flags = 1U) {
+    Add(out, type, 2U);
+    Add(out, flags, 2U);
+    Add(out, body.size(), 4U);
+    out.insert(out.end(), body.begin(), body.end());
+}
+
+// An entry with every part.
+ChangeEntry Sample() {
+    ChangeEntry entry{.created_ms = 1234U, .version_floor = 99U, .user = "alice"};
+    entry.tables = {
+        {.action = ChangeTable::Action::kCreate, .epoch = Epoch(1U), .name = "one", .manifest = {1U, 2U, 3U}},
+        {.action = ChangeTable::Action::kAlter, .aspects = kChangeColumns | kChangeIndexes, .epoch = Epoch(2U),
+            .name = "two", .revision = 9U, .schema_before = 2U, .schema_after = 4U, .manifest = {4U}},
+        {.action = ChangeTable::Action::kDrop, .epoch = Epoch(3U), .name = "three"},
+    };
+    entry.names = {{.epoch = Epoch(4U), .old_name = "a", .new_name = "b"},
+        {.epoch = Epoch(5U), .old_name = "b", .new_name = "a"}};
+    entry.slots = {
+        {.action = ChangeSlot::Action::kCreate, .epoch = Epoch(2U), .name = "s", .position = 9U, .record = {7U}},
+        {.action = ChangeSlot::Action::kDrop, .epoch = Epoch(2U), .name = "t"},
+        {.action = ChangeSlot::Action::kOwner, .epoch = Epoch(6U), .name = "s", .record = {8U, 8U}},
+    };
+    entry.users = ChangeUsers{.before = {1U}, .after = {2U},
+        .users = {{.name = "alice", .record = Bytes{5U, 6U}}, {.name = "bob", .record = std::nullopt}}};
+    entry.migration = ChangeMigration{.ledger_count = 3U, .applied_ms = 77U, .name = "m1", .user = "alice",
+        .statement = "MIGRATE m1 ( ... )"};
+    entry.features = 0x1000U;
+    return entry;
+}
+
+// The entries that hold one part of the sample each.
+std::vector<ChangeEntry> Parts() {
+    const auto all = Sample();
+    std::vector<ChangeEntry> parts;
+    const auto add = [&]() -> ChangeEntry& { return parts.emplace_back(ChangeEntry{.version_floor = all.version_floor}); };
+    for (const auto& table : all.tables) add().tables = {table};
+    add().names = all.names;
+    add().names = {all.names.front()};
+    for (const auto& slot : all.slots) add().slots = {slot};
+    add().users = all.users;
+    add().migration = all.migration;
+    add().features = all.features;
+    return parts;
+}
+
+void ChangesRoundTrip() {
+    auto entries = Parts();
+    entries.push_back(Sample());
+    for (const auto& entry : entries) {
+        const auto bytes = EncodeChangeEntry(entry);
+        assert(DecodeChangeEntry(bytes) == entry);
+        const DirectoryLogEntry logged{{1U, 1U}, bytes};
+        assert(IsDefinitionEntry(logged) && IsTableEntry(logged) && !IsWriteEntry(logged) &&
+            !IsMaintenanceEntry(logged) && !IsSlotProgressEntry(logged));
+    }
+    // A log that ends between two sections cannot be seen here: the length of
+    // the entry and the CRC of its batch cover that.
+    const auto one = EncodeChangeEntry(entries.front());
+    for (std::size_t size = 0U; size < one.size(); ++size) assert(Damaged(std::span(one).first(size)));
+}
+
+// The layout in docs/storage-format/replication-log.md, byte by byte.
+void ChangeLayout() {
+    const auto entry = Sample();
+    Bytes want{'C', 'K', 'M', 'D'};
+    Add(want, 2U, 2U);
+    Add(want, 0U, 2U);
+    Bytes body;
+    Add(body, 1234U, 8U);
+    Add(body, 99U, 8U);
+    AddText(body, "alice");
+    AddSection(want, 1U, body);
+    for (const auto& table : entry.tables) {
+        body.clear();
+        Add(body, static_cast<std::uint16_t>(table.action), 2U);
+        Add(body, table.aspects, 2U);
+        AddId(body, table.epoch);
+        Add(body, table.revision, 8U);
+        Add(body, table.schema_before, 8U);
+        Add(body, table.schema_after, 8U);
+        AddText(body, table.name);
+        Add(body, table.manifest.size(), 4U);
+        body.insert(body.end(), table.manifest.begin(), table.manifest.end());
+        AddSection(want, 2U, body);
+    }
+    for (const auto& name : entry.names) {
+        body.clear();
+        AddId(body, name.epoch);
+        AddText(body, name.old_name);
+        AddText(body, name.new_name);
+        AddSection(want, 3U, body);
+    }
+    for (const auto& slot : entry.slots) {
+        body.clear();
+        AddId(body, slot.epoch);
+        Add(body, static_cast<std::uint16_t>(slot.action), 2U);
+        Add(body, slot.position, 8U);
+        AddText(body, slot.name);
+        Add(body, slot.record.size(), 4U);
+        body.insert(body.end(), slot.record.begin(), slot.record.end());
+        AddSection(want, 4U, body);
+    }
+    body.assign(64U, 0U);
+    body[0] = 1U;
+    body[32] = 2U;
+    Add(body, 2U, 4U);
+    AddText(body, "alice");
+    Add(body, 1U, 1U);
+    Add(body, 2U, 4U);
+    Add(body, 0x0605U, 2U);
+    AddText(body, "bob");
+    Add(body, 0U, 1U);
+    Add(body, 0U, 4U);
+    AddSection(want, 5U, body);
+    body.clear();
+    Add(body, 3U, 4U);
+    Add(body, 77U, 8U);
+    AddText(body, "m1");
+    AddText(body, "alice");
+    const std::string_view statement = "MIGRATE m1 ( ... )";
+    Add(body, statement.size(), 4U);
+    body.insert(body.end(), statement.begin(), statement.end());
+    AddSection(want, 6U, body);
+    body.clear();
+    Add(body, 0x1000U, 4U);
+    AddSection(want, 7U, body);
+    assert(EncodeChangeEntry(entry) == want);
+}
+
+void ChangeSections() {
+    Bytes header;
+    Add(header, 0U, 8U);
+    Add(header, 0U, 8U);
+    AddText(header, "");
+    Bytes features;
+    Add(features, 4U, 4U);
+    const auto entry = [](auto&& fill) {
+        Bytes out{'C', 'K', 'M', 'D', 2U, 0U, 0U, 0U};
+        fill(out);
+        return out;
+    };
+    const auto good = entry([&](Bytes& out) {
+        AddSection(out, 1U, header);
+        AddSection(out, 7U, features);
+    });
+    const auto decoded = DecodeChangeEntry(good);
+    assert(decoded.features == 4U && EncodeChangeEntry(decoded) == good);
+
+    // Version 1 and a later version, and a reserved field.
+    for (const auto& [at, value] : {std::pair{4U, 1U}, std::pair{4U, 3U}, std::pair{6U, 1U}}) {
+        auto other = good;
+        other[at] = static_cast<std::uint8_t>(value);
+        assert(Damaged(other));
+    }
+    // The header comes first, once and with another section.
+    assert(Damaged(entry([&](Bytes& out) { AddSection(out, 7U, features); })));
+    assert(Damaged(entry([&](Bytes& out) { AddSection(out, 1U, header); })));
+    assert(Damaged(entry([&](Bytes& out) {
+        AddSection(out, 7U, features);
+        AddSection(out, 1U, header);
+    })));
+    assert(Damaged(entry([&](Bytes& out) {
+        AddSection(out, 1U, header);
+        AddSection(out, 1U, header);
+        AddSection(out, 7U, features);
+    })));
+    assert(Damaged(entry([&](Bytes& out) {
+        AddSection(out, 1U, header);
+        AddSection(out, 7U, features);
+        AddSection(out, 7U, features);
+    })));
+    assert(Damaged(entry([&](Bytes& out) {
+        AddSection(out, 1U, header);
+        AddSection(out, 7U, Bytes(4U, 0U));
+    })));
+    assert(Damaged(entry([&](Bytes& out) {
+        AddSection(out, 0U, header);
+        AddSection(out, 7U, features);
+    })));
+    // A known section is always required and has no bytes behind its fields.
+    assert(Damaged(entry([&](Bytes& out) {
+        AddSection(out, 1U, header);
+        AddSection(out, 7U, features, 0U);
+    })));
+    assert(Damaged(entry([&](Bytes& out) {
+        AddSection(out, 1U, header);
+        AddSection(out, 7U, Bytes(5U, 1U));
+    })));
+    // A newer writer decides whether an older member may ignore a section.
+    const auto newer = [&](std::uint16_t flags) {
+        auto extended = good;
+        AddSection(extended, 8U, {1U, 2U}, flags);
+        return extended;
+    };
+    assert(DecodeChangeEntry(newer(0U)) == decoded);
+    assert(Damaged(newer(1U)));
+    assert(Damaged(newer(2U)));
+    // An entry of optional sections alone would seem to change nothing.
+    assert(Damaged(entry([&](Bytes& out) {
+        AddSection(out, 1U, header);
+        AddSection(out, 8U, {1U}, 0U);
+    })));
+
+    // Sections of two parts in the wrong order.
+    auto parts = Parts();
+    const auto body_of = [](const ChangeEntry& part) {
+        const auto bytes = EncodeChangeEntry(part);
+        // The magic, version and header section of an entry without a user.
+        return Bytes(bytes.begin() + 34, bytes.end());
+    };
+    auto disordered = EncodeChangeEntry(parts[3]);
+    const auto table = body_of(parts[0]);
+    disordered.insert(disordered.end(), table.begin(), table.end());
+    assert(Damaged(disordered));
+    auto ordered = EncodeChangeEntry(parts[0]);
+    const auto names = body_of(parts[3]);
+    ordered.insert(ordered.end(), names.begin(), names.end());
+    assert(DecodeChangeEntry(ordered).names == parts[3].names);
+    // The same table twice.
+    auto twice = EncodeChangeEntry(parts[0]);
+    twice.insert(twice.end(), table.begin(), table.end());
+    assert(Damaged(twice));
+
+    // The flag of a user is 0 or 1, and a removed user has no record.
+    auto user = Parts()[8];
+    assert(user.users);
+    user.users->users = {{.name = "x", .record = Bytes{5U}}};
+    const auto bytes = EncodeChangeEntry(user);
+    auto flag = bytes;
+    assert(flag[flag.size() - 6U] == 1U);
+    flag[flag.size() - 6U] = 2U;
+    assert(Damaged(flag));
+    flag[flag.size() - 6U] = 0U;
+    assert(Damaged(flag));
+}
+
+void ChangesRefuseInvalidEntries() {
+    const auto refused = [](auto&& change) {
+        auto entry = Sample();
+        change(entry);
+        return Refuses<std::invalid_argument>([&] { (void)EncodeChangeEntry(entry); });
+    };
+    const std::string long_name(256U, 'n');
+    constexpr auto kLast = ~std::uint64_t{0U};
+    assert(!refused([](ChangeEntry&) {}));
+    assert(refused([](ChangeEntry& e) { e = ChangeEntry{.created_ms = 1U, .user = "alice"}; }));
+    assert(refused([&](ChangeEntry& e) { e.user = long_name; }));
+    // A freed name needs a floor. A change that frees none can go without.
+    assert(refused([](ChangeEntry& e) { e.version_floor = 0U; }));
+    assert(refused([](ChangeEntry& e) { e.version_floor = 0U; e.names.clear(); }));
+    assert(refused([](ChangeEntry& e) { e.version_floor = 0U; e.tables.pop_back(); }));
+    assert(!refused([](ChangeEntry& e) { e.version_floor = 0U; e.names.clear(); e.tables.pop_back(); }));
+    assert(refused([&](ChangeEntry& e) { e.version_floor = kLast; }));
+
+    assert(refused([](ChangeEntry& e) { std::swap(e.tables[0], e.tables[1]); }));
+    assert(refused([](ChangeEntry& e) { e.tables[1].epoch = e.tables[0].epoch; }));
+    assert(refused([](ChangeEntry& e) { e.tables[0].name.clear(); }));
+    assert(refused([&](ChangeEntry& e) { e.tables[0].name = long_name; }));
+    assert(refused([](ChangeEntry& e) { e.tables[0].action = static_cast<ChangeTable::Action>(4U); }));
+    assert(refused([](ChangeEntry& e) { e.tables[0].manifest.clear(); }));
+    assert(refused([](ChangeEntry& e) { e.tables[0].revision = 1U; }));
+    assert(refused([](ChangeEntry& e) { e.tables[0].aspects = kChangeColumns; }));
+    assert(refused([](ChangeEntry& e) { e.tables[0].schema_after = 1U; }));
+    assert(refused([](ChangeEntry& e) { e.tables[1].aspects = 0U; }));
+    assert(refused([](ChangeEntry& e) { e.tables[1].aspects = 4U | kChangeColumns; }));
+    assert(refused([](ChangeEntry& e) { e.tables[1].revision = 0U; }));
+    assert(refused([&](ChangeEntry& e) { e.tables[1].revision = kLast; }));
+    assert(refused([](ChangeEntry& e) { e.tables[1].schema_before = 0U; }));
+    assert(refused([](ChangeEntry& e) { e.tables[1].schema_after = 1U; }));
+    // An index alone changes no schema version.
+    assert(refused([](ChangeEntry& e) { e.tables[1].aspects = kChangeIndexes; }));
+    assert(!refused([](ChangeEntry& e) { e.tables[1].aspects = kChangeIndexes; e.tables[1].schema_after = 2U; }));
+    assert(refused([](ChangeEntry& e) { e.tables[2].manifest = {1U}; }));
+    assert(refused([](ChangeEntry& e) { e.tables[2].revision = 5U; }));
+
+    assert(refused([](ChangeEntry& e) { std::swap(e.names[0], e.names[1]); }));
+    assert(refused([](ChangeEntry& e) { e.names[1].epoch = e.names[0].epoch; }));
+    assert(refused([](ChangeEntry& e) { e.names[1].new_name = "c"; }));
+    assert(refused([](ChangeEntry& e) { e.names[1].old_name = "c"; }));
+    assert(refused([](ChangeEntry& e) { e.names.pop_back(); e.names[0].new_name = "a"; }));
+    assert(refused([](ChangeEntry& e) { e.names.pop_back(); e.names[0].new_name.clear(); }));
+    assert(refused([](ChangeEntry& e) {
+        e.names.push_back({.epoch = Epoch(6U), .old_name = "c", .new_name = "d"});
+    }));
+
+    assert(refused([](ChangeEntry& e) { std::swap(e.slots[0], e.slots[1]); }));
+    assert(refused([](ChangeEntry& e) { e.slots[1].name = e.slots[0].name; }));
+    assert(refused([](ChangeEntry& e) { e.slots[0].name.clear(); }));
+    assert(refused([](ChangeEntry& e) { e.slots[0].action = static_cast<ChangeSlot::Action>(0U); }));
+    assert(refused([](ChangeEntry& e) { e.slots[0].position = 0U; }));
+    assert(refused([&](ChangeEntry& e) { e.slots[2].position = kLast; }));
+    assert(refused([](ChangeEntry& e) { e.slots[0].record.clear(); }));
+    assert(refused([](ChangeEntry& e) { e.slots[1].record = {1U}; }));
+    assert(refused([](ChangeEntry& e) { e.slots[2].record.clear(); }));
+
+    assert(refused([](ChangeEntry& e) { e.users->users.clear(); }));
+    assert(refused([](ChangeEntry& e) { std::swap(e.users->users[0], e.users->users[1]); }));
+    assert(refused([](ChangeEntry& e) { e.users->users[1].name = e.users->users[0].name; }));
+    assert(refused([](ChangeEntry& e) { e.users->users[0].name.clear(); }));
+    assert(refused([](ChangeEntry& e) { e.users->users[0].record = Bytes{}; }));
+
+    assert(refused([](ChangeEntry& e) { e.migration->name.clear(); }));
+    assert(refused([&](ChangeEntry& e) { e.migration->user = long_name; }));
+    assert(refused([](ChangeEntry& e) { e.migration->applied_ms = 0U; }));
+    assert(refused([](ChangeEntry& e) { e.migration->statement.clear(); }));
+}
+
+void ChangeLimits() {
+    ChangeEntry entry{.version_floor = 1U};
+    for (std::size_t i = 0U; i < kMaxChangeTables; ++i) {
+        entry.tables.push_back({.action = ChangeTable::Action::kDrop, .epoch = Epoch(static_cast<std::uint8_t>(i + 1U)),
+            .name = "t"});
+        entry.slots.push_back({.action = ChangeSlot::Action::kDrop, .epoch = Epoch(static_cast<std::uint8_t>(i + 1U)),
+            .name = "s"});
+    }
+    const auto full = EncodeChangeEntry(entry);
+    assert(DecodeChangeEntry(full) == entry);
+    auto tables = entry;
+    tables.tables.push_back({.action = ChangeTable::Action::kDrop, .epoch = Epoch(200U), .name = "t"});
+    assert(Refuses<std::invalid_argument>([&] { (void)EncodeChangeEntry(tables); }));
+    auto slots = entry;
+    slots.slots.push_back({.action = ChangeSlot::Action::kDrop, .epoch = Epoch(200U), .name = "s"});
+    assert(Refuses<std::invalid_argument>([&] { (void)EncodeChangeEntry(slots); }));
+
+    // An entry has at most 20 MiB with everything around its manifest.
+    ChangeEntry large;
+    large.tables.push_back({.action = ChangeTable::Action::kCreate, .epoch = Epoch(1U), .name = "t", .manifest = {1U}});
+    const auto around = EncodeChangeEntry(large).size() - 1U;
+    large.tables[0].manifest.assign(kMaxWriteEntryBytes - around, 7U);
+    auto bytes = EncodeChangeEntry(large);
+    assert(bytes.size() == kMaxWriteEntryBytes && DecodeChangeEntry(bytes) == large);
+    AddSection(bytes, 8U, {}, 0U);
+    assert(Damaged(bytes));
+    large.tables[0].manifest.push_back(7U);
+    assert(Refuses<std::invalid_argument>([&] { (void)EncodeChangeEntry(large); }));
+    large.tables[0].manifest.resize(kMaxWriteEntryBytes + 1U);
+    assert(Refuses<std::invalid_argument>([&] { (void)EncodeChangeEntry(large); }));
+}
+
+// A member stores only what it can apply. Until a statement uses the other
+// parts, that is the change of one table.
+void MembersStoreOnlyWhatTheyApply() {
+    const auto stores = [](const ChangeEntry& entry) {
+        const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
+        return !Refuses<std::runtime_error>([&] { CheckTableEntry(logged); });
+    };
+    using Action = ChangeTable::Action;
+    const ChangeTable create{.action = Action::kCreate, .epoch = Epoch(1U), .name = "t", .manifest = {1U}};
+    const ChangeTable alter{.action = Action::kAlter, .aspects = kChangeColumns, .epoch = Epoch(1U), .name = "t",
+        .revision = 9U, .schema_before = 2U, .schema_after = 3U, .manifest = {1U}};
+    const ChangeTable drop{.action = Action::kDrop, .epoch = Epoch(1U), .name = "t"};
+    assert(stores({.tables = {create}}));
+    assert(stores({.tables = {alter}}));
+    assert(stores({.version_floor = 50U, .tables = {drop}}));
+    const auto dropped = DecodeDefinitionEntry(EncodeChangeEntry({.version_floor = 50U, .tables = {drop}}));
+    assert(dropped.action == Action::kDrop && dropped.revision == 50U);
+
+    assert(!stores(Sample()));
+    for (const auto& part : Parts())
+        if (part.tables.empty()) assert(!stores(part));
+    // Another part beside the table.
+    for (const auto& part : Parts()) {
+        if (!part.tables.empty()) continue;
+        auto both = part;
+        both.tables = {drop};
+        assert(!stores(both));
+    }
+    auto second = create;
+    second.epoch = Epoch(2U);
+    assert(!stores({.tables = {create, second}}));
+    auto indexes = alter;
+    indexes.aspects = kChangeColumns | kChangeIndexes;
+    assert(!stores({.tables = {indexes}}));
+    auto steps = alter;
+    steps.schema_after = 4U;
+    assert(!stores({.tables = {steps}}));
+    assert(!stores({.version_floor = 50U, .tables = {create}}));
+}
+
+SlotProgressEntry Progress() {
+    return {.tables = {
+        {.epoch = Epoch(1U), .name = "one", .positions = {{.slot = "a", .position = 7U},
+            {.slot = "b", .partition = 0U, .position = 8U}, {.slot = "b", .partition = 255U, .position = 9U},
+            {.slot = "c", .lost = true}}},
+        {.epoch = Epoch(2U), .name = "two", .positions = {{.slot = "a", .lost = true, .position = 3U}}},
+    }};
+}
+
+void SlotProgressCodec() {
+    const auto entry = Progress();
+    const auto bytes = EncodeSlotProgressEntry(entry);
+    assert(DecodeSlotProgressEntry(bytes) == entry);
+    Bytes want{'C', 'K', 'M', 'S', 1U, 0U, 0U, 0U};
+    Add(want, 2U, 4U);
+    for (const auto& table : entry.tables) {
+        AddId(want, table.epoch);
+        AddText(want, table.name);
+        Add(want, table.positions.size(), 4U);
+        for (const auto& at : table.positions) {
+            AddText(want, at.slot);
+            Add(want, at.partition, 2U);
+            Add(want, at.lost ? 1U : 0U, 2U);
+            Add(want, at.position, 8U);
+        }
+    }
+    assert(bytes == want);
+    for (std::size_t size = 0U; size < bytes.size(); ++size) assert(DamagedProgress(std::span(bytes).first(size)));
+    auto longer = bytes;
+    longer.push_back(0U);
+    assert(DamagedProgress(longer));
+    auto version = bytes;
+    version[4] = 2U;
+    assert(DamagedProgress(version));
+    // The flags of the last position.
+    auto flag = bytes;
+    assert(flag[flag.size() - 10U] == 1U);
+    flag[flag.size() - 10U] = 3U;
+    assert(DamagedProgress(flag));
+
+    const auto refused = [](auto&& change) {
+        auto damaged = Progress();
+        change(damaged);
+        return Refuses<std::invalid_argument>([&] { (void)EncodeSlotProgressEntry(damaged); });
+    };
+    assert(refused([](SlotProgressEntry& e) { e.tables.clear(); }));
+    assert(refused([](SlotProgressEntry& e) { std::swap(e.tables[0], e.tables[1]); }));
+    assert(refused([](SlotProgressEntry& e) { e.tables[1].epoch = e.tables[0].epoch; }));
+    assert(refused([](SlotProgressEntry& e) { e.tables[0].name.clear(); }));
+    assert(refused([](SlotProgressEntry& e) { e.tables[1].positions.clear(); }));
+    assert(refused([](SlotProgressEntry& e) { std::swap(e.tables[0].positions[1], e.tables[0].positions[2]); }));
+    assert(refused([](SlotProgressEntry& e) { e.tables[0].positions[2].partition = 0U; }));
+    assert(refused([](SlotProgressEntry& e) { e.tables[0].positions[2].partition = 256U; }));
+    // Only a whole slot is lost.
+    assert(refused([](SlotProgressEntry& e) { e.tables[0].positions[1].lost = true; }));
+    assert(refused([](SlotProgressEntry& e) { e.tables[0].positions[0].position = 0U; }));
+    assert(refused([](SlotProgressEntry& e) { e.tables[0].positions[0].position = ~std::uint64_t{0U}; }));
+    assert(refused([](SlotProgressEntry& e) { e.tables[0].positions[0].slot.clear(); }));
+
+    // 64 KiB hold 256 partitions of a slot many times, but not every slot.
+    SlotProgressEntry large{.tables = {{.epoch = Epoch(1U), .name = "t", .positions = {}}}};
+    const auto add = [&](std::size_t slots) {
+        auto& positions = large.tables[0].positions;
+        positions.clear();
+        for (std::size_t slot = 0U; slot < slots; ++slot)
+            for (std::uint16_t partition = 0U; partition < 256U; ++partition)
+                positions.push_back({.slot = std::string(1U, static_cast<char>('a' + slot)), .partition = partition,
+                    .position = 1U});
+    };
+    add(17U);
+    const auto most = EncodeSlotProgressEntry(large);
+    assert(most.size() <= kMaxSlotProgressBytes && DecodeSlotProgressEntry(most) == large);
+    add(18U);
+    assert(Refuses<std::invalid_argument>([&] { (void)EncodeSlotProgressEntry(large); }));
+}
+
+// Slot progress belongs to the entries of tables, and no member can apply it
+// yet.
+void SlotProgressInTheLog() {
+    const DirectoryLogEntry logged{{3U, 5U}, EncodeSlotProgressEntry(Progress())};
+    assert(IsSlotProgressEntry(logged) && IsTableEntry(logged) && !IsDefinitionEntry(logged) && !IsWriteEntry(logged) &&
+        !IsMaintenanceEntry(logged));
+    assert(Refuses<std::runtime_error>([&] { CheckTableEntry(logged); }));
+    const crypto::Sha256Digest prefix{9U};
+    assert(ExtendDirectoryLogPrefix(prefix, logged) == ExtendDirectoryLogPrefix(prefix, logged.position,
+        logged.payload.size(), crypto::Sha256Of(logged.payload)));
+}
+}  // namespace
+
+int main() {
+    try {
+        ChangesRoundTrip();
+        ChangeLayout();
+        ChangeSections();
+        ChangesRefuseInvalidEntries();
+        ChangeLimits();
+        MembersStoreOnlyWhatTheyApply();
+        SlotProgressCodec();
+        SlotProgressInTheLog();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}

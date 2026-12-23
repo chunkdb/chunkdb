@@ -6,7 +6,7 @@
 |---|---|
 | `standalone` | `state` only |
 | `bootstrap_required` | `state`, `writes_fenced` and `elections_fenced` both true, and an empty `voters` array |
-| `bootstrapped` | `state`, both fence booleans, `group_id`, `member_id`, `genesis`, `roster_digest`, `voters`, unsigned `term` when a term record is present, and unsigned `commit_term` and `commit_index` when fetch or election state is available |
+| `bootstrapped` | `state`, both fence booleans, `group_id`, `member_id`, `genesis`, `roster_digest`, `voters`, unsigned `commit_term` and `commit_index`, and unsigned `term` when a term record is present |
 
 `state` and the identity fields are bulk strings. `group_id` is 32 lowercase hexadecimal digits. `genesis` and `roster_digest` are 64 lowercase hexadecimal digits. Each entry in `voters` is a map with bulk strings `member_id`, `endpoint` and `peer_user`, in ascending member-ID order. The roster digest is SHA-256 over the immutable bootstrap count, identities and optional learner mask from the [membership record](../storage-format/replication-membership.md).
 
@@ -87,11 +87,13 @@ After authenticating over TLS with SCRAM channel binding, a peer opens a control
 REPLICATION HELLO 'group-id' 'sending-member-id' 'genesis-sha256' 'roster-sha256'
 ```
 
-Connect to the receiving member's roster endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own member ID, the common genesis digest and the roster digest. The receiving server verifies the login user against the named bootstrap identity, checks group and both digests, and excludes its own member ID. On success the reply includes `state` set to `bootstrapped`, both fence booleans and the four identity fields. It adds the boolean `log_fetch` with value true when the receiver can serve committed log entries. Verify the group, digests and receiving member ID against the intended destination before treating the connection as a peer.
+Connect to the receiving member's roster endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own member ID, the common genesis digest and the roster digest. The receiving server verifies the login user against the named bootstrap identity, checks group and both digests, and excludes its own member ID. On success the reply includes `state` set to `bootstrapped`, both fence booleans and the four identity fields. Verify the group, digests and receiving member ID against the intended destination before treating the connection as a peer.
 
 An identity or digest mismatch or an unbound login receives `AUTH_FAILED reason=peer_mismatch`. A repeated admission on the same connection receives `INVALID_ARGUMENT reason=duplicate_peer`. A receiver without election service also refuses a second live session for the same member. With election service, a member can reconnect while its earlier session is still open. A successful admission reserves that connection for replication control until it closes. `PING` is available. Ordinary CQL receives `INVALID_ARGUMENT reason=peer_connection`. A standalone server or a managed server awaiting bootstrap returns `INVALID_ARGUMENT reason=replication_fenced` for peer admission.
 
 An accepted cancellation or timeout with `applied=false` leaves the member unreserved by that statement. Once admission enters its decision, cancellation cannot replace the admission reply.
+
+On `RATE_LIMITED reason=statements_per_sec`, send the same peer statement again after the advertised `retry_after_ms`.
 
 Election peers verify the same immutable identities in both directions. Their peer HELLO includes the group election fields, a random per-process `instance_id` of 32 lowercase hexadecimal digits and `catalog_cut`. The latter is the lowercase hex SHA-256 of the concatenated binary SHA-256 digests of the settled users and catalog revision files. Verify that it matches the local cut between two voters. The cuts may differ when either end has no vote, because the leader can replace the directory of such a member. An inbound RPC must carry the instance ID observed on the live outbound connection to that sender's registered TLS endpoint. Closing that connection invalidates the binding. Only the authenticated destination's reply can count for that member.
 
@@ -114,48 +116,17 @@ A member with synchronous writes sends ENTRIES instead of ENTRY. The parameter i
 
 Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. If the named position lies below the receiver's own compacted base, the refusal reports its committed index with the prefix digest there. A member with synchronous writes does so for every position that it does not hold. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
 
-## Fetch committed log entries
-
-```sql
-REPLICATION FETCH <preceding-term> <preceding-index> [OFFSET <bytes>]
-```
-
-Send fetch only when the `REPLICATION HELLO` reply has `log_fetch` set to true. Election members and members whose roster has two names for one endpoint omit the field. Without it, use another source.
-
-Request the entry immediately after a checked preceding position. Use term and index zero for genesis. All arguments are unsigned decimal 64-bit integers. The offset defaults to zero and addresses bytes within the next entry's payload. A connection without an admitted peer receives `AUTH_FAILED reason=peer_required`. A member that omits `log_fetch` answers `INVALID_ARGUMENT reason=replication_fenced`.
-
-Every successful log fetch reply is a map with bulk-string `state` and unsigned `base_term`, `base_index`, `commit_term` and `commit_index`. The base is the local snapshot position, or term and index zero for an uncompacted log. The commit position is the last committed entry, including a compacted base with no committed suffix. Its term and index are both zero at genesis. Each reply reflects a complete applied cut, which can advance between requests.
-
-| State | Condition |
-|---|---|
-| `entry` | The preceding term and index match a retained committed position and a committed entry follows. |
-| `caught_up` | The preceding position matches the source's committed end. |
-| `snapshot_required` | The preceding index is below the source's compacted base. |
-| `no_match` | The preceding index is above the source's commit index, or its retained term differs. |
-
-`entry` and `caught_up` include `preceding_prefix`, the 32-byte binary bulk string with the [applied-prefix digest](../storage-format/replication-membership.md#managed-catalog-replay) through the requested preceding position. At genesis all 32 bytes are zero.
-
-Only `entry` adds the unsigned fields `entry_term`, `entry_index`, `entry_size` and `offset`, plus the binary bulk string `data`. The data starts at the requested offset and contains the remaining payload bytes up to 32,768 bytes. An offset at or above `entry_size` returns `INVALID_ARGUMENT reason=replication_offset` for an entry reply. Other states are determined by the preceding position alone. Request the next fragment with the same preceding position and the offset advanced by the data length. After the complete entry has been checked, use its term and index as the preceding position for the next entry. When opening a new peer session, begin again at offset zero for any incomplete entry. Each request returns at most one fragment and uses the normal server reply admission budget. `commit_index` may be ahead of the returned fragment or entry.
-
-The receiver selects an explicitly configured roster member and committed-end term. It authenticates with TLS certificate verification and channel-bound SCRAM, including verification of the server signature, then checks the source's peer admission fields. Every reply must report the pinned term and a nondecreasing committed end. A round targets the first advertised commit index. A matching `caught_up` or `entry` reply must prove the prefix through that index before publication. A later round can fetch new commits. A reply is limited to 64 KiB and a batch is subject to the local directory log bounds.
-
-Pinned catch-up is refused before connecting after election admission, with a stored vote, or when the stored term exceeds the last durable log term. Participating members use authenticated appends and omit `log_fetch`. They refuse log fetches with `INVALID_ARGUMENT reason=replication_fenced`. Only the serving leader answers a snapshot fetch during elections.
-
-On `RATE_LIMITED reason=statements_per_sec`, the receiver resends the same peer statement after the advertised `retry_after_ms` if the wait fits its overall transfer deadline.
-
 ## Fetch a snapshot
 
-After `snapshot_required`, discard the incomplete batch and request a snapshot on the admitted connection. Pass the pinned term and last observed commit index.
+A member that needs the leader's directory requests a snapshot on an admitted connection. Pass the leader's current term and the index of the position that the leader named.
 
 ```sql
 REPLICATION FETCH SNAPSHOT <term> <index> [OFFSET <bytes>]
 ```
 
-A snapshot holds the metadata of the source's complete applied cut and the digest of its table tree. Offset zero pins those bytes for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_term`, `snapshot_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero. An offset outside the pinned snapshot, or a nonzero offset without one, returns `INVALID_ARGUMENT reason=replication_offset`. A source without a snapshot, or with another committed term or a lower commit index, returns `INVALID_ARGUMENT reason=replication_fenced`.
+A snapshot holds the metadata of the leader's complete applied cut and the digest of its table tree. Offset zero pins those bytes for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_term`, `snapshot_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero. An offset outside the pinned snapshot, or a nonzero offset without one, returns `INVALID_ARGUMENT reason=replication_offset`. A server that is not the serving leader, or that has another term or a lower commit index, returns `INVALID_ARGUMENT reason=replication_fenced`. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
 
-The receiver checks the common digest, lengths, offsets, group, genesis, roster and snapshot position. After staging, it requests a log fetch at the snapshot position to recheck the term and applied-prefix proof before publishing the guard. A missing proof, unsupported snapshot request or changed term aborts installation. `commit_term` identifies a committed log entry. A pinned transfer cannot carry election records.
-
-During elections, send the leader's current term. The snapshot then ends at the leader's last committed election record and carries the users and catalog that the record names. The receiver installs it only while it still follows that leader in that term and its own committed index is lower. No further exchange with the leader is needed. [Managed directory log durability](../durability/replication-group.md)
+The receiver checks the common digest, lengths, offsets, group, genesis, roster and snapshot position. The snapshot ends at the leader's last committed election record and carries the users and catalog that the record names. The receiver installs it only while it still follows that leader in that term and its own committed index is lower. No further exchange with the leader is needed. [Managed directory log durability](../durability/replication-group.md)
 
 A leader with synchronous writes serves a private copy of its directory at one applied index. While it makes that copy, the reply has only `state` equal to `preparing`, `commit_term` and `commit_index`. Repeat the request at offset zero after a second, also on another connection. In a `snapshot` reply `commit_index` is then the index of the copy. One copy serves every peer until ten minutes pass without a request or the term ends.
 
@@ -169,8 +140,8 @@ REPLICATION FETCH TREE 'tree-sha256' [FILE <record-offset>] [OFFSET <bytes>] [LI
 
 The digest is 64 lowercase hexadecimal digits. Without `FILE` the piece comes from the encoded records of the tree. With `FILE` it comes from the file whose record starts at that offset among the records, and it continues through the files that follow. `OFFSET` counts bytes in the records or in the first file and defaults to zero. The server returns at most 1 MiB and at most `LIMIT` bytes.
 
-Every reply is a map with bulk-string `state` and unsigned `commit_term` and `commit_index`. State `tree` adds the unsigned `offset` and the binary bulk strings `sha256` and `data`. The digest covers this piece alone. State `no_tree` means that the source holds other tables now. Read its log or snapshot again to learn the new tree. A position outside the tree receives `INVALID_ARGUMENT`.
+Every reply is a map with bulk-string `state` and unsigned `commit_term` and `commit_index`. State `tree` adds the unsigned `offset` and the binary bulk strings `sha256` and `data`. The digest covers this piece alone. State `no_tree` means that the source holds other tables now. Fetch its snapshot again to learn the new tree. A position outside the tree receives `INVALID_ARGUMENT`. A server without election service returns `INVALID_ARGUMENT reason=replication_fenced`.
 
-Pieces depend only on the digest and the position. After a lost connection, open another peer session and continue with the first missing byte. A source without election service refuses that session with `duplicate_peer` until it has closed the lost one, so repeat the HELLO within the deadline. Check every piece against `sha256`, every complete file against its record, and the records against the tree digest. A receiver can skip a file that it already holds with the same length and digest. The serving member reads each piece from its live files and keeps no copy for the receiver. A leader with synchronous writes serves the tree of its latest directory copy instead.
+Pieces depend only on the digest and the position. After a lost connection, open another peer session and continue with the first missing byte. Check every piece against `sha256`, every complete file against its record, and the records against the tree digest. A receiver can skip a file that it already holds with the same length and digest. The serving member reads each piece from its live files and keeps no copy for the receiver. A leader with synchronous writes serves the tree of its latest directory copy instead.
 
-A source serves only the tree of its current applied cut. When a received log suffix has several table entries, only the tree of the last one is needed. The earlier digests link the history.
+A source serves only the tree of its current applied cut.

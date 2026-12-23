@@ -469,8 +469,9 @@ struct ReplicationHello {
     std::string genesis;
     std::string roster;
 };
+// A part of the leader's directory: its snapshot, or a piece of a table tree.
 struct ReplicationFetch {
-    bool snapshot = false;
+    // The snapshot of this term, at this index or above.
     std::uint64_t term = 0U;
     std::uint64_t index = 0U;
     std::uint64_t offset = 0U;

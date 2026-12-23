@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <barrier>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -20,7 +19,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -45,9 +43,7 @@
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
-#include "replication_push.hpp"
 #include "replication_snapshot.hpp"
-#include "replication_transfer.hpp"
 #include "replication_tree.hpp"
 #include "scram.hpp"
 #include "shared_file_input.hpp"
@@ -239,7 +235,7 @@ void PeerDecision(CommandEngine& engine, const std::string& peer) {
         bool entered = false;
         ScopedStatementControl control(&submitted);
         ScopedDecisionHook decision({}, entered);
-        assert(Run(engine, accepted, peer).starts_with("%8\r\n"));
+        assert(Run(engine, accepted, peer).starts_with("%7\r\n"));
         assert(entered && submitted.decision_entered() && accepted.replication_peer);
         now += std::chrono::milliseconds(1);
         assert(!submitted.RequestStop(StatementStopReason::kCancelled));
@@ -270,7 +266,7 @@ void BootstrapAndPeerAdmission() {
         SessionState admin;
         const auto hello = Login(engine, admin, "admin", false);
         assert(hello.find("quorum_failover") != std::string::npos);
-        assert(hello.find("bootstrapped") != std::string::npos && hello.find("log_fetch") == std::string::npos);
+        assert(hello.find("bootstrapped") != std::string::npos);
         const auto show = Run(engine, admin, "SHOW REPLICATION GROUP");
         assert(show.starts_with("%11\r\n") && show.find(fixture.genesis) != std::string::npos &&
             show.find(group->roster_digest) != std::string::npos && show.find("chunks://b.example:4242/") != std::string::npos);
@@ -279,7 +275,6 @@ void BootstrapAndPeerAdmission() {
         assert(show.find("$4\r\nterm\r\n:0\r\n") != std::string::npos);
         assert(show.find("$11\r\ncommit_term\r\n:0\r\n") != std::string::npos);
         assert(show.find("$12\r\ncommit_index\r\n:0\r\n") != std::string::npos);
-        assert(show.find("log_fetch") == std::string::npos);
         AssertFenced(engine, admin);
         assert(Run(engine, admin, "GET BLOCK 0 0 FROM blocks").find(":42\r\n") != std::string::npos);
         Reject([&] { (void)catalog->Create("new", {1U, 1U, 2U, 2U, 8U}, {}); }, "read-only");
@@ -308,13 +303,20 @@ void BootstrapAndPeerAdmission() {
                 assert(Run(engine, live, refused).find("peer_mismatch") != std::string::npos);
             }
             const auto reply = Run(engine, live, peer);
-            assert(reply.starts_with("%8\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
-            assert(reply.find("$9\r\nlog_fetch\r\n#t\r\n") != std::string::npos);
+            assert(reply.starts_with("%7\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
+            assert(reply.find("log_fetch") == std::string::npos);
+            // The log has no statement of its own, and only an election has a
+            // leader that serves its directory.
+            for (const auto* removed : {"REPLICATION FETCH 0 0", "REPLICATION FETCH 0 0 OFFSET 0"})
+                assert(Run(engine, live, removed).starts_with("-ERR SYNTAX"));
+            for (const auto& fenced : {std::string("REPLICATION FETCH SNAPSHOT 0 0"),
+                    "REPLICATION FETCH TREE '" + std::string(64U, '0') + "'"})
+                assert(Run(engine, live, fenced).find("replication_fenced") != std::string::npos);
             assert(Run(engine, live, "PING") == "+PONG\r\n");
             assert(Run(engine, live, "SHOW REPLICATION GROUP").find("peer_connection") != std::string::npos);
             assert(Run(engine, duplicate, peer).find("duplicate_peer") != std::string::npos);
         }
-        assert(Run(engine, duplicate, peer).starts_with("%8\r\n"));
+        assert(Run(engine, duplicate, peer).starts_with("%7\r\n"));
         duplicate.replication_peer.reset();
         PeerDecision(engine, peer);
     }
@@ -649,9 +651,8 @@ void UpgradeLegacyEndpointAliases() {
             (void)Login(engine, session, "peer_b", true);
             AssertFenced(engine, session);
             const auto greeting = Run(engine, session, PeerHello("b", fixture.genesis, group->roster_digest));
-            assert(greeting.starts_with("%7\r\n") && greeting.find("log_fetch") == std::string::npos);
+            assert(greeting.starts_with("%7\r\n"));
             assert(Run(engine, session, "PING") == "+PONG\r\n");
-            assert(Run(engine, session, "REPLICATION FETCH 0 0").find("replication_fenced") != std::string::npos);
         }
         const auto current = *ReadDataDirManifest(fixture.root);
         assert(current.replication_log_required && !ReadReplicationDecision(fixture.root, current));
@@ -759,38 +760,6 @@ void LogPrefixReconciliation() {
     Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, "unsupported committed directory-log payload");
 }
 
-void FetchReplyFailpointsAreOneShot() {
-    const auto view = std::make_shared<const ReplicationLogFetchView>(ReplicationLogFetchView{
-        .entries = {{{1U, 1U}, {0x41U}}, {{1U, 2U}, {0x42U}}},
-        .prefixes = {{}, {}, {}},
-    });
-    const ReplicationGroup unarmed(std::nullopt, view);
-    const auto check = [&](const char* flag, DirectoryLogPosition preceding) {
-        std::unique_ptr<ReplicationGroup> armed;
-        {
-            txn_test::ScopedEnv enabled(flag, "1");
-            armed = std::make_unique<ReplicationGroup>(std::nullopt, view);
-        }
-        // The switch has already been removed from the environment when the requests run.
-        const auto normal = unarmed.FetchLog(preceding.term, preceding.index, 0U);
-        std::barrier start(2);
-        std::string first;
-        std::thread worker([&] {
-            start.arrive_and_wait();
-            first = armed->FetchLog(preceding.term, preceding.index, 0U);
-        });
-        start.arrive_and_wait();
-        const auto second = armed->FetchLog(preceding.term, preceding.index, 0U);
-        worker.join();
-        assert((first == normal) != (second == normal));
-        assert(armed->FetchLog(preceding.term, preceding.index, 0U) == normal);
-    };
-    check("CHUNKDB_FAILPOINT_REPLICATION_FETCH_ENTRY_BOUND_ONCE", {});
-    check("CHUNKDB_FAILPOINT_REPLICATION_FETCH_FIRST_ENTRY_BYTE_BOUND_ONCE", {});
-    check("CHUNKDB_FAILPOINT_REPLICATION_FETCH_BYTE_BOUND_ONCE", {1U, 1U});
-    check("CHUNKDB_FAILPOINT_REPLICATION_BAD_FINAL_PREFIX_ONCE", {1U, 2U});
-}
-
 std::array<ManagedCatalogEntry, 2U> PrepareCatalogHistory(const std::filesystem::path& root) {
     const auto before_users = ReadUsersFileImage(root).value();
     auto users = DecodeUsers(before_users);
@@ -840,11 +809,7 @@ void CheckReplayedCatalog(const Fixture& fixture, const ManagedCatalogEntry& exp
     const auto manifest = *ReadDataDirManifest(fixture.root);
     const auto log = ReplicationDirectoryLog::Read(fixture.root, manifest, std::nullopt).value();
     assert(log.applied() == 2U && log.committed() == 2U);
-    const auto& view = catalog->replication_group()->fetch_view;
-    const auto base = log.snapshot().entry.position;
-    assert(view && view->base == base);
-    const auto committed_count = static_cast<std::size_t>(log.committed() - base.index);
-    assert(std::ranges::equal(view->entries, log.entries().first(committed_count)));
+    assert(catalog->replication_group()->committed == log.applied_position());
     auto users = std::make_shared<UserRegistry>(fixture.root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
     CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
     SessionState observer;
@@ -854,7 +819,7 @@ void CheckReplayedCatalog(const Fixture& fixture, const ManagedCatalogEntry& exp
 }
 
 // Produce a checked after-image with the normal table writer on a private
-// copy. Managed client writes stay fenced throughout the transfer tests.
+// copy. Managed client writes stay fenced throughout these tests.
 std::filesystem::path PrepareTableImage(const Fixture& fixture, const std::filesystem::path& from,
     const std::string& name, const std::vector<std::string>& statements) {
     const auto image = fixture.temp.path() / name;
@@ -894,257 +859,11 @@ std::shared_ptr<UserRegistry> ManagedUsers(const std::filesystem::path& root) {
     return std::make_shared<UserRegistry>(root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
 }
 
-struct FakeSource {
-    std::shared_ptr<TableCatalog> catalog;
-    std::shared_ptr<UserRegistry> users;
-    CommandEngine engine;
-    SessionState peer;
-
-    explicit FakeSource(const Fixture& fixture)
-        : catalog(std::make_shared<TableCatalog>(fixture.Config(fixture.root, "a"))),
-          users(ManagedUsers(fixture.root)), engine(EngineConfig{.require_auth = true, .users = users}, catalog) {
-        (void)Login(engine, peer, "peer_b", true);
-        assert(Run(engine, peer, PeerHello("b", fixture.genesis, catalog->replication_group()->roster_digest))
-            .starts_with('%'));
-    }
-
-    ChunkReplyMap Query(std::string_view statement) {
-        const auto wire = Run(engine, peer, std::string(statement));
-        const auto reply = DecodeReplicationValue(wire);
-        assert(reply.type == '%');
-        ChunkReplyMap map;
-        for (std::size_t i = 0U; i < reply.items.size(); i += 2U) {
-            const auto& field = reply.items[i + 1U];
-            map.emplace(std::string(reply.items[i].text), ChunkReplyField{field.type,
-                field.type == '$' ? std::string(field.text) : std::to_string(field.unsigned_value)});
-        }
-        return map;
-    }
-
-    void Commit(std::vector<DirectoryLogEntry> entries) {
-        catalog->CatchUpReplication([&](const auto&, const ReplicationDirectoryLog& log) {
-            return ReplicationTransfer{.previous = log.applied_position(), .prefix = log.applied_prefix(),
-                .term = entries.back().position.term, .entries = std::move(entries)};
-        }, *users);
-    }
-};
-
-void RunningTableCatchUp() {
-    Fixture fixture;
-    const auto replica = fixture.temp.path() / "receiver";
-    std::filesystem::copy(fixture.root, replica, std::filesystem::copy_options::recursive);
-    const auto tables = PrepareTableImage(fixture);
-    const auto history = PrepareCatalogHistory(fixture.root);
-    FakeSource source(fixture);
-    const auto first = TableEntry(fixture.root, fixture.root / "tables", tables, history[0]);
-    source.Commit({{{1U, 1U}, first}});
-    {
-        auto catalog = std::make_shared<TableCatalog>(fixture.Config(replica, "b"));
-        auto users = ManagedUsers(replica);
-        CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
-        SessionState admin;
-        (void)Login(engine, admin, "admin", false);
-        SessionState observer;
-        (void)Login(engine, observer, "observer", false);
-        const auto read = "GET BLOCK 0 0 FROM blocks";
-        assert(Run(engine, admin, read) == "*1\r\n:42\r\n");
-        assert(Run(engine, observer, read).find("NO_TABLE") != std::string::npos);
-        std::barrier step(2);
-        bool pause = true;
-        const ReplicationFetch fetch = [&](const auto& membership, const auto& log) {
-            return ReceiveReplicationTransfer(membership, log, 1U, [&](std::string_view request) {
-                auto response = source.Query(request);
-                if (std::exchange(pause, false)) {
-                    step.arrive_and_wait();
-                    step.arrive_and_wait();
-                }
-                return response;
-            });
-        };
-        std::thread receiver([&] { catalog->CatchUpReplication(fetch, *users); });
-        step.arrive_and_wait();
-        source.Commit({{{1U, 2U}, EncodeManagedCatalogEntry(history[1])}});
-        assert(Run(engine, admin, read) == "*1\r\n:42\r\n");
-        step.arrive_and_wait();
-        receiver.join();
-        assert(Run(engine, observer, read) == "*1\r\n:73\r\n");
-        assert(catalog->replication_group()->fetch_view->committed().index == 1U);
-        // The imported term becomes the floor for later votes at once.
-        assert(catalog->replication_group()->term == 1U);
-        assert(ReadDataDirManifest(replica)->replication_term_vote == ReplicationTermVote{.term = 1U});
-        catalog->CatchUpReplication(fetch, *users);
-        assert(catalog->replication_group()->fetch_view->committed().index == 2U);
-        assert(catalog->replication_group()->fetch_view->prefixes == source.catalog->replication_group()->fetch_view->prefixes);
-        assert(ReadUsersFileImage(replica) == history[1].after_users);
-        AssertFenced(engine, admin);
-    }
-    auto catalog = std::make_shared<TableCatalog>(fixture.Config(replica));
-    auto users = ManagedUsers(replica);
-    CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
-    SessionState observer;
-    (void)Login(engine, observer, "observer", false);
-    assert(Run(engine, observer, "GET BLOCK 0 0 FROM blocks") == "*1\r\n:73\r\n");
-    std::ostringstream report;
-    assert(VerifyDataDirectory(replica, report).errors == 0U);
-    assert(catalog->replication_group()->fetch_view->committed().index == 2U);
-}
-
-// One table entry followed by enough catalog entries to compact the source.
-std::vector<DirectoryLogEntry> CompactedHistory(const Fixture& fixture, const std::filesystem::path& tables,
-    ManagedCatalogEntry& change) {
-    std::vector<DirectoryLogEntry> entries;
-    entries.push_back({{1U, 1U}, TableEntry(fixture.root, fixture.root / "tables", tables, change)});
-    for (std::uint64_t i = 2U; i <= 64U; ++i) {
-        AdvanceCatalog(change);
-        entries.push_back({{1U, i}, EncodeManagedCatalogEntry(change)});
-    }
-    return entries;
-}
-
-void RunningSnapshotCatchUp() {
-    Fixture fixture;
-    const auto replica = fixture.temp.path() / "receiver";
-    std::filesystem::copy(fixture.root, replica, std::filesystem::copy_options::recursive);
-    const auto tables = PrepareTableImage(fixture);
-    auto change = PrepareCatalogHistory(fixture.root).front();
-    FakeSource source(fixture);
-    auto entries = CompactedHistory(fixture, tables, change);
-    source.Commit(std::move(entries));
-    auto catalog = std::make_shared<TableCatalog>(fixture.Config(replica, "b"));
-    auto users = ManagedUsers(replica);
-    const auto* group = catalog->replication_group();
-    CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
-    SessionState admin;
-    (void)Login(engine, admin, "admin", false);
-    const auto read = "GET BLOCK 0 0 FROM blocks";
-    unsigned confirmations = 0U;
-    const ReplicationFetch fetch = [&](const auto& membership, const auto& log) {
-        return ReceiveReplicationTransfer(membership, log, 1U, [&](std::string_view statement) {
-            if (statement == "REPLICATION FETCH 1 64 OFFSET 0") {
-                // The staged snapshot still needs the peer. A slow or lost
-                // peer at this point must not hold back or fence statements.
-                assert(std::filesystem::exists(replica / ".chunkdb.lock" / "replication.stage"));
-                assert(group->publication.try_lock_shared());
-                group->publication.unlock_shared();
-                assert(Run(engine, admin, read) == "*1\r\n:42\r\n");
-                if (++confirmations == 1U) throw std::runtime_error("peer disconnected");
-            }
-            return source.Query(statement);
-        });
-    };
-    Reject([&] { catalog->CatchUpReplication(fetch, *users); }, "peer disconnected");
-    assert(!group->RecoveryRequired() && !std::filesystem::exists(replica / kReplicationInstallName));
-    assert(group->fetch_view->committed().index == 0U);
-    assert(Run(engine, admin, read) == "*1\r\n:42\r\n");
-    catalog->CatchUpReplication(fetch, *users);
-    assert(confirmations == 2U && !group->RecoveryRequired());
-    assert(group->fetch_view->base.index == 64U);
-    assert(Run(engine, admin, read) == "*1\r\n:73\r\n");
-}
-
-void SnapshotTransferRefusals() {
-    Fixture fixture;
-    const auto replica = fixture.temp.path() / "receiver";
-    std::filesystem::copy(fixture.root, replica, std::filesystem::copy_options::recursive);
-    const auto tables = PrepareTableImage(fixture);
-    { TableCatalog receiver(fixture.Config(replica, "b")); }
-    // A pending conversion must be refused before an entry reaches the log.
-    const auto conversion = tables / "blocks" / kNativeWalConversionFileName;
-    AtomicWrite(conversion, {0x41U}, true, true);
-    Reject([&] { (void)DescribeReplicationTree(tables); }, "unsafe table artifact path");
-    std::filesystem::remove(conversion);
-    auto change = PrepareCatalogHistory(fixture.root).front();
-    FakeSource source(fixture);
-    auto entries = CompactedHistory(fixture, tables, change);
-    source.Commit(std::move(entries));
-    assert(source.catalog->replication_group()->fetch_view->base.index == 64U);
-    const auto old_log = ReadTestFile(replica / kReplicationDirectoryLogName);
-    const auto old_tables = DescribeReplicationTree(replica / "tables");
-    const auto old_catalog = ReadCatalogRevision(replica);
-    const auto old_users = ReadUsersFileImage(replica);
-    const auto unknown = source.Query("REPLICATION FETCH TREE '" + std::string(64U, '0') + "'");
-    assert(unknown.at("state").text == "no_tree" && !unknown.contains("data"));
-    const auto& served = source.catalog->replication_group()->inventory->tables().records.tree;
-    const auto fetch_tree = "REPLICATION FETCH TREE '" + ReplicationDigestHex(served.digest) + "'";
-    assert(source.Query(fetch_tree).at("data").text.size() == served.record_bytes);
-    for (const auto* outside : {" OFFSET 99999999", " FILE 99999999", " FILE 0 OFFSET 99999999"})
-        assert(Run(source.engine, source.peer, fetch_tree + outside).find("INVALID_ARGUMENT") != std::string::npos);
-    SessionState stranger;
-    (void)Login(source.engine, stranger, "admin", false);
-    assert(Run(source.engine, stranger, fetch_tree).find("peer_required") != std::string::npos);
-    auto config = fixture.Config(replica);
-    enum class Damage { kDigest, kSize, kPiece, kArtifact, kTerm, kEpoch, kCatalog, kElection, kPrefix, kNone };
-    Damage damage = Damage::kNone;
-    config.replication_transfer = [&](const auto& membership, const auto& log) {
-        auto transfer = ReceiveReplicationTransfer(membership, log, 1U, [&](std::string_view statement) {
-            if (damage == Damage::kNone && statement == "REPLICATION FETCH 1 64 OFFSET 0") {
-                // Advance beyond the prepared candidate before guard rename.
-                // Confirmation must restart from the new base on this peer.
-                std::vector<DirectoryLogEntry> later;
-                for (std::uint64_t i = 65U; i <= 128U; ++i) {
-                    change.before_catalog = change.after_catalog;
-                    ++change.after_catalog.revision;
-                    later.push_back({{1U, i}, EncodeManagedCatalogEntry(change)});
-                }
-                source.Commit(std::move(later));
-            }
-            auto reply = source.Query(statement);
-            if (reply.at("state").text == "snapshot") {
-                if (damage == Damage::kDigest) reply.at("data").text.front() ^= 1;
-                if (damage == Damage::kSize) reply.at("snapshot_size").text = std::to_string(kReplicationSnapshotBytes + 1U);
-            } else if (reply.at("state").text == "tree") {
-                // A damaged piece fails by itself. A consistent piece with
-                // other bytes fails the checksum of its file.
-                auto& data = reply.at("data").text;
-                if (damage == Damage::kPiece) data.back() ^= 1;
-                if (damage == Damage::kArtifact && statement.find(" FILE ") != std::string_view::npos) {
-                    data.back() ^= 1;
-                    const auto checksum = crypto::Sha256Of(crypto::Bytes(data));
-                    reply.at("sha256").text.assign(checksum.begin(), checksum.end());
-                }
-            } else if (reply.at("state").text == "caught_up") {
-                if (damage == Damage::kTerm) reply.at("commit_term").text = "2";
-                if (damage == Damage::kPrefix) reply.at("preceding_prefix").text.front() ^= 1;
-            }
-            return reply;
-        });
-        auto& snapshot = transfer.snapshot.value();
-        if (damage == Damage::kEpoch) snapshot.tables.begin()->second = NewStoreId();
-        if (damage == Damage::kCatalog) {
-            auto other = change;
-            other.before_catalog.epoch = other.after_catalog.epoch = NewStoreId();
-            snapshot.boundary.entry.payload = EncodeManagedCatalogEntry(other);
-        }
-        if (damage == Damage::kElection)
-            snapshot.boundary.entry.payload = EncodeElectionEntry({ElectionRecord::kTermStart,
-                BootstrapConfiguration(membership), {}, {}});
-        return transfer;
-    };
-    for (const auto& [kind, reason] : std::array{
-            std::pair{Damage::kDigest, "snapshot checksum"}, std::pair{Damage::kSize, "snapshot header"},
-            std::pair{Damage::kPiece, "piece checksum"}, std::pair{Damage::kArtifact, "artifact checksum"},
-            std::pair{Damage::kTerm, "pinned term"}, std::pair{Damage::kEpoch, "table epoch"},
-            std::pair{Damage::kCatalog, "catalog epoch"},
-            std::pair{Damage::kElection, "cannot authorize election entries"},
-            std::pair{Damage::kPrefix, "prefix digest"}}) {
-        damage = kind;
-        Reject([&] { TableCatalog refused(config); }, reason);
-        assert(ReadTestFile(replica / kReplicationDirectoryLogName) == old_log);
-        assert(ReadCatalogRevision(replica) == old_catalog && ReadUsersFileImage(replica) == old_users);
-        assert(DescribeReplicationTree(replica / "tables") == old_tables);
-        assert(!std::filesystem::exists(replica / kReplicationInstallName));
-    }
-    damage = Damage::kNone;
-    {
-        auto catalog = std::make_shared<TableCatalog>(config);
-        assert(catalog->replication_group()->fetch_view->base.index == 128U);
-        assert(catalog->replication_group()->membership->local_member == "b");
-        assert(DescribeReplicationTree(replica / "tables") == DescribeReplicationTree(fixture.root / "tables"));
-        assert(std::filesystem::is_empty(StagedTrees(replica)));
-        assert(ReadCatalogRevision(replica) == change.after_catalog);
-    }
-    TableCatalog restarted(fixture.Config(replica));
-    assert(restarted.replication_group()->fetch_view->prefixes == source.catalog->replication_group()->fetch_view->prefixes);
+// Commits received entries to the closed member at `root`.
+void CommitEntries(const std::filesystem::path& root, std::span<const DirectoryLogEntry> entries) {
+    const ProcessLock lock(root);
+    auto log = ReplicationDirectoryLog::Read(root, ReadDataDirManifest(root).value(), std::nullopt).value();
+    assert(log.Append(log.last(), entries, entries.back().position.index) == entries.back().position);
 }
 
 std::size_t CountNames(const std::vector<std::uint8_t>& payload, bool creates, bool drops) {
@@ -1163,11 +882,11 @@ void CheckBlock(CommandEngine& engine, SessionState& session, const std::string&
     else assert(reply.find("NO_TABLE") != std::string::npos);
 }
 
-// One member follows every entry, one receives them together, and one gets
-// only a snapshot. All must reach the same names, epochs and version floor.
-void NamespaceCatchUp() {
+// One member replays every table entry by itself and one replays all of them
+// together. Both must reach the same names, epochs and version floor.
+void StartupReplaysTableNamespaces() {
     Fixture fixture;
-    const std::array members{fixture.temp.path() / "steps", fixture.temp.path() / "batch", fixture.temp.path() / "snapshot"};
+    const std::array members{fixture.temp.path() / "steps", fixture.temp.path() / "batch"};
     for (const auto& member : members)
         std::filesystem::copy(fixture.root, member, std::filesystem::copy_options::recursive);
     const auto created = PrepareTableImage(fixture, fixture.root, "created",
@@ -1180,162 +899,46 @@ void NamespaceCatchUp() {
     const auto floor = DataDirVersionFloor(ReadDataDirManifest(dropped.parent_path()).value());
     assert(floor != 0U);
     auto change = PrepareCatalogHistory(fixture.root).front();
-    FakeSource source(fixture);
-    const auto first = fixture.root / "tables";
+    for (const auto& member : members) { TableCatalog bootstrap(fixture.Config(member, "b")); }
     std::vector<DirectoryLogEntry> entries;
-    std::uint64_t index = 0U;
-    const auto fetch = [&](const auto& membership, const auto& log) {
-        return ReceiveReplicationTransfer(membership, log, 1U,
-            [&](std::string_view statement) { return source.Query(statement); });
-    };
-    {
-        auto catalog = std::make_shared<TableCatalog>(fixture.Config(members[0], "b"));
-        auto users = ManagedUsers(members[0]);
-        CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
-        SessionState admin;
-        (void)Login(engine, admin, "admin", false);
-        const auto step = [&](const std::filesystem::path& before, const std::filesystem::path& after) {
-            if (index != 0U) AdvanceCatalog(change);
-            entries.push_back({{1U, ++index}, TableEntry(fixture.root, before, after, change)});
-            // A reference stays small, whatever the tables hold.
-            assert(entries.back().payload.size() < EncodeManagedCatalogEntry(change).size() + 1024U);
-            source.Commit({entries.back()});
-            catalog->CatchUpReplication(fetch, *users);
-            assert(catalog->replication_group()->fetch_view->committed().index == index);
-            assert(ReadTableNamespace(members[0] / "tables") == ReadTableNamespace(after));
-        };
-        step(first, created);
-        assert(CountNames(entries.back().payload, true, false) == 1U);
-        CheckBlock(engine, admin, "extra", 1);
-        CheckBlock(engine, admin, "blocks", 42);
-        step(created, renamed);
-        assert(CountNames(entries.back().payload, false, false) == 2U);
-        CheckBlock(engine, admin, "blocks", 1);
-        CheckBlock(engine, admin, "moved", 42);
-        CheckBlock(engine, admin, "extra", std::nullopt);
-        step(renamed, replaced);
-        assert(CountNames(entries.back().payload, false, false) == 1U);
-        CheckBlock(engine, admin, "blocks", 300);
-        CheckBlock(engine, admin, "moved", 42);
-        step(replaced, dropped);
-        assert(CountNames(entries.back().payload, false, true) == 1U);
-        CheckBlock(engine, admin, "moved", std::nullopt);
-        assert(catalog->replication_group()->inventory->tables().version_floor == floor);
-    }
-    const auto check = [&](const std::filesystem::path& root) {
+    using Values = std::vector<std::pair<std::string, std::optional<int>>>;
+    const auto check = [&](const std::filesystem::path& root, const std::filesystem::path& tables, const Values& values) {
         auto catalog = std::make_shared<TableCatalog>(fixture.Config(root));
-        auto users = ManagedUsers(root);
-        CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
+        assert(catalog->replication_group()->committed == entries.back().position);
+        assert(ReadTableNamespace(root / "tables") == ReadTableNamespace(tables));
+        assert(std::filesystem::is_empty(StagedTrees(root)));
+        CommandEngine engine(EngineConfig{.require_auth = true, .users = ManagedUsers(root)}, catalog);
         SessionState admin;
         (void)Login(engine, admin, "admin", false);
-        CheckBlock(engine, admin, "blocks", 300);
-        CheckBlock(engine, admin, "moved", std::nullopt);
-        CheckBlock(engine, admin, "extra", std::nullopt);
-        assert(ReadTableNamespace(root / "tables") == ReadTableNamespace(dropped));
-        assert(catalog->replication_group()->inventory->tables().version_floor == floor);
+        for (const auto& [table, value] : values) CheckBlock(engine, admin, table, value);
+        return catalog->replication_group()->inventory->tables().version_floor;
+    };
+    const auto step = [&](const std::filesystem::path& before, const std::filesystem::path& after, const Values& values) {
+        if (!entries.empty()) AdvanceCatalog(change);
+        entries.push_back({{1U, entries.size() + 1U}, TableEntry(members[0], before, after, change)});
+        // A reference stays small, whatever the tables hold.
+        assert(entries.back().payload.size() < EncodeManagedCatalogEntry(change).size() + 1024U);
+        CommitEntries(members[0], std::span(entries).last(1U));
+        return check(members[0], after, values);
+    };
+    (void)step(members[0] / "tables", created, {{"extra", 1}, {"blocks", 42}});
+    assert(CountNames(entries.back().payload, true, false) == 1U);
+    (void)step(created, renamed, {{"blocks", 1}, {"moved", 42}, {"extra", std::nullopt}});
+    assert(CountNames(entries.back().payload, false, false) == 2U);
+    (void)step(renamed, replaced, {{"blocks", 300}, {"moved", 42}});
+    assert(CountNames(entries.back().payload, false, false) == 1U);
+    const Values last{{"blocks", 300}, {"moved", std::nullopt}, {"extra", std::nullopt}};
+    assert(step(replaced, dropped, last) == floor);
+    assert(CountNames(entries.back().payload, false, true) == 1U);
+
+    // Only the last tree is needed. The earlier digests link the history.
+    (void)StageLocalReplicationTree(members[1], dropped);
+    CommitEntries(members[1], entries);
+    for (const auto& member : members) {
+        assert(check(member, dropped, last) == floor);
         std::ostringstream report;
-        assert(VerifyDataDirectory(root, report).errors == 0U);
-    };
-    check(members[0]);
-    auto config = fixture.Config(members[1], "b");
-    config.replication_transfer = fetch;
-    { TableCatalog batch(config); assert(batch.replication_group()->fetch_view->entries.size() == index); }
-    check(members[1]);
-
-    std::vector<DirectoryLogEntry> tail;
-    while (index < 64U) {
-        AdvanceCatalog(change);
-        tail.push_back({{1U, ++index}, EncodeManagedCatalogEntry(change)});
+        assert(VerifyDataDirectory(member, report).errors == 0U);
     }
-    source.Commit(std::move(tail));
-    assert(source.catalog->replication_group()->fetch_view->base.index == 64U);
-    config = fixture.Config(members[2], "b");
-    config.replication_transfer = fetch;
-    { TableCatalog snapshot(config); assert(snapshot.replication_group()->fetch_view->base.index == 64U); }
-    check(members[2]);
-}
-
-// The source installs another tree while a member still copies the first one.
-void MovingSourceExtendsTheBatch() {
-    Fixture fixture;
-    const auto replica = fixture.temp.path() / "receiver";
-    std::filesystem::copy(fixture.root, replica, std::filesystem::copy_options::recursive);
-    const auto created = PrepareTableImage(fixture, fixture.root, "created",
-        {"CREATE TABLE extra (n u8) CHUNK 2 x 2", "SET BLOCK 0 0 IN extra n = 1"});
-    const auto updated = PrepareTableImage(fixture, created.parent_path(), "updated", {"SET BLOCK 0 0 IN extra n = 2"});
-    auto change = PrepareCatalogHistory(fixture.root).front();
-    FakeSource source(fixture);
-    const auto initial = fixture.temp.path() / "initial";
-    std::filesystem::copy(fixture.root / "tables", initial, std::filesystem::copy_options::recursive);
-    source.Commit({{{1U, 1U}, TableEntry(fixture.root, initial, created, change)}});
-    bool moved = false;
-    auto config = fixture.Config(replica, "b");
-    config.replication_transfer = [&](const auto& membership, const auto& log) {
-        return ReceiveReplicationTransfer(membership, log, 1U, [&](std::string_view statement) {
-            if (statement.find(" FILE ") != std::string_view::npos && !std::exchange(moved, true)) {
-                AdvanceCatalog(change);
-                source.Commit({{{1U, 2U}, TableEntry(fixture.root, created, updated, change)}});
-            }
-            return source.Query(statement);
-        });
-    };
-    auto catalog = std::make_shared<TableCatalog>(config);
-    assert(moved && catalog->replication_group()->fetch_view->committed().index == 2U);
-    auto users = ManagedUsers(replica);
-    CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
-    SessionState admin;
-    (void)Login(engine, admin, "admin", false);
-    CheckBlock(engine, admin, "extra", 2);
-}
-
-// The old table is parked and the new one is not yet in place. That state
-// must stay private, although the name exists before and after the change.
-void EpochReplacementHidesTheGap() {
-    Fixture fixture;
-    const auto replica = fixture.temp.path() / "receiver";
-    std::filesystem::copy(fixture.root, replica, std::filesystem::copy_options::recursive);
-    const auto replaced = PrepareTableImage(fixture, fixture.root, "replaced",
-        {"DROP TABLE blocks", "CREATE TABLE blocks (n u8) CHUNK 2 x 2", "SET BLOCK 0 0 IN blocks n = 9"});
-    const auto change = PrepareCatalogHistory(fixture.root).front();
-    FakeSource source(fixture);
-    source.Commit({{{1U, 1U}, TableEntry(fixture.root, fixture.root / "tables", replaced, change)}});
-    auto catalog = std::make_shared<TableCatalog>(fixture.Config(replica, "b"));
-    auto users = ManagedUsers(replica);
-    CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
-    SessionState admin;
-    (void)Login(engine, admin, "admin", false);
-    CheckBlock(engine, admin, "blocks", 42);
-    const auto before = ReadCatalogRevision(replica);
-    std::barrier step(2);
-    bool paused = false;
-    struct ResetObserver {
-        ~ResetObserver() { SetDirectorySyncObserverForTests({}); }
-    } reset_observer;
-    SetDirectorySyncObserverForTests([&](const auto&) {
-        if (paused || std::filesystem::exists(replica / "tables")) return;
-        paused = true;
-        step.arrive_and_wait();
-        step.arrive_and_wait();
-    });
-    std::thread receiver([&] {
-        catalog->CatchUpReplication([&](const auto& membership, const auto& log) {
-            return ReceiveReplicationTransfer(membership, log, 1U,
-                [&](std::string_view statement) { return source.Query(statement); });
-        }, *users);
-    });
-    step.arrive_and_wait();
-    // The catalog, the applied position and the statement gate still belong
-    // to the previous cut.
-    assert(!std::filesystem::exists(replica / kReplicationAppliedName) && ReadCatalogRevision(replica) == before);
-    assert(!catalog->replication_group()->publication.try_lock_shared());
-    std::string seen;
-    std::thread reader([&] { seen = Run(engine, admin, "GET BLOCK 0 0 FROM blocks"); });
-    step.arrive_and_wait();
-    receiver.join();
-    reader.join();
-    assert(paused && seen == "*1\r\n:9\r\n");
-    assert(catalog->replication_group()->fetch_view->committed().index == 1U);
-    assert(ReadCatalogRevision(replica) == change.after_catalog);
 }
 
 // Serves the pieces of a prepared tree and counts them.
@@ -1498,7 +1101,7 @@ void TableEntryRefusals() {
     assert(VerifyDataDirectory(fixture.root, pending).errors == 0U);
     assert(pending.str().find("replication_apply_pending") != std::string::npos);
     TableCatalog recovered(fixture.Config(fixture.root));
-    assert(recovered.replication_group()->fetch_view->committed().index == 1U);
+    assert(recovered.replication_group()->committed == entries.front().position);
 }
 
 void StartupCatalogReplay() {
@@ -1786,7 +1389,7 @@ void ReplicationTermVoteStorage() {
     {
         auto member = std::make_shared<TableCatalog>(fixture.Config(fixture.root));
         assert(member->replication_group()->term == 7U);
-        assert(member->replication_group()->fetch_view->committed() == DirectoryLogPosition{});
+        assert(member->replication_group()->committed == DirectoryLogPosition{});
         CommandEngine engine(EngineConfig{.require_auth = false}, member);
         SessionState monitor;
         (void)Run(engine, monitor, "HELLO 3");
@@ -1962,7 +1565,7 @@ void ReplicationTermVoteManifestCapacity() {
         const bool upgraded = spare == empty_vote_bytes;
         const auto check = [&](CatalogConfig config) {
             auto member = std::make_shared<TableCatalog>(std::move(config));
-            assert(member->access_mode() == AccessMode::kReadOnly && member->replication_group()->fetch_view);
+            assert(member->access_mode() == AccessMode::kReadOnly && member->replication_group()->committed);
             assert(member->replication_group()->term.has_value() == upgraded);
             CommandEngine engine(EngineConfig{.require_auth = false}, member);
             SessionState monitor;
@@ -1979,46 +1582,6 @@ void ReplicationTermVoteManifestCapacity() {
         assert(disk.options == seed.options && disk.features.compat == seed.features.compat);
         check(fixture.Config(fixture.root));
         assert(ReadTestFile(path) == before);
-    }
-}
-
-void PinnedCatchUpRequiresPreElectionState() {
-    Fixture fixture;
-    { TableCatalog member(fixture.Config(fixture.root, "a")); }
-    const auto history = PrepareCatalogHistory(fixture.root);
-    const std::array prefix{DirectoryLogEntry{{6U, 1U}, EncodeManagedCatalogEntry(history.front())}};
-    const std::vector suffix{DirectoryLogEntry{{7U, 2U}, EncodeManagedCatalogEntry(history.back())}};
-    const auto log_path = fixture.root / kReplicationDirectoryLogName;
-    {
-        const ProcessLock writer(fixture.root);
-        const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
-        auto admitted = ReadDataDirManifest(fixture.root).value();
-        auto log = ReplicationDirectoryLog::Read(fixture.root, admitted, std::nullopt).value();
-        assert(log.Append({}, prefix, 1U) == prefix.back().position);
-    }
-    { TableCatalog member(fixture.Config(fixture.root)); }
-    const auto before_log = ReadTestFile(log_path);
-    const auto before_applied = ReadTestFile(fixture.root / kReplicationAppliedName);
-    for (const auto& state : {ReplicationTermVote{6U, "b"}, ReplicationTermVote{8U, "b"}, ReplicationTermVote{9U, {}}}) {
-        {
-            const ProcessLock writer(fixture.root);
-            const ProcessLock serving(fixture.root, ProcessLock::Mode::kServingManaged);
-            auto admitted = ReadDataDirManifest(fixture.root).value();
-            PersistReplicationTermVote(fixture.root, admitted, state);
-        }
-        bool fetched = false;
-        auto config = fixture.Config(fixture.root);
-        config.replication_transfer = [&](const auto&, const ReplicationDirectoryLog& log) {
-            fetched = true;
-            assert(log.applied_position() == prefix.back().position && log.last() == prefix.back().position);
-            return ReplicationTransfer{.previous = log.applied_position(), .prefix = log.applied_prefix(),
-                .term = suffix.back().position.term, .entries = suffix};
-        };
-        Reject([&] { TableCatalog refused(config); }, "catch-up now requires an authenticated current leader");
-        assert(!fetched);
-        assert(ReadTestFile(log_path) == before_log);
-        assert(ReadTestFile(fixture.root / kReplicationAppliedName) == before_applied);
-        assert(ReadDataDirManifest(fixture.root)->replication_term_vote == state);
     }
 }
 
@@ -2564,6 +2127,63 @@ void CatalogApplyCrashBoundaries(const std::filesystem::path& executable) {
     }
 }
 
+// The member stops at each step of replacing a table with another epoch from
+// its own log. No other member is there to help the restart.
+void TableReplayCrashBoundaries(const std::filesystem::path& executable) {
+    for (const auto* point : {
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_BEFORE_GUARD_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_GUARD_RENAME_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_GUARD_SYNC_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_PARK_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_TABLES_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_LOG_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_APPLIED_ONCE",
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_RETIRED_ONCE"}) {
+        Fixture fixture;
+        const auto tables = PrepareTableImage(fixture, fixture.root, "replaced",
+            {"DROP TABLE blocks", "CREATE TABLE blocks (n u8) CHUNK 2 x 2", "SET BLOCK 0 0 IN blocks n = 91"});
+        const auto change = PrepareCatalogHistory(fixture.root).front();
+        { TableCatalog member(fixture.Config(fixture.root, "a")); }
+        const std::array entries{DirectoryLogEntry{{1U, 1U},
+            TableEntry(fixture.root, fixture.root / "tables", tables, change)}};
+        CommitEntries(fixture.root, entries);
+        assert(Child(executable, {"--apply-child", fixture.root.string(), point}) == 86);
+        const auto guard = fixture.root / kReplicationInstallName;
+        const auto stage = fixture.root / ".chunkdb.lock" / "replication.stage";
+        if (std::string_view(point).ends_with("PARK_ONCE")) {
+            // Between the two moves the name belongs to neither epoch.
+            assert(!std::filesystem::exists(fixture.root / "tables"));
+            std::ostringstream pending;
+            assert(VerifyDataDirectory(fixture.root, pending).errors == 0U);
+            assert(pending.str().find("replication_install_pending") != std::string::npos);
+            const auto refuse = [&](const std::filesystem::path& path, std::string_view detail) {
+                const auto checked = ReadTestFile(path);
+                auto broken = checked;
+                broken.back() ^= 1U;
+                AtomicWrite(path, broken, true, true);
+                Reject([&] { TableCatalog member(fixture.Config(fixture.root)); }, detail);
+                assert(!std::filesystem::exists(fixture.root / "tables"));
+                AtomicWrite(path, checked, true, true);
+            };
+            refuse(guard, "install guard checksum");
+            refuse(stage / kReplicationAppliedName, "guarded successor");
+        }
+        for (unsigned start = 0U; start < 2U; ++start) {
+            const auto catalog = std::make_shared<TableCatalog>(fixture.Config(fixture.root));
+            assert(catalog->replication_group()->committed == entries.back().position);
+            CommandEngine engine(EngineConfig{.require_auth = true, .users = ManagedUsers(fixture.root)}, catalog);
+            SessionState admin;
+            (void)Login(engine, admin, "admin", false);
+            CheckBlock(engine, admin, "blocks", 91);
+            assert(ReadTableNamespace(fixture.root / "tables") == ReadTableNamespace(tables));
+            assert(!std::filesystem::exists(guard) && !std::filesystem::exists(stage));
+            assert(std::filesystem::is_empty(StagedTrees(fixture.root)));
+        }
+        std::ostringstream report;
+        assert(VerifyDataDirectory(fixture.root, report).errors == 0U);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2615,6 +2235,7 @@ int main(int argc, char** argv) {
         LogCrashBoundaries(argv[0]);
         CatalogCompactionAndSuffixReplay(argv[0]);
         CatalogApplyCrashBoundaries(argv[0]);
+        TableReplayCrashBoundaries(argv[0]);
         return 0;
     }
     assert(argc == 1);
@@ -2632,13 +2253,7 @@ int main(int argc, char** argv) {
     InterruptedUpgradeFencesAppend();
     LogSyncErrorFencesInstance();
     LogPrefixReconciliation();
-    FetchReplyFailpointsAreOneShot();
-    RunningTableCatchUp();
-    RunningSnapshotCatchUp();
-    SnapshotTransferRefusals();
-    NamespaceCatchUp();
-    MovingSourceExtendsTheBatch();
-    EpochReplacementHidesTheGap();
+    StartupReplaysTableNamespaces();
     StagedTreeResumes();
     StagedTreeReusesFiles();
     TableEntryRefusals();
@@ -2659,5 +2274,4 @@ int main(int argc, char** argv) {
     ReplicationTermUpgradeReclaimsManifestTemporary();
     RestartConfirmsTermAndVoteBeforeAdmission();
     ReplicationTermVoteManifestCapacity();
-    PinnedCatchUpRequiresPreElectionState();
 }

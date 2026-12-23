@@ -127,6 +127,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/user_registry.cpp
     src/user_admission.cpp
     src/verify.cpp
+    src/verify_archive.cpp
     src/chunk_check.cpp
     src/quarantine_record.cpp
     src/durability_io.cpp
@@ -214,6 +215,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/managed_commit.cpp
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
+    src/replication_members.cpp
     src/replication_snapshot.cpp
     src/replication_tree.cpp
     src/replication_transfer.cpp
@@ -837,6 +839,11 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME file_permissions COMMAND chunkdb_file_permissions_test)
     set_tests_properties(file_permissions PROPERTIES TIMEOUT 120)
 
+    add_executable(chunkdb_secret_file_test tests/secret_file_tests.cpp)
+    target_link_libraries(chunkdb_secret_file_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_secret_file_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME secret_file COMMAND chunkdb_secret_file_test)
+
     add_executable(chunkdb_users_file_test tests/users_file_tests.cpp)
     target_link_libraries(chunkdb_users_file_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_users_file_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -883,6 +890,12 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME feature_activation_records COMMAND chunkdb_feature_activation_records_test)
     set_tests_properties(feature_activation_records PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_entry_test tests/replication_entry_tests.cpp)
+    target_link_libraries(chunkdb_replication_entry_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_entry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_entry COMMAND chunkdb_replication_entry_test)
+    set_tests_properties(replication_entry PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_replication_group_test tests/replication_group_tests.cpp)
     target_link_libraries(chunkdb_replication_group_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_group_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -896,6 +909,11 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME replication_election COMMAND chunkdb_replication_election_test)
     chunkdb_add_crash_test(replication_election_crash chunkdb_replication_election_test --crash)
     set_tests_properties(replication_election replication_election_crash PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_replication_members_test tests/replication_members_tests.cpp)
+    target_link_libraries(chunkdb_replication_members_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_members_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_members COMMAND chunkdb_replication_members_test)
 
     add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
     target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
@@ -1002,9 +1020,6 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_writes_process COMMAND chunkdb_server_process_test --replication-sync-writes
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_writes_process PROPERTIES TIMEOUT 180)
-            chunkdb_add_crash_test(replication_catch_up_crash chunkdb_server_process_test --replication-catch-up-crash
-                $<TARGET_FILE:chunkdb_server>)
-            set_tests_properties(replication_catch_up_crash PROPERTIES TIMEOUT 180)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1647,8 +1662,10 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_exporter_test
         chunkdb_expr_test
         chunkdb_feature_activation_records_test
+        chunkdb_replication_entry_test
         chunkdb_replication_group_test
         chunkdb_replication_election_test
+        chunkdb_replication_members_test
         chunkdb_replication_writes_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
@@ -1695,6 +1712,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_schema_versions_test
         chunkdb_scram_test
         chunkdb_secondary_index_test
+        chunkdb_secret_file_test
         chunkdb_sectioned_chunk_form_test
         chunkdb_security_regression_test
         chunkdb_server_backup_protocol_test
@@ -1804,8 +1822,10 @@ if(CHUNKDB_BUILD_TESTS)
         feed_migrations_fence
         migrations_records
         feature_activation_records
+        replication_entry
         replication_group
         replication_election
+        replication_members
         replication_writes
         migrations_engine
         feed_slot_records
@@ -1873,6 +1893,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunk_write_memory
         crypto
         scram
+        secret_file
         users_file
         file_permissions
         user_registry

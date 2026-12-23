@@ -679,9 +679,9 @@ void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::
     turn.Finish(nullptr);
 }
 
-void ReplicationWrites::AwaitTableChange() {
+bool ReplicationWrites::AwaitTableChange(std::stop_token stop) {
     std::unique_lock lock(mutex_);
-    change_done_.wait(lock, [&] { return !change_; });
+    return change_done_.wait(lock, stop, [&] { return !change_; });
 }
 
 void ReplicationWrites::SetTableChangeHookForTests(std::function<void(const std::string& table)> hook) {
@@ -713,6 +713,8 @@ void ReplicationWrites::BeginTableChange(const DirectoryLogEntry& entry, std::st
     {
         std::lock_guard lock(mutex_);
         change_.emplace(TableChange{.position = entry.position, .table = std::move(table), .bytes = entry.payload.size()});
+        // A copy has pins that this change may need.
+        (void)cut_abort_.request_stop();
         const auto found = pending_.find(entry.position.index);
         if (found != pending_.end() && found->second->position == entry.position && found->second->exclusive) {
             found->second->state = PendingWrite::State::kTurn;
@@ -852,19 +854,21 @@ bool ReplicationWrites::Step() {
         worked = true;
     }
     DirectoryLogPosition cursor{};
-    try {
-        // An installed directory can replace the log between two entries.
-        for (;;) {
-            (void)apply_.Enter();
-            const WriteGate::Hold apply(apply_);
+    // An installed directory can replace the log between two entries.
+    for (;;) {
+        (void)apply_.Enter();
+        const WriteGate::Hold apply(apply_);
+        try {
             cursor = cursor_;
             if (cursor_.index >= progress.ready || TablesFallBehind()) break;
             Apply(election_->ReadyEntry(cursor_.index + 1U));
             worked = true;
+        } catch (const std::exception& error) {
+            // The tables can have a part of the entry. A copy that waits for
+            // the gate must find this member failed.
+            if (!Failed()) Fail(error);
+            return true;
         }
-    } catch (const std::exception& error) {
-        if (!Failed()) Fail(error);
-        return true;
     }
     // The term start is applied, and with it everything before it. No entry
     // of this term can follow it before the sequence opens, so its revisions
@@ -1096,6 +1100,78 @@ std::shared_ptr<const DirectoryCopy> ReplicationWrites::CurrentCopy() {
     return copy_;
 }
 
+// Two copies exclude each other until their cuts, and each excludes the
+// statements that close a table for their own entry.
+class ReplicationWrites::CopyCut final : public BackupCut {
+  public:
+    CopyCut(ReplicationWrites& owner, std::function<void(DirectoryLogPosition)> sample)
+        : owner_(owner), sample_(std::move(sample)) {}
+
+    void Await(const BackupCancel& cancelled) override {
+        if (!exclusive_hold_) {
+            if (!owner_.exclusive_.Enter(cancelled)) throw std::runtime_error("backup cancelled");
+            exclusive_hold_ = WriteGate::Hold(owner_.exclusive_);
+        }
+        // Here the change can still get every pin.
+        if (!owner_.AwaitTableChange(cancelled)) throw std::runtime_error("backup cancelled");
+        RequireApplying();
+    }
+
+    bool Pause(const std::function<bool()>& current, const BackupCancel& cancelled) override {
+        std::stop_source given_up;
+        {
+            std::lock_guard lock(owner_.mutex_);
+            if (owner_.change_) return false;
+            // From here a change that begins ends the wait below. Otherwise
+            // the applying thread could take the gate again first, and wait
+            // under it for the end of that change.
+            owner_.cut_abort_ = given_up;
+        }
+        const std::stop_callback forward(cancelled, [&] { (void)given_up.request_stop(); });
+        if (!owner_.apply_.Enter(given_up.get_token())) {
+            if (cancelled.stop_requested()) throw std::runtime_error("backup cancelled");
+            return false;
+        }
+        WriteGate::Hold apply(owner_.apply_);
+        {
+            // The position can have passed a change that still runs.
+            std::lock_guard lock(owner_.mutex_);
+            if (owner_.change_) return false;
+        }
+        RequireApplying();
+        if (!current()) return false;
+        apply_hold_ = std::move(apply);
+        return true;
+    }
+
+    BackupReplicationCut Resume() override {
+        const auto position = owner_.cursor_;
+        const auto prefix = owner_.election_->AppliedCut(position);
+        if (!prefix) owner_.Refuse("replication_fenced");
+        const auto& membership = owner_.catalog_.replication_group()->membership.value();
+        BackupReplicationCut cut{.group = membership.group, .genesis = membership.genesis,
+            .member = membership.local_member, .term = position.term, .index = position.index, .prefix = *prefix};
+        if (sample_) sample_(position);
+        apply_hold_.Release();
+        exclusive_hold_.Release();
+        return cut;
+    }
+
+  private:
+    void RequireApplying() const {
+        if (owner_.Failed()) owner_.Refuse("replication_fenced");
+    }
+
+    ReplicationWrites& owner_;
+    const std::function<void(DirectoryLogPosition)> sample_;
+    WriteGate::Hold exclusive_hold_{};
+    WriteGate::Hold apply_hold_{};
+};
+
+std::unique_ptr<BackupCut> ReplicationWrites::CutForCopy(std::function<void(DirectoryLogPosition)> sample) {
+    return std::make_unique<CopyCut>(*this, std::move(sample));
+}
+
 void ReplicationWrites::MakeCopy(std::stop_token stop) {
     std::shared_ptr<DirectoryCopy> previous;
     BackupOptions options;
@@ -1118,6 +1194,10 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
         copy_wanted_ = false;
     };
     try {
+        // A later loss of the leadership stops this copy. After an earlier one
+        // nothing would, and its pins could hold up an installed directory
+        // that keeps the apply gate.
+        if (ServingTerm() == 0U) throw std::runtime_error("only a leader copies its directory for another member");
         const auto& root = catalog_.data_dir();
         const auto& membership = catalog_.replication_group()->membership.value();
         const auto copies = root / ".chunkdb.lock" / kCopiesName;
@@ -1129,24 +1209,15 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
         RetainedCommits commits;
         std::uint64_t version_floor = 0U;
         {
-            const auto enter = [cancelled = options.cancelled](WriteGate& gate) {
-                if (!gate.Enter(cancelled)) throw std::runtime_error("the copy was cancelled");
-                return WriteGate::Hold(gate);
-            };
-            auto exclusive = enter(exclusive_);
-            WriteGate::Hold apply;
-            // The tables are pinned by then. A statement that closes one waits
-            // for the pins, and before them its writers can still finish.
-            options.before_cut = [&] { apply = enter(apply_); };
-            options.at_cut = [&] {
-                boundary = election_->CutAt(cursor_);
+            const auto cut = CutForCopy([&](DirectoryLogPosition position) {
+                boundary = election_->CutAt(position);
                 if (!boundary) throw std::runtime_error("the leadership changed before the cut");
-                hold_.store(cursor_.index);
+                hold_.store(position.index);
                 commits = {.last_txn = catalog_.last_txn_.load(), .requests = catalog_.Requests().Records()};
                 version_floor = catalog_.version_floor_;
-                apply.Release();
-                exclusive.Release();
-            };
+            });
+            options.private_copy = true;
+            options.cut = cut.get();
             for (const auto& table : catalog_.BackupTo(copy->directory, options).tables)
                 AtomicWrite(copy->directory / "tables" / table.name / kTablePositionFileName,
                     SerializeTablePosition(table.revision), false, false, nullptr, nullptr, false);

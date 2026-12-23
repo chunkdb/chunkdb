@@ -41,15 +41,10 @@ struct DefinitionEntry;
 class ReplicationGroup;
 struct ReplicationElectionOptions;
 struct ReplicationWriteOptions;
-class ReplicationDirectoryLog;
-struct ReplicationMembership;
-struct ReplicationTransfer;
 struct ReplicationTree;
 struct ElectionDirectory;
 struct ReceivedSnapshot;
 class ReplicationGenesis;
-using ReplicationFetch = std::function<ReplicationTransfer(
-    const ReplicationMembership&, const ReplicationDirectoryLog&)>;
 struct DirectoryLogEntry;
 struct BackupOptions;
 struct BackupResult;
@@ -179,9 +174,7 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
-    // Fetches a checked committed cut under exclusive startup admission.
-    ReplicationFetch replication_transfer{};
-    // Excludes `replication_transfer`. The election owns the directory log.
+    // The election owns the directory log.
     std::shared_ptr<const ReplicationElectionOptions> replication_elections{};
     // Switches a managed directory to synchronous writes for good, and holds
     // their limits afterwards. Requires elections.
@@ -782,12 +775,10 @@ class TableCatalog {
     // Local role summary for HELLO, without inspecting individual stores.
     [[nodiscard]] std::string_view ReplicationRole() const;
     [[nodiscard]] const ReplicationGroup* replication_group() const noexcept { return replication_group_.get(); }
-    // Fetch and stage while statements keep reading the old cut, then publish
-    // under exclusive admission. A failure before that leaves the member
-    // serving. A later one fences statements until a restart recovers the cut.
-    void CatchUpReplication(const ReplicationFetch& fetch, UserRegistry& users);
-    // The same two phases for a complete directory from the elected leader,
-    // while this member takes part in the election.
+    // Fetch and stage a complete directory from the elected leader while
+    // statements keep reading the old cut, then publish it under exclusive
+    // admission. A failure before that leaves the member serving. A later one
+    // fences statements until a restart recovers the cut.
     void InstallElectionDirectory(const ElectionDirectory& source, ReceivedSnapshot& snapshot,
         const std::function<void(const ReplicationTree&, const std::map<std::string, StoreId, std::less<>>&)>& stage,
         UserRegistry& users);
@@ -1051,6 +1042,11 @@ class TableCatalog {
     // Migrate for a request with steps after it: every step of one table is
     // applied under one migration decision, or none is.
     [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
+    struct PreparedUnit;
+    // Publishes a prepared unit and returns its tables to service together.
+    // `decide` makes the unit durable, runs its argument once after that and
+    // only then replaces the files of the unit. Needs operations_mutex_.
+    void PublishUnit(PreparedUnit& unit, const std::function<void(const std::function<void()>&)>& decide);
     // Waits for the table's commands, writes its batched writes to their WALs,
     // replaces its manifest with `change` applied (atomically, synced) and
     // reopens it with `options`. Before the manifest is replaced a failure
@@ -1155,7 +1151,11 @@ class TableCatalog {
     [[nodiscard]] std::shared_lock<BackupMaintenanceGate> LockFeatureMetadataShared();
     [[nodiscard]] std::unique_lock<BackupMaintenanceGate> LockFeatureMetadata();
     // The stream's staging lease can finish on a different thread from the cut.
+    // A private copy for another member runs beside it.
     std::atomic_flag backup_active_{};
+    // The staging directories of running backups and copies, by name.
+    std::mutex backup_staging_mutex_;
+    std::set<std::string> live_backup_staging_;
     // Slow metadata admission only; ordinary read/write leases do not take it.
     BackupMaintenanceGate feature_metadata_gate_;
     std::atomic<bool> write_tags_enabled_{false};

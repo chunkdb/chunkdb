@@ -158,6 +158,10 @@ class ReplicationElection {
     // The same for a leader with synchronous writes, at an entry of its term
     // that its tables have.
     [[nodiscard]] std::optional<DirectoryLogSnapshot> CutAt(DirectoryLogPosition position) const;
+    // The prefix digest at a committed position that the log still reaches, on
+    // any member and in any term: every later leader keeps such a prefix.
+    // Nothing once this member is fenced.
+    [[nodiscard]] std::optional<crypto::Sha256Digest> AppliedCut(DirectoryLogPosition position) const;
     // Replace the whole directory with a snapshot from `source`. Staging runs
     // without the lock. `admit` then takes exclusive publication admission,
     // which can wait for a long statement while peer messages go on. If the

@@ -2,7 +2,7 @@
 
 Chunkdb replicates individual tables asynchronously. A relay reads `WATCH table REPLICATION` on the primary and sends pushes to `APPLY` on a separate server. The follower serves reads and can be promoted manually. Primary write acknowledgements use the primary's local durability mode. See the [durability contract](durability/primary-loss.md#replication-and-loss-of-a-primary).
 
-For a managed directory, [catch up a member](reference/server/replication-group.md#catch-up-before-serving-reads) from a trusted roster member using the source's committed term. A lagging member requests a snapshot automatically when the source has compacted its log. Use [running catch-up](reference/server/replication-group.md#keep-a-running-member-caught-up) for repeated transfers. Keep the [install guard and staging directory](reference/server/replication-group.md#recover-an-interrupted-transfer) intact after an interruption. Once the members hold the same cut, they can [elect a leader and change voters](reference/server/replication-group.md#elect-a-leader-and-change-voters).
+The members of a managed group [elect a leader and change voters](reference/server/replication-group.md#elect-a-leader-and-change-voters). The leader brings a member that has fallen behind up to date. Keep the [install guard and staging directory](reference/server/replication-group.md#recover-an-interrupted-transfer) intact after an interruption.
 
 A replication group can also take writes synchronously: the elected leader acknowledges a write once a majority of members has it durable, and another member takes over when it fails. [Take writes with a quorum](reference/server/replication-group.md#take-writes-with-a-quorum)
 

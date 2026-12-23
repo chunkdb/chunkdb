@@ -24,7 +24,7 @@ Bootstrap publishes this option after it seals the [genesis cut](replication-gen
 
 Version 3 records the current term and vote in the same checked root manifest as the local member and its roster. Term zero requires an empty vote. A nonempty vote must name an identity in the stored roster and requires distinct roster endpoints. The record cannot coexist with a pending bootstrap decision.
 
-Startup upgrades the option after membership admission, local replay and any configured startup catch-up. An empty vote adds nine bytes. If the replacement would exceed the checked manifest's 64 KiB limit, startup retains version 2 and preserves all options. The upgrade initializes the term to the last durable directory-log term, or zero at genesis. An import that leaves a higher durable log term raises the local term and leaves the vote empty in that higher term. Restart otherwise preserves the recorded term and vote. The roster digest, bootstrap decision, directory-log membership digest and normalized genesis manifest exclude the term and vote.
+Startup upgrades the option after membership admission and local replay. An empty vote adds nine bytes. If the replacement would exceed the checked manifest's 64 KiB limit, startup retains version 2 and preserves all options. The upgrade initializes the term to the last durable directory-log term, or zero at genesis. A higher durable log term raises the local term and leaves the vote empty in that term. Restart otherwise preserves the recorded term and vote. The roster digest, bootstrap decision, directory-log membership digest and normalized genesis manifest exclude the term and vote.
 
 Version 4 preserves the version 3 layout. It records that the member has entered elections, even with an empty vote and no entries from that term. Version 5 has the same layout and records that the directory has [synchronous writes](../reference/server/replication-group.md#take-writes-with-a-quorum). The normalized bootstrap encoding always uses base version 1 for identity checks. The optional learner bit and mask are part of this encoding in every version. The term, vote and participation flag are excluded from the identity digest.
 
@@ -66,10 +66,6 @@ Retained entries start at the base index plus one. The base term and retained te
 A compacted log requires the version 1 applied-position record at or beyond the base. To verify its proof, extend the stored preceding-prefix digest using the base term, index and payload, then extend it through the retained entries up to the applied index. At base index 1 the preceding digest is all zero. The first retained committed entry must name the base after-images as its predecessors. An apply decision must name a retained entry above the base. If a matching append would exceed the bounds, the same replacement can advance the base through the verified applied index and publish the append.
 
 New members start with log version 2. After replay, startup compacts the applied entries into the base when there are at least 64 of them or when the base and entries it would drop reach 32 MiB.
-
-An authenticated [peer fetch](../protocol/replication-group.md#fetch-committed-log-entries) serves individual fields and payload fragments from the confirmed committed range. A matched preceding position also returns its applied-prefix digest, computed from the base and retained entries. The local log header, inventory and applied-position record stay local. The base position is available as a match boundary. Requests below it receive the snapshot-required state.
-
-Catch-up checks the received prefix and after-images before appending a committed suffix. The local membership and inventory bindings continue to identify the receiver's own directory.
 
 ## Managed catalog replay
 

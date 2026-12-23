@@ -30,6 +30,8 @@ A waiting statement keeps its table lease. `WATCH` closes lease admission and wa
 
 A writer takes its request ID, table leases, claims and chunk mutexes, then the order mutex, the coordinator mutex and the election mutex. It releases everything but claims and leases before it waits. The applier takes table leases, the index staging lock and chunk mutexes, and never waits for a claim or the order mutex. It can wait for a checkpoint of a chunk at its backlog bound, so nothing that waits for a commit may run on the shared maintenance workers: expiry sweeps have one worker of their own here. A statement that waits for its turn and the cut of a directory copy exclude each other, because each would hold what the other needs from the applier. They take one gate in the order of arrival. A statement leaves the queue on `CANCEL`, at its timeout or at the quorum timeout, before it has decided anything.
 
+The applying thread holds its own gate for each entry, and it can wait there for a change of a table that runs beside it. That change waits until no copy has the table pinned. A copy therefore never waits for the apply gate with its pins while such a change runs. A change that begins ends the wait. The copy then gives up its pins and catalog gates, waits for the end of the change and starts again. A member that fails to apply an entry fences itself before it leaves the gate, so no copy can hold a part of that entry.
+
 The log file has one owner at a time, named by a busy flag under the election mutex. On a leader the log thread sets the flag, releases the mutex for the write and sync, and takes it again to record the result, so votes, heartbeats and new entries do not wait for the disk. An append from another leader waits for the flag. The log thread lets such a waiter go before its next batch, so constant writes cannot keep the applied position from moving. Recording the applied position and moving the base hold the election mutex through their syncs. That happens at most about once for each 4,096 entries or 16 MiB.
 
 ## A write on the leader
@@ -133,9 +135,11 @@ A restart can find such a change done, although the applied position is before i
 
 A leader whose log no longer has what a peer misses offers the voter configuration at its base instead of entries. The peer then asks for a snapshot on a separate connection. The leader does not send its live files, which change with every write. It makes a private copy:
 
-1. Hold application between two entries. This takes the backup cut of every table, the last transaction ID and the retained results of request IDs, all at one applied index. Statements go on planning meanwhile, and their entries wait.
+1. Wait until no change of a table runs, pin every table and hold application between two entries. If a table changes or the set of tables is another one by then, release everything and start again. Otherwise take the backup cut of every table, the last transaction ID and the retained results of request IDs, all at one applied index. Statements go on planning meanwhile, and their entries wait.
 2. Resume application. The backup keeps its cut by itself: it links images and WALs, leaves out later frames, and holds back checkpoints of a table until its files are linked.
 3. Describe the copied tables as a tree of files with their digests, and serve it [in pieces](../protocol/replication-group.md#fetch-a-table-tree).
+
+Application never passes the commit index, so the cut is a prefix that every later leader keeps. The same procedure gives a safe cut on a follower and without a quorum. The files are staged beside those of a running backup, and neither removes the other's.
 
 One copy serves every peer of the term. It goes away after ten minutes without a request, with the leadership and at the next start. The leader needs room for a second copy of its tables.
 

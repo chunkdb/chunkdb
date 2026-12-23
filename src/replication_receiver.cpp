@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string_view>
 #include <utility>
 
@@ -25,8 +26,11 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// For a connection to the leader with the snapshot metadata, and for each piece.
+constexpr std::chrono::seconds kSourceTimeout{30};
+
 [[noreturn]] void Refuse(std::string_view detail) {
-    throw std::runtime_error("replication catch-up: " + std::string(detail));
+    throw std::runtime_error("replication transfer: " + std::string(detail));
 }
 
 const std::string& Field(const ChunkReplyMap& reply, std::string_view name, char type) {
@@ -241,24 +245,20 @@ struct PeerSession {
         : connection(options, deadline, stop) {}
 };
 
-// One authenticated source. The timeout covers the connection and the log or
+// One authenticated source. The time limit covers the connection and the
 // snapshot metadata together. Table pieces are independent of a connection,
-// so each one gets the timeout anew and can move to another connection.
+// so each one gets it anew and can move to another connection.
 class PeerSource {
   public:
     PeerSource(ChunkConnectionOptions options, std::string hello, std::function<void(const ChunkReplyMap&)> check,
-        std::chrono::milliseconds timeout, std::stop_token stop)
-        : options_(std::move(options)), hello_(std::move(hello)), check_(std::move(check)), timeout_(timeout),
-          stop_(std::move(stop)) {
+        std::stop_token stop)
+        : options_(std::move(options)), hello_(std::move(hello)), check_(std::move(check)), stop_(std::move(stop)) {
         Connect();
     }
 
     ChunkReplyMap Query(std::string_view statement) {
-        // A long staging can precede the exchange that follows the metadata.
-        const bool metadata = statement.starts_with("REPLICATION FETCH SNAPSHOT ");
-        pieces_ = pieces_ || (snapshot_ && !metadata) || statement.starts_with("REPLICATION FETCH TREE ");
-        snapshot_ = snapshot_ || metadata;
-        if (pieces_) deadline_ = Clock::now() + timeout_;
+        pieces_ = pieces_ || statement.starts_with("REPLICATION FETCH TREE ");
+        if (pieces_) deadline_ = Clock::now() + kSourceTimeout;
         for (;;) {
             try {
                 auto reply = QueryPeer(session_->connection, statement, deadline_, stop_);
@@ -274,46 +274,32 @@ class PeerSource {
                 if (!pieces_ || !answered_) throw;
                 LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "replication source connection lost; resuming",
                     {{"error", error.what()}});
-                Connect(/*resuming=*/true);
+                Connect();
             }
         }
     }
 
   private:
-    void Connect(bool resuming = false) {
+    void Connect() {
         session_.reset();
         answered_ = false;
-        deadline_ = Clock::now() + timeout_;
+        deadline_ = Clock::now() + kSourceTimeout;
         session_ = std::make_unique<PeerSession>(options_, deadline_, stop_);
-        for (;;) {
-            try {
-                check_(QueryPeer(session_->connection, hello_, deadline_, stop_));
-                return;
-            } catch (const ServerReplyError& error) {
-                // A source without elections admits one session per member. It
-                // keeps the lost one until it notices that it has closed.
-                const auto retry = Clock::now() + kReplicationHeartbeat;
-                if (!resuming || retry >= deadline_ ||
-                    error.reply().find("reason=duplicate_peer") == std::string_view::npos) throw;
-                WaitUntil(stop_, retry);
-            }
-        }
+        check_(QueryPeer(session_->connection, hello_, deadline_, stop_));
     }
 
     const ChunkConnectionOptions options_;
     const std::string hello_;
     const std::function<void(const ChunkReplyMap&)> check_;
-    const std::chrono::milliseconds timeout_;
     const std::stop_token stop_;
     std::unique_ptr<PeerSession> session_{};
     Clock::time_point deadline_{};
-    bool snapshot_ = false;
     bool pieces_ = false;
     bool answered_ = false;
 };
 
 ChunkConnectionOptions SourceOptions(const ReplicationMembership& membership, const ReplicationVoter& source,
-    const ReplicationCatchUpOptions& credentials) {
+    const ReplicationPeerCredentials& credentials) {
     const auto local = std::ranges::find(membership.voters, membership.local_member, &ReplicationVoter::member);
     auto uri = ParseConnectionUri(source.endpoint);
     uri.user = local->user;
@@ -337,7 +323,7 @@ bool SamePeer(const ChunkReplyMap& greeting, const ReplicationMembership& member
 // Fetch the leader's directory when appends cannot bring this member up to
 // date. The control connections continue on their own sessions meanwhile.
 void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
-    const ReplicationCatchUpOptions& credentials, const std::filesystem::path& root,
+    const ReplicationPeerCredentials& credentials, const std::filesystem::path& root,
     const ElectionDirectoryInstall& install) {
     constexpr std::chrono::milliseconds kFirstRetry{1000};
     constexpr std::chrono::milliseconds kLongestRetry{60000};
@@ -361,7 +347,7 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
                 [&](const ChunkReplyMap& greeting) {
                     if (!SamePeer(greeting, membership, *leader) || Field(greeting, "elections_fenced", '#') != "f")
                         Refuse("the leader's identity or admission differs from the local roster");
-                }, credentials.timeout.value_or(std::chrono::seconds(30)), stop);
+                }, stop);
             const ReplicationQuery query = [&](std::string_view statement) { return source.Query(statement); };
             auto observed = wanted->position.index;
             auto snapshot = ReceiveReplicationSnapshot(membership, query, wanted->term, observed);
@@ -395,7 +381,7 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
 }  // namespace
 
 std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
-    const ReplicationCatchUpOptions& credentials, const std::filesystem::path& root, ElectionDirectoryInstall install) {
+    const ReplicationPeerCredentials& credentials, const std::filesystem::path& root, ElectionDirectoryInstall install) {
     const auto& roster = *group.membership;
     const auto local = std::ranges::find(roster.voters, roster.local_member, &ReplicationVoter::member);
     std::vector<std::jthread> workers;
@@ -426,27 +412,6 @@ std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
         RunDirectoryInstalls(std::move(stop), group, credentials, root, install);
     });
     return workers;
-}
-
-ReplicationTransfer FetchReplicationCut(const ReplicationCatchUpOptions& options,
-    const ReplicationMembership& membership, const ReplicationDirectoryLog& log, std::stop_token stop) {
-    // There is no election term yet. The operator pins the only authorized
-    // member for this run and the term of its committed end.
-    if (options.term == 0U || options.term < log.last().term)
-        Refuse("source term is older than the local log");
-    if (log.applied() != log.committed()) Refuse("local committed history requires replay");
-    const auto source = std::ranges::find(membership.voters, options.source, &ReplicationVoter::member);
-    const auto local = std::ranges::find(membership.voters, membership.local_member, &ReplicationVoter::member);
-    if (source == membership.voters.end() || local == membership.voters.end() || source == local)
-        Refuse("source must be a different member in the local roster");
-    const auto peer = std::make_shared<PeerSource>(SourceOptions(membership, *source, options),
-        PeerHelloStatement(membership), [&membership, voter = *source](const ChunkReplyMap& greeting) {
-            if (!SamePeer(greeting, membership, voter) || Field(greeting, "writes_fenced", '#') != "t" ||
-                Field(greeting, "elections_fenced", '#') != "t" || Field(greeting, "log_fetch", '#') != "t")
-                Refuse("peer identity, lineage or fetch admission differs from the local roster");
-        }, options.timeout.value_or(std::chrono::seconds(30)), std::move(stop));
-    return ReceiveReplicationTransfer(membership, log, options.term,
-        [peer](std::string_view statement) { return peer->Query(statement); });
 }
 
 }  // namespace chunkdb

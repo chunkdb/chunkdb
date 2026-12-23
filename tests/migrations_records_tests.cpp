@@ -531,6 +531,89 @@ void CrossTableDecision() {
     assert(LoadFile(first_path) == fixture.after && LoadFile(second_path) == after);
 }
 
+// The images of a unit give the journal its bindings, its before-images and
+// the order of its files.
+void JournalOfImages() {
+    Fixture fixture;
+    const auto root = fixture.root;
+    {
+        UserRegistry users(root, std::make_pair(std::string("alice"),
+            scram::MakeVerifier("secret", crypto::RandomBytes(16), scram::kMinIterations)), std::array<std::uint8_t, 32>{7});
+    }
+    const auto users_before = LoadFile(root / kUsersFileName);
+    const MigrationRecord prior{"prior", 42U, "", "CREATE TABLE default (v u8) CHUNK 2 x 2"};
+    const auto ledger_before = EncodeMigrationRecords(fixture.data_id, {prior});
+    Save(root / kMigrationsFileName, ledger_before);
+
+    auto world = fixture.table;
+    world.store_id = NewStoreId();
+    const std::string staged = "world.0123456789abcdef";
+    const auto stage = root / ".chunkdb.staging" / staged;
+    std::filesystem::create_directories(stage);
+    const Geometry geometry(world.geometry, world.schema, *world.chunk_schema);
+    assert(ChunkCoordinateIndex::InitializeEmpty(stage, geometry, world.store_id));
+    const auto index = LoadFile(stage / kChunkIndexFileName);
+    Save(stage / kStoreManifestFileName, SerializeStoreManifest(world));
+
+    MigrationImages images;
+    images.ledger = {prior, {"unit", 100U, "admin",
+        "CREATE TABLE world (v u8) CHUNK 2 x 2; ALTER TABLE default SET checkpoint_updates = 512; "
+        "CREATE SLOT 's' ON default; GRANT READ ON default TO alice"}};
+    images.first_table = "world";
+    images.staged = staged;
+    images.tables["world"] = {.epoch = world.store_id, .manifest = world, .slots = std::nullopt, .created_index = index};
+    const FeedSlotRecords slots{.epoch = fixture.table.store_id, .durable_watermark = 0U,
+        .slots = {FeedSlotRecord{"s", 0U, false}}, .dims = fixture.table.geometry.dims};
+    images.tables["default"] = {.epoch = fixture.table.store_id, .manifest = ParseStoreManifest(fixture.after),
+        .slots = slots, .created_index = std::nullopt};
+    images.users = *ReadUsersFile(root);
+    images.users->users.at("alice").grants["default"] = Right::kRead;
+
+    const auto journal = MakeMigrationJournal(root, fixture.data_id, images);
+    assert(journal.record == images.ledger.back());
+    assert(journal.directory_action == MigrationDirectoryAction::kCreate && journal.operation_name == staged);
+    assert(journal.table == "world" && journal.table_id == world.store_id);
+    assert(journal.additional_tables.size() == 1U && journal.additional_tables.at("default") == fixture.table.store_id);
+    const std::vector<MigrationFileChange> expected{
+        // The created table precedes a table whose name sorts before it.
+        {"tables/world/table.manifest", std::nullopt, SerializeStoreManifest(world)},
+        {"tables/world/" + std::string(kChunkIndexFileName), std::nullopt, index},
+        {"tables/default/table.manifest", fixture.before, fixture.after},
+        {"tables/default/" + std::string(kFeedSlotsFileName), std::nullopt, SerializeFeedSlotRecords(slots)},
+        {kUsersFileName, users_before, EncodeUsers(*images.users)},
+        {std::string(kMigrationsFileName), ledger_before, EncodeMigrationRecords(fixture.data_id, images.ledger)}};
+    assert(journal.files.size() == expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        assert(journal.files[i].path == expected[i].path && journal.files[i].before == expected[i].before &&
+               journal.files[i].after == expected[i].after);
+
+    bool recovery_required = false;
+    std::size_t decisions = 0U;
+    CommitMigrationUnit(root, journal, recovery_required, [&] {
+        // The decision is durable, and no other file of the unit has changed.
+        assert(ReadMigrationRecords(root) == images.ledger && ReadMigrationJournal(root));
+        assert(LoadFile(root / "tables/default/table.manifest") == fixture.before && std::filesystem::exists(stage));
+        ++decisions;
+    });
+    assert(decisions == 1U && !ReadMigrationJournal(root) && !std::filesystem::exists(stage));
+    for (const auto& file : expected) assert(LoadFile(root / file.path) == file.after);
+
+    // A table that every step left as it was is bound and has no files.
+    MigrationImages unchanged;
+    unchanged.ledger = {images.ledger[0], images.ledger[1], {"no_op", 101U, "",
+        "CREATE TABLE IF NOT EXISTS world (v u8) CHUNK 2 x 2; DROP SLOT IF EXISTS 'missing' ON default"}};
+    unchanged.first_table = "world";
+    unchanged.tables["world"].epoch = world.store_id;
+    unchanged.tables["default"].epoch = fixture.table.store_id;
+    const auto no_op = MakeMigrationJournal(root, fixture.data_id, unchanged);
+    assert(no_op.directory_action == MigrationDirectoryAction::kNone && no_op.operation_name.empty());
+    assert(no_op.table_id == world.store_id && no_op.additional_tables.at("default") == fixture.table.store_id);
+    assert(no_op.files.size() == 1U && no_op.files.front().path == kMigrationsFileName);
+    assert(ValidateMigrationJournal(root, no_op) == MigrationJournalState::kPrepared);
+    unchanged.tables["default"].slots = slots;
+    Reject([&] { (void)MakeMigrationJournal(root, fixture.data_id, unchanged); });
+}
+
 void DirectoryPublication() {
     Fixture fixture;
     MigrationJournal journal;
@@ -803,7 +886,7 @@ int main(int argc, char** argv) {
     RecordTextWithoutGrammar(); RecordTextUtf8();
     Records(); RecordDamage(); JournalAndVerification(); JournalDamage(); DiskIdentity(); CompletionPreflight(); DirectoryPublication(); PathAliases();
     JournalStatementRestrictions(); ConditionalLedgerOnlyCodec(); SlotImageDimensions(); SlotImageRequiresPartitionsFeature();
-    CatalogOperationJournal(); CrossTableDecision();
+    CatalogOperationJournal(); CrossTableDecision(); JournalOfImages();
     ParticipantPathsBeforeImages(); LargeUsersParticipant();
-    std::cout << "18 migration codec and verification groups passed\n";
+    std::cout << "19 migration codec and verification groups passed\n";
 }

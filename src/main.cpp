@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <cstdint>
@@ -11,7 +10,6 @@
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -141,19 +139,14 @@ void PrintUsage() {
         << "  --replication-bootstrap <path> --replication-member <id>\n"
         << "      Bootstrap fenced group membership from a checked offline copy.\n"
         << "  --replication-elections <off|on>\n"
-        << "      Run elections with peer credentials instead of pinned startup catch-up.\n"
+        << "  --replication-peer-password-file <path> [--replication-peer-ca-file <path>]\n"
+        << "      Elect a leader. The password file logs this member in to the others.\n"
         << "  --replication-sync-writes <off|on>\n"
         << "      Take writes on the elected leader and acknowledge them once a majority has them durable. Permanent.\n"
         << "  --replication-quorum-timeout-ms <ms>\n"
         << "      The longest wait of a write for its chunks, and then for the majority (default 5000).\n"
         << "  --replication-log-retain-bytes <bytes>\n"
         << "      Log entries kept in memory and on disk for members that are away (default 256 MiB).\n"
-        << "  --replication-catch-up-from <member> --replication-catch-up-term <term>\n"
-        << "  --replication-peer-password-file <path> [--replication-peer-ca-file <path>]\n"
-        << "  --replication-catch-up-timeout-ms <ms>\n"
-        << "      Fetch the pinned member's committed directory cut before serving reads.\n"
-        << "  --replication-catch-up-interval-ms <ms>\n"
-        << "      Keep catching up from the same member and term while serving reads.\n"
         << "  --convert-shared-durability-log (with --print-replication-genesis)\n"
         << "      Convert the stopped directory's shared-log tables to native WAL before printing genesis.\n"
         << "  --read-only\n"
@@ -207,11 +200,10 @@ int main(int argc, char** argv) {
         chunkdb::WalArchiveConfig wal_archive;
         std::filesystem::path replication_bootstrap;
         std::string replication_member;
-        chunkdb::ReplicationCatchUpOptions catch_up;
+        chunkdb::ReplicationPeerCredentials peer_credentials;
         bool elections = false;
         bool sync_writes = false;
         chunkdb::ReplicationWriteOptions write_options;
-        std::optional<std::chrono::milliseconds> catch_up_interval;
         bool print_replication_genesis = false;
         bool convert_shared_logs = false;
         std::optional<bool> shared_durability_log_for_new_tables;
@@ -391,23 +383,13 @@ int main(int argc, char** argv) {
                 write_options.quorum_timeout = std::chrono::milliseconds(number(100U, 60000U));
             } else if (arg == "--replication-log-retain-bytes") {
                 write_options.retain_bytes = number(1024U * 1024U);
-            } else if (arg == "--replication-catch-up-from") {
-                catch_up.source = require_value("--replication-catch-up-from");
-                chunkdb::RequireValidTableName(catch_up.source);
-            } else if (arg == "--replication-catch-up-term") {
-                catch_up.term = chunkdb::ParseBounded<std::uint64_t>(require_value("--replication-catch-up-term"),
-                    "--replication-catch-up-term", 1U, std::numeric_limits<std::uint64_t>::max());
-            } else if (arg == "--replication-catch-up-timeout-ms") {
-                catch_up.timeout = std::chrono::milliseconds(number(1U, 3600000U));
-            } else if (arg == "--replication-catch-up-interval-ms") {
-                catch_up_interval = std::chrono::milliseconds(number(1U, 3600000U));
             } else if (arg == "--replication-peer-password-file") {
-                catch_up.password_file = require_value("--replication-peer-password-file");
-                if (catch_up.password_file.empty())
+                peer_credentials.password_file = require_value("--replication-peer-password-file");
+                if (peer_credentials.password_file.empty())
                     throw std::invalid_argument("--replication-peer-password-file must not be empty");
             } else if (arg == "--replication-peer-ca-file") {
-                catch_up.ca_file = require_value("--replication-peer-ca-file");
-                if (catch_up.ca_file.empty()) throw std::invalid_argument("--replication-peer-ca-file must not be empty");
+                peer_credentials.ca_file = require_value("--replication-peer-ca-file");
+                if (peer_credentials.ca_file.empty()) throw std::invalid_argument("--replication-peer-ca-file must not be empty");
             } else if (arg == "--convert-shared-durability-log") {
                 convert_shared_logs = true;
             } else if (arg == "--read-only") {
@@ -491,24 +473,21 @@ int main(int argc, char** argv) {
         chunkdb::SetLogLevel(log_level);
 
         engine_config.require_auth = auth_mode == "scram";
-        const bool receive_replication = !catch_up.source.empty() || catch_up.term != 0U ||
-            (!elections && (!catch_up.password_file.empty() || !catch_up.ca_file.empty())) || catch_up.timeout ||
-            catch_up_interval;
         if (sync_writes && !elections)
             throw std::invalid_argument("--replication-sync-writes on requires --replication-elections on");
         if (elections) {
-            if (receive_replication || print_replication_genesis || catch_up.password_file.empty())
-                throw std::invalid_argument("elections require a peer password file and exclude pinned catch-up and genesis");
-            (void)chunkdb::ReadFirstLineSecret(catch_up.password_file, "the peer password", true);
+            if (print_replication_genesis || peer_credentials.password_file.empty())
+                throw std::invalid_argument("elections require a peer password file and exclude --print-replication-genesis");
+            (void)chunkdb::ReadFirstLineSecret(peer_credentials.password_file, "the peer password", true);
+        } else if (!peer_credentials.password_file.empty() || !peer_credentials.ca_file.empty()) {
+            throw std::invalid_argument(
+                "--replication-peer-password-file and --replication-peer-ca-file require --replication-elections on");
         }
-        if (receive_replication && (catch_up.source.empty() || catch_up.term == 0U || catch_up.password_file.empty()))
-            throw std::invalid_argument("replication catch-up requires a source member, term and peer password file");
         if (convert_shared_logs && !print_replication_genesis)
             throw std::invalid_argument("--convert-shared-durability-log requires --print-replication-genesis");
         if (convert_shared_logs && store_config.access_mode == chunkdb::AccessMode::kReadOnly)
             throw std::invalid_argument("--convert-shared-durability-log requires write access");
         if (print_replication_genesis) {
-            if (receive_replication) throw std::invalid_argument("print the replication genesis before catch-up");
             if (!replication_bootstrap.empty() || !replication_member.empty())
                 throw std::invalid_argument("print the replication genesis before specifying bootstrap flags");
             chunkdb::SetLogSink([](const std::string& line) { std::cerr << line << '\n'; });
@@ -520,8 +499,6 @@ int main(int argc, char** argv) {
         // users yet.
         std::optional<std::pair<std::string, chunkdb::scram::Verifier>> first_admin;
         const bool read_only = store_config.access_mode == chunkdb::AccessMode::kReadOnly;
-        if (read_only && receive_replication)
-            throw std::invalid_argument("replication catch-up requires the exclusive writer lock");
         if (read_only && engine_config.require_auth &&
             !std::filesystem::exists(store_config.data_dir / chunkdb::kUsersFileName)) {
             throw std::invalid_argument(
@@ -691,16 +668,6 @@ int main(int argc, char** argv) {
         if (elections) catalog_config.replication_elections = std::make_shared<chunkdb::ReplicationElectionOptions>();
         if (sync_writes)
             catalog_config.replication_sync_writes = std::make_shared<const chunkdb::ReplicationWriteOptions>(write_options);
-        if (receive_replication) {
-#ifndef _WIN32
-            // Outgoing TLS also needs the usual broken-pipe handling before
-            // the listener and signal watcher have started.
-            std::signal(SIGPIPE, SIG_IGN);
-#endif
-            catalog_config.replication_transfer = [&](const auto& membership, const auto& log) {
-                return chunkdb::FetchReplicationCut(catch_up, membership, log);
-            };
-        }
         std::shared_ptr<ssl_ctx_st> prepared_tls;
         catalog_config.replication_transport_check = [&] {
             if (!engine_config.require_auth || !server_config.tls_enabled)
@@ -756,67 +723,24 @@ int main(int argc, char** argv) {
             std::signal(SIGHUP, OnHangup);
         }
 #endif
-        std::atomic<bool> catch_up_failed{false};
+        std::atomic<bool> install_failed{false};
         std::vector<std::jthread> election_workers;
         auto* const replicated_writes = elections ? catalog->replication_group()->writes.get() : nullptr;
         if (replicated_writes) replicated_writes->Start();
         if (elections)
-            election_workers = chunkdb::StartElectionWorkers(*catalog->replication_group(), catch_up, store_config.data_dir,
+            election_workers = chunkdb::StartElectionWorkers(*catalog->replication_group(), peer_credentials, store_config.data_dir,
                 [&](const auto& source, auto& snapshot, const auto& stage) {
                     try {
                         catalog->InstallElectionDirectory(source, snapshot, stage, *engine_config.users);
                     } catch (const std::exception&) {
                         // Statements are fenced now. Only a restart recovers.
                         if (catalog->replication_group()->RecoveryRequired()) {
-                            catch_up_failed.store(true);
+                            install_failed.store(true);
                             g_shutdown_requested.store(true);
                         }
                         throw;
                     }
                 });
-        std::jthread receiver;
-        if (catch_up_interval) {
-            receiver = std::jthread([&](std::stop_token stop) {
-                std::mutex mutex;
-                std::condition_variable_any wake;
-                std::unique_lock lock(mutex);
-                constexpr std::chrono::milliseconds kLongestRetry{60000};
-                auto pause = *catch_up_interval;
-                std::string reported;
-                while (!stop.stop_requested()) {
-                    wake.wait_for(lock, stop, pause, [] { return false; });
-                    if (stop.stop_requested()) return;
-                    try {
-                        catalog->CatchUpReplication([&](const auto& membership, const auto& log) {
-                            return chunkdb::FetchReplicationCut(catch_up, membership, log, stop);
-                        }, *engine_config.users);
-                        pause = *catch_up_interval;
-                        reported.clear();
-                    } catch (const chunkdb::ChunkConnectionStopped&) {
-                        return;
-                    } catch (const std::exception& error) {
-                        const auto* group = catalog->replication_group();
-                        const bool fenced = group == nullptr || group->RecoveryRequired();
-                        if (fenced || reported != error.what()) {
-                            reported = error.what();
-                            chunkdb::LogMessage(chunkdb::LogLevel::kError, chunkdb::LogComponent::kRecovery,
-                                fenced ? "replication publication failed; restart to recover the local cut"
-                                       : "replication catch-up round failed; serving the previous cut and retrying",
-                                {{"error", reported}});
-                        }
-                        if (!fenced) {
-                            // The previous cut is intact. A source that is down
-                            // must not take the reads of this member with it.
-                            pause = std::max(*catch_up_interval, std::min(pause * 2, kLongestRetry));
-                            continue;
-                        }
-                        catch_up_failed.store(true);
-                        g_shutdown_requested.store(true);
-                        return;
-                    }
-                }
-            });
-        }
         std::thread signal_watcher([&server, audit, tls_enabled, replicated_writes]() {
             std::uint64_t hangups = 0;
             // A member that cannot store or apply a committed write is out of
@@ -859,11 +783,7 @@ int main(int argc, char** argv) {
         signal_watcher.join();
         for (auto& worker : election_workers) worker.request_stop();
         election_workers.clear();
-        if (receiver.joinable()) {
-            receiver.request_stop();
-            receiver.join();
-        }
-        return catch_up_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;
+        return install_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;
     } catch (const std::exception& e) {
         chunkdb::SetLogLevel(log_level);
         chunkdb::LogMessage(

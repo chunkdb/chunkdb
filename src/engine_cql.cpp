@@ -5031,11 +5031,11 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::ReplicationFetch& fetch) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     if (!session.replication_peer)
-                        return Protocol::Error("AUTH_FAILED", "directory log fetch requires an admitted peer",
+                        return Protocol::Error("AUTH_FAILED", "a directory copy requires an admitted peer",
                             {{"reason", "peer_required"}});
                     const auto* group = catalog_->replication_group();
                     if (!group)
-                        return Protocol::Error("INVALID_ARGUMENT", "replication log fetch is fenced",
+                        return Protocol::Error("INVALID_ARGUMENT", "a directory copy is fenced",
                             {{"reason", "replication_fenced"}});
                     if (!fetch.tree.empty()) {
                         const auto limit = std::min<std::uint64_t>(fetch.limit, kReplicationPieceBytes);
@@ -5043,10 +5043,8 @@ std::string CommandEngine::ExecuteStatement(
                         if (reserve_reply) (*reserve_reply)(static_cast<std::size_t>(limit) + 512U);
                         return group->FetchTree(catalog_->data_dir(), fetch.tree, fetch.record, fetch.offset, limit);
                     }
-                    if (fetch.snapshot)
-                        return group->FetchSnapshot(catalog_->data_dir(), fetch.term, fetch.index, fetch.offset,
-                            session.replication_snapshot);
-                    return group->FetchLog(fetch.term, fetch.index, fetch.offset);
+                    return group->FetchSnapshot(catalog_->data_dir(), fetch.term, fetch.index, fetch.offset,
+                        session.replication_snapshot);
                 },
                 [&](const cql::ShowStatus&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

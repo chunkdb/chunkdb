@@ -1,0 +1,1 @@
+- Accept a password file that root owns and its group can read but not write, as Kubernetes mounts a secret for a process that is not root, in `chunkdb_exporter --password-file` and `--replication-peer-password-file`; any other access by group or others is still refused. (#485)
