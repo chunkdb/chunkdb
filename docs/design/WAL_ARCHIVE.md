@@ -13,10 +13,10 @@ A segment is one chunk's WAL between two checkpoints: `C_<coordinates>.<first>-<
 A checkpoint seals the segment: it publishes the new image and renames the WAL into `.chunkdb.feed/`; a sealed segment never changes.
 A pass is one run of the archiver over all tables; it ends with one seal record.
 A table's seal point S in a record means: every frame of the table at or below S is in a segment listed by this record or an earlier one of its chain.
-A sealed table's positive time bound B in a format-5 record certifies that every frame above S has a commit time at or above B.
+A positive time bound B of a sealed table, in a record with certified bounds, promises that every frame above S has a commit time at or above B.
 A chain is the run of seal records of one data directory written while archiving stayed on; each record names its predecessor.
 A random chain ID is persisted with the local session before its first seal.
-Starting with archiving durably enables the existing directory feature `wal_archive`. An operator explicitly activates `wal_archive_time` through `ENABLE FEATURE` and restarts with archiving to publish time certificates. A writer without active time certification publishes format-4 seals and keeps zero time bounds.
+Starting with archiving durably enables the existing directory feature `wal_archive`. An operator explicitly activates `wal_archive_time` through `ENABLE FEATURE` and restarts with archiving to publish time certificates. A writer without active time certification publishes seals without the certified flag and keeps zero time bounds.
 
 ## Sealing
 
@@ -58,7 +58,8 @@ A failed pass is retried every interval; staged files stay in the data directory
 A seal record holds the data-directory id, its capture time, its predecessor's capture time (zero at a chain start), the users and ledger file names, and each table's name, epoch, state, manifest, position when known and file inventory.
 Every table of the catalog appears in every record, including idle, busy and fenced tables.
 A record is published only after every file it names is durable in the archive.
-From format 4 the publisher freezes the coverage digest of each seal, including the shipped inventory and the SHA-256 of each file. Serialization writes the recorded coverage and computes the transport CRC separately. A removed or moved member therefore fails coverage even if the record's CRC is valid. Exact-seal restore also accepts format-3 records before the first covered seal in the restored chain, using the CRCs and chunk boundaries recorded by those writers. Revision restore requires format 4 or newer from the backup anchor.
+The publisher freezes the coverage digest of each seal, including the shipped inventory and the SHA-256 of each file. Serialization writes the recorded coverage and computes the transport CRC separately. A removed or moved member therefore fails coverage even if the record's CRC is valid.
+A record also has typed sections, so that a later version can add a field without a new layout. The section `commits` holds the last cross-table transaction at the catalog capture, which tells a later restore whether a table that a commit names was dropped or is not covered yet.
 Starting without archiving ends the local session.
 Before staging an intent for a time-certified seal, the publisher syncs any advance of `.chunkdb.archive/time-floor`. The new chain pointer also records the floor, even if a later seal omits a table that helped establish it. Startup checks the floor against that published value and every staged certificate before opening tables. Every table opened or reopened in the chain starts at that floor.
 `.chunkdb.archive/chain` holds the last published record's name; a writer start with archiving reads it as the predecessor after finishing a staged record, and a writer start without archiving, or an offline tool that changes table files, removes `.chunkdb.archive/` before any table opens, so the next record starts a new chain.
@@ -69,7 +70,6 @@ Two records naming the same predecessor are a fork, which only two writers of on
 `--archive-retention-ms` (0, keep all) applies to `--archive-dir`; a command's destination keeps its own retention.
 A pass takes k, the newest record captured before now minus the bound, and removes older records oldest first; it removes the pruned records before unlinking any segments or descriptors they list.
 A segment or descriptor listed again by a kept record stays in the archive.
-If protecting a table requires preserving a format-3 segment, keep its original seal until later coverage makes that segment unnecessary. The original seal identifies the replay rules for its files.
 A busy, fenced or otherwise unsealed table keeps the history carried by its last published position; before pruning old records the newest seal re-lists its segments and descriptors that no remaining record would name.
 Retention of other tables continues at their own seal positions.
 A segment listed only by removed records has its last revision at or below k's seal point of its table, so no state at or after k needs it.
@@ -95,14 +95,14 @@ Revision and time restore claim the destination with an operation-specific paylo
 The chain from R back must reach the exact seal the directory backup recorded before taking its table cuts.
 A seal timestamp selects a record, and the chain ID and predecessor links establish continuity even if the wall clock moves.
 For exact-seal restore, each table of R is rebuilt from the backup when its epoch is there, or from empty when its epoch first appears after the backup with a manifest without lineage. A table restored by RESTORE TABLE after the backup needs a backup of that epoch.
-Per chunk, the required segments must exist with their listed length, CRC and any recorded SHA-256. With format-4 or newer coverage throughout, the first segment must join the backed-up state and each later base must match the state at the previous segment's last revision. Format-3 exact-seal restore checks file integrity, epoch and revision continuity using the original descriptors.
+Per chunk, the required segments must exist with their listed length, CRC and SHA-256. The first segment must join the backed-up state, and each later base must match the state at the previous segment's last revision.
 Frames above the chunk's backup revision and at or below n are appended to the copied WAL, or to a new WAL for a chunk the backup lacks; the writer's first open replays them and finds new chunks by their files.
 For revision restore, R seals under a lease using the captured manifest. Its schema history covers the data sealed with it. A schema change with no associated write can be reflected if it was captured in R.
 Rebinding then gives the table a new epoch with lineage (old epoch, n) and a clock above n, as a restore at cut n; the output lists each table's epoch and n.
 
 ### Commit-time cuts
 
-Time restore requires a backup recorded after a format-5 seal. `BACKUP TO` stores a capture-through time at least as high as its creation time, its anchor, the wall clock at the end of capture, and the observed table clocks and directory time floor. Restore raises that lower bound to cover any higher timestamps in the verified backup images, WAL or retained coordinate identities. This also covers an earlier write recovered from disk after a clock regression.
+Time restore requires a backup recorded after a seal with certified time bounds. `BACKUP TO` stores a capture-through time at least as high as its creation time, its anchor, the wall clock at the end of capture, and the observed table clocks and directory time floor. Restore raises that lower bound to cover any higher timestamps in the verified backup images, WAL or retained coordinate identities. This also covers an earlier write recovered from disk after a clock regression.
 
 Select the catalog record R as the newest record captured at or before the requested Unix millisecond T. Use its names, users and ledger. The whole catalog is selected by default. `--table` selects one name as of R. Each selected table must be sealed at R and have a compatible certified cut at or after R with B greater than T. A zero bound adds no time coverage. A higher deletion floor ends coverage from the earlier backup for that epoch. Report the actual inclusive ranges when R or a time certificate is unavailable. An epoch first created after the backup can replay from empty as in exact-seal restore, and a restored epoch needs a backup of its own.
 

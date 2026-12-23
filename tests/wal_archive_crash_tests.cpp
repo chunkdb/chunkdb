@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,7 +22,9 @@
 #include "chunk_store_internal.hpp"
 #include "feed_test_utils.hpp"
 #include "store_manifest.hpp"
+#include "verify.hpp"
 #include "wal_archive.hpp"
+#include "wal_archive_test_utils.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -89,11 +92,12 @@ std::vector<WalArchiveRecord> Records(const std::filesystem::path& archive, cons
     return records;
 }
 
-// The child: two writes, a first pass, a third write, and a pass that stops
+// The child: commits across two tables with archiving off, two writes, a first pass, a third write, and a pass that stops
 // at `point`.
 int RunChild(const std::filesystem::path& root, const std::string& point) {
     const bool retention = point.find("RETENTION") != std::string::npos;
     if (retention) SetUnixMillisClockForTests(+[] { return retention_clock_ms.load(); });
+    archive_test::CommitAcrossTables(root / "data", 3U);
     TableCatalog catalog(ArchiveConfig(root, retention));
     AwaitFirstPass(catalog);
     const auto table = feed_test::CreateDefault(catalog);
@@ -195,6 +199,10 @@ void CrashCase(const char* executable, const char* step) {
     // removed the first records, never one in the middle.
     for (std::size_t i = 1U; i < records.size(); ++i) assert(records[i].predecessor_ms == records[i - 1U].captured_ms);
     assert(retention || records.front().predecessor_ms == 0U);
+    // Each seal, also one shipped again after the crash, names the last commit.
+    for (const auto& record : records) assert(record.commits.last_txn == 3U);
+    std::ostringstream findings;
+    assert(VerifyWalArchive(root / "archive", findings).errors == 0U);
     // Every listed file is in the archive with its length and CRC, and the
     // segments of each chunk reach its last acknowledged version.
     const auto files = root / "archive" / WalArchiveTableDirName(epoch);

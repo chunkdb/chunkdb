@@ -127,6 +127,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/user_registry.cpp
     src/user_admission.cpp
     src/verify.cpp
+    src/verify_archive.cpp
     src/chunk_check.cpp
     src/quarantine_record.cpp
     src/durability_io.cpp

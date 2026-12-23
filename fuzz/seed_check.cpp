@@ -142,7 +142,7 @@ void Directory() {
     };
     Seed("txn_intent", "rollback-2d", intent(2U, TxnIntentState::kRollback, {{{-1, 2}, 64U}, {{3, 4}, 0U}}));
     Seed("txn_intent", "committed-3d", intent(3U, TxnIntentState::kCommitted, {{{-1, 2, 3}, 72U}}));
-    for (const auto* name : {"record", "covered", "timed"})
+    for (const auto* name : {"record", "id-files", "timed"})
         Seed("wal_archive", name, [](const Bytes& bytes) { (void)ParseWalArchiveRecord(bytes); });
     for (const auto* name : {"chain", "timed-chain"})
         Seed("wal_archive", name, [](const Bytes& bytes) { (void)ParseWalArchiveChain(bytes, fuzz::kId); });

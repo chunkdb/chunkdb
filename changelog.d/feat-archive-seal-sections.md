@@ -1,0 +1,2 @@
+- WAL archive seals use format 6 with typed sections and record the last cross-table transaction. Archives of development builds with formats 3 to 5 are not read: archive into a new directory and take a new backup. (#488)
+- `chunkdb_verify --archive` reports a seal whose recorded transactions fall below those of the previous seal in its chain. (#488)

@@ -39,11 +39,9 @@ struct WalArchiveFile {
     std::string name;
     std::uint64_t size = 0;
     std::uint32_t crc32 = 0;
-    std::optional<crypto::Sha256Digest> digest{};
+    crypto::Sha256Digest digest{};
     friend bool operator==(const WalArchiveFile&, const WalArchiveFile&) = default;
 };
-// A legacy inventory refines to a digest-bearing one when their length and CRC match.
-[[nodiscard]] bool SameWalArchiveFile(const WalArchiveFile& left, const WalArchiveFile& right) noexcept;
 
 enum class WalArchiveTableState : std::uint8_t { kUnsealed = 0U, kSealed = 1U, kBusy = 2U, kFenced = 3U, kDetached = 4U };
 [[nodiscard]] std::string_view WalArchiveStateName(WalArchiveTableState state) noexcept;
@@ -69,6 +67,23 @@ struct WalArchiveTableEntry {
     friend bool operator==(const WalArchiveTableEntry&, const WalArchiveTableEntry&) = default;
 };
 
+// The section `commits` of a seal: what restore needs to decide which
+// cross-table commits and which results of request IDs it can keep.
+struct WalArchiveCommits {
+    // The last transaction of the directory at the catalog capture; zero before
+    // the first. A table sealed here has every commit through it that names it.
+    std::uint64_t last_txn = 0U;
+    // The transaction of the newest ID result in the ID files of this chain
+    // through this seal; zero while there is none.
+    std::uint64_t request_txn = 0U;
+    // The limits of the request ledger in force.
+    std::uint64_t request_window_ms = 0U;
+    std::uint64_t request_max_bytes = 0U;
+    // ID files first listed here: `requests.<SHA-256>` in `directory.<id>/`.
+    std::vector<WalArchiveFile> request_files{};
+    friend bool operator==(const WalArchiveCommits&, const WalArchiveCommits&) = default;
+};
+
 struct WalArchiveRecord {
     StoreId directory{};
     std::uint64_t captured_ms = 0;
@@ -80,8 +95,10 @@ struct WalArchiveRecord {
     std::string ledger;
     std::vector<WalArchiveTableEntry> tables;
     StoreId chain{};
+    // Set by SetWalArchiveCoverage and by the parser.
     std::optional<crypto::Sha256Digest> coverage{};
     bool certified_time_bounds = false;
+    WalArchiveCommits commits{};
     friend bool operator==(const WalArchiveRecord&, const WalArchiveRecord&) = default;
 };
 
@@ -92,7 +109,7 @@ void SetWalArchiveCoverage(WalArchiveRecord& record);
 [[nodiscard]] WalArchiveRecord ReadWalArchiveRecord(const std::filesystem::path& path);
 // Returns a verified, rewound file opened without following descendant links.
 [[nodiscard]] std::unique_ptr<SharedFileInput> OpenWalArchiveInventoryFile(const std::filesystem::path& directory,
-    const WalArchiveFile& expected, crypto::Sha256Digest* observed_digest = nullptr);
+    const WalArchiveFile& expected);
 [[nodiscard]] std::vector<std::uint8_t> ReadWalArchiveMetadata(const std::filesystem::path& directory,
     const std::string& name, std::string_view prefix, std::string_view suffix, std::uint64_t limit);
 // The chain file: the data-directory id and the capture time of the last
@@ -173,6 +190,7 @@ class WalArchiver {
         std::string users;
         std::string ledger;
         std::uint64_t captured_ms = 0U;
+        WalArchiveCommits commits{};
     };
 
     void Run(std::stop_token stop);

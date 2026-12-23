@@ -37,6 +37,7 @@
 #include "users.hpp"
 #include "verify.hpp"
 #include "wal_archive.hpp"
+#include "wal_archive_test_utils.hpp"
 
 using namespace chunkdb;
 using namespace chunkdb::feed_test;
@@ -146,6 +147,99 @@ std::uint64_t Completed(Table& table) {
     return *lease->store().CompletedRevision();
 }
 
+// A seal with its body changed, and the coverage and checksum recomputed.
+std::vector<std::uint8_t> Resealed(std::vector<std::uint8_t> bytes, const std::function<void(std::vector<std::uint8_t>&)>& change) {
+    bytes.resize(bytes.size() - crypto::Sha256Digest{}.size() - 4U);
+    change(bytes);
+    const auto digest = crypto::Sha256Of(bytes);
+    bytes.insert(bytes.end(), digest.begin(), digest.end());
+    WriteLe32(bytes, Crc32(bytes));
+    return bytes;
+}
+
+std::string ParseError(const std::vector<std::uint8_t>& bytes) {
+    try { (void)ParseWalArchiveRecord(bytes); }
+    catch (const std::exception& error) { return error.what(); }
+    return {};
+}
+
+void RecordSections() {
+    WalArchiveRecord record{{1U, 2U}, 42U, 41U, "", "", {}};
+    record.chain = StoreId{9U};
+    record.commits = {7U, 0U, 600'000U, 1U << 26U, {}};
+    SetWalArchiveCoverage(record);
+    const auto bytes = SerializeWalArchiveRecord(record);
+    assert(ParseWalArchiveRecord(bytes) == record);
+    // No tables, so the body is the header, two empty names, the table
+    // count, the section count and the commits section.
+    constexpr std::size_t kSections = 56U + 2U + 4U;
+    constexpr std::size_t kCommits = kSections + 4U;
+    constexpr std::size_t kCommitsBytes = 8U + 36U;
+    assert(bytes.size() == kCommits + kCommitsBytes + 36U && bytes[kSections] == 1U);
+
+    const auto add = [&](std::uint16_t type, std::uint16_t flags) {
+        return Resealed(bytes, [&](auto& body) {
+            ++body[kSections];
+            WriteLe16(body, type);
+            WriteLe16(body, flags);
+            WriteLe32(body, 3U);
+            body.insert(body.end(), {1U, 2U, 3U});
+        });
+    };
+    const auto optional = ParseWalArchiveRecord(add(99U, 0U));
+    assert(optional.commits == record.commits && optional.coverage != record.coverage);
+    assert(ParseError(add(99U, 1U)).find("unknown required WAL archive section 99") != std::string::npos);
+    assert(ParseError(add(99U, 2U)).find("unknown WAL archive section flags") != std::string::npos);
+    assert(ParseError(Resealed(bytes, [&](auto& body) {
+        ++body[kSections];
+        const std::vector<std::uint8_t> commits(body.begin() + static_cast<std::ptrdiff_t>(kCommits), body.end());
+        body.insert(body.end(), commits.begin(), commits.end());
+    })).find("repeats or weakens its commits section") != std::string::npos);
+    assert(ParseError(Resealed(bytes, [&](auto& body) { body[kCommits + 2U] = 0U; }))
+        .find("repeats or weakens its commits section") != std::string::npos);
+    assert(ParseError(Resealed(bytes, [&](auto& body) {
+        body[kSections] = 0U;
+        body.resize(kCommits);
+    })).find("has no commits section") != std::string::npos);
+    assert(ParseError(Resealed(bytes, [&](auto& body) {
+        ++body[kCommits + 4U];
+        body.push_back(0U);
+    })).find("commits section has trailing bytes") != std::string::npos);
+    assert(ParseError(Resealed(bytes, [&](auto& body) { body.push_back(0U); }))
+        .find("record has trailing bytes") != std::string::npos);
+    assert(ParseError(Resealed(bytes, [&](auto& body) { body[kSections] = 255U; }))
+        .find("section count exceeds") != std::string::npos);
+    assert(ParseError(Resealed(bytes, [&](auto& body) { body[kCommits + 8U + 32U] = 255U; }))
+        .find("ID file count exceeds") != std::string::npos);
+    for (const std::uint8_t format : {std::uint8_t{3U}, std::uint8_t{4U}, std::uint8_t{5U}, std::uint8_t{7U}}) {
+        assert(ParseError(Resealed(bytes, [&](auto& body) { body[4U] = format; })) ==
+            "unknown WAL archive seal record format " + std::to_string(format));
+    }
+    assert(ParseError(Resealed(bytes, [](auto& body) { body[6U] = 2U; })) == "unknown WAL archive seal record flags");
+    for (std::size_t size = 0U; size < bytes.size(); ++size)
+        Throws([&] { (void)ParseWalArchiveRecord({bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(size)}); });
+    for (std::size_t size = 0U; size + 36U < bytes.size(); ++size)
+        assert(!ParseError(Resealed(bytes, [&](auto& body) { body.resize(size); })).empty());
+
+    // ID files are named by content and need the transaction they reach.
+    const std::vector<std::uint8_t> content{1U, 2U};
+    auto listed = record;
+    listed.commits.request_txn = 6U;
+    listed.commits.request_files = {{WalArchiveContentName("requests", content), content.size(), Crc32(content),
+        crypto::Sha256Of(content)}};
+    SetWalArchiveCoverage(listed);
+    assert(ParseWalArchiveRecord(SerializeWalArchiveRecord(listed)) == listed);
+    auto unbound = listed;
+    unbound.commits.request_txn = 0U;
+    Throws([&] { SetWalArchiveCoverage(unbound); });
+    auto misnamed = listed;
+    misnamed.commits.request_files.front().digest.front() ^= 1U;
+    Throws([&] { SetWalArchiveCoverage(misnamed); });
+    auto repeated = listed;
+    repeated.commits.request_files.push_back(repeated.commits.request_files.front());
+    Throws([&] { SetWalArchiveCoverage(repeated); });
+}
+
 void RecordFormat() {
     WalArchiveRecord record{{1U, 2U}, 42U, 41U, WalArchiveContentName("users", {1U}), "", {}};
     record.chain = StoreId{9U};
@@ -158,22 +252,22 @@ void RecordFormat() {
     record.tables.push_back({"frozen", {5U}, 5U, 32U, 1U, WalArchiveContentName("table.1", {3U}) + ".manifest", {},
         WalArchiveTableState::kFenced, "lost durability"});
     record.tables.push_back({"busy", {6U}, std::nullopt, 0U, 0U, "", {}, WalArchiveTableState::kBusy});
-    const auto bytes = SerializeWalArchiveRecord(record);
-    assert(ParseWalArchiveRecord(bytes) == record);
-    auto covered = record;
-    covered.tables.front().deletion_floor = 3U;
-    for (auto& table : covered.tables) {
+    record.tables.front().deletion_floor = 3U;
+    for (auto& table : record.tables) {
         for (auto& file : table.files) file.digest = crypto::Sha256Of(crypto::Bytes(file.name));
     }
-    SetWalArchiveCoverage(covered);
-    assert(ParseWalArchiveRecord(SerializeWalArchiveRecord(covered)) == covered);
-    auto timed = covered;
+    Throws([&] { (void)SerializeWalArchiveRecord(record); });
+    SetWalArchiveCoverage(record);
+    const auto bytes = SerializeWalArchiveRecord(record);
+    assert(ParseWalArchiveRecord(bytes) == record);
+    auto timed = record;
     timed.certified_time_bounds = true;
     Throws([&] { (void)ParseWalArchiveRecord(SerializeWalArchiveRecord(timed)); });
     SetWalArchiveCoverage(timed);
     assert(ParseWalArchiveRecord(SerializeWalArchiveRecord(timed)) == timed);
-    covered.tables.front().files.pop_back();
-    Throws([&] { (void)ParseWalArchiveRecord(SerializeWalArchiveRecord(covered)); });
+    auto incomplete = record;
+    incomplete.tables.front().files.pop_back();
+    Throws([&] { (void)ParseWalArchiveRecord(SerializeWalArchiveRecord(incomplete)); });
     auto unknown_state = bytes;
     const auto first_state = 56U + 1U + record.users.size() + 1U + record.ledger.size() + 4U;
     unknown_state.at(first_state) = 255U;
@@ -794,69 +888,17 @@ void ArchiveCleanupKeepsRetryRecord() {
     assert(!std::filesystem::exists(directory));
 }
 
-void RestoreLegacyArchiveSealWithoutPinnedImages() {
-    RevisionArchiveFixture fixture;
-    (void)fixture.catalog.BackupTo(fixture.backup, {});
-    Write(*fixture.table, 0, 0, 2U);
-    fixture.catalog.RunArchivePass();
-    const auto records = Records(fixture.archive, fixture.directory);
-    bool removed_image = false;
-    for (auto record : records) {
-        record.coverage.reset();
-        for (auto& table : record.tables) {
-            std::erase_if(table.files, [&](const auto& file) {
-                if (!file.name.ends_with(".chk")) return false;
-                removed_image |= std::filesystem::remove(fixture.archive / WalArchiveTableDirName(table.epoch) / file.name);
-                return true;
-            });
-        }
-        AtomicWrite(fixture.archive / WalArchiveDirectoryDirName(fixture.directory) / WalArchiveRecordName(record.captured_ms),
-            SerializeWalArchiveRecord(record), true, true);
-    }
-    assert(removed_image);
-    const auto target = fixture.root / "legacy-restore";
-    assert(RestoreArchiveSeal(fixture.backup, target, fixture.archive, records.back().captured_ms).empty());
-    {
-        TableCatalog restored(Config(target));
-        assert(restored.Require("default")->Acquire()->store().GetBlockBits(0, 0) == Bits(2U));
-    }
-    fixture.catalog.ChangeColumns("default", [](const TableSchema& schema) {
-        return AddColumn(schema, {.id = 0U, .name = "note", .type = {ColumnKind::kBytes, 16U},
-            .nullable = true, .default_value = {}});
-    });
-    {
-        const auto lease = fixture.table->Acquire();
-        const std::vector<ColumnAssignment> note{{"note", BytesValue{{7U}}}};
-        const auto update = lease->store().SetBlock(0, 0, note, std::nullopt);
-        assert(update.ok);
-    }
-    fixture.catalog.RunArchivePass();
-    const auto mixed = Records(fixture.archive, fixture.directory).back();
-    assert(mixed.coverage);
-    const auto mixed_target = fixture.root / "mixed-restore";
-    assert(RestoreArchiveSeal(fixture.backup, mixed_target, fixture.archive, mixed.captured_ms).empty());
-    TableCatalog restored(Config(mixed_target));
-    const auto values = restored.Require("default")->Acquire()->store().GetBlock(0, 0);
-    assert(values && values->size() == 2U && (*values)[0] == ColumnValue{BitsValue{Bits(2U)}} &&
-        (*values)[1] == ColumnValue{BytesValue{{7U}}});
-}
-
-void MixedExactSealChecksDeletionFloor() {
+void ExactSealChecksDeletionFloor() {
     RevisionArchiveFixture fixture;
     fixture.table->Acquire()->store().UnsetBlock(0, 0);
     fixture.catalog.RunArchivePass();
     const auto deletion = fixture.catalog.BackupTo(fixture.backup, {}).tables.front().revision;
-    const auto seals = fixture.archive / WalArchiveDirectoryDirName(fixture.directory);
-    for (auto record : Records(fixture.archive, fixture.directory)) {
-        record.coverage.reset();
-        AtomicWrite(seals / WalArchiveRecordName(record.captured_ms), SerializeWalArchiveRecord(record), true, true);
-    }
     assert(fixture.catalog.CompactTombstones("default", deletion + 1U) == deletion);
     fixture.catalog.RunArchivePass();
     const auto selected = Records(fixture.archive, fixture.directory).back();
     const auto* entry = Entry(selected, fixture.table->store_id());
-    assert(selected.coverage && entry && entry->deletion_floor == deletion);
-    const auto target = fixture.root / "mixed-exact";
+    assert(entry && entry->deletion_floor == deletion);
+    const auto target = fixture.root / "restored";
     std::string error;
     try { (void)RestoreArchiveSeal(fixture.backup, target, fixture.archive, selected.captured_ms); }
     catch (const std::runtime_error& failure) { error = failure.what(); }
@@ -995,37 +1037,112 @@ void ArchiveCaptureSerializesCatalogChanges() {
     assert(has_fresh(after) && RightOn(read_users(after).users.at("reader"), "fresh") == Right::kWrite);
 }
 
-void ArchiveSessionPreventsLegacyWriterRollback(CatalogConfig config, const std::filesystem::path& archive) {
-    const auto session = config.data_dir / kWalArchiveStagingName / "session";
+// Seals of older formats are not read, so a chain that an older build left
+// ends at the next start with archiving.
+void OldSessionStartsNewChain(const CatalogConfig& config, const std::filesystem::path& archive) {
+    const auto staging = config.data_dir / kWalArchiveStagingName;
+    const auto session = staging / "session";
     {
         TableCatalog catalog(config);
         WalArchiveTestAccess::Stop(catalog);
         (void)CreateDefault(catalog);
+        catalog.RunArchivePass();
     }
-    const auto marked = LoadFile(session);
-    const auto marked_tag = std::vector<std::uint8_t>(marked.end() - 8, marked.end() - 4);
-    assert(marked_tag == (std::vector<std::uint8_t>{'C', 'K', 'A', '4'}));
-    // The former writer admitted precisely this size and then verified the CRC.
-    auto legacy = marked;
-    legacy.resize(legacy.size() - 8U);
-    WriteLe32(legacy, Crc32(legacy));
-    const auto admits_legacy = [&](const auto& bytes) {
-        return bytes.size() == legacy.size() &&
-            Crc32(bytes.data(), bytes.size() - 4U) == ReadLe32(bytes, bytes.size() - 4U);
-    };
-    assert(admits_legacy(legacy));
-    AtomicWrite(session, legacy, true, true);
-    {
+    const auto directory = ReadDataDirManifest(config.data_dir)->data_dir_id;
+    const auto current = LoadFile(session);
+    assert(std::vector<std::uint8_t>(current.end() - 8, current.end() - 4) == (std::vector<std::uint8_t>{'C', 'K', 'A', '6'}));
+    const auto old_record = Records(archive, directory).back();
+    auto old_seal = Resealed(SerializeWalArchiveRecord(old_record), [](auto& body) { body[4U] = 5U; });
+    for (const bool tagged : {true, false}) {
+        auto old = LoadFile(session);
+        old.resize(old.size() - 8U);
+        if (tagged) old.insert(old.end(), {'C', 'K', 'A', '4'});
+        WriteLe32(old, Crc32(old));
+        AtomicWrite(session, old, true, true);
+        // An interrupted pass of the older build left its seal and a link.
+        const auto staged_seal = staging / WalArchiveDirectoryDirName(directory) / WalArchiveRecordName(old_record.captured_ms + 1U);
+        const auto staged_table = staging / WalArchiveTableDirName(NewStoreId());
+        for (const auto& parent : {staged_seal.parent_path(), staged_table}) EnsureDirectoryPathExists(parent, true);
+        AtomicWrite(staged_seal, old_seal, true, true);
+        AtomicWrite(staged_table / "C_0_0.1-1.wal", {1U}, true, true);
+        AtomicWrite(staging / "last", old_seal, true, true);
+
         TableCatalog catalog(config);
         WalArchiveTestAccess::Stop(catalog);
-        const auto upgraded = LoadFile(session);
-        assert(upgraded == marked && !admits_legacy(upgraded));
+        assert(!std::filesystem::exists(staged_seal) && !std::filesystem::exists(staged_table));
         catalog.RunArchivePass();
-        const auto status = catalog.ArchiveStatus();
-        assert(status && !status->error);
-        const auto records = Records(archive, ReadDataDirManifest(config.data_dir)->data_dir_id);
-        assert(!records.empty() && records.back().coverage && records.back().captured_ms == status->last_seal_ms);
+        assert(!catalog.ArchiveStatus()->error);
+        const auto records = Records(archive, directory);
+        const auto started = std::find_if(records.begin(), records.end(),
+            [&](const auto& record) { return record.chain == records.back().chain; });
+        const auto next = LoadFile(session);
+        assert(next.size() == current.size() && std::equal(next.end() - 8, next.end() - 4, current.end() - 8));
+        assert(records.back().chain != old_record.chain && started->predecessor_ms == 0U);
+        assert(std::equal(records.back().chain.begin(), records.back().chain.end(), next.begin()));
     }
+}
+
+// A restore reads every seal of a directory to find its chain.
+void NewChainRefusesOldSeals() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-old-seals");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto data = root / "data", archive = root / "archive";
+    StoreId directory{};
+    {
+        TableCatalog catalog(Config(data));
+        (void)CreateDefault(catalog);
+        directory = ReadDataDirManifest(data)->data_dir_id;
+    }
+    WalArchiveRecord old{directory, 1U, 0U, "", "", {}};
+    old.chain = NewStoreId();
+    SetWalArchiveCoverage(old);
+    const auto seals = archive / WalArchiveDirectoryDirName(directory);
+    EnsureDirectoryPathExists(seals, true);
+    const auto path = seals / WalArchiveRecordName(old.captured_ms);
+    AtomicWrite(path, Resealed(SerializeWalArchiveRecord(old), [](auto& body) { body[4U] = 5U; }), true, true);
+    TableCatalog catalog(ArchiveConfig(data, archive));
+    WalArchiveTestAccess::Stop(catalog);
+    Throws([&] { catalog.RunArchivePass(); });
+    const auto error = catalog.ArchiveStatus()->error;
+    assert(error && error->find("holds a seal of format 5") != std::string::npos);
+    assert(Files(seals, "").size() == 1U && catalog.ArchiveStatus()->last_seal_ms == 0U);
+    assert(std::filesystem::remove(path));
+    catalog.RunArchivePass();
+    assert(!catalog.ArchiveStatus()->error && Records(archive, directory).size() == 1U);
+}
+
+void SealRecordsLastTransaction() {
+    test::ScopedTempDir temporary("chunkdb-wal-archive-last-txn");
+    const auto root = std::filesystem::canonical(temporary.path());
+    const auto data = root / "data", archive = root / "archive";
+    archive_test::CommitAcrossTables(data, 2U);
+    auto config = ArchiveConfig(data, archive);
+    config.request_id_window = std::chrono::minutes(7);
+    config.request_id_max_bytes = 5U << 20U;
+    const WalArchiveCommits expected{2U, 0U, 420'000U, 5U << 20U, {}};
+    const auto directory = ReadDataDirManifest(data)->data_dir_id;
+    // The second start continues the chain from its local copy of the last seal.
+    for (const auto start : {1U, 2U}) {
+        TableCatalog catalog(config);
+        WalArchiveTestAccess::Stop(catalog);
+        catalog.RunArchivePass();
+        const auto records = Records(archive, directory);
+        assert(records.size() >= start && records.front().predecessor_ms == 0U);
+        for (std::size_t i = 1U; i < records.size(); ++i) assert(records[i].predecessor_ms == records[i - 1U].captured_ms);
+        for (const auto& record : records) assert(record.commits == expected);
+        const auto last = ReadWalArchiveRecord(data / kWalArchiveStagingName / "last");
+        assert(last.captured_ms == records.back().captured_ms && last.commits == expected);
+    }
+    std::ostringstream healthy;
+    assert(VerifyWalArchive(archive, healthy).errors == 0U);
+    auto fallen = Records(archive, directory).back();
+    --fallen.commits.last_txn;
+    SetWalArchiveCoverage(fallen);
+    AtomicWrite(archive / WalArchiveDirectoryDirName(directory) / WalArchiveRecordName(fallen.captured_ms),
+        SerializeWalArchiveRecord(fallen), true, true);
+    std::ostringstream findings;
+    assert(VerifyWalArchive(archive, findings).errors == 1U);
+    assert(findings.str().find("transactions fall below the previous seal") != std::string::npos);
 }
 
 void ArchiveRecordReadLimits() {
@@ -1073,13 +1190,16 @@ void ArchiveSessionCompatibility() {
     test::ScopedTempDir temporary("chunkdb-wal-archive-session");
     const auto root = std::filesystem::canonical(temporary.path());
     const auto archive = root / "archive";
-    ArchiveSessionPreventsLegacyWriterRollback(ArchiveConfig(root / "data", archive), archive);
+    OldSessionStartsNewChain(ArchiveConfig(root / "data", archive), archive);
+    // With time certificates the start reads the staged seals before the tables open.
+    const auto time_archive = root / "time-archive";
+    OldSessionStartsNewChain(TimeArchiveConfig(root / "time-data", time_archive), time_archive);
 #ifndef _WIN32
     const auto command_archive = root / "command-archive";
     auto command = Config(root / "command-data");
     command.wal_archive.command = CopyArchiveCommand(command_archive);
     command.wal_archive.interval = std::chrono::hours(24);
-    ArchiveSessionPreventsLegacyWriterRollback(std::move(command), command_archive);
+    OldSessionStartsNewChain(command, command_archive);
 #endif
 }
 
@@ -1693,11 +1813,8 @@ void RestoreRevisionRejectsMissingTransactionMember() {
     assert(backup_record.archive_anchor);
     const auto anchor = seals / WalArchiveRecordName(backup_record.archive_anchor->seal);
     const auto valid_anchor = ReadWalArchiveRecord(anchor);
-    auto legacy_anchor = valid_anchor;
-    legacy_anchor.coverage.reset();
-    legacy_anchor.certified_time_bounds = false;
-    AtomicWrite(anchor, SerializeWalArchiveRecord(legacy_anchor), true, true);
-    refuse("seal has no restore coverage", anchor);
+    AtomicWrite(anchor, Resealed(SerializeWalArchiveRecord(valid_anchor), [](auto& body) { body[4U] = 5U; }), true, true);
+    refuse("unknown WAL archive seal record format 5", anchor);
     AtomicWrite(anchor, SerializeWalArchiveRecord(valid_anchor), true, true);
     assert(RestoreArchiveRevision(fixture.backup, target, fixture.archive, revision).revision == revision);
     TableCatalog restored(Config(target));
@@ -2420,11 +2537,12 @@ void RetentionPreservesRepeatedFiles() {
     const auto records_dir = archive / WalArchiveDirectoryDirName(directory);
     const auto table_dir = archive / WalArchiveTableDirName(epoch);
     const std::vector<std::uint8_t> bytes{1U};
-    const WalArchiveFile duplicate{"C_0_0.1-1.wal", 1U, Crc32(bytes)};
-    const WalArchiveFile descriptor{"C_0_0.1.base", 1U, Crc32(bytes)};
-    const WalArchiveFile image{"C_0_0.1.chk", 1U, Crc32(bytes)};
-    const WalArchiveFile obsolete{"C_1_0.2-2.wal", 1U, Crc32(bytes)};
-    const WalArchiveFile obsolete_image{"C_1_0.2.chk", 1U, Crc32(bytes)};
+    const auto digest = crypto::Sha256Of(bytes);
+    const WalArchiveFile duplicate{"C_0_0.1-1.wal", 1U, Crc32(bytes), digest};
+    const WalArchiveFile descriptor{"C_0_0.1.base", 1U, Crc32(bytes), digest};
+    const WalArchiveFile image{"C_0_0.1.chk", 1U, Crc32(bytes), digest};
+    const WalArchiveFile obsolete{"C_1_0.2-2.wal", 1U, Crc32(bytes), digest};
+    const WalArchiveFile obsolete_image{"C_1_0.2.chk", 1U, Crc32(bytes), digest};
     for (const auto& file : {duplicate, descriptor, image, obsolete, obsolete_image})
         AtomicWrite(table_dir / file.name, bytes, true, true);
     // Age the records deterministically. The kept record re-lists the same
@@ -2435,8 +2553,10 @@ void RetentionPreservesRepeatedFiles() {
             WalArchiveTableState::kSealed}}, chain};
     const WalArchiveRecord kept{directory, 2U, 1U, "", "",
         {{"default", epoch, 2U, 2U, 1U, manifest, {duplicate, descriptor, image}, WalArchiveTableState::kSealed}}, chain};
-    for (const auto& record : {first, kept})
+    for (auto record : {first, kept}) {
+        SetWalArchiveCoverage(record);
         AtomicWrite(records_dir / WalArchiveRecordName(record.captured_ms), SerializeWalArchiveRecord(record), true, true);
+    }
     AtomicWrite(data / kWalArchiveStagingName / kWalArchiveChainName, SerializeWalArchiveChain(directory, kept.captured_ms), true, true);
     std::filesystem::remove(data / kWalArchiveStagingName / "last");
     auto config = ArchiveConfig(data, archive);
@@ -2633,6 +2753,7 @@ void CommandArchive() {
 }  // namespace
 
 int main() {
+    RecordSections();
     RecordFormat();
     RejectMalformedArchiveSources();
     Configuration();
@@ -2663,12 +2784,13 @@ int main() {
     CancelStalledArchiveCommand();
 #endif
     ArchiveSessionCompatibility();
+    NewChainRefusesOldSeals();
+    SealRecordsLastTransaction();
     ArchiveRecordReadLimits();
     ArchiveStagingRetryKeepsOriginalsUntilParentSync();
     ArchiveCleanupKeepsRetryRecord();
     RestoreChainSelection();
-    RestoreLegacyArchiveSealWithoutPinnedImages();
-    MixedExactSealChecksDeletionFloor();
+    ExactSealChecksDeletionFloor();
     ArchiveRejectsDamagedSegment();
     ArchiveRequiresPinnedReplayImage();
     ArchiveCaptureSerializesCatalogChanges();

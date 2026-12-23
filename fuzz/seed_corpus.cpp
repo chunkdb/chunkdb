@@ -175,12 +175,17 @@ void ArchiveSeeds() {
     record.tables.push_back({"frozen", {5U}, 5U, 32U, 1U, WalArchiveContentName("table.1", {3U}) + ".manifest", {},
         WalArchiveTableState::kFenced, "lost durability"});
     record.tables.push_back({"busy", {6U}, std::nullopt, 0U, 0U, "", {}, WalArchiveTableState::kBusy});
-    Fixture("wal_archive", "record", SerializeWalArchiveRecord(record));
+    record.commits = {7U, 0U, 600'000U, 1U << 26U, {}};
     record.tables.front().deletion_floor = 3U;
     for (auto& table : record.tables)
         for (auto& file : table.files) file.digest = crypto::Sha256Of(Text(file.name));
     SetWalArchiveCoverage(record);
-    Fixture("wal_archive", "covered", SerializeWalArchiveRecord(record));
+    Fixture("wal_archive", "record", SerializeWalArchiveRecord(record));
+    const Bytes results{1U, 2U};
+    record.commits.request_txn = 6U;
+    record.commits.request_files = {{WalArchiveContentName("requests", results), results.size(), 3U, crypto::Sha256Of(results)}};
+    SetWalArchiveCoverage(record);
+    Fixture("wal_archive", "id-files", SerializeWalArchiveRecord(record));
     record.certified_time_bounds = true;
     SetWalArchiveCoverage(record);
     Fixture("wal_archive", "timed", SerializeWalArchiveRecord(record));
