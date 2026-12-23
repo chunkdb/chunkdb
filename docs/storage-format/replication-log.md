@@ -78,7 +78,7 @@ The version floor lies above every version of a table that is dropped or renamed
 
 A created table has exactly its manifest on every member. An ALTER takes from it only what its aspects name.
 
-CREATE TABLE, ALTER TABLE and DROP TABLE write the header and one table section without the index aspect. A member refuses to append an entry with any other part, because it cannot apply one.
+CREATE TABLE, ALTER TABLE and DROP TABLE write the header and one table section without the index aspect. A member can also apply an ALTER with the index aspect alone, but no statement writes one yet. It refuses to append an entry with any other part or with both aspects, because it cannot apply one.
 
 ## Slot progress entries
 

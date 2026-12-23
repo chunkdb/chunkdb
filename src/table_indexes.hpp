@@ -111,9 +111,24 @@ struct TableIndexBuild {
     std::stop_source stop{};
     std::atomic<std::uint64_t> chunks_done{0U};
     std::atomic<std::uint64_t> chunks_total{0U};
-    std::mutex mutex;
-    std::condition_variable completed;
+    // A replicated change publishes this build, so nobody else may discard it.
+    std::atomic<bool> taken{false};
+    mutable std::mutex mutex;
+    std::condition_variable_any completed;
+    // The scan is over, and its pin about to go.
+    bool scanned = false;
+    // The table no longer captures for this build.
     bool finished = false;
+    // What the scan left for the publication: a base or a failure.
+    SecondaryIndex::BuildBase base{};
+    std::exception_ptr failure{};
+
+    // kFailed also if the capture stopped or the table closed after the scan.
+    enum class State { kScanning, kReady, kFailed };
+    [[nodiscard]] State state() const;
+    void EndScan(SecondaryIndex::BuildBase scanned_base, std::exception_ptr scan_failure);
+    // False if `stopped` ended the wait first.
+    [[nodiscard]] bool AwaitScan(std::stop_token stopped);
     [[nodiscard]] SecondaryIndex::BuildBase Scan(ChunkStore& store, const std::optional<ChunkCoord>& last,
         const std::filesystem::path& directory, std::uint64_t generation);
 };

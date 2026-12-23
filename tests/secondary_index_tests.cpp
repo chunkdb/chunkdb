@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -42,12 +43,16 @@
 #include "catalog_feed.hpp"
 #include "backup_metadata_test_access.hpp"
 #include "catalog_revision.hpp"
+#include "child_process.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunk_store_internal.hpp"
 #include "decimal.hpp"
+#include "replication_cluster.hpp"
+#include "replication_write_entry.hpp"
+#include "replication_writes.hpp"
 #include "secondary_index.hpp"
 #include "store_manifest.hpp"
 #include "statement_control.hpp"
@@ -105,6 +110,9 @@ struct TableIndexTestAccess {
         const std::lock_guard lock(store.read_only_secondary_indexes_->mutex);
         return store.read_only_secondary_indexes_->slots.front().owner;
     }
+};
+struct CatalogTxnTestAccess {
+    static auto Pause(Table& table, bool application) { return table.PauseAdmission({}, application); }
 };
 }  // namespace chunkdb
 
@@ -2623,6 +2631,484 @@ void RecoverUncertainOnlineIndexDefinition() {
     assert(fixture.Run(lookup).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
 }
 
+// The reason of a refused definition change.
+std::string Refusal(const std::function<void()>& action) {
+    try {
+        action();
+    } catch (const TableArgumentError& error) {
+        return error.reason();
+    }
+    return {};
+}
+
+using BuildState = TableIndexBuild::State;
+constexpr const char* kLookupSeven = "GET BLOCKS FROM t COLUMNS n WHERE n = 7";
+
+void APreparedIndexWaitsForItsPublication() {
+    test::ScopedTempDir directory("chunkdb-index-prepared");
+    TableFixture fixture(directory.path());
+    auto& catalog = *fixture.catalog;
+    assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    const auto table = catalog.Require("t");
+    const auto root = directory.path() / "tables" / "t";
+    int refreshed = 0;
+    const auto refresh = [&](bool uncertain) {
+        assert(!uncertain);
+        ++refreshed;
+    };
+    const auto index = catalog.PrepareIndex("t", "idx", "n", false, refresh);
+    assert(index && index.build->state() == BuildState::kReady && refreshed == 0);
+    assert(TableCatalog::CurrentIndexBuild(table).build == index.build);
+    const auto building = table->Info(/*include_build=*/true);
+    assert(building.indexes.empty() && building.building_index == index.build->definition);
+    assert(ReadStoreManifest(root)->indexes.empty());
+    assert(fixture.Run(kLookupSeven).find("reason=no_index") != std::string::npos);
+    assert(!catalog.PrepareIndex("t", "idx", "n", true, refresh) && refreshed == 1);
+    assert(Refusal([&] { (void)catalog.PrepareIndex("t", "other", "n", false); }) == "index_build_in_progress");
+    assert(Refusal([&] { (void)catalog.PrepareIndex(table, index.build->definition); }) == "index_build_in_progress");
+
+    // The table serves and captures until the publication.
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 8").starts_with(":"));
+    table->Acquire()->store().CheckpointForTests(0, 0);
+    assert(fixture.Run("SET BLOCK 4 0 IN t n = 7").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 8 0 IN t n = 7").starts_with(":"));
+    catalog.PublishIndex(index, refresh);
+    assert(refreshed == 2 && !TableCatalog::CurrentIndexBuild(table));
+    assert(table->Info().indexes == std::vector{index.build->definition});
+    const auto rows = fixture.Run(kLookupSeven);
+    assert(rows.starts_with("%3\r\n$4\r\nrows\r\n*2\r\n"));
+    assert(rows == fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE NOT (NOT (n = 7)) ALLOW SCAN"));
+
+    // The build is over, so nothing takes the index away.
+    assert(Refusal([&] { catalog.PublishIndex(index); }) == "index_build_cancelled");
+    catalog.DiscardIndex(index);
+    assert(fixture.Run(kLookupSeven) == rows);
+    assert(Refusal([&] { (void)catalog.PrepareIndex(table, index.build->definition); }) == "index_exists");
+}
+
+void ADiscardedIndexLeavesNothing() {
+    test::ScopedTempDir directory("chunkdb-index-discarded");
+    TableFixture fixture(directory.path());
+    auto& catalog = *fixture.catalog;
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    const auto table = catalog.Require("t");
+    const auto root = directory.path() / "tables" / "t";
+    const auto check = [&](const PreparedIndex& index) {
+        assert(index.build->state() == BuildState::kFailed && !TableCatalog::CurrentIndexBuild(table));
+        assert(Refusal([&] { catalog.PublishIndex(index); }) == "index_build_cancelled");
+        assert(Files(root / "indexes").empty() && ReadStoreManifest(root)->indexes.empty());
+        assert(fixture.Run("SET BLOCK 4 0 IN t n = 7").starts_with(":"));
+    };
+    const auto ready = catalog.PrepareIndex("t", "idx", "n", false);
+    const auto definition = ready.build->definition;
+    catalog.DiscardIndex(ready);
+    check(ready);
+
+    // Another thread ends a scan that still runs.
+    std::latch scanning(1);
+    std::mutex mutex;
+    std::condition_variable_any stopped;
+    const IndexBuildTestHook pause = [&](IndexBuildTestPoint point, std::stop_token stop) {
+        if (point != IndexBuildTestPoint::kAfterScan) return;
+        scanning.count_down();
+        std::unique_lock lock(mutex);
+        (void)stopped.wait(lock, stop, [] { return false; });
+    };
+    SetIndexBuildHookForTests(&pause);
+    auto prepared = std::async(std::launch::async, [&] { return catalog.PrepareIndex(table, definition); });
+    scanning.wait();
+    const auto running = TableCatalog::CurrentIndexBuild(table);
+    assert(running.build->state() == BuildState::kScanning);
+    catalog.DiscardIndex(running);
+    const auto ended = prepared.get();
+    SetIndexBuildHookForTests(nullptr);
+    assert(ended.build == running.build);
+    check(ended);
+
+    // A reopened table has lost the capture.
+    const auto stale = catalog.PrepareIndex(table, definition);
+    assert(stale.build->state() == BuildState::kReady);
+    assert(fixture.Run("ALTER TABLE t SET checkpoint_updates = 7") == "+OK\r\n");
+    assert(stale.build->state() == BuildState::kFailed);
+    assert(Refusal([&] { catalog.PublishIndex(stale); }) == "index_build_cancelled");
+    check(stale);
+    assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+    assert(fixture.Run(kLookupSeven).starts_with("%3\r\n$4\r\nrows\r\n*2\r\n"));
+}
+
+// The applying thread of a replication group may write to a table that a copy
+// pauses, because the copy stops that thread itself. A capture does not.
+void APauseForACaptureHoldsBackTheLog() {
+    test::ScopedTempDir directory("chunkdb-index-pause");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    const auto table = fixture.catalog->Require("t");
+    for (const bool application : {false, true}) {
+        std::future<bool> applied;
+        {
+            const auto pause = CatalogTxnTestAccess::Pause(*table, application);
+            applied = std::async(std::launch::async, [&] { return table->AcquireForApply().has_value(); });
+            const auto wait = application ? std::chrono::milliseconds(50) : std::chrono::milliseconds(60'000);
+            assert((applied.wait_for(wait) == std::future_status::ready) != application);
+        }
+        assert(applied.get());
+    }
+}
+
+using replication_test::Cluster;
+using replication_test::Session;
+const std::vector<std::string> kIndexedSeed{"ENABLE FEATURE 'secondary_indexes'"};
+
+// Runs a change of indexes on A, which leads, through the log.
+void ChangeIndexes(const Cluster& group, const std::function<void(TableCatalog&)>& change) {
+    group.Pump(0U, 1U, [&] {
+        auto& writes = group.Writes(0U);
+        writes.ChangeDefinition(writes.ServingTerm(), [&] { change(*group.catalogs[0]); });
+    });
+}
+
+void CreateMemberIndex(TableCatalog& catalog) { catalog.CreateIndex("t", "idx", "n", false); }
+void DropMemberIndex(TableCatalog& catalog) { catalog.DropIndex("t", "idx", false); }
+
+// The lookup of a member, which must agree with a scan.
+std::string LookupSeven(const std::shared_ptr<TableCatalog>& catalog) {
+    Session member(catalog);
+    const auto rows = member.Run(kLookupSeven);
+    if (!rows.starts_with('%')) replication_test::Expect(rows, "the rows of an index");
+    replication_test::Expect(rows, member.Run("GET BLOCKS FROM t COLUMNS n WHERE NOT (NOT (n = 7)) ALLOW SCAN"));
+    return rows;
+}
+
+// B prepares the index as the leader does, and C has nothing. Both make the cut
+// at the same entry, and only C scans for it.
+void MembersPublishAnIndexFromTheLog() {
+    Cluster group(3U, 0U, kIndexedSeed);
+    std::atomic<int> scans{0};
+    const IndexBuildTestHook count = [&](IndexBuildTestPoint point, std::stop_token) {
+        if (point == IndexBuildTestPoint::kAfterScan) ++scans;
+    };
+    SetIndexBuildHookForTests(&count);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    const auto write = [&](const std::string& line) {
+        (void)replication_test::Revision(group.Write(0U, 1U, s, line));
+        group.CatchUp(0U, 1U);
+    };
+    write("SET BLOCK 0 0 IN t n = 7");
+    write("SET BLOCK 4 0 IN t n = 7");
+    const auto index = group.catalogs[0]->PrepareIndex("t", "idx", "n", false);
+    const auto definition = index.build->definition;
+    const auto offered = group.catalogs[1]->PrepareIndex(group.catalogs[1]->Require("t"), definition);
+    assert(scans == 2 && offered.build->state() == BuildState::kReady);
+    write("SET BLOCK 4 0 IN t n = 8");
+    write("SET BLOCK 8 0 IN t n = 7");
+    write("SET BLOCK 12 0 IN t n = 7");
+    const auto before = group.Position(0U, "t");
+    ChangeIndexes(group, [&](TableCatalog& catalog) { catalog.PublishIndex(index); });
+    group.CatchUp(0U, 1U);
+    assert(scans == 2);
+    group.CatchUp(0U, 2U);
+    assert(scans == 3);
+    const auto entry = DecodeChangeEntry(group[1].ReadyEntry(group[1].Status().committed.index).payload);
+    const auto& change = entry.tables.at(0U);
+    assert(change.action == ChangeTable::Action::kAlter && change.aspects == kChangeIndexes);
+    assert(change.schema_before == change.schema_after && change.revision > before);
+    const auto expect = [&](const std::vector<TableIndexDefinition>& definitions) {
+        for (std::size_t i = 0U; i < 3U; ++i) {
+            assert(group.catalogs[i]->Require("t")->Info().indexes == definitions);
+            assert(ReadStoreManifest(group.Path(i) / "tables" / "t")->indexes == definitions);
+            assert(group.Position(i, "t") == group.Position(0U, "t"));
+        }
+    };
+    expect({definition});
+    assert(group.Position(0U, "t") == change.revision);
+    // The log has published it, so its owner cannot take it back.
+    group.catalogs[1]->DiscardIndex(offered);
+    write("SET BLOCK 0 0 IN t n = 9");
+    write("SET BLOCK 16 0 IN t n = 7");
+    group.CatchUp(0U, 2U);
+    const auto rows = LookupSeven(group.catalogs[0]);
+    assert(rows.starts_with("%3\r\n$4\r\nrows\r\n*3\r\n"));
+    for (std::size_t i = 1U; i < 3U; ++i) assert(LookupSeven(group.catalogs[i]) == rows);
+
+    // The definitions look the same after a drop and a second creation. The
+    // redo of a restart still ends at the right one.
+    ChangeIndexes(group, DropMemberIndex);
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    expect({});
+    assert(DecodeChangeEntry(group[1].ReadyEntry(group[1].Status().committed.index).payload).tables.at(0U).aspects ==
+        kChangeIndexes);
+    for (std::size_t i = 0U; i < 3U; ++i) assert(Files(group.Path(i) / "tables" / "t" / "indexes").empty());
+    ChangeIndexes(group, CreateMemberIndex);
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    group.Crash(1U);
+    expect({definition});
+    assert(LookupSeven(group.catalogs[1]) == rows);
+    ChangeIndexes(group, DropMemberIndex);
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    group.Crash(1U);
+    expect({});
+    SetIndexBuildHookForTests(nullptr);
+    group.ExpectClean(1U);
+    group.ExpectClean(2U);
+}
+
+// A member cannot refuse what the group decided. It scans again if it prepared
+// something else or lost its capture, and builds at a reopen if a foreign
+// directory has the place of the index.
+void AMemberReplacesAnUnusablePreparation() {
+    Cluster group(3U, 0U, kIndexedSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    group.CatchUp(0U, 1U);
+    const auto root = group.Path(1U) / "tables" / "t";
+    const auto column = group.catalogs[1]->Require("t")->Info().schema.columns.front().id;
+    int x = 0;
+    const auto write = [&] {
+        x += 4;
+        (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK " + std::to_string(x) + " 0 IN t n = 7"));
+        group.CatchUp(0U, 1U);
+    };
+    for (const std::string_view before : {"another", "failed", "foreign"}) {
+        write();
+        std::optional<PreparedIndex> prepared;
+        if (before == "foreign") {
+            std::filesystem::create_directories(root / "indexes" / "1");
+            std::ofstream(root / "indexes" / "1" / "keep") << "foreign";
+        } else {
+            const auto table = group.catalogs[1]->Require("t");
+            prepared = group.catalogs[1]->PrepareIndex(table,
+                {.name = before == "another" ? "other" : "idx", .id = 1U, .column_id = column});
+            assert(prepared->build->state() == BuildState::kReady);
+            if (before == "failed") {
+                TableIndexTestAccess::SetCaptureBudget(table->Acquire()->store(), SecondaryIndex::StageBytes(1U, 2U) + 1U);
+                write();
+                write();
+                assert(prepared->build->state() == BuildState::kFailed);
+            }
+        }
+        ChangeIndexes(group, CreateMemberIndex);
+        std::atomic<int> scans{0};
+        const IndexBuildTestHook count = [&](IndexBuildTestPoint point, std::stop_token) {
+            if (point == IndexBuildTestPoint::kAfterScan) ++scans;
+        };
+        SetIndexBuildHookForTests(&count);
+        group.CatchUp(0U, 1U);
+        SetIndexBuildHookForTests(nullptr);
+        assert(scans == (before == "foreign" ? 0 : 1));
+        if (prepared) {
+            assert(prepared->build->state() == BuildState::kFailed);
+            group.catalogs[1]->DiscardIndex(*prepared);
+        }
+        write();
+        assert(group.catalogs[1]->Require("t")->Info().indexes == group.catalogs[0]->Require("t")->Info().indexes);
+        assert(LookupSeven(group.catalogs[1]) == LookupSeven(group.catalogs[0]));
+        ChangeIndexes(group, DropMemberIndex);
+        group.CatchUp(0U, 1U);
+        assert(group.catalogs[1]->Require("t")->Info().indexes.empty());
+    }
+    assert(std::filesystem::is_regular_file(root / "indexes" / "1" / "keep"));
+}
+
+// Holds the first scan for an index until it is stopped or released.
+class HeldScan {
+  public:
+    HeldScan() { SetIndexBuildHookForTests(&hook_); }
+    ~HeldScan() { SetIndexBuildHookForTests(nullptr); }
+    HeldScan(const HeldScan&) = delete;
+    HeldScan& operator=(const HeldScan&) = delete;
+    void Await() { reached_.wait(); }
+    void Release() {
+        {
+            const std::lock_guard lock(mutex_);
+            released_ = true;
+        }
+        changed_.notify_all();
+    }
+    [[nodiscard]] int scans() const { return scans_.load(); }
+
+  private:
+    void Run(IndexBuildTestPoint point, std::stop_token stop) {
+        if (point != IndexBuildTestPoint::kAfterScan || scans_.fetch_add(1) != 0) return;
+        reached_.count_down();
+        std::unique_lock lock(mutex_);
+        (void)changed_.wait(lock, std::move(stop), [this] { return released_; });
+    }
+
+    std::atomic<int> scans_{0};
+    std::latch reached_{1};
+    std::mutex mutex_;
+    std::condition_variable_any changed_;
+    bool released_ = false;
+    const IndexBuildTestHook hook_ = [this](IndexBuildTestPoint point, std::stop_token stop) { Run(point, std::move(stop)); };
+};
+
+// Runs `change` while a member scans for an index. The scan only ends once it
+// is stopped, and until then its pin keeps the table open.
+void ExpectStoppedScan(const Cluster& group, std::size_t member, const std::function<void()>& change) {
+    HeldScan held;
+    auto& catalog = *group.catalogs[member];
+    const auto table = catalog.Require("t");
+    const TableIndexDefinition definition{.name = "idx", .id = 1U, .column_id = table->Info().schema.columns.front().id};
+    auto prepared = std::async(std::launch::async, [&] { return catalog.PrepareIndex(table, definition); });
+    held.Await();
+    change();
+    const auto index = prepared.get();
+    assert(index.build->state() == BuildState::kFailed);
+    catalog.DiscardIndex(index);
+    assert(!TableCatalog::CurrentIndexBuild(table));
+}
+
+void AChangeStopsAPreparationOfItsTable() {
+    Cluster group(3U, 0U, kIndexedSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 7"));
+    group.CatchUp(0U, 1U);
+    for (const std::string statement : {"ALTER TABLE t ADD COLUMN m u16 DEFAULT 4",
+             "COMPACT TOMBSTONES t BEFORE 18446744073709551615", "DROP TABLE t"}) {
+        assert(!group.Write(0U, 1U, s, statement).starts_with('-'));
+        ExpectStoppedScan(group, 1U, [&] { group.CatchUp(0U, 1U); });
+    }
+    assert(!group.catalogs[1]->Find("t"));
+}
+
+void AnInstallationStopsAPreparation() {
+    Cluster group(3U, 0U, kIndexedSeed);
+    // The log keeps nothing for C, so it needs a copy of the directory.
+    group.options.retain_bytes = 1U;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 7"));
+    group.CatchUp(0U, 1U);
+    group.Writes(0U).MakeAppliedDurable();
+    for (unsigned int i = 0U; i < 3U && !group[2].WantedDirectory(); ++i) (void)group.Deliver(0U, 2U);
+    ExpectStoppedScan(group, 2U, [&] { replication_test::TakeDirectory(group, 0U); });
+    Session member(group.catalogs[2]);
+    replication_test::Expect(member.Run("GET BLOCK 0 0 FROM t"), replication_test::Row(7U));
+}
+
+// The committed entries reach the log of a member, which applies nothing yet.
+void DeliverCommitted(const Cluster& group, std::size_t member) {
+    while (group[member].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, member);
+}
+
+// The member has the index of the leader and finds the same rows with it.
+void ExpectIndexOfTheLeader(const Cluster& group, std::size_t member) {
+    const auto indexes = group.catalogs[0]->Require("t")->Info().indexes;
+    assert(indexes.size() == 1U && group.catalogs[member]->Require("t")->Info().indexes == indexes);
+    assert(!group.Writes(member).Failed() && group.Writes(member).Applied() == group[0].Status().committed.index);
+    assert(LookupSeven(group.catalogs[member]) == LookupSeven(group.catalogs[0]));
+}
+
+// C scans for an index from the log, and its applying thread waits behind that
+// with a later write. The installation ends both waits, and the index comes
+// with the directory.
+void AnInstallationStopsAnIndexFromTheLog() {
+    Cluster group(3U, 0U, kIndexedSeed);
+    group.options.retain_bytes = 1U;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    const auto write = [&](int x) {
+        (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK " + std::to_string(x) + " 0 IN t n = 7"));
+        group.CatchUp(0U, 1U);
+    };
+    write(0);
+    group.CatchUp(0U, 2U);
+    ChangeIndexes(group, CreateMemberIndex);
+    write(4);
+    DeliverCommitted(group, 2U);
+
+    HeldScan held;
+    std::latch behind(1);
+    group.Writes(2U).SetEntryHookForTests([&, last = group[2].Status().committed, seen = false](DirectoryLogPosition position) mutable {
+        if (position == last && !std::exchange(seen, true)) behind.count_down();
+    });
+    auto applying = std::async(std::launch::async, [&] { while (group.Writes(2U).Step()) {} });
+    held.Await();
+    behind.wait();
+    write(8);
+    group.Writes(0U).MakeAppliedDurable();
+    for (unsigned int i = 0U; i < 3U && !group[2].WantedDirectory(); ++i) (void)group.Deliver(0U, 2U);
+    replication_test::TakeDirectory(group, 0U);
+    applying.get();
+    group.Writes(2U).SetEntryHookForTests({});
+    // Nothing made the change again on the tables that went away.
+    assert(held.scans() == 1);
+    write(12);
+    group.CatchUp(0U, 2U);
+    ExpectIndexOfTheLeader(group, 2U);
+    group.ExpectClean(2U);
+}
+
+// An installation can be given up after it stopped the change. The member then
+// makes the change after all, before the later write. A scan that somebody
+// prepared goes on meanwhile.
+void AChangeStoppedInVainIsMadeAgain() {
+    for (const bool prepared : {false, true}) {
+        Cluster group(3U, 0U, kIndexedSeed);
+        group.Elect(0U, 1U);
+        Session s(group.catalogs[0]);
+        (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 7"));
+        group.CatchUp(0U, 1U);
+        ChangeIndexes(group, CreateMemberIndex);
+        (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 4 0 IN t n = 7"));
+        DeliverCommitted(group, 1U);
+
+        const auto table = group.catalogs[1]->Require("t");
+        const auto definition = group.catalogs[0]->Require("t")->Info().indexes.front();
+        HeldScan held;
+        std::future<PreparedIndex> offered;
+        if (prepared) {
+            offered = std::async(std::launch::async, [&] { return group.catalogs[1]->PrepareIndex(table, definition); });
+            held.Await();
+        }
+        auto applying = std::async(std::launch::async, [&] { while (group.Writes(1U).Step()) {} });
+        held.Await();
+        while (prepared && !TableCatalog::CurrentIndexBuild(table).build->taken.load()) std::this_thread::yield();
+        {
+            const auto pause = group.Writes(1U).PauseApplication();
+            assert(table->Info().indexes.empty() && !group.Writes(1U).Failed());
+            const auto running = TableCatalog::CurrentIndexBuild(table);
+            assert(static_cast<bool>(running) == prepared);
+            assert(!prepared || running.build->state() == BuildState::kScanning);
+        }
+        held.Release();
+        applying.get();
+        group.Drain(1U);
+        if (prepared) (void)offered.get();
+        assert(held.scans() == (prepared ? 1 : 2));
+        ExpectIndexOfTheLeader(group, 1U);
+    }
+}
+
+// The end of a member does not wait for the scan either. Its applied position
+// stays before the change, so the restart makes it.
+void AStoppedMemberLeavesTheChangeToItsRestart() {
+    Cluster group(3U, 0U, kIndexedSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 7"));
+    group.CatchUp(0U, 1U);
+    ChangeIndexes(group, CreateMemberIndex);
+    DeliverCommitted(group, 1U);
+    HeldScan held;
+    while (group.Writes(1U).Step()) {}
+    held.Await();
+    group.Open(1U);
+    group.CatchUp(0U, 1U);
+    assert(held.scans() == 2);
+    ExpectIndexOfTheLeader(group, 1U);
+    group.ExpectClean(1U);
+}
+
 void TableStatsCountOwnedIndexFiles() {
     test::ScopedTempDir directory("chunkdb-index-stats");
     TableFixture fixture(directory.path());
@@ -3431,6 +3917,129 @@ void TableIndexDirectoryCrashBoundaries(const char* executable) {
     }
 }
 
+constexpr std::string_view kBeforeIndexDecision = "CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_BEFORE_DEFINITION_ONCE";
+constexpr std::string_view kBeforeChangeMarker = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_CHANGE_BEFORE_MARKER_ONCE";
+constexpr std::string_view kAfterChangeMarker = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_CHANGE_AFTER_MARKER_ONCE";
+constexpr std::string_view kBeforeIndexSync = "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_BEFORE_SYNC_ONCE";
+constexpr std::string_view kAfterIndexSync = "CHUNKDB_FAILPOINT_CRASH_INDEX_TABLE_MANIFEST_AFTER_SYNC_ONCE";
+
+CatalogConfig MemberConfig(const std::filesystem::path& root) {
+    CatalogConfig config;
+    config.data_dir = root;
+    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
+    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    return config;
+}
+
+// The only voter of a group decides alone.
+void ServeAlone(const std::shared_ptr<TableCatalog>& catalog) {
+    const auto& group = *catalog->replication_group();
+    group.writes->Start();
+    while (group.writes->ServingTerm() == 0U) {
+        group.election->Tick();
+        std::this_thread::yield();
+    }
+}
+
+// The change on the leader, after a write that nothing made durable.
+int IndexLeaderCrashChild(const std::filesystem::path& root, bool drop, const char* point) {
+    const auto catalog = std::make_shared<TableCatalog>(MemberConfig(root));
+    ServeAlone(catalog);
+    Session s(catalog);
+    auto& writes = *catalog->replication_group()->writes;
+    const auto change = [&](const std::function<void(TableCatalog&)>& run) {
+        writes.ChangeDefinition(writes.ServingTerm(), [&] { run(*catalog); });
+    };
+    if (drop) change(CreateMemberIndex);
+    (void)replication_test::Revision(s.Run("SET BLOCK 0 0 IN t n = 7"));
+    const txn_test::ScopedEnv crash(point, "1");
+    change(drop ? DropMemberIndex : CreateMemberIndex);
+    return 3;
+}
+
+// The same on B, where the change follows the log.
+int IndexFollowerCrashChild(const std::filesystem::path& out, bool drop, const char* point) {
+    Cluster group(3U, 0U, kIndexedSeed);
+    group.Elect(0U, 1U);
+    if (drop) ChangeIndexes(group, CreateMemberIndex);
+    group.CatchUp(0U, 1U);
+    group.Writes(1U).MakeAppliedDurable();
+    Session s(group.catalogs[0]);
+    (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 7"));
+    ChangeIndexes(group, drop ? DropMemberIndex : CreateMemberIndex);
+    while (group[1].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 1U);
+    std::ofstream(out) << group.Path(1U).string();
+    const txn_test::ScopedEnv crash(point, "1");
+    group.Drain(1U);
+    return 3;
+}
+
+// The index is complete or absent, and the write before the change is there.
+void ExpectMemberIndex(const std::shared_ptr<TableCatalog>& catalog, const std::filesystem::path& root, bool present) {
+    assert(catalog->Require("t")->Info().indexes.size() == (present ? 1U : 0U));
+    if (present) {
+        assert(LookupSeven(catalog).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+    } else {
+        assert(Files(root / "tables" / "t" / "indexes").empty());
+        Session s(catalog);
+        replication_test::Expect(s.Run("GET BLOCK 0 0 FROM t"), replication_test::Row(7U));
+    }
+}
+
+void ExpectCleanMember(const std::filesystem::path& root) {
+    std::ostringstream report;
+    if (VerifyDataDirectory(root, report).errors != 0U) replication_test::Expect(report.str(), "a clean directory");
+}
+
+void ReplicatedIndexCrashBoundaries(const char* executable) {
+    if (!kFailpointsCompiled) return;
+    const auto crash = [&](const char* role, const std::filesystem::path& path, bool drop, std::string_view point) {
+        test::ChildProcess child(std::filesystem::absolute(executable).string(),
+            {"--replicated-crash", role, path.string(), drop ? "drop" : "create", std::string(point)});
+        if (const auto code = child.Wait(); code != 86)
+            replication_test::Expect(std::string(point) + " exited " + std::to_string(code) + '\n' + child.Output(), "86");
+    };
+    Cluster alone(1U, 0U, kIndexedSeed);
+    alone.catalogs[0].reset();
+    const test::ScopedTempDir temp("chunkdb-index-replicated-crash");
+    for (const bool drop : {false, true}) {
+        for (const auto point : {kBeforeIndexDecision, kBeforeChangeMarker, kAfterChangeMarker, kBeforeIndexSync, kAfterIndexSync}) {
+            // A drop has no cut of an index build.
+            if (drop && point == kBeforeIndexDecision) continue;
+            const bool began = point != kBeforeIndexDecision && point != kBeforeChangeMarker;
+            const auto leader = temp.path() / "leader";
+            std::filesystem::remove_all(leader);
+            replication_test::CopyDirectory(alone.Path(0U), leader);
+            crash("leader", leader, drop, point);
+            {
+                const auto catalog = std::make_shared<TableCatalog>(MemberConfig(leader));
+                if (began) ExpectMemberIndex(catalog, leader, !drop);
+                // Its next term keeps the entry, if there is one.
+                ServeAlone(catalog);
+                ExpectMemberIndex(catalog, leader, point != kBeforeIndexDecision && !drop);
+            }
+            ExpectCleanMember(leader);
+
+            const auto out = temp.path() / "directory";
+            crash("follower", out, drop, point);
+            std::string line;
+            {
+                std::ifstream input(out);
+                std::getline(input, line);
+            }
+            const std::filesystem::path follower(line);
+            for (unsigned int i = 0U; i < 2U; ++i) {
+                {
+                    const auto catalog = std::make_shared<TableCatalog>(MemberConfig(follower));
+                    ExpectMemberIndex(catalog, follower, began != drop);
+                }
+                ExpectCleanMember(follower);
+            }
+            std::filesystem::remove_all(follower.parent_path());
+        }
+    }
+}
+
 void TableManifestCrashBoundaries(const char* executable) {
     if (!kFailpointsCompiled) return;
     for (const auto* point : {"before-sync-create", "after-sync-create", "before-sync-drop", "after-sync-drop"}) {
@@ -3489,6 +4098,14 @@ int main(int argc, char** argv) {
         if (point.starts_with("before-sync-") || point.starts_with("after-sync-"))
             return TableManifestCrashChild(argv[2], point);
         return CrashChildBody(argv[2], argv[3]);
+    }
+    if (argc == 6 && std::string_view(argv[1]) == "--replicated-crash") {
+        const auto child = std::string_view(argv[2]) == "leader" ? IndexLeaderCrashChild : IndexFollowerCrashChild;
+        return child(argv[3], std::string_view(argv[4]) == "drop", argv[5]);
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--replicated-crash-boundaries") {
+        ReplicatedIndexCrashBoundaries(argv[0]);
+        return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--crash-boundaries") {
         CrashBoundaries(argv[0]);
@@ -3594,6 +4211,20 @@ int main(int argc, char** argv) {
         run("IndexBuildPreservesForeignWorkspace", IndexBuildPreservesForeignWorkspace);
         run("OnlineIndexBuildKeepsTransactionSnapshot", OnlineIndexBuildKeepsTransactionSnapshot);
         run("RecoverUncertainOnlineIndexDefinition", RecoverUncertainOnlineIndexDefinition);
+    }
+    if (all || group == "prepared") {
+        run("APreparedIndexWaitsForItsPublication", APreparedIndexWaitsForItsPublication);
+        run("ADiscardedIndexLeavesNothing", ADiscardedIndexLeavesNothing);
+        run("APauseForACaptureHoldsBackTheLog", APauseForACaptureHoldsBackTheLog);
+    }
+    if (all || group == "replicated") {
+        run("MembersPublishAnIndexFromTheLog", MembersPublishAnIndexFromTheLog);
+        run("AMemberReplacesAnUnusablePreparation", AMemberReplacesAnUnusablePreparation);
+        run("AChangeStopsAPreparationOfItsTable", AChangeStopsAPreparationOfItsTable);
+        run("AnInstallationStopsAPreparation", AnInstallationStopsAPreparation);
+        run("AnInstallationStopsAnIndexFromTheLog", AnInstallationStopsAnIndexFromTheLog);
+        run("AChangeStoppedInVainIsMadeAgain", AChangeStoppedInVainIsMadeAgain);
+        run("AStoppedMemberLeavesTheChangeToItsRestart", AStoppedMemberLeavesTheChangeToItsRestart);
     }
     if (!ran) {
         std::fprintf(stderr, "unknown test group: %s\n", argv[2]);

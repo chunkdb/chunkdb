@@ -193,7 +193,7 @@ struct DirectoryCopy {
 // election's mutex. No disk or network wait holds one of the last four. The
 // applying thread waits under its gate for a change of a table, and that change
 // for the pins, so nobody waits for the apply gate with pins while such a
-// change runs.
+// change runs. An installation and Stop first stop a change that only scans.
 class ReplicationWrites {
   public:
     ReplicationWrites(TableCatalog& catalog, std::shared_ptr<ReplicationElection> election,
@@ -287,9 +287,14 @@ class ReplicationWrites {
     };
 
     // Holds application and its bookkeeping while the directory is replaced.
+    // Without Resume, a change that stopped for it starts again at the end.
     struct Pause {
+        struct RepeatChange {
+            void operator()(ReplicationWrites* owner) const noexcept { owner->RepeatStoppedChange(); }
+        };
         std::unique_lock<std::mutex> durable;
         WriteGate::Hold apply;
+        std::unique_ptr<ReplicationWrites, RepeatChange> change;
     };
     // Only on a member that follows and cannot start an election meanwhile.
     [[nodiscard]] Pause PauseApplication();
@@ -382,29 +387,43 @@ class ReplicationWrites {
     [[noreturn]] void Refuse(std::string_view reason) const;
     // The exclusive gate for a statement, or a refusal after the wait limit.
     [[nodiscard]] WriteGate::Hold EnterExclusive();
-    // The applying thread's part of one entry.
-    void Apply(const DirectoryLogEntry& entry);
+    // The applying thread's part of one entry. False, and nothing is applied,
+    // if the entry waits for a change that stopped.
+    [[nodiscard]] bool Apply(const DirectoryLogEntry& entry);
     // These tables hold the entry, durably or not.
     void NoteDirty(std::span<const StoreId> tables, std::size_t bytes);
     // Under mutex_: completes the waiter of an applied entry.
     void CompleteLocked(DirectoryLogPosition position) noexcept;
     // Names a change as begun, after the last step that may fail without it.
     using Mark = std::function<void()>;
+    // Makes a change. False if the stop ended it before its first effect.
+    using ChangeWork = std::function<bool(const Mark&, std::stop_token)>;
     // Replaces chunkdb.replication.apply, durably.
     static void MarkChange(const TableCatalog& catalog, DirectoryLogPosition position, const crypto::Sha256Digest& payload);
     // The same for the change that this thread makes, unless this member failed.
     void MarkOwnChange() const;
     // Makes a change of whole tables beside the applying thread: its statement
     // here, or a thread that does the same work. `name` is for messages.
-    void BeginTableChange(const DirectoryLogEntry& entry, ChangeScope scope, std::string name,
-        std::function<void(const Mark&)> work);
+    void BeginTableChange(const DirectoryLogEntry& entry, ChangeScope scope, std::string name, ChangeWork work);
     void EndTableChange(std::exception_ptr failure) noexcept;
+    // An installation and Stop need the threads that wait for a change, and a
+    // change can scan a whole table before its first effect. From here on such
+    // a change stops there, also one that begins later.
+    void StopTableChange() noexcept;
+    // Waits until the change is over or stopped. Whether it is over.
+    bool AwaitTableChangeOrStop();
+    // The thread of a stopped change waits here. Whether to make it again.
+    bool AwaitRepeat();
+    void RepeatStoppedChange() noexcept;
+    // Under mutex_. Its entry stays unapplied here.
+    void DropStoppedChangeLocked() noexcept;
     static void ApplyEntry(TableCatalog& catalog, const WriteEntry& entry, bool redo,
         std::vector<WriteClaims::Key>* emptied = nullptr);
     static void ApplyCollection(TableCatalog& catalog, const MaintenanceEntry& entry);
     // Also after a restart: they change nothing where their effect is there.
     static void ApplyCompaction(TableCatalog& catalog, const MaintenanceEntry& entry, const Mark& mark);
-    static void ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry, const Mark& mark);
+    [[nodiscard]] static bool ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry, const Mark& mark,
+        std::stop_token stop = {});
     // So much is applied and not durable that the applying thread waits.
     [[nodiscard]] bool TablesFallBehind();
     static void MakeTablesDurable(TableCatalog& catalog, const std::set<StoreId>& tables);
@@ -455,8 +474,13 @@ class ReplicationWrites {
         ChangeScope scope{};
         std::string name{};
         std::size_t bytes = 0U;
+        std::stop_source stop{};
+        // It has no effect yet, and its thread waits to repeat or drop it.
+        bool stopped = false;
     };
     std::optional<TableChange> change_{};
+    // Between StopTableChange and RepeatStoppedChange.
+    bool stop_changes_ = false;
     std::condition_variable_any change_done_{};
     // Ends the wait of a copy for the apply gate when a change begins.
     std::stop_source cut_abort_{std::nostopstate};

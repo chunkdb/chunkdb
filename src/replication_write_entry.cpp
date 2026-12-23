@@ -615,7 +615,8 @@ void RequireApplicable(const ChangeEntry& entry) {
             entry.features != 0U)
         Damaged("this version applies only the change of one table");
     const auto& table = entry.tables.front();
-    if ((table.aspects & kChangeIndexes) != 0) Damaged("this version applies no change of indexes");
+    if (table.aspects == (kChangeColumns | kChangeIndexes))
+        Damaged("this version applies no change of columns and indexes at once");
     if (table.schema_after > table.schema_before && table.schema_after - table.schema_before > 1U)
         Damaged("this version applies one schema version at a time");
 }
