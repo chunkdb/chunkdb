@@ -890,6 +890,12 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME feature_activation_records COMMAND chunkdb_feature_activation_records_test)
     set_tests_properties(feature_activation_records PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_entry_test tests/replication_entry_tests.cpp)
+    target_link_libraries(chunkdb_replication_entry_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_entry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_entry COMMAND chunkdb_replication_entry_test)
+    set_tests_properties(replication_entry PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_replication_group_test tests/replication_group_tests.cpp)
     target_link_libraries(chunkdb_replication_group_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_group_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1656,6 +1662,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_exporter_test
         chunkdb_expr_test
         chunkdb_feature_activation_records_test
+        chunkdb_replication_entry_test
         chunkdb_replication_group_test
         chunkdb_replication_election_test
         chunkdb_replication_members_test
@@ -1815,6 +1822,7 @@ if(CHUNKDB_BUILD_TESTS)
         feed_migrations_fence
         migrations_records
         feature_activation_records
+        replication_entry
         replication_group
         replication_election
         replication_members
