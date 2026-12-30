@@ -290,6 +290,14 @@ void TestRights() {
     SessionState bot = server.LoggedIn("bot", "hunter2");
     // No right at all: the tables read as absent.
     ExpectError(server.Run(bot, "GET BLOCK 0 0 FROM world"), "NO_TABLE table 'world' does not exist");
+    // EXPLAIN needs the rights of the read it explains.
+    const std::string explained[] = {"GET AREA 0 0 TO 1 1 FROM world", "GET BLOCKS FROM world WHERE EXISTS ALLOW SCAN",
+        "SCAN CHUNKS FROM world", "AGGREGATE CHUNK 0 0 FROM world COUNT(*)"};
+    for (const auto& read : explained) {
+        const auto refused = server.Run(bot, "EXPLAIN " + read);
+        ExpectError(refused, "NO_TABLE table 'world' does not exist");
+        assert(refused == server.Run(bot, read));
+    }
     ExpectReply(server.Run(bot, "SHOW TABLES"), "*0\r\n");
     ExpectReply(server.Run(bot, "SHOW SLOTS"), "*0\r\n");
     ExpectError(server.Run(bot, "SHOW SLOTS ON world"), "NO_TABLE");
@@ -299,6 +307,7 @@ void TestRights() {
 
     ExpectReply(server.Run(admin, "GRANT READ ON world TO bot"), "+OK\r\n");
     ExpectReply(server.Run(bot, "GET BLOCK 0 0 FROM world"), "_\r\n");
+    for (const auto& read : explained) assert(server.Run(bot, "EXPLAIN " + read).starts_with("%9\r\n"));
     ExpectReply(server.Run(bot, "SHOW TABLES"), "*1\r\n$5\r\nworld\r\n");
     const auto visible_slots = server.Run(bot, "SHOW SLOTS");
     assert(visible_slots.starts_with("*1\r\n") && Contains(visible_slots, "consumer") && !Contains(visible_slots, "hidden"));
