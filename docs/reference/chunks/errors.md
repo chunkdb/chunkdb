@@ -14,8 +14,8 @@ An error without a `reason` in this table carries its own code in lowercase as t
 | DISK_FULL `reason=min_free_disk` or `reason=max_disk_bytes` | Free space is below the server's floor, or the table reached its size limit. Nothing changed. | See [Disk-full replies](../../protocol/disk-full.md). |
 | INTERNAL | The table is fenced, a conditional write could not make the chunk's earlier writes durable, or its own sync failed and its frame was removed. | If SHOW STATUS reports a fence, run RECOVER TABLE or restart the writer before retrying. |
 | INVALID_ARGUMENT | The geometry, values, or arguments are invalid. | Check the table and syntax. |
-| INVALID_ARGUMENT | The corners of an AREA or BLOCKS selection are reversed. | Give the lower corner first on every axis. |
-| INVALID_ARGUMENT | An area exceeds the requested-chunk limit, or the page LIMIT or AFTER is invalid for the selector. | Check the page arguments or use smaller areas. |
+| INVALID_ARGUMENT | The corners of an AREA, BLOCKS or WITHIN selection are reversed. | Give the lower corner first on every axis. |
+| INVALID_ARGUMENT | An area exceeds the requested-chunk limit, or the page LIMIT is outside its bounds. | Check the page arguments or use smaller areas. |
 | INVALID_ARGUMENT `reason=incompatible_columns` | The source table of COPY has a column that the target lacks or has with another type, or the target has a REQUIRED column that the source lacks. | See [Columns](copy-area.md#columns). |
 | INVALID_ARGUMENT | An area write, COPY, MOVE or SET CHUNKS exceeds `txn_max_written_chunks` or a transaction memory limit. | Write fewer chunks per statement. |
 | INVALID_ARGUMENT | SCALE does not divide every chunk side, or a column type does not accept the reduction. | Choose another factor, reduction or COLUMNS. |

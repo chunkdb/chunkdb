@@ -10,7 +10,7 @@ MOVE selection IN table AT x y [z] [CLEAR ABSENT] [WHERE condition] [RETURNING [
 
 selection:
     AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1]
-    AREA AROUND cx cy [cz] RADIUS radius
+    AREA AROUND cx cy [cz] RADIUS radius [WITHIN cx0 cy0 [cz0] TO cx1 cy1 [cz1]]
     BLOCKS x0 y0 [z0] TO x1 y1 [z1]
 ```
 
@@ -29,7 +29,9 @@ The selection works as in [area writes](area-writes.md): AREA and AREA AROUND ta
 
 AT always takes block coordinates. It names the block of the target that receives the lowest corner of the selection's box. For AREA that corner is the lowest block of the first chunk. For AREA AROUND it is the lowest block of the chunk at the center minus the radius on every axis. The offset does not have to match chunk borders, and the two tables can have different chunk sizes. Both tables need the number of dimensions that the statement uses.
 
-A selected or target block outside the 64-bit coordinates gives OUT_OF_RANGE. So does AREA AROUND if its center plus or minus the radius is outside them on any axis.
+WITHIN selects fewer chunks and does not move that corner, so the parts of a divided COPY use the same AT as the whole one. The parts are separate commits, and a later part reads what an earlier one wrote. Together they equal the whole only if the source and target areas do not overlap.
+
+A selected or target block outside the 64-bit coordinates gives OUT_OF_RANGE. So does AREA AROUND if its center plus or minus the radius is outside them on any axis, also with WITHIN.
 
 ## Which blocks change
 

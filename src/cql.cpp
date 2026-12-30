@@ -982,8 +982,22 @@ class Parser {
         return get;
     }
 
+    // After AREA AROUND c RADIUS r: WITHIN a TO b, or nothing.
+    [[nodiscard]] ChunkAreaClip WithinClause(std::uint8_t dims) {
+        ChunkAreaClip within;
+        if (!Accept("within")) return within;
+        within.given = true;
+        const auto column = Peek().column;
+        const auto first = Point(within.first.x, within.first.y, within.first.z, true);
+        Expect("to");
+        if (first != dims || Point(within.last.x, within.last.y, within.last.z, true) != dims)
+            Fail(column, "WITHIN and the center have different dimensions");
+        return within;
+    }
+
     // After AREA, or BLOCKS with `blocks`: a TO b, or for AREA also AROUND c
-    // RADIUS r, into `out` (GetArea, WriteArea, CopyArea or Aggregate).
+    // RADIUS r [WITHIN a TO b], into `out` (GetArea, WriteArea, CopyArea or
+    // Aggregate).
     template <typename Out>
     void SelectionBody(Out& out, bool blocks) {
         out.blocks = blocks;
@@ -992,6 +1006,7 @@ class Parser {
             out.dims = Point(out.x0, out.y0, out.z0);
             Expect("radius");
             out.radius = static_cast<std::int64_t>(Unsigned("a radius", std::numeric_limits<std::int64_t>::max()));
+            out.within = WithinClause(out.dims);
             return;
         }
         out.dims = Point(out.x0, out.y0, out.z0);
@@ -1078,7 +1093,7 @@ class Parser {
         return set;
     }
 
-    // CHUNK c | AREA a TO b | AREA AROUND c RADIUS r, or nothing.
+    // CHUNK c | AREA a TO b | AREA AROUND c RADIUS r [WITHIN a TO b], or nothing.
     [[nodiscard]] std::optional<ChunkAreaSelector> OptionalChunkSelector() {
         ChunkAreaSelector selector;
         if (Accept("chunk")) {
@@ -1090,6 +1105,7 @@ class Parser {
                 selector.dims = Point(selector.first.x, selector.first.y, selector.first.z, true);
                 Expect("radius");
                 selector.radius = static_cast<std::int64_t>(Unsigned("a radius", std::numeric_limits<std::int64_t>::max()));
+                selector.within = WithinClause(selector.dims);
             } else {
                 selector.dims = Point(selector.first.x, selector.first.y, selector.first.z, true);
                 Expect("to");
@@ -1102,8 +1118,8 @@ class Parser {
         return selector;
     }
 
-    // After AGGREGATE: CHUNK c | AREA a TO b | AREA AROUND c RADIUS r |
-    // BLOCKS a TO b, then FROM t, the functions, WHERE and BY CHUNK.
+    // After AGGREGATE: CHUNK c | AREA a TO b | AREA AROUND c RADIUS r
+    // [WITHIN a TO b] | BLOCKS a TO b, then FROM t, the functions, WHERE and BY CHUNK.
     [[nodiscard]] Aggregate AggregateStatement() {
         Aggregate aggregate;
         if (Accept("chunk")) {
@@ -2121,6 +2137,7 @@ class Parser {
                 if (area.around) {
                     Expect("radius");
                     area.radius = static_cast<std::int64_t>(Unsigned("a radius", std::numeric_limits<std::int64_t>::max()));
+                    area.within = WithinClause(area.dims);
                 } else {
                     Expect("to");
                     if (Point(area.last.x, area.last.y, area.last.z, true) != area.dims)

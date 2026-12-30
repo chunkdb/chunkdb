@@ -257,10 +257,15 @@ void TestReportAgainstRead() {
     check(large + " WHERE v = 1", "index", "", "on_index_limit");
     check(large + " WHERE v = 1 LIMIT 3 AFTER 2 0", "index", "", "on_index_limit");
     check(large + " WHERE v = 1 LIMIT 3 AFTER 16 0", "scan", "end_of_area", "not_needed");
+    // A cursor outside the rectangle continues it, or is past its end.
+    check(large + " WHERE v = 1 LIMIT 3 AFTER -5 100", "index", "", "on_index_limit");
+    assert(db.Run(large + " WHERE v = 1 LIMIT 3 AFTER -5 100") == db.Run(large + " WHERE v = 1 LIMIT 3"));
+    check(large + " WHERE v = 1 LIMIT 3 AFTER 50 0", "scan", "end_of_area", "not_needed");
     check(large + " WHERE marker = 5", "scan", "no_index", "needed", true);
     check(large + " WHERE marker = 5 ALLOW SCAN", "scan", "no_index", "needed");
     ExpectField(check(large, "scan", "no_condition", "not_needed"), "residual", "null");
     for (const std::string read : {"GET AREA 0 0 TO 20 0 FROM t WHERE v = 1", "GET AREA AROUND 0 0 RADIUS 2 FROM t",
+             "GET AREA AROUND 0 0 RADIUS 2 WITHIN 0 0 TO 9 9 FROM t AFTER 50 0",
              "SCAN CHUNKS FROM t WHERE v = 1 WITH DATA", "SCAN CHUNKS FROM t BLOCKS 0 0 TO 64 0",
              "AGGREGATE AREA 0 0 TO 20 0 FROM t COUNT(*) WHERE v = 1", "AGGREGATE CHUNK 0 0 FROM t SUM(marker)"}) {
         plan = check(read, "scan", "statement_scans", "not_needed");
@@ -422,8 +427,6 @@ void TestErrorsOfTheRead() {
              "GET BLOCKS FROM t WHERE v = 1 AFTER 'cursor'",
              "GET BLOCKS 0 0 0 TO 1 1 1 FROM t WHERE v = 1",
              "GET BLOCKS 9 0 TO 0 0 FROM t",
-             "GET BLOCKS 0 0 TO 64 0 FROM t WHERE v = 1 AFTER 50 0",
-             "GET AREA 0 0 TO 9 9 FROM t AFTER 50 0",
              "GET AREA 9 0 TO 0 0 FROM t LIMIT 1",
              "GET AREA 0 0 TO 99 99 FROM t",
              "GET AREA 0 0 TO 1 1 FROM t SCALE 3 USING MAX",

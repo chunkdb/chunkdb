@@ -19,7 +19,7 @@ SHOW TABLE STATS table
 
 selection:
     AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1]
-    AREA AROUND cx cy [cz] RADIUS radius
+    AREA AROUND cx cy [cz] RADIUS radius [WITHIN cx0 cy0 [cz0] TO cx1 cy1 [cz1]]
     BLOCKS x0 y0 [z0] TO x1 y1 [z1]
 
 edit:
@@ -35,6 +35,7 @@ GET, SCAN CHUNKS and SHOW TABLE STATS need READ on the table; SHOW TABLE STATS a
 - Supply exactly the table's number of axes, including when `cz` is zero.
 - `TO`: inclusive opposite corner; endpoints must be ordered on every axis.
 - `RADIUS`: distance in chunks from zero through 9223372036854775807. The area contains coordinates whose sum of squared active-axis offsets is at most radius².
+- `WITHIN`: keep only the chunks of an AREA AROUND inside this box of chunk coordinates, corners included and ordered on every axis. Only these chunks count toward the limits and join a transaction's read set. If no chunk is left, the statement selects nothing and succeeds. Give the lowest or highest coordinate where an axis has no bound.
 - `BLOCKS`: the blocks from one corner to the other in block coordinates, inclusive and ordered on every axis; it covers the chunks that hold any of them and keeps only these blocks of each.
 - `COLUMNS`: a block-column projection in requested order; chunk metadata remains complete.
 - `WITH SCHEMA`: return `[schema_version, result]` for either an array or a page, including when no chunks match.
@@ -42,7 +43,7 @@ GET, SCAN CHUNKS and SHOW TABLE STATS need READ on the table; SHOW TABLE STATS a
 - `IF VERSION`: a literal unsigned 64-bit version checked for equality against the destination chunk's current version.
 - `IF ABSENT`: require an unpopulated destination, including a retained empty chunk; conditions are unavailable inside transactions.
 - `META`: update named chunk columns atomically, preserving blocks and unnamed metadata.
-- `AFTER`: exclude this position and all earlier positions in coordinate order.
+- `AFTER`: exclude this position and all earlier positions in coordinate order. The position can lie outside the area.
 - `LIMIT`: requested cells per area page, or maximum positions per scan page. The scan range is 1 through 1024 and its default is 1024.
 - `SCALE k USING`: return each chunk downsampled by k with the named reduction; see [Downsampled areas](downsampled-areas.md#downsampled-areas).
 - `AREA`: in SCAN CHUNKS, list only the chunks inside the range or ball, in the same order.

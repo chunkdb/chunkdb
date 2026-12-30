@@ -29,12 +29,12 @@ struct AreaSelection {
     std::optional<BlockBox> blocks{};
 };
 
-// AREA (`first` to `last`), AREA AROUND (`first` and `radius`) in chunk
-// coordinates, or with `blocks` BLOCKS (`first` to `last`) in block
-// coordinates. Throws std::invalid_argument for reversed corners, a negative
+// AREA (`first` to `last`), AREA AROUND (`first` and `radius`, clipped to
+// `within`) in chunk coordinates, or with `blocks` BLOCKS (`first` to `last`)
+// in block coordinates. Throws std::invalid_argument for reversed corners, a negative
 // radius or a z coordinate of a 2D selection.
 [[nodiscard]] AreaSelection SelectArea(const Geometry& geometry, bool around, bool blocks, std::uint8_t dims,
-    const ChunkCoord& first, const ChunkCoord& last, std::int64_t radius);
+    const ChunkCoord& first, const ChunkCoord& last, std::int64_t radius, const ChunkAreaClip& within);
 
 // Clears in `presence` the bit of every block of chunk `coord` outside
 // `box`, and returns the present blocks that stay.
