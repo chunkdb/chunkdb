@@ -640,6 +640,7 @@ FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const 
             return *existing;
         }
     }
+    RequireUserFeedSlotName(name);
     {
         const auto lease = Acquire();
         if (!lease) throw TableNotFoundError("table was dropped");

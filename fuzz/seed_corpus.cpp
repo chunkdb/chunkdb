@@ -9,6 +9,8 @@
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
 #include "populated_index_format.hpp"
+#include "range_change.hpp"
+#include "range_records.hpp"
 #include "replication_members.hpp"
 #include "secondary_index.hpp"
 #include "store_manifest.hpp"
@@ -472,7 +474,67 @@ void ReplicationSeeds() {
     Fixture("replication", "members-final", EncodeMembersEntry(record));
 }
 
+void RangeSeeds() {
+    using namespace chunkdb;
+    // A map group that divides its only range between itself and another group.
+    RangeRecords records;
+    ClusterRecord cluster;
+    cluster.id = StoreId{7U};
+    cluster.map_group = cluster.group = fuzz::kId;
+    cluster.version = cluster.last_range = 1U;
+    records.cluster = cluster;
+    GroupRecord group;
+    group.name = "a";
+    group.endpoints.push_back("chunks://a.example:4242");
+    records.groups.emplace(fuzz::kId, group);
+    group.name = "b";
+    records.groups.emplace(fuzz::kOtherId, group);
+    records.maps.emplace("terrain", MapRecord{RangeMap(2U, 1U, fuzz::kId), {}});
+    TableRecord table;
+    table.map = "terrain";
+    records.tables.emplace("world", table);
+    LocalRange range;
+    range.map = "terrain";
+    records.ranges.emplace(1U, range);
+    const auto file = [](const RangeRecords& value) {
+        RangeFile result;
+        result.directory = StoreId{9U};
+        result.applied = {3U, 41U};
+        result.records = value;
+        return EncodeRangeFile(result);
+    };
+    Fixture("ranges", "file", file(records));
+    auto changed = PlanSplit(records, 1U, 0U, -5, fuzz::kOtherId);
+    const auto plan = changed.changes.at(1U);
+    changed = AcceptPlan(changed, 1U, plan).value();
+    changed = BeginImport(changed, 2U, 1U, plan).value();
+    RangeEnd end;
+    end.table = "world";
+    end.epoch = fuzz::kId;
+    end.revision = 77U;
+    const std::vector<RangeEnd> ends{end};
+    changed = FreezeRange(changed, 1U, 1U, ends).value();
+    changed = CompleteImport(changed, 2U, AnswerAbout(changed, 1U, 1U), ends).value();
+    Fixture("ranges", "file-split", file(changed));
+    Fixture("ranges", "entry", EncodeRangeEntry(MakeRangeEntry(records, changed)));
+    Fixture("ranges", "entry-removal", EncodeRangeEntry(MakeRangeEntry(changed, records)));
+
+    RangeImportEntry copy;
+    copy.change = 1U;
+    copy.epoch = fuzz::kOtherId;
+    copy.cut = 77U;
+    ImportChunk chunk;
+    chunk.coord = fuzz::kCoord;
+    chunk.revision = 70U;
+    chunk.commit_time_ms = 1727786400123U;
+    chunk.frame = {1U, 2U, 3U};
+    copy.chunks.push_back(chunk);
+    copy.deletion_floor = 5U;
+    Fixture("ranges", "import", EncodeRangeImportEntry(copy));
+}
+
 void MoreSeeds() {
+    RangeSeeds();
     WalSeeds();
     DirectorySeeds();
     ArchiveSeeds();
@@ -580,7 +642,7 @@ int main(int argc, char** argv) {
     MoreSeeds();
     for (std::string_view target : {"cql", "request", "chunk_form", "wal", "image", "manifest", "slots", "migrations", "backup",
              "users", "index_manifest", "txn_intent", "wal_archive", "coordinate_index", "commit_group", "commit_owner",
-             "replication"})
+             "replication", "ranges"})
         Save(target, "empty", {});
     return 0;
 }

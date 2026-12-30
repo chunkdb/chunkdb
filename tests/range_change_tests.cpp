@@ -1,0 +1,341 @@
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "range_change.hpp"
+
+// Each rule by itself. The model test runs them together.
+namespace {
+using namespace chunkdb;
+using Kind = RangeAnswer::Kind;
+
+void Refused(std::string_view reason, const std::function<void()>& operation) {
+    try {
+        operation();
+    } catch (const RangeStepRefusedError& error) {
+        if (error.reason() == reason) return;
+        std::cerr << "expected '" << reason << "', got '" << error.reason() << "': " << error.what() << "\n";
+        std::abort();
+    }
+    std::cerr << "accepted, but expected '" << reason << "'\n";
+    std::abort();
+}
+
+template <class Function>
+bool IsInvalid(const Function& function) {
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+StoreId Id(std::uint8_t number) {
+    StoreId id{};
+    id.front() = number;
+    return id;
+}
+
+// One group of a cluster of three. Group 1 has the map.
+RangeRecords Group(std::uint8_t number) {
+    RangeRecords records;
+    ClusterRecord cluster;
+    cluster.id = Id(0xc1U);
+    cluster.map_group = Id(1U);
+    cluster.group = Id(number);
+    if (number == 1U) {
+        cluster.version = 1U;
+        cluster.last_range = 1U;
+        for (std::uint8_t i = 1U; i <= 3U; ++i) {
+            GroupRecord group;
+            group.name = std::string(1U, static_cast<char>('a' + i - 1U));
+            group.endpoints.push_back("chunks://" + group.name + ":4242");
+            records.groups.emplace(Id(i), group);
+        }
+        records.maps.emplace("terrain", MapRecord{RangeMap(2U, 1U, Id(2U)), {}});
+    }
+    if (number == 2U) {
+        LocalRange range;
+        range.map = "terrain";
+        records.ranges.emplace(1U, range);
+    }
+    records.cluster = cluster;
+    return records;
+}
+
+std::vector<RangeEnd> Ends(std::uint64_t revision) {
+    RangeEnd end;
+    end.table = "world";
+    end.epoch = Id(0xe1U);
+    end.revision = revision;
+    std::vector<RangeEnd> ends;
+    ends.push_back(end);
+    return ends;
+}
+
+// The three groups while range 1 is divided at x = 0 between groups 2 and 3.
+struct Cluster {
+    RangeRecords map = Group(1U);
+    RangeRecords source = Group(2U);
+    RangeRecords target = Group(3U);
+    RangePlan plan{};
+
+    void Begin() {
+        map = PlanSplit(map, 1U, 0U, 0, Id(3U));
+        plan = map.changes.at(1U);
+        source = AcceptPlan(source, 1U, plan).value();
+        source = BeginImport(source, 2U, 1U, plan).value();
+        target = BeginImport(target, 3U, 1U, plan).value();
+    }
+    void Freeze(std::uint64_t revision) { source = FreezeRange(source, 1U, 1U, Ends(revision)).value(); }
+    void Complete(std::uint64_t revision) {
+        const auto answer = AnswerAbout(source, 1U, 1U);
+        const auto applied = Ends(revision);
+        source = CompleteImport(source, 2U, answer, applied).value();
+        target = CompleteImport(target, 3U, answer, applied).value();
+    }
+    [[nodiscard]] std::vector<RangeReport> Reports() const {
+        std::vector<RangeReport> reports;
+        reports.push_back(ReportOf(source, 2U).value());
+        reports.push_back(ReportOf(target, 3U).value());
+        return reports;
+    }
+};
+
+void Plans() {
+    const auto map = Group(1U);
+    const auto split = PlanSplit(map, 1U, 1U, 7, Id(3U));
+    assert(split.cluster->last_range == 3U && split.cluster->last_change == 1U && split.cluster->version == 1U);
+    const auto& plan = split.changes.at(1U);
+    assert(plan.map == "terrain" && plan.source.range == 1U && plan.source.group == Id(2U) && plan.targets.size() == 2U);
+    assert(plan.targets[0].range == 2U && plan.targets[0].group == Id(2U) && plan.targets[0].box.last.y == 6);
+    assert(plan.targets[1].range == 3U && plan.targets[1].group == Id(3U) && plan.targets[1].box.first.y == 7);
+    const auto move = PlanMove(map, 1U, Id(1U));
+    assert(move.changes.at(1U).targets.size() == 1U && move.changes.at(1U).targets[0].box == RangeBox{});
+
+    Refused("unknown_range", [&] { (void)PlanMove(map, 2U, Id(1U)); });
+    Refused("unknown_group", [&] { (void)PlanMove(map, 1U, Id(4U)); });
+    Refused("range_busy", [&] { (void)PlanMove(split, 1U, Id(1U)); });
+    assert(IsInvalid([&] { (void)PlanMove(map, 1U, Id(2U)); }));
+    assert(IsInvalid([&] { (void)PlanSplit(map, 1U, 2U, 0, Id(3U)); }));
+    assert(IsInvalid([&] { (void)PlanSplit(map, 1U, 0U, std::numeric_limits<std::int64_t>::min(), Id(3U)); }));
+
+    // Ranges 1 to 64 side by side on group 2, and range 65 on group 3.
+    std::vector<RangeMapNode> nodes;
+    for (std::uint64_t i = 1U; i <= 64U; ++i) {
+        nodes.push_back({0U, static_cast<std::int64_t>(i), 0U, {}});
+        nodes.push_back({RangeMapNode::kLeaf, 0, i, Id(2U)});
+    }
+    nodes.push_back({RangeMapNode::kLeaf, 0, 65U, Id(3U)});
+    auto full = map;
+    full.maps.at("terrain").map = RangeMap(2U, nodes);
+    full.cluster->last_range = 65U;
+    Refused("range_limit", [&] { (void)PlanMove(full, 65U, Id(2U)); });
+    Refused("range_limit", [&] { (void)PlanSplit(full, 1U, 1U, 0, Id(2U)); });
+    // The lower part takes the place of the old range.
+    full = PlanSplit(full, 1U, 1U, 0, Id(3U));
+    full = PlanMove(full, 2U, Id(3U));
+    Refused("group_busy", [&] { (void)PlanMove(full, 3U, Id(1U)); });
+    // Group 3 is a target of both.
+    Refused("group_busy", [&] { (void)PlanMove(full, 65U, Id(1U)); });
+}
+
+void WholeSplit() {
+    const auto at_49 = Ends(49U);
+    const auto at_50 = Ends(50U);
+    const auto at_60 = Ends(60U);
+    Cluster cluster;
+    cluster.Begin();
+    // Repeats change nothing.
+    assert(!AcceptPlan(cluster.source, 1U, cluster.plan));
+    assert(!BeginImport(cluster.target, 3U, 1U, cluster.plan));
+    assert(cluster.source.ranges.at(1U).writable() && cluster.source.ranges.at(1U).changing());
+    assert(!cluster.target.ranges.at(3U).readable());
+    assert(AnswerAbout(cluster.source, 1U, 1U).kind == Kind::kOpen);
+    assert(!CloseChange(cluster.map, 1U, AnswerAbout(cluster.source, 1U, 1U)));
+    assert(!FinishImport(cluster.target, 3U, AnswerAbout(cluster.source, 1U, 1U)));
+
+    // The first freeze is given up.
+    cluster.Freeze(50U);
+    assert(!FreezeRange(cluster.source, 1U, 1U, at_50));
+    assert(!cluster.source.ranges.at(1U).writable() && cluster.source.ranges.at(1U).readable());
+    const auto early = AnswerAbout(cluster.source, 1U, 1U);
+    assert(early.kind == Kind::kFrozen && early.freeze == 1U && early.ends == at_50);
+    assert(!CompleteImport(cluster.target, 3U, early, at_49));
+    assert(!CompleteImport(cluster.target, 3U, early, {}));
+    cluster.Complete(50U);
+    const auto old_reports = cluster.Reports();
+    assert(!CompleteImport(cluster.target, 3U, early, at_50));
+    assert(!ThawRange(cluster.source, 1U, 2U));
+    cluster.source = ThawRange(cluster.source, 1U, 1U).value();
+    assert(!ThawRange(cluster.source, 1U, 1U) && cluster.source.ranges.at(1U).writable());
+    assert(!HandOver(cluster.source, 1U, old_reports));
+
+    // The reports for it do not count for the second one, even if nothing was
+    // written in between.
+    cluster.Freeze(50U);
+    assert(!HandOver(cluster.source, 1U, old_reports));
+    cluster.Complete(50U);
+    auto reports = cluster.Reports();
+    assert(!HandOver(cluster.source, 1U, std::span(reports).first(1U)));
+    auto wrong = reports;
+    wrong[1].ends = at_49;
+    assert(!HandOver(cluster.source, 1U, wrong));
+    const auto before = cluster.source;
+    cluster.source = HandOver(cluster.source, 1U, reports).value();
+    assert(!cluster.source.ranges.at(1U).readable() && !HandOver(cluster.source, 1U, reports));
+
+    // Nothing takes the decision back.
+    assert(!CancelChange(cluster.source, 1U, 1U) && !ThawRange(cluster.source, 1U, 2U));
+    assert(!FreezeRange(cluster.source, 1U, 1U, at_60) && !AcceptPlan(cluster.source, 1U, cluster.plan));
+    Refused("range_differs", [&] { (void)AcceptPlan(cluster.source, 2U, cluster.plan); });
+
+    // A member that is behind proves nothing.
+    assert(!FinishImport(cluster.target, 3U, AnswerAbout(before, 1U, 1U)));
+    const auto proof = AnswerAbout(cluster.source, 1U, 1U);
+    assert(proof.kind == Kind::kMoved && proof.freeze == 2U);
+    auto lost = cluster.target;
+    lost.ranges.at(3U).freeze = 1U;
+    Refused("range_differs", [&] { (void)FinishImport(lost, 3U, proof); });
+    cluster.target = FinishImport(cluster.target, 3U, proof).value();
+    assert(cluster.target.ranges.at(3U).writable() && cluster.target.ranges.at(3U).begins == at_50);
+    assert(!FinishImport(cluster.target, 3U, proof));
+
+    // The data stays until the map is published and both ranges serve.
+    assert(!MarkPublished(cluster.source, 1U, cluster.map) && !MarkPublished(cluster.source, 1U, Group(1U)));
+    assert(!DropRange(cluster.source, 1U, cluster.Reports()));
+    cluster.map = CloseChange(cluster.map, 1U, proof).value();
+    assert(!CloseChange(cluster.map, 1U, proof));
+    assert(cluster.map.cluster->version == 2U && cluster.map.changes.empty());
+    const auto& map = cluster.map.maps.at("terrain").map;
+    assert(map.Find(ChunkCoord{-1, 0, 0}).range == 2U && map.Find(ChunkCoord{0, 0, 0}).range == 3U);
+    assert(map.Find(ChunkCoord{0, 0, 0}).group == Id(3U));
+    cluster.source = MarkPublished(cluster.source, 1U, cluster.map).value();
+    assert(!MarkPublished(cluster.source, 1U, cluster.map));
+    assert(!DropRange(cluster.source, 1U, cluster.Reports()));
+    cluster.source = FinishImport(cluster.source, 2U, proof).value();
+    cluster.source = DropRange(cluster.source, 1U, cluster.Reports()).value();
+    assert(cluster.source.ranges.at(1U).dropped && !DropRange(cluster.source, 1U, cluster.Reports()));
+    // It still tells where the range went, and that it is gone.
+    assert(cluster.source.ranges.at(1U).successors == cluster.plan.targets);
+    assert(AnswerAbout(cluster.source, 1U, 1U).kind == Kind::kMoved);
+    CheckRangeRecords(cluster.map);
+    CheckRangeRecords(cluster.source);
+    CheckRangeRecords(cluster.target);
+
+    // The numbers of freezes go on in the new range.
+    cluster.map = PlanMove(cluster.map, 3U, Id(2U));
+    cluster.target = AcceptPlan(cluster.target, 2U, cluster.map.changes.at(2U)).value();
+    cluster.target = FreezeRange(cluster.target, 3U, 2U, Ends(70U)).value();
+    assert(cluster.target.ranges.at(3U).freeze == 3U && cluster.target.ranges.at(3U).begins == at_50);
+}
+
+void Cancels() {
+    const auto at_50 = Ends(50U);
+    Cluster cluster;
+    cluster.Begin();
+    cluster.Freeze(50U);
+    cluster.Complete(50U);
+    const auto reports = cluster.Reports();
+    cluster.source = CancelChange(cluster.source, 1U, 1U).value();
+    assert(!CancelChange(cluster.source, 1U, 1U) && !HandOver(cluster.source, 1U, reports));
+    const auto& range = cluster.source.ranges.at(1U);
+    assert(range.writable() && !range.changing() && range.freeze == 1U);
+    // The plan may come again, and stays closed.
+    assert(!AcceptPlan(cluster.source, 1U, cluster.plan) && !FreezeRange(cluster.source, 1U, 1U, at_50));
+    const auto answer = AnswerAbout(cluster.source, 1U, 1U);
+    assert(answer.kind == Kind::kCancelled);
+    cluster.target = FinishImport(cluster.target, 3U, answer).value();
+    assert(cluster.target.ranges.empty());
+    cluster.map = CloseChange(cluster.map, 1U, answer).value();
+    assert(cluster.map.changes.empty() && cluster.map.cluster->version == 1U && IsClosed(cluster.map, 1U));
+    assert(cluster.map.maps.at("terrain").map.size() == 1U);
+
+    // A later change is another one, and answers for the first stay the same.
+    cluster.map = PlanMove(cluster.map, 1U, Id(3U));
+    assert(!IsClosed(cluster.map, 2U) && !IsClosed(cluster.map, 3U));
+    const auto plan = cluster.map.changes.at(2U);
+    assert(AnswerAbout(cluster.source, 1U, 2U).kind == Kind::kUnknown);
+    cluster.source = AcceptPlan(cluster.source, 2U, plan).value();
+    assert(AnswerAbout(cluster.source, 1U, 1U).kind == Kind::kCancelled);
+    assert(AnswerAbout(cluster.source, 1U, 2U).kind == Kind::kOpen);
+    assert(!CancelChange(cluster.source, 1U, 1U));
+    Refused("range_busy", [&] { (void)CancelChange(cluster.source, 1U, 3U); });
+
+    // A cancel that arrives before the plan.
+    auto source = CancelChange(Group(2U), 1U, 1U).value();
+    assert(!AcceptPlan(source, 1U, cluster.plan));
+    assert(AnswerAbout(source, 1U, 1U).kind == Kind::kCancelled);
+}
+
+void Mismatches() {
+    Cluster cluster;
+    cluster.Begin();
+    assert(AnswerAbout(cluster.target, 1U, 1U).kind == Kind::kUnknown);
+    assert(AnswerAbout(Group(2U), 1U, 1U).kind == Kind::kUnknown);
+    assert(!ReportOf(cluster.target, 2U));
+    Refused("range_differs", [&] { (void)AcceptPlan(cluster.target, 1U, cluster.plan); });
+    Refused("range_differs", [&] { (void)BeginImport(cluster.target, 2U, 1U, cluster.plan); });
+    Refused("range_differs", [&] { (void)BeginImport(cluster.target, 9U, 1U, cluster.plan); });
+    Refused("unknown_range", [&] { (void)AcceptPlan(RangeRecords{}, 1U, cluster.plan); });
+    auto without = Group(2U);
+    without.ranges.clear();
+    Refused("unknown_range", [&] { (void)AcceptPlan(without, 1U, cluster.plan); });
+    auto other = cluster.plan;
+    other.map = "caves";
+    Refused("range_differs", [&] { (void)AcceptPlan(Group(2U), 1U, other); });
+    // A copy does not begin a change of its own.
+    auto next = cluster.plan;
+    next.source = cluster.plan.targets[1];
+    Refused("range_busy", [&] { (void)AcceptPlan(cluster.target, 2U, next); });
+    Refused("range_busy", [&] { (void)CancelChange(cluster.target, 3U, 2U); });
+}
+
+void OldRecordsMakeRoom() {
+    auto records = Group(3U);
+    LocalRange range;
+    range.map = "terrain";
+    range.state = RangeState::kRetired;
+    range.freeze = 1U;
+    range.published = true;
+    RangePart successor;
+    successor.range = 100000U;
+    successor.group = Id(2U);
+    range.successors.push_back(successor);
+    for (std::uint64_t i = 1U; i <= kMaxDroppedRanges + 1U; ++i) {
+        // Range 2 has the oldest change, and range 1 is not dropped yet.
+        range.change = i == 2U ? 1U : i + 1U;
+        range.dropped = i != 1U;
+        records.ranges.emplace(i, range);
+    }
+    RangeReport report;
+    report.range = successor.range;
+    report.active = true;
+    const std::vector<RangeReport> reports{report};
+    const auto next = DropRange(records, 1U, reports).value();
+    assert(next.ranges.size() == kMaxDroppedRanges && !next.ranges.contains(2U) && next.ranges.at(1U).dropped);
+    CheckRangeRecords(next);
+}
+}  // namespace
+
+int main() {
+    Plans();
+    WholeSplit();
+    Cancels();
+    Mismatches();
+    OldRecordsMakeRoom();
+    std::cout << "range change tests passed\n";
+    return 0;
+}

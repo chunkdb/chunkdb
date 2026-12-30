@@ -1,7 +1,7 @@
 # Each target is one harness source; a macro selects the decoder it reaches.
 # Core is instrumented too when fuzzing; instrumenting only the entry point misses decoder bugs.
 set(CHUNKDB_FUZZ_TARGETS cql request chunk_form wal image manifest slots migrations backup
-    users index_manifest txn_intent wal_archive coordinate_index commit_group commit_owner replication)
+    users index_manifest txn_intent wal_archive coordinate_index commit_group commit_owner replication ranges)
 set(cql_source cql_fuzz.cpp)
 set(request_source request_fuzz.cpp)
 set(chunk_form_source chunk_form_fuzz.cpp)
@@ -15,6 +15,7 @@ set(coordinate_index_source coordinate_index_fuzz.cpp)
 set(commit_group_source commit_group_fuzz.cpp)
 set(commit_owner_source commit_group_fuzz.cpp)
 set(replication_source replication_fuzz.cpp)
+set(ranges_source ranges_fuzz.cpp)
 set(wal_definition CHUNKDB_FUZZ_STORAGE=1)
 set(image_definition CHUNKDB_FUZZ_STORAGE=2)
 set(manifest_definition CHUNKDB_FUZZ_METADATA=1)

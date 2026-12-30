@@ -1,0 +1,101 @@
+# Ranges of a cluster
+
+A cluster divides chunk space into ranges and gives each range to one [replication group](replication-membership.md). This page describes the records of the ranges, the file and the log entries that hold them, and the steps of a split or a move. No server version writes them yet, and no feature bit admits them.
+
+Integers are little-endian, and signed ones are two's complement. A text is a length (`u8`) and that many bytes. A range ID and a change ID are `u64` and never 0. A cluster, a group and a table epoch have 16 bytes, not all zero.
+
+## Map
+
+A map divides the space over x and y, or over x, y and z. It is a binary tree. An inner node names an axis and a value: its lower child has the chunk coordinates below the value, its upper child has the rest. A leaf names a range and its group. Such a tree has no gap and no overlap. Both sides of a split have at least one coordinate, and a map has at most 4,096 ranges.
+
+A map over two axes does not limit z, so a table with three axes can use it. A table with two axes cannot use a map over three. A map compares chunk coordinates only, so its tables can have different chunk sizes.
+
+A range never changes its box or its group. A split or a move ends the range and begins one or two new ranges with new IDs.
+
+## File
+
+`chunkdb.ranges` holds what a member's group knows about ranges.
+
+| Order | Field |
+|---|---|
+| 1 | `CKRM` (4 bytes), version `1` (`u16`), reserved zero (`u16`) |
+| 2 | Data-directory ID (16 bytes) |
+| 3 | Term and index of the last log entry that changed the records (`u64` each) |
+| 4 | Records in ascending order of type and key |
+| 5 | CRC32 of every preceding byte (`u32`) |
+
+The file has at most 64 MiB. Without a cluster it has no records.
+
+## Records
+
+| Order | Field |
+|---|---|
+| 1 | Type (`u16`), flags (`u16`): bit 0 marks a record that a reader must understand |
+| 2 | Length of the key (`u16`), length of the body (`u32`) |
+| 3 | Key, body |
+
+Numbers in a key have the highest byte first, so that keys sort as numbers do. Keys compare byte by byte.
+
+| Type | Key | Body |
+|---|---|---|
+| 1 cluster | empty | Cluster ID, map group, own group, map version (`u64`), last range ID and last change ID that were given out (`u64` each) |
+| 2 group | group ID | Name (text), endpoint count (`u8`, 1 to 64), endpoints (texts) |
+| 3 map | name | Dimensions (`u8`), node count (`u16`), nodes in preorder |
+| 4 table | name | Name of its map (text) |
+| 5 change | change ID | Name of the map (text), dimensions (`u8`), the range as a part, target count (`u8`), targets as parts |
+| 6 range | range ID | See [below](#a-range-of-the-group) |
+
+- A node is an axis (`u8`, 0 to 2) and a value (`i64`), or the byte 3, a range ID and a group ID.
+- A box is the lowest and the highest coordinate, both included, each with one `i64` for each axis of the map. A part is a range ID, a group ID and a box.
+- The map version, the last IDs, maps and changes exist only on the group that holds the maps. On other groups the three numbers are 0. The version starts at 1 and rises by one with each published change.
+- The own group says who owns the ranges. A directory that was restored under another group ID owns none of them.
+- A group that is not the map group keeps only the group records that it needs to name the endpoints of new ranges.
+- A table name has at most 47 bytes. A cluster has at most 256 groups and 64 maps, and a map has at most 64 tables.
+
+A body ends with optional extensions in ascending type order: type (`u16`), flags (`u16`), length (`u32`) and bytes. A reader refuses an unknown record or extension with flag bit 0. It keeps an unknown one without the flag and writes it again.
+
+### A range of the group
+
+| Order | Field |
+|---|---|
+| 1 | Name of the map (text), dimensions (`u8`), box |
+| 2 | State (`u8`): 1 importing, 2 serving, 3 frozen, 4 retired |
+| 3 | Flags (`u8`): bit 0 when the map names the successors, bit 1 when the data is gone |
+| 4 | Last change that the range took part in (`u64`), or 0 |
+| 5 | Number of the last freeze (`u64`), or 0 |
+| 6 | Range and group that it came from (`u64`, 16 bytes), or zeros |
+| 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order |
+| 8 | Where this range ends, in the same form. Only while it is frozen or retired |
+| 9 | Successors: count (`u8`, 0 to 2) and parts |
+
+Two ranges that are serving or frozen never have a chunk in common. An importing range can lie inside the range that it comes from.
+
+## Log entries
+
+Both entries begin with their magic, version `1` (`u16`) and a reserved zero (`u16`). Sections follow, each with a type (`u16`), flags (`u16`), length (`u32`) and bytes. Flag bit 0 marks a section that a member must understand. An entry has at most 20 MiB.
+
+`CKMR` changes records. Section 1 has two SHA-256 digests, of all records before and after the entry. They cover the records as the file has them, without the header, because the header differs between members. Section 2 has the changed records in their complete form. Flag bit 1 of a record removes it, and its body is empty then. A member whose records already have the second digest has applied the entry before.
+
+`CKMI` copies a piece of one table into a new range.
+
+| Section | Content |
+|---|---|
+| 1 header | Change ID (`u64`), epoch of the new part, revision of the cut (`u64`) |
+| 2 chunks | For each chunk in ascending order: x, y, z (`i64` each), revision (`u64`), commit time in Unix milliseconds (`u64`), length (`u32`) and one complete [WAL frame](wal-frames.md). A deleted chunk has no frame |
+| 3 end | Only in the last piece: deletion floor (`u64`) |
+
+The cut is the revision of the source at which the piece was read, and no chunk in it is newer. A new leader of the target can go on from another cut. The target then follows the source from the lowest cut of all pieces.
+
+## Steps of a change
+
+1. The map group commits the change with the IDs of the new ranges.
+2. The group of the range records the change and the successors. The groups of the new ranges record them as importing.
+3. Each target copies its box and follows the writes of the source.
+4. The source freezes the range. The entry has a new freeze number and the last revision of each table. Reads go on.
+5. Each target records the freeze number once it has exactly these revisions.
+6. The source retires the range when a quorum of every target has this record. This entry decides the change.
+7. A target serves its range after a member of the source has shown the committed entry of step 6 for the same freeze number. New revisions start above the last one of the old range.
+8. The map group replaces the range in the map and raises the version.
+9. The source removes the data after the map is published and every new range serves. The record stays for clients with an older map, until 4,096 later ones exist.
+
+Before step 6 the source can end a freeze or cancel the change, and the range goes on. A later freeze has another number, so a record of step 5 cannot count for it. After a cancel the targets remove their copies. A group answers another one only from committed records. A member that does not know a range or a change yet says so, and nothing follows from that answer.
