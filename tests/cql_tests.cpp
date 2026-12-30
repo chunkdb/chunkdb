@@ -1240,6 +1240,27 @@ void TestPeerStatements() {
     ExpectError(append + " ENTRY 3 '" + std::string(192U, '0') + "'", "expected the end of the statement");
 }
 
+void TestMembershipStatements() {
+    using Change = cql::AlterReplicationGroup::Change;
+    const auto add = Get<cql::AlterReplicationGroup>("ALTER REPLICATION GROUP ADD MEMBER 'd'");
+    assert(add.change == Change::kAdd && add.member == "d" && !add.successor && !add.configuration);
+    const auto remove = Get<cql::AlterReplicationGroup>("ALTER REPLICATION GROUP REMOVE MEMBER 'c' AT CONFIGURATION 17");
+    assert(remove.change == Change::kRemove && remove.member == "c" && remove.configuration == 17U);
+    const auto replace = Get<cql::AlterReplicationGroup>("alter replication group replace member 'c'");
+    assert(replace.change == Change::kReplace && !replace.successor && !replace.configuration);
+    const auto with = Get<cql::AlterReplicationGroup>("ALTER REPLICATION GROUP REPLACE MEMBER 'c' WITH 'd' AT CONFIGURATION 0");
+    assert(with.member == "c" && with.successor == "d" && with.configuration == 0U);
+    // An empty name is a name that no member has, not a missing one.
+    assert(Get<cql::AlterReplicationGroup>("ALTER REPLICATION GROUP REPLACE MEMBER 'c' WITH ''").successor == "");
+    ExpectError("ALTER REPLICATION GROUP PROMOTE MEMBER 'c'", "expected ADD, REMOVE or REPLACE");
+    ExpectError("ALTER REPLICATION GROUP ADD MEMBER d", "expected a quoted member ID");
+    ExpectError("ALTER REPLICATION GROUP REPLACE MEMBER 'c' WITH d", "expected a quoted member ID");
+    ExpectError("ALTER REPLICATION GROUP ADD MEMBER 'd' WITH 'c'", "expected the end of the statement");
+    ExpectError("ALTER REPLICATION GROUP REMOVE MEMBER 'c' AT 17", "CONFIGURATION");
+    ExpectError("ALTER REPLICATION GROUP REMOVE MEMBER 'c' AT CONFIGURATION '17'", "a configuration index");
+    ExpectError("ALTER REPLICATION GROUP REMOVE MEMBER 'c' AT CONFIGURATION -1", "a configuration index");
+}
+
 }  // namespace
 
 void TestHelloOptions() {
@@ -1336,6 +1357,7 @@ int main() {
         assert(refused);
     }
     TestPeerStatements();
+    TestMembershipStatements();
     TestChunkModelCoordinates();
     TestGroupWrites();
     TestCopyStatements();

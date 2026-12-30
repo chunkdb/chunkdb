@@ -1675,11 +1675,24 @@ class Parser {
         if (Accept("alter")) {
             if (Accept("replication")) {
                 Expect("group");
-                const bool add = Accept("add");
-                if (!add) Expect("remove");
+                using Change = AlterReplicationGroup::Change;
+                const auto member = [&] {
+                    if (Peek().kind != TokenKind::kText) Fail(Peek().column, "expected a quoted member ID");
+                    return Take().text;
+                };
+                AlterReplicationGroup alter;
+                if (Accept("add")) alter.change = Change::kAdd;
+                else if (Accept("remove")) alter.change = Change::kRemove;
+                else if (Accept("replace")) alter.change = Change::kReplace;
+                else Fail(Peek().column, "expected ADD, REMOVE or REPLACE, got " + Quote(Peek()));
                 Expect("member");
-                if (Peek().kind != TokenKind::kText) Fail(Peek().column, "expected a quoted member ID");
-                return AlterReplicationGroup{add, Take().text};
+                alter.member = member();
+                if (alter.change == Change::kReplace && Accept("with")) alter.successor = member();
+                if (Accept("at")) {
+                    Expect("configuration");
+                    alter.configuration = Unsigned("a configuration index", std::numeric_limits<std::uint64_t>::max());
+                }
+                return alter;
             }
             if (Accept("user")) {
                 AlterUser alter;
