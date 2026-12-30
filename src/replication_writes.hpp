@@ -264,7 +264,8 @@ class ReplicationWrites {
 
     // A statement on the leader that changes definitions. `change` runs it and
     // calls DecideDefinition at the last point where it can still fail without
-    // a change. `cancelled` ends the wait for the changes before this one.
+    // a change. `cancelled` ends the wait for the changes before this one, which
+    // then has no other limit: an index is too much work to give up for one.
     void ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change,
         std::stop_token cancelled = {});
     // Whether this thread runs such a statement.
@@ -281,6 +282,9 @@ class ReplicationWrites {
     // An index that the leader offers to this member. See
     // ReplicationIndexes::Answer.
     [[nodiscard]] IndexReport AnswerIndexOffer(const IndexOffer& offer);
+    // Ends the builds for an offer that nobody repeats and that this member's
+    // log does not need. Returns when to look again. The background thread's work.
+    std::optional<std::chrono::steady_clock::time_point> ExpireIndexBuilds();
     // The last step before the first effect of a change, on every member. The
     // tables of the entry are closed and their writes durable, except those
     // that it creates or drops. On the statement's thread this stages the entry
@@ -387,9 +391,10 @@ class ReplicationWrites {
         const ReplicationDirectoryLog& log);
     // Startup, with open tables: finishes the change that the directory names,
     // applies the committed entries the tables miss, makes them durable and
-    // records the new applied position.
+    // records the new applied position. Throws StartupStoppedError after `stop`,
+    // and the next start does the same again.
     static void Recover(TableCatalog& catalog, ReplicationDirectoryLog& log,
-        std::span<const RepairedChunk> repaired);
+        std::span<const RepairedChunk> repaired, std::stop_token stop);
 
   private:
     friend class ChunkStore;
@@ -447,8 +452,8 @@ class ReplicationWrites {
     [[nodiscard]] std::size_t SweepTable(const std::shared_ptr<Table>& table, std::uint64_t term);
 
     [[noreturn]] void Refuse(std::string_view reason) const;
-    // The exclusive gate for a statement, or a refusal after the wait limit.
-    // Empty if `cancelled` ended the wait.
+    // The exclusive gate for a statement, or a refusal after the wait limit. With
+    // `cancelled` there is no limit, and the gate is empty if that ended the wait.
     [[nodiscard]] WriteGate::Hold EnterExclusive(std::stop_token cancelled = {});
     // The tables of this member are further than before.
     void NoteTables();

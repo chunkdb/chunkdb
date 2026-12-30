@@ -1825,7 +1825,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             throw std::runtime_error("replication with tables requires checked commit_groups catalog ownership");
         DirectoryLogPosition applied{};
         if (log) {
-            ReplicationWrites::Recover(*this, *log, repaired);
+            ReplicationWrites::Recover(*this, *log, repaired, config_.startup_stop);
             applied = log->applied_position();
             log.reset();
             // A DROP in the log can have raised the version floor there.
@@ -1874,6 +1874,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             throw std::runtime_error("managed replication requires the exclusive writer lock");
     }
 
+    // The tables of an installed directory open later, whatever this says then.
+    config_.startup_stop = {};
     LogMessage(
         LogLevel::kInfo,
         LogComponent::kStore,
@@ -2309,6 +2311,7 @@ void TableCatalog::OpenExistingTables() {
 
     for (const auto& table : tables) PublishDroppedPending(table);
     for (auto& table : tables) {
+        if (config_.startup_stop.stop_requested()) throw StartupStoppedError();
         try {
             tables_.emplace(table.name, OpenFoundTable(table));
         } catch (const IndexRecoveryError& error) {
@@ -3514,6 +3517,7 @@ PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, co
     const auto directory = ReadDataDirManifest(config_.data_dir);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
     RequireFeature(directory->features, *FindFeature("secondary_indexes"));
+    RequireDiskRoom(table.get());
     if (!TableIndexSlotAvailable(table->dir_, table->store_id_, definition.id))
         throw std::invalid_argument("the index directory is occupied");
     return BuildIndex(table, definition, metadata, ddl, {}, captured);
@@ -3735,7 +3739,8 @@ void TableCatalog::EndIndexBuild(const PreparedIndex& index, bool publish, const
     if (!publish) return;
     CheckStatementCancellation();
     if (build->stop.stop_requested())
-        throw TableArgumentError("index_build_cancelled", "secondary index build cancelled");
+        throw TableArgumentError("index_build_cancelled", "the index build was stopped by another statement, or by more than "
+            "64 MiB of changes to the table since it began; repeat it when the table has fewer writes");
     if (build->failure) std::rethrow_exception(build->failure);
     std::unique_lock operations(operations_mutex_);
     migration_health_->Check();

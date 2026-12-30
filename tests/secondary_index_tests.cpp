@@ -2451,7 +2451,8 @@ void OnlineIndexBuildCaptureLimits() {
                 for (std::size_t n = 1U; n <= kMaxIndexRuns; ++n) {
                     assert(fixture.Run("SET BLOCK 0 0 IN t n = " + std::to_string(20U + n)).starts_with(":"));
                     store.CheckpointForTests(0, 0);
-                    assert(ParseIndexManifest(LoadFile(path)).runs.size() == std::min(n, kMaxIndexRuns - 1U));
+                    // A full capture merges and keeps a place for the base.
+                    assert(ParseIndexManifest(LoadFile(path)).runs.size() == (n < kMaxIndexRuns ? n : 1U));
                 }
             } else {
                 TableIndexTestAccess::SetCaptureBudget(store, SecondaryIndex::StageBytes(1U, 2U) + 1U);
@@ -2460,10 +2461,17 @@ void OnlineIndexBuildCaptureLimits() {
             }
         }
         resume.count_down();
-        assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
+        const auto created = create.get();
         SetIndexBuildHookForTests(nullptr);
-        assert(fixture.catalog->Require("t")->Info().indexes.empty());
-        assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+        if (run_limit) {
+            assert(created == "+OK\r\n");
+        } else {
+            assert(created.find("reason=index_build_cancelled") != std::string::npos);
+            assert(fixture.catalog->Require("t")->Info().indexes.empty());
+            assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+        }
+        // The merged capture still hides the state that the scan read.
+        assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE n = 7").starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
         const auto key = run_limit ? std::to_string(20U + kMaxIndexRuns) : "9";
         assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE n = " + key).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
     }

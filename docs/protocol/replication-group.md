@@ -214,7 +214,7 @@ The receiver begins the build and answers at once with a map.
 | `done`, `total` | Chunks that the scan has read, and an estimate of all. `total` is 0 before the scan. |
 | `reason` | The cause of a failure, otherwise empty |
 
-Do not wait for a member that refuses with `INVALID_ARGUMENT reason=stale_term`, because it does not follow the sender in that term, or with `reason=replication_fenced`, because it needs a restart. The receiver drops the build if the statement does not come again within ten seconds.
+Do not wait for a member that refuses with `INVALID_ARGUMENT reason=stale_term`, because it does not follow the sender in that term, or with `reason=replication_fenced`, because it needs a restart. Another `INVALID_ARGUMENT`, `SYNTAX` or `UNKNOWN_COMMAND` means that it cannot build the index. Every other error says nothing about the build, so connect and ask again. The receiver drops the build if the statement does not come again within ten seconds, but not before it has applied the entries that its log has then.
 
 ## Fetch a snapshot
 

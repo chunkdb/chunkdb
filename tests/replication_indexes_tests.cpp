@@ -58,6 +58,13 @@ struct TableIndexTestAccess {
         store.secondary_indexes_->capture_budget = bytes;
     }
 };
+struct ReplicationWritesTestAccess {
+    // The statement whose turn it is and those that wait for theirs.
+    static std::size_t Statements(ReplicationWrites& writes) {
+        std::lock_guard lock(writes.exclusive_.mutex_);
+        return writes.exclusive_.queue_.size();
+    }
+};
 }  // namespace chunkdb
 
 namespace {
@@ -584,7 +591,7 @@ void AFailedBuildIsRefusedEverywhere() {
     const auto last = group[0].Status().last;
     const auto forgotten = [&] {
         for (const std::size_t i : {1U, 2U}) {
-            (void)group.Writes(i).Indexes().Expire();
+            (void)group.Writes(i).ExpireIndexBuilds();
             AwaitPreparations(group, i, 0U);
         }
         ExpectNoIndex(group, {0U, 1U, 2U});
@@ -810,7 +817,7 @@ void ADropEndsABuild() {
         Expect(group.Write(0U, 1U, other, "DROP INDEX idx ON t"), "+OK\r\n");
         ExpectPart(reply.get(), "INVALID_ARGUMENT reason=index_build_cancelled");
         assert(group[0].Status().last == last);
-        (void)group.Writes(1U).Indexes().Expire();
+        (void)group.Writes(1U).ExpireIndexBuilds();
         AwaitPreparations(group, 1U, 0U);
         ExpectNoIndex(group, {0U, 1U});
     }
@@ -825,7 +832,7 @@ void ADropEndsABuild() {
         // The scan of B has a pin on the table that the log drops.
         group.CatchUp(0U, 1U);
         assert(!group.catalogs[1]->Find("t") && !group.Writes(1U).Failed());
-        (void)group.Writes(1U).Indexes().Expire();
+        (void)group.Writes(1U).ExpireIndexBuilds();
         AwaitPreparations(group, 1U, 0U);
     }
     Expect(group.Write(0U, 1U, other, "CREATE TABLE t (n u16) CHUNK 4 x 4"), "+OK\r\n");
@@ -834,6 +841,196 @@ void ADropEndsABuild() {
     group.CatchUp(0U, 1U);
     group.CatchUp(0U, 2U);
     ExpectIndex(group, {0U, 1U, 2U});
+}
+
+// The leader asks B for its last time. The definition is in the log of B, behind
+// a change of another table that takes long. The build waits for it.
+void ADefinitionInTheLogKeepsItsBuild() {
+    Cluster group(3U, 0U, kSeed);
+    group.options.index_idle = 0ms;
+    for (std::size_t i = 0U; i < 3U; ++i) group.Open(i);
+    group.Elect(0U, 1U);
+    Scans scans;
+    Session s(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto links = Connect(group, 0U, {1U, 2U});
+    links.front()->applies = false;
+    Expect(Run(group, 0U, links, s, "ALTER TABLE other ADD COLUMN m u16 DEFAULT 4"), "+OK\r\n");
+    Expect(Run(group, 0U, links, s, kCreate), "+OK\r\n");
+    while (group[1].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 1U);
+
+    std::promise<void> reached;
+    std::promise<void> released;
+    group.Writes(1U).SetTableChangeHookForTests([&](const std::string& table) {
+        if (table != "other") return;
+        reached.set_value();
+        released.get_future().wait();
+    });
+    (void)group.Writes(1U).ExpireIndexBuilds();
+    auto applying = std::async(std::launch::async, [&] { while (group.Writes(1U).Step()) {} });
+    reached.get_future().wait();
+    for (unsigned int i = 0U; i < 2U; ++i) {
+        (void)group.Writes(1U).ExpireIndexBuilds();
+        assert(group.Writes(1U).Indexes().Preparations() == 1U);
+    }
+    released.set_value();
+    applying.get();
+    group.Drain(1U);
+    group.Writes(1U).SetTableChangeHookForTests({});
+    group.CatchUp(0U, 2U);
+    AwaitPreparations(group, 1U, 0U);
+    assert(scans.count() == 3);
+    ExpectIndex(group, {0U, 1U, 2U});
+}
+
+// The leader waits for its last other member, and that one is taken out of the
+// group. No answer and no build here tells the statement so.
+void ARemovedMemberIsNotWaitedFor() {
+    Cluster group(2U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session other(group.catalogs[0]);
+    Fill(group, s, {1U});
+    auto reply = Start(s, kCreate);
+    AwaitOwnBuild(group, 0U);
+    Expect(group.Write(0U, 1U, other, "ALTER REPLICATION GROUP REMOVE MEMBER 'b'"), "+OK\r\n");
+    Expect(Finish(group, 0U, {}, reply), "+OK\r\n");
+    ExpectIndex(group, {0U});
+}
+
+// A finished build is worth more than the limit for the turn among the changes.
+void AFinishedBuildWaitsForItsTurn() {
+    Cluster group(3U, 0U, kSeed);
+    group.options.quorum_timeout = 1ms;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    Session s(group.catalogs[0]);
+    Session other(group.catalogs[0]);
+    const auto links = Connect(group, 0U, {1U, 2U});
+    auto altered = Start(other, "ALTER TABLE other ADD COLUMN m u16 DEFAULT 4");
+    group.AwaitPending(0U, 1U);
+    auto reply = Start(s, kCreate);
+    Until([&] {
+        for (const auto& link : links) (void)link->Ask();
+        return ReplicationWritesTestAccess::Statements(group.Writes(0U)) == 2U;
+    });
+    // Longer than the limit of every other statement.
+    assert(reply.wait_for(20ms) != std::future_status::ready);
+    Expect(Finish(group, 0U, links, altered), "+OK\r\n");
+    Expect(Finish(group, 0U, links, reply), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    ExpectIndex(group, {0U, 1U, 2U});
+}
+
+// A member without room refuses before it writes anything.
+void AFullMemberRefusesABuild() {
+    Cluster group(3U, 0U, kSeed);
+    group.min_free_disk_bytes = 1U;
+    group.Open(1U);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto links = Connect(group, 0U, {1U, 2U});
+    const auto room = [&](std::uint64_t bytes) {
+        group.catalogs[1]->SetDiskSpaceProbeForTests([bytes](const std::filesystem::path&) { return std::optional(bytes); });
+        group.catalogs[1]->SampleDisk();
+    };
+    room(0U);
+    ExpectPart(Run(group, 0U, links, s, kCreate), "INVALID_ARGUMENT reason=index_build_failed member=b");
+    assert(IndexFiles(group, 1U) == 0U);
+    room(std::uint64_t{1U} << 40U);
+    Expect(Run(group, 0U, links, s, kCreate), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    ExpectIndex(group, {0U, 1U});
+}
+
+// A build that is about to end has the table of B, as that of a statement which
+// B began as an earlier leader. That is no failure of the offered build.
+void ABusyTableHoldsUpABuild() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto links = Connect(group, 0U, {1U, 2U});
+    auto& catalog = *group.catalogs[1];
+    const auto table = catalog.Require("t");
+    const auto column = table->Info().schema.columns.front().id;
+    const auto earlier = catalog.PrepareIndex(table, {.name = "earlier", .id = 1U, .column_id = column});
+    assert(earlier.build->state() == BuildState::kReady);
+    auto reply = Start(s, kCreate);
+    AwaitOffer(group, 0U);
+    for (unsigned int i = 0U; i < 100U; ++i) {
+        const auto report = links.front()->Ask();
+        assert(report && report->state == ReportState::kBuilding);
+        std::this_thread::yield();
+    }
+    catalog.DiscardIndex(earlier);
+    Expect(Finish(group, 0U, links, reply), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    ExpectIndex(group, {0U, 1U, 2U});
+}
+
+// Only the member itself or a program that cannot read the offer says that a
+// build failed. Everything else is the state of one connection or server.
+void ARefusedOfferIsNoFailedBuild() {
+    for (const char* const reply : {"ERR BUSY reason=reply_budget reply admission budget is full",
+             "ERR CANCELLED applied=false reason=connection_killed killed", "ERR TIMEOUT applied=false late",
+             "ERR AUTH_FAILED reason=member_removed gone", "ERR INTERNAL internal error"})
+        assert(!ReadIndexRefusal(reply));
+    for (const char* const reply : {"ERR INVALID_ARGUMENT reason=stale_term early",
+             "ERR INVALID_ARGUMENT reason=replication_fenced failed"})
+        assert(ReadIndexRefusal(reply)->state == ReportState::kBuilding);
+    for (const char* const reply : {"ERR SYNTAX column 13: unexpected word", "ERR UNKNOWN_COMMAND unknown",
+             "ERR INVALID_ARGUMENT the offered change is no index"}) {
+        const auto report = ReadIndexRefusal(reply);
+        assert(report->state == ReportState::kFailed && report->reason == reply);
+    }
+}
+
+// The start of a member scans for an index from its log. A signal ends it there,
+// and the next start does it all.
+void AStopEndsAStart() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    group.Writes(2U).MakeAppliedDurable();
+    group[0].SetPeerInstance(Id("c"), {});
+    Expect(Run(group, 0U, Connect(group, 0U, {1U}), s, kCreate), "+OK\r\n");
+    group[0].SetPeerInstance(Id("c"), group[2].instance, true);
+    while (group[2].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 2U);
+    // This entry tells the log of C that the one before is committed.
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 8 0 IN t n = 7"));
+    while (group[2].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 2U);
+    group.Kill(2U);
+    for (const bool scanning : {false, true}) {
+        Scans scans(/*hold=*/true);
+        std::stop_source stopped;
+        if (!scanning) (void)stopped.request_stop();
+        auto config = group.Config(2U);
+        config.startup_stop = stopped.get_token();
+        auto ended = std::async(std::launch::async, [&] {
+            try {
+                const TableCatalog started(std::move(config));
+            } catch (const StartupStoppedError&) {
+                return true;
+            }
+            return false;
+        });
+        if (scanning) {
+            scans.Await(1);
+            (void)stopped.request_stop();
+        }
+        assert(ended.get());
+    }
+    group.Open(2U);
+    group.CatchUp(0U, 2U);
+    ExpectIndex(group, {0U, 2U});
+    group.ExpectClean(2U);
 }
 
 std::atomic<std::int64_t> clock_ms{0};
@@ -870,7 +1067,7 @@ void AStoppedStatementLeavesNothing() {
             assert(control.RequestStop(reason));
             ExpectPart(reply.get(), reason == StatementStopReason::kTimeout ? "TIMEOUT applied=false" : "CANCELLED applied=false");
             assert(group[0].Status().last == last && !group.Writes(0U).Indexes().Offered());
-            (void)group.Writes(1U).Indexes().Expire();
+            (void)group.Writes(1U).ExpireIndexBuilds();
             AwaitPreparations(group, 1U, 0U);
             ExpectNoIndex(group, {0U, 1U});
         }
@@ -1115,6 +1312,13 @@ int main(int argc, char** argv) {
     ARestartForgetsAPreparation();
     AnInstallationBeginsABuildAgain();
     ADropEndsABuild();
+    ADefinitionInTheLogKeepsItsBuild();
+    ARemovedMemberIsNotWaitedFor();
+    AFinishedBuildWaitsForItsTurn();
+    AFullMemberRefusesABuild();
+    ABusyTableHoldsUpABuild();
+    ARefusedOfferIsNoFailedBuild();
+    AStopEndsAStart();
     AStoppedStatementLeavesNothing();
     ABuildLosesItsRight();
     return 0;

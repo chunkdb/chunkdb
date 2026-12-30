@@ -754,13 +754,9 @@ void TableSecondaryIndexes::FlushLocked(ChunkStore& store, bool include_capture)
     try {
         for (auto& index : indexes) {
             if (index.build_stop) {
+                // A full capture merges its own runs, which leaves a slot for
+                // the scanner's base. Its budget bounds that merge.
                 if (!include_capture || index.build_stop->stop_requested() || index.layers->delta_chunks() == 0U) continue;
-                // Keep a slot for the scanner's base. Capture never merges
-                // under the checkpoint's chunk and layer locks.
-                if (index.layers->runs() >= kMaxIndexRuns - 1U) {
-                    index.build_stop->request_stop();
-                    continue;
-                }
             }
             index.layers->Flush(kNoOpenSnapshot, index.build_stop ? nullptr : &store);
         }
