@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -39,6 +40,7 @@
 #include "feed_slots.hpp"
 #include "replication_cluster.hpp"
 #include "replication_election.hpp"
+#include "replication_reads.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "slot_watch.hpp"
@@ -46,6 +48,19 @@
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 #include "verify.hpp"
+
+namespace chunkdb {
+struct ReplicationWritesTestAccess {
+    // A statement that waits for a position.
+    static void AwaitRead(const ReplicationWrites& writes) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!writes.reads_->any()) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+    }
+};
+}  // namespace chunkdb
 
 namespace {
 using namespace chunkdb;
@@ -285,6 +300,36 @@ void AcknowledgementsShareOneEntry() {
         assert(Acked(group, i) == first && Slot(group, i, "other").position.revision == second);
         assert(std::ranges::all_of(Slot(group, i).partitions, [&](const auto& part) { return part.written == first; }));
     }
+}
+
+// An entry with acknowledged positions writes no block, but it moves the position of a
+// member like any other. A statement that waits for it goes on and sees them.
+void AnEntryWithSlotsHasAPosition() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Expect(group.Write(0U, 1U, s, "CREATE SLOT 's' ON t"), "+OK\r\n");
+    const auto written = Write(group, 0U, 1U, s, 2U);
+    group.CatchUp(0U, 2U);
+    {
+        Consumer consumer(s);
+        (void)consumer.Read(written);
+        consumer.Ack(group, 0U, written);
+    }
+    const auto before = group.Writes(0U).Reached();
+    assert(MoveSlots(group, 0U, 1U));
+    const auto moved = group.Writes(0U).Reached();
+    assert(moved.index == before.index + 1U && moved == group[0].Status().last);
+    assert(IsSlotProgressEntry(group[0].ReadyEntry(moved.index)));
+
+    Session follower(group.catalogs[2]);
+    const auto line = "AFTER POSITION '" + FormatReadPosition({kTestGroupId, moved}) + "' WITHIN 60000 SHOW SLOTS ON t";
+    auto shown = std::async(std::launch::async, [&] { return follower.Run(line); });
+    ReplicationWritesTestAccess::AwaitRead(group.Writes(2U));
+    assert(Acked(group, 2U) < written && shown.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    group.CatchUp(0U, 2U);
+    ExpectPart(shown.get(), "$5\r\nacked\r\n:" + std::to_string(written) + "\r\n");
+    assert(Acked(group, 2U) == written);
 }
 
 // More positions than an entry takes go into the next ones, and no slot has to
@@ -1115,6 +1160,7 @@ int main(int argc, char** argv) {
     }
     EveryMemberHasTheSameSlots();
     AcknowledgementsShareOneEntry();
+    AnEntryWithSlotsHasAPosition();
     AFullEntryLeavesTheRestForTheNext();
     AConsumerMovesWithTheLeader();
     AnEntryInFlightIsKeptOrCut();

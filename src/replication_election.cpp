@@ -220,6 +220,8 @@ struct ReplicationElection::State {
     std::uint64_t leader_changes = 0;
     // Another member said that the group took this one out.
     bool removed = false;
+    // The committed configuration here says so.
+    bool left = false;
     // See DelayCampaign.
     bool delayed = false;
     // See StopCampaigning.
@@ -244,6 +246,8 @@ struct ReplicationElection::State {
     // The leader's last offer that appends alone cannot satisfy.
     std::optional<ElectionDirectory> wanted{};
     bool installing = false;
+    // See CatchUpTarget.
+    std::optional<std::uint64_t> catch_up_target{};
 
     State(const std::filesystem::path& directory, const DataDirManifest& admitted,
         const ReplicationElectionOptions& options)
@@ -603,6 +607,7 @@ struct ReplicationElection::State {
             [this](const auto& entry) { return entry.second.admitted <= committed; }) != 0U;
         if (dialed[0] == latest && dialed[1] == settled && !decided) return;
         dialed = {latest, settled};
+        left = !settled->members.empty() && settled->Find(local) == nullptr;
         Dial();
     }
     void Dial() {
@@ -1140,6 +1145,12 @@ struct ReplicationElection::State {
         peer_work.notify_all();
     }
 
+    // `announced` is the commit index of the leader in this term.
+    void NoteCommit(std::uint64_t announced) {
+        if (catch_up_target || announced > committed || At(committed).position.term != Hard().term) return;
+        catch_up_target = committed;
+    }
+
     bool WantsDirectory() const {
         return enabled && wanted && wanted->leader == leader && wanted->term == Hard().term &&
             wanted->position.index > committed;
@@ -1169,7 +1180,8 @@ struct ReplicationElection::State {
 
     ElectionProgress Progress() const {
         return {.term = Hard().term, .leading = role == Role::kLeader, .enabled = enabled,
-            .ready = enabled ? std::min(committed, log.durable()) : 0U, .reads = reads_confirmed};
+            .ready = enabled ? std::min(committed, log.durable()) : 0U, .reads = reads_confirmed,
+            .removed = removed || left};
     }
 };
 
@@ -1351,6 +1363,14 @@ std::optional<ElectionDirectory> ReplicationElection::WantedDirectory() const {
     const auto& s = *state_;
     std::lock_guard lock(s.mutex);
     return s.WantsDirectory() ? s.wanted : std::nullopt;
+}
+
+std::optional<std::uint64_t> ReplicationElection::CatchUpTarget() {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    if (!s.enabled) return std::nullopt;
+    if (s.role == Role::kLeader) s.NoteCommit(s.committed);
+    return s.catch_up_target;
 }
 
 void ReplicationElection::InstallDirectory(const ElectionDirectory& source, const ReceivedSnapshot& snapshot,
@@ -1806,6 +1826,7 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
     s.Append(previous, entries, std::move(added), request.commit);
     // A slow local sync must not count as silence of the leader.
     s.ResetDeadline();
+    s.NoteCommit(request.commit);
     return {s.Hard().term, true, matched.index, s.At(matched.index).prefix, s.complete};
 }
 
@@ -2175,6 +2196,16 @@ ElectionRead ReplicationElection::RequestRead() {
     s.ConfirmReads();
     s.peer_work.notify_all();
     return {.term = s.Hard().term, .round = s.reads_begun};
+}
+
+std::optional<std::uint64_t> ReplicationElection::ReadIndex(std::uint64_t term) const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    // Before its term start commits, a leader does not know how much of its
+    // log an earlier one has committed.
+    if (!s.enabled || s.role != Role::kLeader || s.Hard().term != term || s.At(s.committed).position.term != term)
+        return std::nullopt;
+    return s.committed;
 }
 
 void ReplicationElection::NoteApplied(std::uint64_t index, std::uint64_t complete) {

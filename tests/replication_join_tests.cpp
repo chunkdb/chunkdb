@@ -44,12 +44,14 @@
 #include "replication_members.hpp"
 #include "replication_peer_secret.hpp"
 #include "replication_push.hpp"
+#include "replication_reads.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_startup.hpp"
 #include "replication_transfer.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "scram.hpp"
+#include "server_phase.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
@@ -390,6 +392,12 @@ void OnlyThePeerSecretAsks() {
     assert(waiting.Execute(peer, "HELLO 3\r\n").starts_with('%'));
     peer.peer_login = true;
     ExpectPart(waiting.Execute(peer, any + "\r\n", own), "reason=replication_fenced");
+    // And no tables that a position could speak of.
+    SessionState user;
+    assert(waiting.Execute(user, "HELLO 3\r\n").starts_with('%'));
+    const auto position = FormatReadPosition({leader.Self().group, before});
+    for (const auto& line : {"AFTER POSITION '" + position + "' GET BLOCK 0 0 FROM t", std::string("AFTER LATEST PING")})
+        ExpectPart(waiting.Execute(user, line + "\r\n"), "INVALID_ARGUMENT reason=replication_fenced");
 }
 
 // A server that waits asks every second. The log of the leader has a line for each
@@ -579,6 +587,7 @@ void AnEmptyDirectoryJoins() {
         auto status = member->Election().Status();
         assert(status.role == "joining" && status.members->members.empty() && status.last.index == 0U);
         assert(member->Election().Self().admitted == membership.admitted);
+        assert(GroupPhase(member->Group()) == ServerPhase::kJoining);
         // It never starts an election, however long nobody comes.
         group.now += 10 * kSilence;
         group.leader->Election().Tick();
@@ -589,6 +598,13 @@ void AnEmptyDirectoryJoins() {
                 "BEGIN", "SHOW STATUS"})
             ExpectPart(member->Run(statement), "INVALID_ARGUMENT reason=replication_fenced");
         ExpectPart(member->Run("SHOW REPLICATION GROUP"), "$4\r\nrole\r\n$7\r\njoining\r\n");
+        // Nobody waits for a position here, because the copy can take long.
+        const auto after = [&](DirectoryLogPosition entry, const std::string& statement, const std::string& within) {
+            return "AFTER POSITION '" + FormatReadPosition({common.group, entry}) + "' WITHIN " + within + ' ' + statement;
+        };
+        for (const auto& line : {after({}, "GET BLOCK 0 0 FROM t", "60000"),
+                after(group.leader->Writes().Reached(), "GET BLOCK 0 0 FROM t", "60000"), std::string("AFTER LATEST PING")})
+            ExpectPart(member->Run(line), "INVALID_ARGUMENT reason=replication_fenced");
 
         // The leader has every entry since its genesis, but the tables are not in
         // them. So the member takes none and asks for the directory.
@@ -597,6 +613,7 @@ void AnEmptyDirectoryJoins() {
         assert(member->Election().Status().last.index == 0U);
         const auto wanted = member->Election().WantedDirectory().value();
         assert(wanted.position.index >= membership.admitted);
+        assert(GroupPhase(member->Group()) == ServerPhase::kCopying);
         const auto offer = group.leader->Election().Request(membership.identity).value();
         assert(offer.entries.empty());
         assert(group.leader->Election().Status().peers.front().needs_snapshot);
@@ -604,17 +621,23 @@ void AnEmptyDirectoryJoins() {
         group.Copy(*member);
 
         assert(!member->Group().joining.load());
+        // The copy is as old as its cut, and the leader can be further by now.
+        assert(GroupPhase(member->Group()) == ServerPhase::kServing);
         status = member->Election().Status();
         assert(status.role == "learner" && status.members->members.size() == 2U);
         const auto users = LoadFile(root / kUsersFileName);
         assert(users == LoadFile(group.Root("a") / kUsersFileName));
+        const auto copied = member->Writes().Reached();
+        assert(copied == status.last && copied.index != 0U);
+        Expect(member->Run(after(copied, "PING", "0")), "+PONG\r\n");
         Expect(populated ? member->Run("GET BLOCK 1 0 FROM t") : Row(8U), Row(8U));
         // From here on it follows the log like every other member.
         Expect(group.Write("CREATE TABLE late (n u16) CHUNK 4 x 4"), "+OK\r\n");
         (void)Revision(group.Write("SET BLOCK 0 0 IN late n = 9"));
         group.CatchUp(*member);
+        assert(GroupPhase(member->Group()) == ServerPhase::kCaughtUp);
         member->Login();
-        Expect(member->Run("GET BLOCK 0 0 FROM late"), Row(9U));
+        Expect(member->Run(after(group.leader->Writes().Reached(), "GET BLOCK 0 0 FROM late", "0")), Row(9U));
         ExpectPart(member->Run("SET BLOCK 0 0 IN late n = 1"), "reason=not_leader");
         // An operator can already give it a vote.
         const auto change = group.leader->Election().Propose(group.leader->Election().Status().state.term, true, "b");

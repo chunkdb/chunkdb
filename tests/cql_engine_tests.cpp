@@ -367,6 +367,7 @@ void TestHello() {
         "explain",
         "failover",
         "feed_transactions",
+        "read_positions",
         "replication_apply_group",
         "replication_apply_maintenance",
         "replication_apply_tables",

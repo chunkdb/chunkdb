@@ -25,6 +25,18 @@ using namespace std::chrono_literals;
 Clock::time_point simulated_now;
 Clock::time_point SimulatedNow() noexcept { return simulated_now; }
 
+void AWorkerGivesAStatementBack() {
+    Control control(Clock::time_point{}, 0U);
+    assert(control.Start() && !control.Requeue());
+    assert(control.phase() == Control::Phase::kQueued && !control.TakeQueuedStop());
+    assert(control.Start() && control.phase() == Control::Phase::kRunning);
+    // A stop that came while it ran is found in the queue.
+    assert(control.RequestStop(StatementStopReason::kCancelled) && !control.TakeQueuedStop());
+    assert(control.Requeue() && control.Requeue() && !control.Start());
+    assert(control.TakeQueuedStop() == StatementStopReason::kCancelled);
+    assert(control.Requeue() && control.phase() == Control::Phase::kComplete);
+}
+
 template <typename Function>
 void Stopped(Function&& function, StatementStopReason reason) {
     bool refused = false;
@@ -232,6 +244,7 @@ void ProgressEndsAtCompletion() {
 
 int main() {
     QueueStopAndDeadline();
+    AWorkerGivesAStatementBack();
     StopRepliesDistinguishKillFromCancel();
     IrreversibleDecisionKeepsItsOutcome();
     DecisionAndCancelArbitrate();

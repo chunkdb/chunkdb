@@ -156,6 +156,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/metrics.cpp
     src/process_lock.cpp
     src/protocol.cpp
+    src/server_phase.cpp
     src/request_framing.cpp
     src/reply_stream.cpp
     src/replication_push.cpp
@@ -220,6 +221,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/replication_log_segments.cpp
     src/replication_write_entry.cpp
     src/replication_writes.cpp
+    src/replication_reads.cpp
     src/managed_commit.cpp
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
@@ -986,6 +988,12 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_startup_crash chunkdb_replication_startup_test --crash)
     set_tests_properties(replication_startup replication_startup_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_server_phase_test tests/server_phase_tests.cpp)
+    target_link_libraries(chunkdb_server_phase_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_server_phase_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME server_phase COMMAND chunkdb_server_phase_test)
+    set_tests_properties(server_phase PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_replication_join_test tests/replication_join_tests.cpp)
     target_link_libraries(chunkdb_replication_join_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_join_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1058,6 +1066,12 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_replication_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_copy COMMAND chunkdb_replication_copy_test)
     set_tests_properties(replication_copy PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_replication_reads_test tests/replication_reads_tests.cpp)
+    target_link_libraries(chunkdb_replication_reads_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_reads_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_reads COMMAND chunkdb_replication_reads_test)
+    set_tests_properties(replication_reads PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_replication_users_test tests/replication_users_tests.cpp)
     target_link_libraries(chunkdb_replication_users_test PRIVATE chunkdb_core)
@@ -1200,6 +1214,9 @@ if(CHUNKDB_BUILD_TESTS)
     if(NOT WIN32)
         target_sources(chunkdb_server_process_test PRIVATE src/server_socket.cpp)
         add_dependencies(chunkdb_server_process_test chunkdb_restore)
+        add_test(NAME server_started_process COMMAND chunkdb_server_process_test --started
+            $<TARGET_FILE:chunkdb_server> ${CMAKE_CURRENT_SOURCE_DIR}/scripts/docker/healthcheck.sh)
+        set_tests_properties(server_started_process PROPERTIES TIMEOUT 240)
         if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
             target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
             add_test(NAME replication_failover_process COMMAND chunkdb_server_process_test --replication-failover
@@ -1480,6 +1497,23 @@ if(CHUNKDB_BUILD_TESTS)
         target_compile_definitions(chunkdb_server_channel_binding_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
         add_test(NAME server_channel_binding COMMAND chunkdb_server_channel_binding_test)
         set_tests_properties(server_channel_binding PROPERTIES TIMEOUT 120 LABELS "smoke")
+
+        add_executable(chunkdb_replication_reads_server_test
+            tests/replication_reads_server_tests.cpp
+            src/chunk_connection.cpp src/replication_receiver.cpp
+            src/server.cpp src/server_socket.cpp src/server_tls.cpp
+            src/server_poller.cpp
+            src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
+        )
+        target_link_libraries(chunkdb_replication_reads_server_test PRIVATE chunkdb_core)
+        target_include_directories(chunkdb_replication_reads_server_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(WIN32)
+            target_link_libraries(chunkdb_replication_reads_server_test PRIVATE ws2_32)
+        endif()
+        target_link_libraries(chunkdb_replication_reads_server_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_compile_definitions(chunkdb_replication_reads_server_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
+        add_test(NAME replication_reads_server COMMAND chunkdb_replication_reads_server_test)
+        set_tests_properties(replication_reads_server PROPERTIES TIMEOUT 300)
 
         add_executable(chunkdb_group_server_test
             tests/group_server_tests.cpp
@@ -1924,7 +1958,9 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_backup_test
         chunkdb_replication_restore_test
         chunkdb_replication_copy_test
+        chunkdb_replication_reads_test
         chunkdb_group_monitoring_test
+        chunkdb_server_phase_test
         chunkdb_replication_users_test
         chunkdb_replication_features_test
         chunkdb_replication_renames_test
@@ -2047,7 +2083,7 @@ if(CHUNKDB_BUILD_TESTS)
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test chunkdb_server_channel_binding_test
-            chunkdb_group_server_test)
+            chunkdb_replication_reads_server_test chunkdb_group_server_test)
     endif()
     list(SORT CHUNKDB_TEST_TARGETS)
     if(MSVC)
@@ -2107,7 +2143,9 @@ if(CHUNKDB_BUILD_TESTS)
         replication_backup
         replication_restore
         replication_copy
+        replication_reads
         group_monitoring
+        server_phase
         replication_users
         replication_features
         replication_renames

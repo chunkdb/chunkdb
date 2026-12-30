@@ -857,14 +857,15 @@ void StagedTreeReusesFiles() {
 
 // A creation needs a finished revision of the catalog that can still grow.
 void CreationSettlesTheCatalog() {
+    // The first change of the catalog writes the record.
     {
-        Fixture fixture(false);
+        Fixture fixture;
         assert(std::filesystem::remove(fixture.root / kCatalogRevisionFileName));
         fixture.Found();
         assert(!ReadCatalogRevision(fixture.root).value().in_progress);
         TableCatalog member(Fixture::Member(fixture.root));
     }
-    Fixture fixture(false);
+    Fixture fixture;
     const auto before = ReadCatalogRevision(fixture.root).value();
     MarkCatalogRevision(fixture.root);
     assert(ReadCatalogRevision(fixture.root)->in_progress);
