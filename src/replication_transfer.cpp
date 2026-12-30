@@ -1,14 +1,20 @@
 #include "replication_transfer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "chunkdb/protocol.hpp"
 #include "decimal.hpp"
+#include "replication_election.hpp"
 #include "replication_group.hpp"
 #include "replication_tree.hpp"
 
@@ -87,7 +93,7 @@ ReceivedSnapshot ReceiveReplicationSnapshot(const ReplicationMembership& members
 }
 
 void StageTreeFromPeer(const std::filesystem::path& root, const ReplicationQuery& query,
-    const ReplicationTree& tree, const TableNamespace& names) {
+    const ReplicationTree& tree, const TableNamespace& names, const ReplicationTreeReport& report) {
     const auto base = "REPLICATION FETCH TREE '" + ReplicationDigestHex(tree.digest) + "'";
     const auto fetch = [&](const std::string& statement, std::uint64_t offset, std::size_t limit) {
         const auto reply = query(statement + " OFFSET " + std::to_string(offset) + " LIMIT " + std::to_string(limit));
@@ -105,7 +111,8 @@ void StageTreeFromPeer(const std::filesystem::path& root, const ReplicationQuery
         .records = [&](std::uint64_t offset, std::size_t limit) { return fetch(base, offset, limit); },
         .content = [&](std::uint64_t position, std::uint64_t offset, std::size_t limit) {
             return fetch(base + " FILE " + std::to_string(position), offset, limit);
-        }};
+        },
+        .report = report};
     std::map<StoreId, std::string> local;
     for (const auto& [name, epoch] : ReadTableNamespace(root / "tables")) local.emplace(epoch, name);
     StageReplicationTree(root, tree, source, [&](std::string_view name) -> std::filesystem::path {
@@ -117,6 +124,46 @@ void StageTreeFromPeer(const std::filesystem::path& root, const ReplicationQuery
         if (held == local.end()) return {};
         return root / "tables" / held->second / std::filesystem::path(name.substr(slash + 1U));
     });
+}
+
+std::size_t AppendCopyFields(std::string& reply, const ElectionCopy& copy) {
+    std::size_t fields = 1U;
+    const auto number = [&](std::string_view name, std::uint64_t value) {
+        ++fields;
+        Protocol::AppendBulk(reply, name);
+        Protocol::AppendInteger(reply, value);
+    };
+    Protocol::AppendBulk(reply, "copy_state");
+    Protocol::AppendBulk(reply, copy.state);
+    number("copy_bytes", copy.bytes);
+    if (copy.total_bytes) number("copy_total_bytes", *copy.total_bytes);
+    number("copy_files", copy.files);
+    if (copy.total_files) number("copy_total_files", *copy.total_files);
+    number("copy_failed_tries", copy.failed_tries);
+    number("copy_idle_ms", static_cast<std::uint64_t>(copy.idle.count()));
+    return fields;
+}
+
+std::optional<ElectionCopy> ReadCopyFields(const ChunkReplyMap& reply) {
+    if (!reply.contains("copy_state")) return std::nullopt;
+    const auto known = [&](std::string_view name) {
+        return reply.find(name) == reply.end() ? std::nullopt : std::optional(Number(reply, name));
+    };
+    ElectionCopy copy;
+    copy.state = Field(reply, "copy_state");
+    // A later program can have another state, and users see the word as it is.
+    constexpr std::size_t kMaxState = 32U;
+    if (copy.state.empty() || copy.state.size() > kMaxState ||
+        copy.state.find_first_not_of("abcdefghijklmnopqrstuvwxyz_") != std::string::npos)
+        Refuse("invalid state of a copy");
+    copy.bytes = Number(reply, "copy_bytes");
+    copy.total_bytes = known("copy_total_bytes");
+    copy.files = Number(reply, "copy_files");
+    copy.total_files = known("copy_total_files");
+    copy.failed_tries = Number(reply, "copy_failed_tries");
+    constexpr std::uint64_t kLongest = 1000000000000U;
+    copy.idle = std::chrono::milliseconds(static_cast<std::int64_t>(std::min(Number(reply, "copy_idle_ms"), kLongest)));
+    return copy;
 }
 
 }  // namespace chunkdb

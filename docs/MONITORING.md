@@ -116,6 +116,7 @@ the server has not started: phase copying
 | `serving` | Serves. A standalone server has started now. A member has not caught up yet. | standalone: yes, member: no |
 | `caught_up` | Has everything that a leader had committed. | yes |
 
+- A server in the phase `copying` can need hours. `copy` in `SHOW REPLICATION GROUP` on it and on the leader says [how far it is and when it last moved](protocol/replication-group.md#progress-of-a-copy), and the leader has the same in `chunkdb_group_member_copy_bytes`, `chunkdb_group_member_copy_total_bytes` and `chunkdb_group_member_copy_idle_seconds`. A kill loses no bytes that have arrived.
 - `started` stays passed until the process ends, also if the member falls behind or loses its leader later. `read` and the metrics tell that.
 - A restarted member needs a leader for it. While a majority of the voters is gone, a survivor stays in `serving`. It still serves reads.
 - The check only reads the file `.chunkdb.lock/server.phase` in the data directory. The file counts only for the process that wrote it, so one from before a crash or from a copied volume does not pass.
