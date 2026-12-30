@@ -499,6 +499,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gdb
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-lld
             mingw-w64-ucrt-x86_64-ccache
 
       - name: ccache
@@ -517,6 +518,7 @@ jobs:
           CTEST_PARALLEL_LEVEL: '2'
           # Function names and lines are enough for the stack of an intermittent abort. Full debug information makes the build much longer.
           CXXFLAGS: -g1
+          LDFLAGS: -fuse-ld=lld
           CHUNKDB_TXN_CONCURRENCY_GDB: 'ON'
           NINJA_STATUS: '[%f/%t, %r running, %es] '
         run: |
@@ -601,6 +603,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-lld
             mingw-w64-ucrt-x86_64-openssl
             mingw-w64-ucrt-x86_64-ccache
 
@@ -616,6 +619,7 @@ jobs:
       - name: Quick Gate (smoke, TLS ON)
         shell: msys2 {0}
         env:
+          LDFLAGS: -fuse-ld=lld
           CTEST_PARALLEL_LEVEL: '2'
           NINJA_STATUS: '[%f/%t, %r running, %es] '
         run: |
