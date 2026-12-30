@@ -174,6 +174,8 @@ struct CatalogConfig {
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
+    // Runs once the exclusive writer lock is held, before any recovery.
+    std::function<void()> writer_locked{};
     // The election owns the directory log.
     std::shared_ptr<const ReplicationElectionOptions> replication_elections{};
     // Switches a managed directory to synchronous writes for good, and holds

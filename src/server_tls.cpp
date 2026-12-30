@@ -8,10 +8,18 @@
 #include <openssl/x509.h>
 
 #include <array>
+#include <cerrno>
+#include <cstdint>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace chunkdb {
 namespace server_detail {
@@ -129,6 +137,38 @@ SSL_CTX* BuildTlsContext(const ServerConfig& config) {
     }
 
     return context;
+}
+
+std::string TlsFiles(const ServerConfig& config) {
+    std::string files;
+    for (const auto* name : {&config.tls_cert_path, &config.tls_key_path}) {
+        std::error_code error;
+        // The links are followed, because Kubernetes swaps the one of the whole directory.
+        const auto path = std::filesystem::canonical(*name, error);
+        if (!error) {
+            files += path.string() + ' ';
+#ifdef _WIN32
+            const auto written = std::filesystem::last_write_time(path, error);
+            const auto size = error ? std::uintmax_t{0U} : std::filesystem::file_size(path, error);
+            if (!error) files += std::to_string(written.time_since_epoch().count()) + ' ' + std::to_string(size);
+#else
+            // The time of the last change of any kind. A copy can keep the time of the
+            // contents, and new permissions can make a file readable.
+            struct stat info {};
+            if (::stat(path.c_str(), &info) != 0) error.assign(errno, std::generic_category());
+#ifdef __APPLE__
+            const auto& changed = info.st_ctimespec;
+#else
+            const auto& changed = info.st_ctim;
+#endif
+            files += std::to_string(changed.tv_sec) + '.' + std::to_string(changed.tv_nsec) + ' ' +
+                std::to_string(info.st_size);
+#endif
+        }
+        if (error) files += "error " + std::to_string(error.value());
+        files += '\n';
+    }
+    return files;
 }
 
 }  // namespace server_detail

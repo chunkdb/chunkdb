@@ -95,7 +95,7 @@ BACKUP TO 'snapshot' writes /var/lib/chunkdb/backups/snapshot; see [Backup and r
 `docker inspect --format '{{.State.Health.Status}}' chunkdb` prints `healthy` once the server answers.
 The check reads the server's arguments to find its address and to use TLS or a PROXY protocol header.
 With both TLS and `--proxy-protocol v2` it checks only that the port accepts connections.
-This check says that the process lives. `chunkdb-healthcheck read` and `chunkdb-healthcheck write` say whether the server serves reads or takes writes; see [Check what a server can do](MONITORING.md#check-what-a-server-can-do).
+This check says that the process lives. `chunkdb-healthcheck` with `started`, `read` or `write` says whether the server is up since its start, serves reads or takes writes; see [Check what a server can do](MONITORING.md#check-what-a-server-can-do).
 
 Removing a container retains the named volume; deleting the volume deletes the database and its backups.
 When recreating a container on the same Docker host with the same volume, get its hostname with `docker inspect --format '{{.Config.Hostname}}' chunkdb` before removing it and pass that value to `docker run --hostname`.

@@ -58,11 +58,12 @@ The limits are examples. Set them to what your application needs.
 
 ## Check what a server can do
 
-There are three questions, and each has its own check.
+There are four questions, and each has its own check.
 
 | Check | Passes when | Use it to |
 |---|---|---|
 | `live` | The process answers a greeting. No login. | Restart a process that hangs. |
+| `started` | The server has served since its start, and a member of a group has caught up with its leader once. No login. | Hold the other checks and the next restart back. |
 | `read` | The server serves reads. | Send readers to it. |
 | `write` | The server takes writes: a standalone server, or the leader of a group with a quorum. | Send writers to it. |
 
@@ -80,7 +81,7 @@ There are three questions, and each has its own check.
 
 A member that loses its leadership stays live and ready for reads, so nothing restarts it. A state that the check does not know is not ready. A follower can be behind and still pass `read`. Watch its lag with the metrics, because the check does not measure it. `read` stays green on every member while a group has no leader, so readers go on.
 
-`live` belongs to the image alone. `read` and `write` are a mode of `chunkdb_exporter`, which logs in once, prints the answer and ends with status 0 for ready and 1 for not ready:
+`live` and `started` belong to the image alone. `read` and `write` are a mode of `chunkdb_exporter`, which logs in once, prints the answer and ends with status 0 for ready and 1 for not ready:
 
 ```sh
 chunkdb_exporter --check read --uri chunks://probe@a.example:4242/ --password-file probe.password
@@ -97,6 +98,29 @@ chunk-cli --uri "$CHUNKDB_URI" --new-password-file probe.password "CREATE USER p
 ```
 
 The rules for the [password file](EXPORTER.md#flags) and the TLS flags are those of the exporter. No password is on a command line.
+
+### When a server has started
+
+A server can need minutes or hours until it is of use: it repairs its tables after a crash, waits for its group, turns its directory into a group or copies the tables of the leader. Its port is closed for a part of that time, and a waiting server passes `live` long before it serves. `chunkdb-healthcheck started` waits for the end of all this. While it does not pass, it prints the phase and ends with status 1:
+
+```output
+the server has not started: phase copying
+```
+
+| Phase | The server | `started` |
+|---|---|---|
+| `starting` | Opens its directory and finishes what a crash left. | no |
+| `waiting` | Looks for its group. | no |
+| `converting` | Turns its directory into a group. The port is closed. | no |
+| `joining` | Has asked a group for a place, or has the place and looks for the leader. | no |
+| `copying` | Copies the directory of the leader. | no |
+| `serving` | Serves. A standalone server has started now. A member has not caught up yet. | standalone: yes, member: no |
+| `caught_up` | Has everything that a leader had committed. | yes |
+
+- `started` stays passed until the process ends, also if the member falls behind or loses its leader later. `read` and the metrics tell that.
+- A restarted member needs a leader for it. While a majority of the voters is gone, a survivor stays in `serving`. It still serves reads. A member without elections never passes.
+- The check only reads the file `.chunkdb.lock/server.phase` in the data directory. The file counts only for the process that wrote it, so one from before a crash or from a copied volume does not pass.
+- A server with `--read-only` writes no file. For it `started` asks the same as `live`, because it opens its port when it serves.
 
 ### Docker
 
@@ -122,12 +146,13 @@ Set `CHUNKDB_HEALTH_URI` for a `chunks://` server, because the certificate has t
 
 ### Kubernetes
 
-Use `live` for the startup and liveness probes, and `read` for the readiness probe. This part of a pod template has only what the probes need:
+Use `started` for the startup probe, `live` for the liveness probe and `read` for the readiness probe. This part of a pod template has only what the probes need:
 
 ```yaml
 spec:
   securityContext:
-    fsGroup: 4242
+    runAsNonRoot: true
+    fsGroup: 999
   containers:
     - name: chunkdb
       image: ghcr.io/chunkdb/chunkdb:2
@@ -144,10 +169,10 @@ spec:
         - { name: probe, mountPath: /run/probe, readOnly: true }
         - { name: tls, mountPath: /run/tls, readOnly: true }
       startupProbe:
-        exec: { command: [chunkdb-healthcheck, live] }
-        periodSeconds: 5
-        timeoutSeconds: 3
-        failureThreshold: 60
+        exec: { command: [chunkdb-healthcheck, started] }
+        periodSeconds: 10
+        timeoutSeconds: 5
+        failureThreshold: 8640
       livenessProbe:
         exec: { command: [chunkdb-healthcheck, live] }
         periodSeconds: 10
@@ -164,6 +189,10 @@ spec:
       secret: { secretName: chunkdb-tls, defaultMode: 0440 }
 ```
 
+Kubernetes runs no other probe before the startup probe has passed. The limit here is 24 hours, because a conversion or a copy that is killed can begin again from the start. A rolling update waits too, so it does not restart the next member before this one has caught up. In a StatefulSet with several members set `podManagementPolicy: Parallel`. A member cannot catch up alone, so after a stop of the whole group the first one would hold back the others for good.
+
 The files of a secret belong to root. With `fsGroup` the server's user can read them through the group, and `defaultMode: 0440` keeps others out. The check refuses the default mode 0644.
+
+The server takes a renewed certificate from the mounted secret [by itself](server/tls-and-proxy.md#renew-the-certificate). Mount the whole secret as above, because Kubernetes never updates a `subPath` mount.
 
 Never use `read` or `write` as a liveness probe. A restart does not make a leader, and it can cost the group its quorum. Do not use `write` as the readiness probe of a group either, because a rolling update then waits for followers that never become ready. Run `chunkdb-healthcheck write` from whatever routes the writers, or let the client find the leader. Set `publishNotReadyAddresses: true` on the headless service, because the members must reach each other before they are ready.

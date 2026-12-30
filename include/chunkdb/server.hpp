@@ -77,8 +77,9 @@ struct ServerConfig {
 
 class ChunkServer {
   public:
+    // `prepared_files` is what TlsFiles said before `prepared_tls` was loaded.
     ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> engine,
-        std::shared_ptr<ssl_ctx_st> prepared_tls = {});
+        std::shared_ptr<ssl_ctx_st> prepared_tls = {}, std::string prepared_files = {});
     ~ChunkServer();
 
     void Run();
@@ -91,6 +92,11 @@ class ChunkServer {
     // already open keep their session. Throws std::invalid_argument, keeping
     // the current context, when TLS is off or the files are refused.
     void ReloadTls();
+    // The same if the files are others than those in use, for a caller that asks from
+    // time to time. A change counts when two calls in a row see it, because whoever
+    // replaces a file in place can still be writing. Files that cannot be used are
+    // tried at each call and logged once for each cause. Throws nothing for them.
+    void ReloadChangedTls();
 
     // Connections from `source` (a SourceAddressKey) admitted
     // before HELLO, counted while max_handshakes_per_ip is set.
@@ -131,6 +137,14 @@ class ChunkServer {
     // own reference when it is created.
     std::shared_ptr<ssl_ctx_st> tls_context_{};
     std::mutex tls_context_mutex_;
+    // One reload at a time, so an older pair never replaces a newer one. Taken before
+    // tls_context_mutex_ and held with what follows.
+    std::mutex tls_reload_mutex_;
+    // TlsFiles before the current context was loaded, and at the last ReloadChangedTls.
+    std::string tls_files_{};
+    std::string tls_files_seen_{};
+    // Why the last reload failed, or nothing.
+    std::string tls_refusal_{};
 
 #ifdef _WIN32
     std::deque<PendingClient> pending_clients_;
@@ -191,6 +205,8 @@ class ChunkServer {
     [[nodiscard]] bool TryAcquireHandshake(const std::string& source);
     void ReleaseHandshake(const std::string& source) noexcept;
 
+    // Under tls_reload_mutex_. With `once` a failure for the same cause is not logged again.
+    void LoadTls(bool once);
     void RequestBackupStop();
     bool StopRunning();
     std::size_t ShutdownActiveClients();

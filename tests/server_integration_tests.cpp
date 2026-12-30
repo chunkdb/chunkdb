@@ -7049,6 +7049,80 @@ void TestTlsReload() {
     assert(reader.ReadLine().rfind("-ERR PERMISSION_DENIED", 0) == 0);
 }
 
+// The server takes a renewed certificate by itself, but only a pair that has settled
+// and matches. Each call stands for one look at the files.
+void TestTlsFilesAreWatched() {
+    auto engine_cfg = chunkdb::EngineConfig{.require_auth = true, .max_auth_failures = 5};
+    auto server_cfg = BaseServerConfig();
+    server_cfg.tls_enabled = true;
+    ServerHarness harness("tls-watch", BaseStoreConfig(), engine_cfg, server_cfg);
+    const std::filesystem::path cert = harness.saved_server_config.tls_cert_path;
+    const std::filesystem::path key = harness.saved_server_config.tls_key_path;
+    auto& server = *harness.server;
+    const auto served = [&] { return TlsClient("127.0.0.1", harness.port).PeerCommonName(); };
+    const auto look = [&](unsigned int times) {
+        for (unsigned int i = 0; i < times; ++i) server.ReloadChangedTls();
+    };
+    // Later than the files before, also for a file system with a coarse clock.
+    const auto write = [&](const std::string& name, EVP_PKEY* subject, EVP_PKEY* key_on_disk) {
+        const auto before = std::filesystem::last_write_time(cert);
+        do {
+            WriteTestCertificate(cert, key, name, subject, key_on_disk);
+        } while (std::filesystem::last_write_time(cert) == before);
+    };
+    ScopedLogCapture logs(chunkdb::LogLevel::kInfo);
+    const auto reloads = [&] { return logs.CountContains("TLS certificate reloaded"); };
+    const auto failures = [&] { return logs.CountContains("TLS reload failed"); };
+    const auto original = served();
+    look(3);
+    assert(reloads() == 0 && served() == original);
+
+    const TestKey first;
+    const TestKey second;
+    write("chunkdb-first", first.key, first.key);
+    look(1);
+    assert(reloads() == 0 && served() == original);
+    look(3);
+    assert(reloads() == 1 && served() == "chunkdb-first");
+
+    // The certificate comes before its key. The old pair stays, and the log says it once.
+    write("chunkdb-second", second.key, first.key);
+    look(5);
+    assert(reloads() == 1 && failures() == 1 && served() == "chunkdb-first");
+    write("chunkdb-second", second.key, second.key);
+    look(2);
+    assert(reloads() == 2 && failures() == 1 && served() == "chunkdb-second");
+    std::filesystem::remove(key);
+    look(5);
+    assert(reloads() == 2 && failures() == 2 && served() == "chunkdb-second");
+
+    // A statement that took the files first leaves nothing to do.
+    write("chunkdb-first", first.key, first.key);
+    server.ReloadTls();
+    look(3);
+    assert(reloads() == 3 && failures() == 2 && served() == "chunkdb-first");
+#ifndef _WIN32
+    // Kubernetes keeps each version in a directory of its own and swaps a link to it.
+    const auto directory = cert.parent_path() / "mounted";
+    for (const auto* version : {"v1", "v2"}) std::filesystem::create_directories(directory / version);
+    WriteTestCertificate(directory / "v1" / "tls.crt", directory / "v1" / "tls.key", "chunkdb-v1", first.key, first.key);
+    WriteTestCertificate(directory / "v2" / "tls.crt", directory / "v2" / "tls.key", "chunkdb-v2", second.key, second.key);
+    const auto swap = [&](const char* version) {
+        std::filesystem::create_directory_symlink(version, directory / "..data_tmp");
+        std::filesystem::rename(directory / "..data_tmp", directory / "..data");
+    };
+    swap("v1");
+    for (const auto& path : {cert, key}) std::filesystem::remove(path);
+    std::filesystem::create_symlink(directory / "..data" / "tls.crt", cert);
+    std::filesystem::create_symlink(directory / "..data" / "tls.key", key);
+    look(2);
+    assert(reloads() == 4 && served() == "chunkdb-v1");
+    swap("v2");
+    look(3);
+    assert(reloads() == 5 && failures() == 2 && served() == "chunkdb-v2");
+#endif
+}
+
 // --tls-min-version 1.3 refuses a client that offers at most TLS 1.2; the
 // default accepts it.
 void TestTlsMinimumVersion() {
@@ -11860,6 +11934,7 @@ int main(int argc, char** argv) {
         run("TestTlsConfigurationErrors", TestTlsConfigurationErrors);
         run("TestChunkPutOverTls", TestChunkPutOverTls);
         run("TestTlsReload", TestTlsReload);
+        run("TestTlsFilesAreWatched", TestTlsFilesAreWatched);
         run("TestTlsMinimumVersion", TestTlsMinimumVersion);
         run("TestTls12CipherList", TestTls12CipherList);
 #endif

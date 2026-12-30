@@ -278,6 +278,10 @@ class ReplicationElection {
     // The last committed record while this member leads and serves its term.
     [[nodiscard]] std::optional<DirectoryLogSnapshot> CommittedCut() const;
     [[nodiscard]] std::optional<ElectionDirectory> WantedDirectory() const;
+    // The first commit index of a leader through which this member knew the whole log
+    // since its start, or nothing. That leader had committed an entry of its own term,
+    // so nothing that a group acknowledged before is above it.
+    [[nodiscard]] std::optional<std::uint64_t> CatchUpTarget();
     // The same for a leader with synchronous writes, at an entry of its term
     // that its tables have.
     [[nodiscard]] std::optional<DirectoryLogSnapshot> CutAt(DirectoryLogPosition position) const;

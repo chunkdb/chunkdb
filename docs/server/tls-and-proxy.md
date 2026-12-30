@@ -6,11 +6,17 @@ A `chunks://` listener accepts TLS from `--tls-min-version` up and refuses reneg
 TLS 1.2 connections use ECDHE key exchange with AES-GCM or ChaCha20-Poly1305 only; a client offering no such cipher fails the handshake.
 TLS 1.3 uses the OpenSSL default cipher suites.
 The `--tls-cert` file holds the server certificate followed by any intermediate certificates, which are sent to clients; the `--tls-key` file holds an unencrypted private key.
-To renew the certificate, replace both files, then run [RELOAD TLS](../reference/server/tls.md) or, on Linux and macOS, send the server SIGHUP.
-The server reads both files again and checks that the key matches the certificate.
-Connections that start afterwards use the new certificate; open connections keep their session.
-If the files are unreadable or do not match, the previous certificate stays in use, the server log gives the reason, and RELOAD TLS returns INVALID_ARGUMENT with it.
 A server with neither a `chunks://` listener nor `--audit-log` keeps the default SIGHUP action and stops.
+
+### Renew the certificate
+
+Replace the files that `--tls-cert` and `--tls-key` name. The server looks at them every 5 seconds and loads the new pair about 10 seconds after the last change. It follows symbolic links, so it also sees a swapped link, as Kubernetes makes it for a mounted secret.
+To load the files at once, run [RELOAD TLS](../reference/server/tls.md) or, on Linux and macOS, send the server SIGHUP.
+
+- The server loads the certificate and the key together and checks that they match. Connections that start afterwards use the new certificate; open connections keep their session.
+- If the files are unreadable or do not match, the previous certificate stays in use. The server log gives the reason once, and the server tries again until the files are right. RELOAD TLS returns INVALID_ARGUMENT with the reason.
+- `--tls-min-version` and the paths themselves change only with a restart.
+- A member of a replication group reads its `--replication-peer-secret-file` at each login of a member and its `--replication-peer-ca-file` for each new connection to one. Both need no reload.
 
 ## PROXY protocol
 

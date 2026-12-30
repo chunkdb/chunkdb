@@ -466,6 +466,11 @@ void ReplicationWaiting::AppendStatus(std::string& reply, bool detailed) const {
     if (detailed) AppendText(reply, "detail", detail_);
 }
 
+bool ReplicationWaiting::joining() const {
+    const std::lock_guard lock(mutex_);
+    return joining_;
+}
+
 bool ReplicationWaiting::Show(bool creating, const ReplicationStartupChoice& choice) {
     {
         const std::lock_guard lock(mutex_);
@@ -584,6 +589,8 @@ void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstA
         RequireNotBackupDirectory(root, AccessMode::kReadWrite);
         const ProcessLock writer(root);
         RemoveUnpublishedDecision(root);
+        // A start that only goes on after a crash opens no catalog here.
+        if (standalone.writer_locked) standalone.writer_locked();
     }
     if (!Activated(root)) {
         standalone.replication_bootstrap.clear();
