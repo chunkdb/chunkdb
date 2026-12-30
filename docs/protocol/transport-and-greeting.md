@@ -47,6 +47,7 @@ By default, 5 failed credential or channel-binding proofs from one source addres
 When a ban ends, the address's failures are reset, so it again has 5 failures before the next ban.
 A banned address receives `RATE_LIMITED reason=auth_ban retry_after_ms=...` and its connection closes; the reply that starts a ban and replies during a ban are delayed by 50 ms.
 A successful login from the address clears only the failures of its own user name; failures for other names, existing or not, stay counted.
+A server without the users of its replication group [answers every failed login alike](replication-group.md#logins-before-the-first-copy), and bans no address for it.
 An address tracks failures separately for at most 8 names at a time; failures for further names are cleared by no login.
 
 A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticated connection open.

@@ -84,7 +84,7 @@ void ServersThatStartTogetherVoteTogether() {
     const auto show = group.Run("SHOW REPLICATION GROUP");
     ExpectPart(show, "$18\r\nfailures_tolerated\r\n:1\r\n");
     ExpectPart(show, "$7\r\njoining\r\n*0\r\n");
-    ExpectPart(show, "$8\r\nlearners\r\n*1\r\n%3\r\n$9\r\nmember_id\r\n$1\r\nd\r\n");
+    ExpectPart(show, "$8\r\nlearners\r\n*1\r\n%4\r\n$9\r\nmember_id\r\n$1\r\nd\r\n");
     // Only a statement gives that one a vote, and it does not wait.
     Expect(group.Alter("ADD MEMBER 'd'"), kOk);
     assert(group.Voters() == "abcd" && group.Tolerated() == 1U);

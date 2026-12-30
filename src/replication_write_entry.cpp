@@ -678,6 +678,11 @@ std::uint32_t FeaturesOf(const DirectoryLogEntry& entry) {
     return IsDefinitionEntry(entry) ? DecodeChangeEntry(entry.payload).features : 0U;
 }
 
+std::uint64_t EntryVersionOf(const DirectoryLogEntry& /*entry*/) {
+    static_assert(kReplicationEntryVersion == 1U, "tell here which kinds and sections need the new version");
+    return 1U;
+}
+
 std::vector<std::uint8_t> EncodeSlotRecord(const StoreId& epoch, std::uint8_t dims, FeedSlotRecord slot) {
     SetFeedSlotRecordPosition(slot, 0U);
     FeedSlotRecords image;

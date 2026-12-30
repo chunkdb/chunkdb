@@ -585,7 +585,8 @@ ReplicationWaitingRoom::~ReplicationWaitingRoom() {
 }
 
 void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstAdministrator>& administrator,
-    const ReplicationStartupRequest& request, const std::function<void()>& converting) {
+    const ReplicationStartupRequest& request, const std::function<void()>& converting,
+    const std::optional<std::array<std::uint8_t, 32>>& users_secret) {
     const auto root = standalone.data_dir;
     if (std::filesystem::is_directory(root)) {
         RequireNotBackupDirectory(root, AccessMode::kReadWrite);
@@ -603,7 +604,8 @@ void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstA
         TableCatalog catalog(std::move(standalone));
         {
             std::array<std::uint8_t, 32> secret{};
-            std::ranges::copy(crypto::RandomBytes(secret.size()), secret.begin());
+            if (users_secret) secret = *users_secret;
+            else std::ranges::copy(crypto::RandomBytes(secret.size()), secret.begin());
             const UserRegistry users(root, administrator, secret);
         }
         for (const auto* feature : {"feature_activation", "commit_groups", "catalog_revision", "table_lineage"})

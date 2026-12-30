@@ -1,0 +1,5 @@
+- `SHOW REPLICATION GROUP` reports the entry version and the known features of each member and what the log needs, so you can tell whether an older program can still read it. The leader reports NULL for a member that it has not heard. (#489)
+- `SHOW REPLICATION GROUP` on the leader lists in `pending_changes` every change of the members that is not complete, also votes that the leader gives by itself and replacements that wait. (#489)
+- `SHOW REPLICATION GROUP` shows a user with ADMIN on `*` a digest of each accepted line of the peer secret, so a change of the secret can be followed from member to member. (#489)
+- Each entry of `learners` in `SHOW REPLICATION GROUP` says in `wants_vote` whether the learner gets a vote by itself or stays a learner. (#489)
+- A server that waits for its replication group or joins it answers a failed login with `AUTH_FAILED reason=no_group_users` instead of `invalid user or password`. Such failures ban no address any more, and none of them counts after the first copy. (#489)

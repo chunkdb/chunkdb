@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -34,6 +36,11 @@ class PeerSecret {
     // Nothing while the file cannot be used. The log then has the cause, once
     // for each cause, because the other members try again all the time.
     [[nodiscard]] std::vector<scram::Verifier> Accepted() const;
+    // One text for each accepted line, in the order of the file. Equal lines have equal
+    // texts on every member that uses the same key, so a new secret can be followed
+    // from member to member. The text says nothing about the line to whoever lacks
+    // `key`. With the key guesses can be tested, so it must be a secret itself.
+    [[nodiscard]] std::vector<std::string> Digests(std::span<const std::uint8_t> key) const;
 
   private:
     [[nodiscard]] std::vector<std::string> Lines() const;

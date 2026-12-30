@@ -42,6 +42,7 @@
 #include "replication_election.hpp"
 #include "replication_group.hpp"
 #include "replication_members.hpp"
+#include "replication_peer_secret.hpp"
 #include "replication_push.hpp"
 #include "replication_reads.hpp"
 #include "replication_snapshot.hpp"
@@ -658,7 +659,8 @@ void AnEmptyDirectoryJoins() {
     }
 }
 
-// Before the first copy the logins are in memory, and nothing makes a users file.
+// Before the first copy the logins are in memory, and nothing makes a users file. The
+// secret beside them is not that of the group, so no digest is made with it.
 void UsersComeWithTheCopy() {
     const test::ScopedTempDir temp{"chunkdb-join"};
     Group group(temp.path());
@@ -668,16 +670,25 @@ void UsersComeWithTheCopy() {
     const auto root = group.Root("b");
     auto member = group.Open("b");
     const auto first = User("helper");
-    const auto registry = std::make_shared<UserRegistry>(root, FirstUsers(first.first, first.second, {}));
+    std::array<std::uint8_t, 32> own{};
+    own.fill(0x5aU);
+    const auto registry = std::make_shared<UserRegistry>(root, FirstUsers(first.first, first.second, own));
+    const auto file = temp.path() / "peer-secret";
+    std::ofstream(file, std::ios::binary) << "a-secret-of-this-group\n";
+    std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    const auto secret = std::make_shared<const PeerSecret>(file.string());
     EngineConfig config;
     config.users = registry;
+    config.peer_secret = secret;
     CommandEngine engine(std::move(config), member->catalog);
     SessionState early;
     const auto hello = test::LoginOnEngine(engine, early, "helper", "secret");
     // A client that looks for a member to read from passes this one by.
     ExpectPart(hello, "$4\r\nrole\r\n$7\r\nunknown\r\n");
     ExpectPart(hello, "$4\r\nrole\r\n$7\r\njoining\r\n");
-    ExpectPart(engine.Execute(early, "SHOW REPLICATION GROUP\r\n"), "joining");
+    const auto show = engine.Execute(early, "SHOW REPLICATION GROUP\r\n");
+    ExpectPart(show, "$4\r\nrole\r\n$7\r\njoining\r\n");
+    assert(show.find("peer_secret_digests") == std::string::npos);
     ExpectPart(engine.Execute(early, "SHOW USERS\r\n"), "reason=replication_fenced");
     Refused("no copy of its group's directory", [&] { registry->Create("late", first.second, false); });
     assert(!std::filesystem::exists(root / kUsersFileName));
@@ -686,6 +697,89 @@ void UsersComeWithTheCopy() {
     group.Copy(*member);
     assert(registry->Find("admin") && !registry->Find("helper"));
     ExpectPart(engine.Execute(early, "SHOW REPLICATION GROUP\r\n"), "AUTH_REQUIRED reason=user_dropped");
+    // Now the member has the key that all others have.
+    const auto key = ReadUsersFile(group.Root("a")).value().secret;
+    assert(key != own);
+    SessionState admin;
+    assert(test::LoginOnEngine(engine, admin, "admin", "secret").starts_with('%'));
+    ExpectPart(engine.Execute(admin, "SHOW REPLICATION GROUP\r\n"),
+        "$19\r\npeer_secret_digests\r\n*1\r\n$32\r\n" + secret->Digests(key).at(0U) + "\r\n");
+}
+
+// A member without the users of its group cannot say that a password is wrong. It gives
+// one reply for every name, limits guesses for the names that it has, and forgets all of
+// that with the first copy.
+void LoginsBeforeTheCopyAreNoFailures() {
+    const test::ScopedTempDir temp{"chunkdb-join"};
+    Group group(temp.path());
+    group.Create(false);
+    group.Lead();
+    group.Start(Request("b"));
+    auto member = group.Open("b");
+    const auto first = User("helper");
+    const auto audit = temp.path() / "audit.log";
+    EngineConfig config;
+    config.users = std::make_shared<UserRegistry>(group.Root("b"), FirstUsers(first.first, first.second, {}));
+    config.max_auth_failures = 3U;
+    config.max_auth_failures_per_ip = 2U;
+    // No ban ends during the test.
+    config.auth_failure_ban_ms = 3600000U;
+    config.audit = std::make_shared<AuditLog>(audit);
+    CommandEngine engine(std::move(config), member->catalog);
+    const std::string early = "-ERR AUTH_FAILED reason=no_group_users this server has no users of the group yet; "
+        "use another member\r\n";
+    const auto attempt = [&](const std::string& user, const std::optional<std::string>& password,
+                             const std::string& address = "198.51.100.7") {
+        SessionState session;
+        session.remote_address = address;
+        auto reply = test::LoginOnEngine(engine, session, user, password);
+        // Neither the time nor the connection tells what the server knows.
+        if (reply == early) assert(session.reply_not_before == SessionState{}.reply_not_before && !session.close_after_reply);
+        return reply;
+    };
+    const auto banned = [&] {
+        std::ifstream log(audit);
+        std::size_t lines = 0U;
+        for (std::string line; std::getline(log, line);) lines += line.find("\"banned\"") != std::string::npos ? 1U : 0U;
+        return lines;
+    };
+    // The administrator of the group has the right password. No number of tries matters.
+    for (unsigned int i = 0U; i < 5U; ++i) Expect(attempt("admin", "secret"), early);
+    assert(attempt("helper", "secret").starts_with('%') && banned() == 0U);
+    // Two guesses for the name that is there. Then even the right password gets the reply
+    // of every other name, only from that address.
+    for (unsigned int i = 0U; i < 2U; ++i) Expect(attempt("helper", std::nullopt), early);
+    Expect(attempt("helper", "secret"), early);
+    Expect(attempt("helper", std::nullopt), early);
+    assert(banned() == 2U);
+    Expect(attempt("admin", "secret"), early);
+    assert(attempt("helper", "secret", "198.51.100.8").starts_with('%'));
+
+    // The limit of one connection is the same for both names.
+    std::vector<std::string> last;
+    for (const auto* user : {"helper", "admin"}) {
+        SessionState session;
+        for (unsigned int i = 0U; i < 2U; ++i) Expect(test::FailedLoginOnEngine(engine, session, user), early);
+        last.push_back(test::FailedLoginOnEngine(engine, session, user));
+        ExpectPart(last.back(), "AUTH_FAILED reason=auth_failure_limit login_reason=no_group_users ");
+        assert(session.close_after_reply);
+    }
+    Expect(last.front(), last.back());
+
+    // One login began before the copy.
+    SessionState late;
+    late.remote_address = "198.51.100.7";
+    const auto login = scram::StartClientLogin("admin", scram::NewNonce());
+    const Parameters hello{login.first};
+    const auto challenge = test::ServerFirstOf(engine.Execute(late, test::HelloUserLine("admin") + "\r\n", hello));
+    group.Meet(*member);
+    group.Copy(*member);
+    const Parameters proof{scram::FinishClientLogin(login, "secret", challenge).message};
+    Expect(engine.Execute(late, "AUTH $1\r\n", proof), early);
+    // The address has all its tries, and a wrong password is one again.
+    assert(attempt("admin", "secret").starts_with('%'));
+    for (unsigned int i = 0U; i < 2U; ++i) ExpectPart(attempt("admin", std::nullopt), "AUTH_FAILED reason=auth_failed ");
+    ExpectPart(attempt("admin", "secret"), "RATE_LIMITED reason=auth_ban ");
 }
 
 // A directory with anything of chunkdb in it is refused before the first write.
@@ -1166,6 +1260,7 @@ int main(int argc, char** argv) {
     ALeaderChangeAdmitsOnce();
     AnEmptyDirectoryJoins();
     UsersComeWithTheCopy();
+    LoginsBeforeTheCopyAreNoFailures();
     UsedDirectoriesDoNotJoin();
     TheDecisionIsChecked();
     TheJoinerFindsTheLeader();

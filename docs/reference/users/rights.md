@@ -22,7 +22,7 @@ Read [Users and rights](../../USERS.md#rights) first for how grants combine.
 | SHOW CONNECTIONS | None for your own connections. MONITOR or ADMIN on `*` lists every connection. |
 | CANCEL, KILL CONNECTION | None for your own connections. ADMIN on `*` controls any connection. A missing or unauthorized target returns false. |
 | WATCH CATALOG | MONITOR or ADMIN on `*`. User records and slot owners also need MANAGES USERS. |
-| SHOW METRICS, SHOW STATUS, SHOW REPLICATION GROUP | MONITOR, or ADMIN on `*` |
+| SHOW METRICS, SHOW STATUS, SHOW REPLICATION GROUP | MONITOR, or ADMIN on `*`. Only ADMIN on `*` gets `peer_secret_digests`. |
 | RELOAD TLS, ENABLE FEATURE, ALTER REPLICATION GROUP | ADMIN on `*` |
 | WATCH table REPLICATION, APPLY, APPLY GROUP, APPLY CATALOG, SHOW APPLIED CATALOG | REPLICATION |
 | BACKUP TO, BACKUP STREAM | BACKUP, or MANAGES USERS |
