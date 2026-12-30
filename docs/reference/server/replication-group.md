@@ -20,7 +20,7 @@ The member ID uses the [table-name syntax](../../storage-format/directory-layout
 
 The first start enables the features `feature_activation`, `commit_groups`, `catalog_revision` and `table_lineage` where they are missing, and moves tables with the [shared durability log](../../storage-format/shared-durability-log.md) to native WAL. It first checks the directory and reads every table completely, and it refuses one with a follower table, a damaged table or a file that it cannot read. [Slots](../feed/slot-delivery.md#in-a-replication-group) keep their positions and their history. Those of a restored backup start at its cut, and their next watch starts with `resync`. A refused directory stays a standalone one, so correct the cause and start again. After that it reads all data twice more. Files at the top of the directory that chunkdb did not create, such as `lost+found` on a volume, are ignored. If the start is interrupted, run the same command again. Until the server logs `replication group created`, the directory can already be closed to a standalone server.
 
-The port is closed while the directory is converted. For large tables that takes as long as three complete reads, and an interrupted conversion reads the data again. So turn off a liveness check with a short limit for this start, or it stops the server again and again. A termination signal takes effect when the conversion is done.
+The port is closed while the directory is converted. For large tables that takes as long as three complete reads, and an interrupted conversion reads the data again. So hold a liveness check back until [`chunkdb-healthcheck started`](../../MONITORING.md#when-a-server-has-started) passes, or turn it off for this start. Otherwise it stops the server again and again. A termination signal takes effect when the conversion is done.
 
 ### Look for the group first
 
@@ -177,7 +177,7 @@ Send writes, including area writes, `COPY`, `MOVE` and `SET CHUNKS`, to the lead
 
 A [rename or a swap](../tables/table-names.md) takes effect on another member when that member applies it. Until then the member serves the tables under their old names. A watch of such a table ends there at the same change.
 
-Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. Use an odd number of voters: a group of three keeps taking writes with one member away.
+Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. To read your own writes there, log in with `positions=true` and put `AFTER POSITION` before the read. A leader that was cut off can serve older reads until it steps down. `AFTER LATEST` before a read excludes that. Positions show how fast the group writes to every user who asks for them. [Read positions](../../protocol/read-positions.md) Use an odd number of voters: a group of three keeps taking writes with one member away.
 
 A member that missed more entries than [`--replication-log-retain-bytes`](../../SERVER_FLAGS.md) keeps shows `needs_snapshot` in the leader's `progress`. It then takes a copy of the leader's directory by itself. Leave space for a second copy of the tables on both servers. The member serves its old cut during the transfer, closes its tables to switch, and follows the log again. A retention bound above the volume of writes during one such transfer avoids a second round.
 

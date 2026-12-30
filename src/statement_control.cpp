@@ -66,6 +66,12 @@ bool StatementControl::Start() {
     return started;
 }
 
+bool StatementControl::Requeue() {
+    std::lock_guard lock(mutex_);
+    if (phase_ == Phase::kRunning) phase_ = Phase::kQueued;
+    return reason_ != StatementStopReason::kNone;
+}
+
 bool StatementControl::RequestStop(StatementStopReason reason) {
     if (reason == StatementStopReason::kNone) throw std::invalid_argument("stop reason must be specified");
     std::stop_source stop(std::nostopstate);

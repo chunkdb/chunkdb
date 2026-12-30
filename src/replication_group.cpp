@@ -574,7 +574,8 @@ void PublishReplicationMembership(const std::filesystem::path& root, DataDirMani
 
 }  // namespace
 
-void SealReplicationGroup(const std::filesystem::path& root, const std::string& member, const std::string& endpoint) {
+void SealReplicationGroup(const std::filesystem::path& root, const std::string& member, const std::string& endpoint,
+    const std::function<void()>& converting) {
     RequireNotBackupDirectory(root, AccessMode::kReadWrite);
     const ProcessLock writer(root);
     const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
@@ -616,10 +617,13 @@ void SealReplicationGroup(const std::filesystem::path& root, const std::string& 
             ActivateReplicationGroup(root, manifest, writer);
             manifest = read_directory();
         }
+        if (converting) converting();
         // A standalone server does not open a table in the middle of this. So it
         // comes after the activation, from where only the next call goes on.
         ReplicationGenesis::ConvertSharedLogs(root, writer);
         created->genesis = ReplicationGenesis::Digest(root, manifest, false);
+    } else if (converting) {
+        converting();
     }
     PublishReplicationMembership(root, manifest, created, pending);
     const auto& membership = manifest.replication_membership.value();

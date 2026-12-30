@@ -14,6 +14,7 @@ SHOW COMMIT $1
 - `READ ONLY`: the transaction only reads, has no chunk read limit and may run SCAN CHUNKS.
 - `TAG $n` sets the transaction's [write tag](../../protocol/write-tags.md#write-tags) to a parameter of 0 to 256 bytes. BEGIN without TAG uses the HELLO `default_tag` if there is one.
 - `ID $n` lets you send the whole transaction again after a lost reply: COMMIT applies it once and answers a repeat with the first result. The parameter is 1 to 64 bytes. See [Request IDs](../../protocol/request-ids.md).
+- `AFTER` before BEGIN makes the transaction wait until a member of a replication group has reached a [position](../../protocol/read-positions.md#require-a-position).
 - `SHOW COMMIT $1` looks up the result of a write or transaction with that ID.
 
 ## Returns

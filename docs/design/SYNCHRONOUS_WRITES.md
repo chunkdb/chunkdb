@@ -107,7 +107,7 @@ The right of a user is checked again when a statement stages its entry. It can h
 
 ## Reads
 
-A read on the leader sees every write acknowledged before it. A leader cut off from its group can serve older reads until its election timeout makes it step down. A read on a follower sees a committed prefix. No read contacts a peer.
+A read on the leader sees every write acknowledged before it. A leader cut off from its group can serve older reads until its election timeout makes it step down. A read on a follower sees a committed prefix. Such reads contact no peer. A statement behind `AFTER` can require a position on any member, or on the leader the latest state that a quorum confirms. [Read positions](READ_POSITIONS.md)
 
 ## Costs
 

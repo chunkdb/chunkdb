@@ -133,7 +133,10 @@ void CheckGroupDirectory(const std::filesystem::path& root);
 // quorum_failover leaves a standalone directory. After it no standalone server
 // opens the directory, and the next call goes on. From the decision on the group
 // keeps its ID, and `member` and `endpoint` are ignored.
-void SealReplicationGroup(const std::filesystem::path& root, const std::string& member, const std::string& endpoint);
+// `converting` runs under the writer lock once nothing refuses the directory any more
+// and before the long reads. A member needs no conversion.
+void SealReplicationGroup(const std::filesystem::path& root, const std::string& member, const std::string& endpoint,
+    const std::function<void()>& converting = {});
 
 // Sets quorum_failover, after which no standalone server opens the directory. Needs
 // the writer lock and closed table stores.

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -125,6 +126,8 @@ struct Cluster {
     ElectionClock::time_point now{};
     // How far the clock of each member is behind `now`.
     std::vector<ElectionClock::duration> slow{};
+    // Moves every clock while threads of a member run.
+    std::atomic<ElectionClock::rep> ahead{0};
     // What the program of each member says about itself in a greeting.
     std::vector<MemberVersions> programs;
     ReplicationWriteOptions options{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U, .handover_time = 60s,
@@ -187,7 +190,7 @@ struct Cluster {
         CatalogConfig config;
         config.data_dir = Path(i);
         ReplicationOptions replication;
-        replication.election.now = [this, i] { return now - slow[i]; };
+        replication.election.now = [this, i] { return now - slow[i] + ElectionClock::duration(ahead.load()); };
         replication.election.seed = 10U + i;
         replication.writes = options;
         config.replication = std::make_shared<const ReplicationOptions>(std::move(replication));
@@ -235,6 +238,8 @@ struct Cluster {
         if (!request) return false;
         const auto reply = (*this)[to].Receive(Id(names[from]), sender.instance, *request);
         sender.Observe(Id(names[to]), *request, reply);
+        // As the thread of a running server that got the reply.
+        Writes(from).ConfirmReads();
         return reply.accepted;
     }
 

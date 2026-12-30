@@ -198,6 +198,8 @@ class ReplicationWaiting {
     // The map of SHOW REPLICATION GROUP. Without `detailed` that of the greeting,
     // which every user gets, and the detail names the other servers.
     void AppendStatus(std::string& reply, bool detailed = true) const;
+    // Whether a group was found and asked for a place.
+    [[nodiscard]] bool joining() const;
 
     // Asks the other peers again and again. True once this server may create the
     // group, or with `join` once a group has admitted it, and false after a stop.
@@ -249,7 +251,8 @@ using FirstAdministrator = std::pair<std::string, scram::Verifier>;
 // Turns a directory without a server, empty or not, into a group of itself. It
 // opens it as a standalone one for the first administrator and the features that a
 // group needs, and then seals it. The next call goes on after a crash.
+// `converting` is that of SealReplicationGroup.
 void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstAdministrator>& administrator,
-    const ReplicationStartupRequest& request);
+    const ReplicationStartupRequest& request, const std::function<void()>& converting = {});
 
 }  // namespace chunkdb

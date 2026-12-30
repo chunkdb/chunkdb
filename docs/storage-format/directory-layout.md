@@ -23,6 +23,7 @@ data_dir/
   chunkdb.replication.applied         checked applied position bound to the committed prefix, keep with the directory log
   .chunkdb.lock/                      process locks and writer diagnostics
   .chunkdb.lock/serving.lock          shared live-reader lease, exclusive for managed replication
+  .chunkdb.lock/server.phase          how far the running server is since its start, for the container check
   .chunkdb.lock/replication.stage/    incoming files and parked tables during guarded installation
   .chunkdb.lock/replication.trees/    received table trees until their installation
   .chunkdb.lock/replication.waiting/  empty stand-in directory of a server that waits for its group, removed when the wait ends
@@ -72,6 +73,8 @@ SHOW TABLE STATS reports the lengths of these live images, WALs and index files.
 
 The exclusive writer's `data_dir/.chunkdb.lock/writer.meta` holds its identity and heartbeat. The `heartbeat_ms` field is an unsigned decimal Unix timestamp in milliseconds, refreshed every 250 ms while the writer holds the lock.
 The reader accepts up to 4096 bytes. The last record remains after shutdown and its timestamp is diagnostic. A writer can archive a stale local record in the same directory as `writer.meta.stale.<unix_ms>`. See [writer ownership](../durability/writer-ownership.md#writer-ownership).
+
+`data_dir/.chunkdb.lock/server.phase` is text with one `name=value` in a line: `version`, `phase` and `started`, which is 1 once [`chunkdb-healthcheck started`](../MONITORING.md#when-a-server-has-started) can pass. On Linux `pid`, `start_ticks` and `boot_id` name the process that wrote it, with the start time from `/proc/<pid>/stat` and the boot ID of the kernel. The server writes no phase before it has accepted the directory, so a refused start leaves none. The server that holds the writer lock replaces the file when the phase changes and does not sync it. A file of another process says nothing, and the file can be deleted at any time while the server is stopped.
 
 The catalog's directory names match `[a-z0-9][a-z0-9_-]{0,63}`, excluding `con`, `prn`, `aux`, `nul`, `com0`–`com9` and `lpt0`–`lpt9`; CQL identifiers follow the grammar in [CQL](../cql/names-values-and-options.md).
 Entries in `tables/` with invalid names are ignored; a table directory with a valid name and no manifest is damage.

@@ -58,7 +58,7 @@ MSYS2_ARG_CONV_EXCL="*" ./build/chunkdb_server.exe --listen-uri chunks://127.0.0
 ```
 
 Use a client with the certificate's trusted CA and matching server name.
-To renew the certificate without a restart, replace both files and run [RELOAD TLS](reference/server/tls.md); Windows has no SIGHUP.
+To renew the certificate without a restart, replace both files. The server [takes them by itself](server/tls-and-proxy.md#renew-the-certificate), and [RELOAD TLS](reference/server/tls.md) loads them at once. Windows has no SIGHUP.
 This command starts a directory that already has users, so it omits the first administrator's settings.
 See [Server flags](SERVER_FLAGS.md#tls) for the other TLS settings.
 
