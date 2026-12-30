@@ -459,10 +459,9 @@ void ReplicationWaiting::AppendProbe(std::string& reply) const {
 
 void ReplicationWaiting::AppendStatus(std::string& reply, bool detailed) const {
     const std::lock_guard lock(mutex_);
-    Protocol::AppendMapHeader(reply, detailed ? 7U : 6U);
+    Protocol::AppendMapHeader(reply, detailed ? 6U : 5U);
     AppendText(reply, "state", joining_ ? "joining" : "waiting");
     AppendFlag(reply, "writes_fenced", true);
-    AppendFlag(reply, "elections_fenced", true);
     AppendText(reply, "member_id", request_.member);
     AppendText(reply, "endpoint", request_.endpoint);
     AppendText(reply, "reason", reason_);

@@ -287,7 +287,7 @@ void PeerDecision(CommandEngine& engine, const PeerHello& peer) {
         bool entered = false;
         ScopedStatementControl control(&submitted);
         ScopedDecisionHook decision({}, entered);
-        assert(Run(engine, accepted, peer).starts_with("%15\r\n"));
+        assert(Run(engine, accepted, peer).starts_with("%14\r\n"));
         assert(entered && submitted.decision_entered() && accepted.replication_peer);
         now += std::chrono::milliseconds(1);
         assert(!submitted.RequestStop(StatementStopReason::kCancelled));
@@ -329,16 +329,15 @@ void PeerAdmission() {
         assert(hello.find("quorum_failover") != std::string::npos);
         assert(hello.find("bootstrapped") != std::string::npos);
         const auto show = Run(engine, admin, "SHOW REPLICATION GROUP");
-        assert(show.starts_with("%24\r\n") && show.find(hex) != std::string::npos &&
+        assert(show.starts_with("%23\r\n") && show.find(hex) != std::string::npos &&
             show.find("$19\r\nconfiguration_index\r\n:1\r\n") != std::string::npos);
         assert(show.find("$6\r\nvoters\r\n*3\r\n%3\r\n$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
         assert(show.find("$9\r\nmember_id\r\n$1\r\nb\r\n$8\r\nidentity\r\n$32\r\n" + StoreIdHex(Id("b")) +
             "\r\n$8\r\nendpoint\r\n$24\r\nchunks://b.example:4242/\r\n") != std::string::npos);
         // Every group has the same mode, so no field names it.
-        for (const auto* gone : {"peer_user", "roster_digest", "$4\r\nmode\r\n", "sync_writes"})
+        for (const auto* gone : {"peer_user", "roster_digest", "$4\r\nmode\r\n", "sync_writes", "elections_fenced"})
             assert(show.find(gone) == std::string::npos && hello.find(gone) == std::string::npos);
         assert(show.find("$13\r\nwrites_fenced\r\n#t\r\n") != std::string::npos);
-        assert(show.find("$16\r\nelections_fenced\r\n#f\r\n") != std::string::npos);
         assert(show.find("$4\r\nterm\r\n:1\r\n") != std::string::npos);
         assert(show.find("$11\r\ncommit_term\r\n:1\r\n") != std::string::npos);
         assert(show.find("$12\r\ncommit_index\r\n:1\r\n") != std::string::npos);
@@ -369,7 +368,7 @@ void PeerAdmission() {
         assert(Run(engine, live, Hello("missing", hex)).find("member_removed") != std::string::npos);
         assert(!live.replication_peer);
         const auto reply = Run(engine, live, peer);
-        assert(reply.starts_with("%15\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
+        assert(reply.starts_with("%14\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
         // The log has no statement of its own, and only a leader serves its
         // directory.
         for (const auto* removed : {"REPLICATION FETCH 0 0", "REPLICATION FETCH 0 0 OFFSET 0"})

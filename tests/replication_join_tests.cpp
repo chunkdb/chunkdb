@@ -524,6 +524,27 @@ void ANameIsTakenOnlyFromALostLearner() {
     assert(election.Status().joining.empty());
 }
 
+// SHOW lists them by member ID and only then by their random identities.
+void WaitingServersAreInOrder() {
+    const test::ScopedTempDir temp{"chunkdb-join"};
+    Group group(temp.path());
+    group.Create(false);
+    group.Lead();
+    (void)group.Admit(group.NewRequest("b"));
+    std::string order;
+    for (const auto& [name, byte] : {std::pair{"a", 0xffU}, std::pair{"b", 0x01U}, std::pair{"b", 0x02U}}) {
+        auto request = group.NewRequest(name);
+        request.self.identity.fill(static_cast<std::uint8_t>(byte));
+        // A waiting server can come back at another address.
+        request.self.endpoint = Endpoint("next-" + std::string(name));
+        assert(group.Ask(request).state == Join::kWaiting);
+        order += "%3\r\n$9\r\nmember_id\r\n$1\r\n" + request.self.name + "\r\n$8\r\nidentity\r\n$32\r\n" +
+            StoreIdHex(request.self.identity) + "\r\n$8\r\nendpoint\r\n$" + std::to_string(request.self.endpoint.size()) +
+            "\r\n" + request.self.endpoint + "\r\n";
+    }
+    ExpectPart(group.leader->Run("SHOW REPLICATION GROUP"), "$7\r\njoining\r\n*3\r\n" + order);
+}
+
 // The whole way, for a group with and without tables.
 void AnEmptyDirectoryJoins() {
     const test::ScopedTempDir temp{"chunkdb-join"};
@@ -1117,6 +1138,7 @@ int main(int argc, char** argv) {
     EqualAnswersAreAuditedOnce();
     TheLeaderAdmitsOnce();
     ANameIsTakenOnlyFromALostLearner();
+    WaitingServersAreInOrder();
     FollowersNameTheLeader();
     ALeaderChangeAdmitsOnce();
     AnEmptyDirectoryJoins();

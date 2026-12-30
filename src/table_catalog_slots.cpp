@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -117,7 +118,7 @@ std::string TableCatalog::BindFeedSlotOwner(SlotWatch& watch, const std::shared_
     });
 }
 
-std::shared_ptr<const SlotLeadership> TableCatalog::LeadSlots(std::uint64_t session_term) const {
+std::shared_ptr<const SlotLeadership> TableCatalog::LeadSlots(std::uint64_t session_term, std::stop_token stop) const {
     if (!managed_writes_) return nullptr;
     // A watch can outlive the catalog for a moment while a server stops.
     const std::weak_ptr<ReplicationWrites> weak = replication_group_->writes;
@@ -133,8 +134,8 @@ std::shared_ptr<const SlotLeadership> TableCatalog::LeadSlots(std::uint64_t sess
         return found && found->Serves(session_term);
     };
     leadership->refuse = [writes] { writes()->RefuseSlotWatch(); };
-    leadership->await_progress = [writes, session_term](const std::function<bool()>& reached) {
-        writes()->AwaitSlotProgress(session_term, reached);
+    leadership->await_progress = [writes, session_term, stop = std::move(stop)](const std::function<bool()>& reached) {
+        writes()->AwaitSlotProgress(session_term, reached, stop);
     };
     return leadership;
 }

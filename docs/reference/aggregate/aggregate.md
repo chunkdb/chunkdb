@@ -5,7 +5,7 @@
 ```text
 AGGREGATE CHUNK cx cy [cz] FROM table function, ... [WHERE condition] [BY CHUNK]
 AGGREGATE AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1] FROM table function, ... [WHERE condition] [BY CHUNK]
-AGGREGATE AREA AROUND cx cy [cz] RADIUS radius FROM table function, ... [WHERE condition] [BY CHUNK]
+AGGREGATE AREA AROUND cx cy [cz] RADIUS radius [WITHIN cx0 cy0 [cz0] TO cx1 cy1 [cz1]] FROM table function, ... [WHERE condition] [BY CHUNK]
 AGGREGATE BLOCKS x0 y0 [z0] TO x1 y1 [z1] FROM table function, ... [WHERE condition] [BY CHUNK]
 ```
 
@@ -13,7 +13,7 @@ A function is `COUNT(*)`, `SUM(column)`, `MIN(column)`, `MAX(column)` or `AVG(co
 
 ## Arguments
 
-- `CHUNK`, `AREA`, `TO`, `AROUND`, `RADIUS`: the chunks, with chunk coordinates as in [GET CHUNK and GET AREA](../chunks/chunk-statements.md#arguments).
+- `CHUNK`, `AREA`, `TO`, `AROUND`, `RADIUS`, `WITHIN`: the chunks, with chunk coordinates as in [GET CHUNK and GET AREA](../chunks/chunk-statements.md#arguments).
 - `BLOCKS`: only the blocks from one corner to the other, in block coordinates, as in [GET BLOCKS](../chunks/chunk-statements.md#arguments).
 - `COUNT(*)`: the present blocks.
 - `SUM`, `MIN`, `MAX`, `AVG`: a block column of an integer (`uN`, `iN`) or float (`f32`, `f64`) type.
@@ -37,7 +37,7 @@ A function is `COUNT(*)`, `SUM(column)`, `MIN(column)`, `MAX(column)` or `AVG(co
 ## Limits
 
 A selector covers at most `--max-area-chunks` requested chunk cells, 4096 by default, empty cells included; HELLO reports the value as `max_area_chunks`.
-AGGREGATE has no pages: split a larger area and combine COUNT, SUM, MIN and MAX of the parts in your client.
+AGGREGATE has no pages: split a larger area and combine COUNT, SUM, MIN and MAX of the parts in your client. WITHIN splits a round area.
 The reply is at most `--max-area-response-bytes`, 67108864 bytes by default.
 CANCEL, KILL CONNECTION and statement timeouts stop AGGREGATE between chunks and within large chunks.
 WHERE decodes the columns it names for every present block, so it costs more than an aggregate without it.

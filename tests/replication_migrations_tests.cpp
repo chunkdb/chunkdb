@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -181,7 +182,23 @@ void ExpectVerified(const std::filesystem::path& root) {
     if (VerifyDataDirectory(root, report).errors != 0U) Expect(report.str(), "a clean directory");
 }
 
-// These members have the same ledger, users and tables, in memory and on disk.
+// What a consumer depends on. The member and the table only say where a difference is.
+std::string Describe(const std::string& member, const std::string& table, const std::optional<FeedSlot>& slot) {
+    const auto place = "member " + member + ", table " + table + ": ";
+    if (!slot) return place + "no such slot";
+    std::string columns;
+    if (slot->filters.column_ids)
+        for (const auto id : *slot->filters.column_ids) columns += " " + std::to_string(id);
+    return place + "slot " + slot->name + " at " + std::to_string(slot->position.revision) + " of " +
+        StoreIdHex(slot->position.epoch) + ", owner " + slot->owner.value_or("(none)") + ", areas " +
+        std::to_string(slot->filters.areas.size()) + ", columns" + (slot->filters.column_ids ? columns : " (all)") +
+        ", channels " + std::to_string(slot->filters.channels.size()) + (slot->filters.no_before ? ", no before" : "") +
+        (slot->filters.chunks ? ", chunks" : "") + (slot->lost ? ", lost" : "") + (slot->resync ? ", resync" : "");
+}
+
+// These members have the same ledger, users and tables, in memory and on disk. Each
+// of them has applied the last entry: a restarted one knows only from its leader
+// that an entry with slot positions is committed.
 void ExpectSameState(const Cluster& group, const std::vector<std::size_t>& members) {
     const auto first = members.front();
     const auto ledger = ReadMigrationRecords(group.Path(first));
@@ -211,8 +228,8 @@ void ExpectSameState(const Cluster& group, const std::vector<std::size_t>& membe
             assert(slots.size() == wanted.size());
             for (const auto& slot : wanted) {
                 const auto same = FindSlot(*group.catalogs[member], table.name, slot.name);
-                assert(same && same->position == slot.position && same->filters == slot.filters && same->owner == slot.owner);
-                assert(same->lost == slot.lost);
+                Expect(Describe(group.names[member], table.name, same), Describe(group.names[member], table.name, slot));
+                assert(same->filters == slot.filters);
             }
         }
     }
@@ -535,8 +552,9 @@ void AnAbandonedWriteIsCheckedToo() {
     Expect(writer.Run("GET BLOCK 0 0 FROM t"), Row(500U));
 }
 
-// The leadership ends during such a check. The old leader follows the next one,
-// also in the table that it checks, and the migration changes nothing.
+// The leadership ends during such a check, and the check ends with it. The old
+// leader follows the next one, also in the table that it checks, and the migration
+// changes nothing.
 void ALeadershipEndsDuringACheck() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -549,17 +567,46 @@ void ALeadershipEndsDuringACheck() {
     held.Wait();
     group.Elect(1U, 2U);
     Session next(group.catalogs[1]);
-    (void)Revision(group.Write(1U, 2U, next, "SET BLOCK 0 0 IN t n = 50"));
+    // The check does not get as far as this value.
+    (void)Revision(group.Write(1U, 2U, next, "SET BLOCK 0 0 IN t n = 500"));
     group.CatchUp(1U, 0U);
     assert(reply.wait_for(0s) == std::future_status::timeout);
     held.Release();
     ExpectPart(reply.get(), "INVALID_ARGUMENT reason=not_leader leader_id=b");
     Session member(group.catalogs[0]);
-    Expect(member.Run("GET BLOCK 0 0 FROM t"), Row(50U));
+    Expect(member.Run("GET BLOCK 0 0 FROM t"), Row(500U));
     ExpectSameState(group, {0U, 1U});
-    Expect(group.Write(1U, 2U, next, "MIGRATE 'small' ALTER TABLE t ADD CHECK small (n < 100)"), kApplied);
+    Expect(group.Write(1U, 2U, next, "MIGRATE 'small' ALTER TABLE t ADD CHECK small (n < 1000)"), kApplied);
     group.CatchUp(1U, 0U);
     ExpectSameState(group, {0U, 1U});
+}
+
+// The applying thread, which ends the service of a term, waits for the table when an
+// entry of a write that gave up is next. The check of an ALTER ends all the same.
+void ACheckEndsWithoutTheApplyingThread() {
+    Cluster group;
+    group.options.quorum_timeout = 1ms;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session writer(group.catalogs[0]);
+    ExpectPart(writer.Run("SET BLOCK 0 0 IN t n = 7"), "OUTCOME_UNKNOWN");
+    {
+        HeldPoint held(*group.catalogs[0], MigrationTestHook::Point::kBeforeCatalogAdmission, "t");
+        auto reply = std::async(std::launch::async, [&] { return s.Run("ALTER TABLE t ADD CHECK small (n < 100)"); });
+        held.Wait();
+        group.Elect(1U, 2U);
+        while (group[0].Status().role == "leader") (void)group.Deliver(1U, 0U);
+        // No step of the applying thread ran since then.
+        assert(group.Writes(0U).ServingTerm() != 0U);
+        held.Release();
+        ExpectPart(reply.get(), "INVALID_ARGUMENT reason=not_leader leader_id=b");
+    }
+    group.CatchUp(1U, 0U);
+    ExpectSameState(group, {0U, 1U});
+    Session member(group.catalogs[0]);
+    Expect(member.Run("GET BLOCK 0 0 FROM t"), Row(1U));
 }
 
 // A replication watch gets each schema version, on every member at the same
@@ -601,8 +648,10 @@ void WatchesGetEveryVersion() {
 }
 
 // The marker of a migration stays the last one, so a start makes it again after
-// writes and slot positions that followed it. They stay as they were.
-void ARepeatKeepsWhatFollowed() {
+// writes and slot positions that followed it. They stay as they were. The files of
+// the member do not say that the last positions are committed. It learns that from
+// its leader, or applies them before it takes a consumer as leader itself.
+void ARepeatKeepsWhatFollowed(bool durable, bool leads) {
     Cluster group(3U, 0U, {"CREATE SLOT 's' ON t"});
     group.Elect(0U, 1U);
     group.CatchUp(0U, 1U);
@@ -624,23 +673,34 @@ void ARepeatKeepsWhatFollowed() {
     assert(group.Pump(0U, 1U, [&] { return group.Writes(0U).StageSlotProgress(false); }));
     group.CatchUp(0U, 1U);
     group.CatchUp(0U, 2U);
+    ExpectSameState(group, {0U, 1U, 2U});
     assert(FindSlot(*group.catalogs[1], "t", "s")->position.revision == written);
-    for (const bool durable : {false, true}) {
+    if (durable) {
         // The tables have everything on disk, and the log does not know it.
-        if (durable) {
-            for (const char* const name : {"t", "other"}) {
-                const auto lease = group.catalogs[1]->Require(name)->Acquire();
-                FeedSlotTestAccess::Slots(lease->store()).MakeProgressDurable();
-            }
+        for (const char* const name : {"t", "other"}) {
+            const auto lease = group.catalogs[1]->Require(name)->Acquire();
+            FeedSlotTestAccess::Slots(lease->store()).MakeProgressDurable();
         }
-        group.Crash(1U);
-        ExpectSameState(group, {0U, 1U, 2U});
-        assert(FindSlot(*group.catalogs[1], "t", "s")->position.revision == written);
+    }
+    group.Crash(1U);
+    // Its chunks prove the write, and nothing proves the entry with the position. The
+    // slot has what its file had, which the repeat of the migration must not lower.
+    assert(group[1].Status().committed.index + 1U == group[1].Status().last.index);
+    assert(FindSlot(*group.catalogs[1], "t", "s")->position.revision == (durable ? written : created));
+    {
         Session member(group.catalogs[1]);
         ExpectPart(member.Run("GET BLOCK 0 0 FROM t"), ":5\r\n:9\r\n");
     }
+    if (!leads) {
+        group.CatchUp(0U, 1U);
+        ExpectSameState(group, {0U, 1U, 2U});
+    }
     // The revisions of the migration stay given.
     group.Elect(1U, 2U);
+    assert(FindSlot(*group.catalogs[1], "t", "s")->position.revision == written);
+    group.CatchUp(1U, 0U);
+    group.CatchUp(1U, 2U);
+    ExpectSameState(group, {0U, 1U, 2U});
     Session next(group.catalogs[1]);
     assert(Revision(group.Write(1U, 2U, next, "SET BLOCK 0 0 IN t n = 6")) > written);
     assert(Revision(group.Write(1U, 2U, next, "SET BLOCK 0 0 IN other n = 6")) > group.Position(0U, "other"));
@@ -706,6 +766,96 @@ void AFailedMemberFinishesAtItsStart() {
     ExpectSameState(group, {0U, 1U});
     Session next(group.catalogs[1]);
     Expect(group.Write(1U, 2U, next, later), kSkipped);
+}
+
+// The group has a change that its leader cannot make. The leader opens the table
+// again as it was, and no write that waited for it may follow the change in the log:
+// it would fit no member.
+void NoWriteFollowsAFailedChange() {
+    constexpr const char* kMarkerFails = "CHUNKDB_FAILPOINT_REPLICATION_CHANGE_MARKER_FAIL_ONCE";
+    constexpr const char* kMoveFails = "CHUNKDB_FAILPOINT_TABLE_DROP_RENAME_FAIL_ONCE";
+    struct Case {
+        std::string statement;
+        const char* failure;
+    };
+    const std::vector<Case> cases{
+        {"MIGRATE 'both' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4; ALTER TABLE other ADD COLUMN m u16 DEFAULT 4", kMarkerFails},
+        {"ALTER TABLE t ADD COLUMN m u16 DEFAULT 4", kMarkerFails},
+        {"DROP TABLE t", kMarkerFails},
+        {"DROP TABLE t", kMoveFails},
+    };
+    for (const auto& item : cases) {
+        const bool marked = item.failure == kMoveFails;
+        const bool drops = item.statement.starts_with("DROP");
+        Cluster group(3U, 0U, {"CREATE SLOT 's' ON t"});
+        group.Elect(0U, 1U);
+        group.CatchUp(0U, 1U);
+        Session s(group.catalogs[0]);
+        Session first(group.catalogs[0]);
+        Session second(group.catalogs[0]);
+        const auto written = Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 5"));
+        {
+            const auto table = group.catalogs[0]->Require("t");
+            const auto lease = table->Acquire();
+            auto& slots = FeedSlotTestAccess::Slots(lease->store());
+            slots.Sync(written);
+            slots.StageAck("s", {table->store_id(), written}, {}, group.Writes(0U).ServingTerm());
+        }
+        std::atomic<bool> ended{false};
+        std::atomic<bool> failed_before{false};
+        std::promise<void> told;
+        group.Writes(0U).SetTableChangeEndHookForTests([&, go = told.get_future().share()] {
+            failed_before.store(group.Writes(0U).Failed());
+            ended.store(true);
+            go.wait();
+        });
+        DirectoryLogPosition last{};
+        {
+            const txn_test::ScopedEnv fail(item.failure, "1");
+            auto reply = std::async(std::launch::async, [&] { return s.Run(item.statement); });
+            group.AwaitPending(0U, 1U);
+            last = group[0].Status().last;
+            auto early = test::RunUntilWaiting(test::WaitPoint::kTableBusy, [&] { return first.Run("SET BLOCK 0 0 IN t n = 6"); });
+            while (!ended.load()) {
+                (void)group[0].SyncLog();
+                (void)group.Deliver(0U, 1U);
+                (void)group.Writes(0U).Step();
+                std::this_thread::yield();
+            }
+            // Without its marker the member failed before the table opened again.
+            // After that the table is open, and the log does not know yet how the
+            // change ended.
+            assert(failed_before.load() != marked);
+            std::future<std::string> late;
+            const auto write = [&] { return second.Run("SET BLOCK 40 0 IN t n = 6"); };
+            if (marked) late = test::RunUntilWaiting(test::WaitPoint::kWritePause, write);
+            else late = std::async(std::launch::async, write);
+            assert(!group.Writes(0U).StageSlotProgress(false));
+            assert(group[0].Status().last == last);
+            told.set_value();
+            ExpectPart(reply.get(), "OUTCOME_UNKNOWN");
+            for (auto* const refused : {&early, &late}) ExpectPart(refused->get(), "ERR INVALID_ARGUMENT reason=");
+        }
+        assert(group.Writes(0U).Failed() && group[0].Status().last == last);
+        for (auto* const session : {&s, &first, &second}) session->Close();
+
+        // Another member leads, and all of them start again with the change.
+        group.Elect(1U, 2U);
+        group.Crash(0U);
+        for (const std::size_t i : {std::size_t{0U}, std::size_t{2U}}) group.CatchUp(1U, i);
+        {
+            Session next(group.catalogs[1]);
+            (void)Revision(group.Write(1U, 2U, next, std::string("SET BLOCK 0 0 IN ") + (drops ? "other" : "t") + " n = 7"));
+        }
+        group.CatchUp(1U, 0U);
+        group.CatchUp(1U, 2U);
+        for (std::size_t i = 0U; i < 3U; ++i) {
+            group.Crash(i);
+            ExpectSameState(group, {0U, 1U, 2U});
+            assert((group.catalogs[i]->Find("t") == nullptr) == drops);
+            if (!drops) assert(HasBlockColumn(group.Path(i), "t", "m"));
+        }
+    }
 }
 
 // A migration of many tables goes through the log as long as its entry has at
@@ -808,9 +958,11 @@ void CopiesAndBackupsHaveTheLedger() {
     ExpectSameState(group, {0U, 2U});
     group.CatchUp(0U, 1U);
     group.Elect(2U, 1U);
-    Session next(group.catalogs[2]);
-    Expect(group.Write(2U, 1U, next, first), kSkipped);
-    Expect(group.Write(2U, 1U, next, "MIGRATE 'third' ALTER TABLE made ADD COLUMN x u8 NULL; DROP SLOT 's' ON t"), kApplied);
+    const Server c(group.catalogs[2]);
+    const auto next = c.Open("admin");
+    const auto lead = [&](const std::string& line) { return group.Pump(2U, 1U, [&] { return c.Run(*next, line); }); };
+    Expect(lead(first), kSkipped);
+    Expect(lead("MIGRATE 'third' ALTER TABLE made ADD COLUMN x u8 NULL; DROP SLOT 's' ON t"), kApplied);
     group.CatchUp(2U, 0U);
     ExpectSameState(group, {0U, 2U});
 }
@@ -1068,10 +1220,13 @@ int main(int argc, char** argv) {
     ACheckOfValuesHoldsUpNoOtherTable();
     AnAbandonedWriteIsCheckedToo();
     ALeadershipEndsDuringACheck();
+    ACheckEndsWithoutTheApplyingThread();
     WatchesGetEveryVersion();
-    ARepeatKeepsWhatFollowed();
+    for (const bool durable : {false, true})
+        for (const bool leads : {false, true}) ARepeatKeepsWhatFollowed(durable, leads);
     AnotherLedgerStopsAMember();
     AFailedMemberFinishesAtItsStart();
+    NoWriteFollowsAFailedChange();
     TheLogTakesLargeMigrations();
     CopiesAndBackupsHaveTheLedger();
     MigrationsUnderWrites();

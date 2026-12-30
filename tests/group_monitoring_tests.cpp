@@ -118,8 +118,7 @@ Metrics Compare(const Cluster& group, std::size_t member) {
     const auto show = DecodeReplicationValue(wire);
     auto metrics = Metrics::Of(session);
     metrics.Expect("chunkdb_group_info{group_id=\"" + std::string(Get(show, "group_id").text) + "\"," + MemberLabels(show) + "}", 1U);
-    for (const auto* const field : {"writes_fenced", "elections_fenced"})
-        metrics.Expect("chunkdb_group_" + std::string(field), Flag(show, field));
+    metrics.Expect("chunkdb_group_writes_fenced", Flag(show, "writes_fenced"));
     for (const auto* const field : {"term", "commit_index", "applied_index", "last_index", "durable_index", "applied_durable_index"})
         metrics.Expect("chunkdb_group_" + std::string(field), Number(show, field));
     const std::string role(Get(show, "role").text);
@@ -255,7 +254,6 @@ void TheMetricsFollowAFailover() {
     group[2].Fence();
     Session fenced(group.catalogs[2]);
     const auto metrics = Metrics::Of(fenced);
-    metrics.Expect("chunkdb_group_elections_fenced", 1U);
     metrics.Expect("chunkdb_group_role{role=\"fenced\"}", 1U);
     assert(!metrics.Has("chunkdb_group_durable_index") && !metrics.Has("chunkdb_group_applied_durable_index"));
     ExpectReady(group, 2U, false, false);

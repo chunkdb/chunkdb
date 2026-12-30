@@ -435,6 +435,19 @@ void AreaAndBatchWritesAreOneEntry() {
     ExpectPart(run("SET AREA 0 0 TO 1 0 IN t n = n"), "$6\r\nchunks\r\n:0\r\n");
     assert(last() == before);
     ExpectPart(follower.Run("SET AREA 0 0 TO 1 0 IN t n = 1"), "reason=not_leader");
+    // WITHIN leaves one chunk of the ball, or none, which has no entry either.
+    ExpectPart(run("SET AREA AROUND 0 0 RADIUS 1 WITHIN 1 0 TO 9 9 IN t n = n + 5"), "$6\r\nchunks\r\n:1\r\n");
+    ExpectPart(run("SET AREA AROUND 0 0 RADIUS 1 WITHIN 1 0 TO 9 9 IN t n = n - 5"), "$6\r\nchunks\r\n:1\r\n");
+    assert(last() == before + 2U);
+    before = last();
+    for (const auto* empty : {"SET AREA AROUND 0 0 RADIUS 1 WITHIN 1 1 TO 9 9 IN t n = 1",
+             "DELETE AREA AROUND 0 0 RADIUS 1 WITHIN 1 1 TO 9 9 FROM t",
+             "COPY AREA AROUND 0 0 RADIUS 1 WITHIN 1 1 TO 9 9 FROM t INTO other AT 0 0",
+             "MOVE AREA AROUND 0 0 RADIUS 1 WITHIN 1 1 TO 9 9 IN t AT 0 0"}) {
+        ExpectPart(run(empty), "%3\r\n$6\r\nchunks\r\n:0\r\n$6\r\nblocks\r\n:0\r\n$8\r\nversions\r\n*0\r\n");
+        ExpectPart(follower.Run(empty), "reason=not_leader");
+    }
+    assert(last() == before);
 
     const auto form = ChunkForm(s, "GET CHUNK 1 0 FROM t");
     ExpectPart(follower.Run("SET CHUNKS IN t (4 0 $1)", {form}), "reason=not_leader");

@@ -119,8 +119,6 @@ std::string RenderReplicationMetrics(const ReplicationGroup& group) {
         MemberLabels(group.membership.local_member, group.membership.identity));
     text.Gauge("chunkdb_group_writes_fenced", "Whether this member refuses writes. 0 only on a leader with a quorum.",
         view.writable ? 0U : 1U);
-    text.Gauge("chunkdb_group_elections_fenced", "Whether this member takes no part in elections after a failure.",
-        status.enabled ? 0U : 1U);
     text.Gauge("chunkdb_group_term", "Persisted term of this member.", status.state.term);
     AppendMembers(text, view.members);
     text.Gauge("chunkdb_group_commit_index", "Last log entry that this member knows as committed.", status.committed.index);

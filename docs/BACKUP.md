@@ -4,6 +4,7 @@ Use BACKUP or MANAGES USERS to copy a running server. Set `--backup-dir` for BAC
 
 - [Create a backup](#1-create-the-backup), [download it](#download-a-backup), [verify and restore it](#2-verify-and-restore), [check it without a restore](#check-a-backup-without-a-restore), or [serve it read-only](#3-inspect-a-backup)
 - <a name="4-restore-one-table-into-a-running-server"></a><a name="5-restore-one-table-offline"></a><a name="split-transactions"></a>[Restore one table](backup/one-table.md), online or offline, whole or by area
+- [Back up and restore a replication group](backup/replication-group.md), also after the loss of all its members
 - <a name="restore-to-a-wal-archive-seal"></a><a name="incremental-backup-and-point-in-time-restore-by-revision"></a><a name="restore-an-incremental-backup-by-commit-time"></a>[Incremental backup and point-in-time restore](backup/point-in-time.md) with the WAL archive
 - <a name="repair-damaged-chunks"></a>[Repair damaged chunks](backup/damaged-chunks.md)
 - <a name="if-it-fails"></a>[If a backup or restore fails](backup/failures.md)
@@ -60,6 +61,8 @@ Verification checks inventory, checksums, table cuts and storage integrity witho
 Restored tables receive new epochs, meaning new identities for feed consumers. Each table records its backed-up epoch and cut as its **lineage**. Committed chunk revisions, commit times and deletion floors are kept. Users keep their passwords and rights, and completed migrations keep their names, text and order. Results of writes with a [request ID](protocol/request-ids.md#durability-and-limits) stay known.
 
 Saved slot names start at their restored table cuts, without previous history, so a slot's next watch without AFTER starts with resync. A consumer exactly at the parent cut can continue when the server can prove no changes are missing. Any other position, or a later crash or restart that removes that proof, gives a resync that carries the lineage. See [Restore and resume](compatibility/restore-and-resume.md).
+
+If the data was copied from a member of a [replication group](backup/replication-group.md), `chunkdb_restore` prints `replication origin: copied from group=<id> term=<term> index=<index>` with the last log entry of that copy. The restored directory is a standalone one and keeps this origin, and so do its own later backups. The line then does not say how new their data is.
 
 Every restore requires `table_lineage` on the backed-up table. Fresh directories enable it by default. If it is missing, enable it on the source and take another backup.
 

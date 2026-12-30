@@ -67,6 +67,10 @@ struct ElectionDirectory {
     DirectoryLogPosition position{};
 };
 
+// The longest wait for the answer to a question to lead. Its receiver stores a new
+// term and its own vote first. Then the connection ends.
+inline constexpr std::chrono::milliseconds kReplicationAnswerTime = 10 * kReplicationHeartbeat;
+
 struct ElectionReply {
     std::uint64_t term = 0;
     bool accepted = false;
@@ -186,6 +190,8 @@ struct ElectionSuccessor {
     MemberIdentity identity{};
     std::string member{};
     std::string endpoint{};
+    // How many other members can be tried after it.
+    std::size_t others = 0;
     // The caller named this leader itself. No handover began.
     bool self = false;
     std::string_view refusal{};
@@ -198,7 +204,8 @@ struct ElectionHandover {
         kWaiting,
         // The same, and the successor said no.
         kRefused,
-        // The same, and the connection to the successor ended after the question.
+        // The same, and the connection to the successor ended after the question. Or it
+        // does not follow closely any more and was not asked yet.
         kSilent,
         // This member leads no more. No entry of a later leader is committed here.
         kOpen,
@@ -344,12 +351,15 @@ class ReplicationElection {
     // most of the log and of the tables that is not in `tried`. It has to be connected
     // and close behind in both. The members must not be changing. Only a leader that
     // `leaves` with that change hands over in the middle of it, to a voter that stays.
+    // Members whose tables have the entry `settled` come first. A voter that is to be
+    // replaced comes later, and a leader that is to be replaced itself does not choose
+    // one, because the two would pass the leadership to each other.
     [[nodiscard]] ElectionSuccessor ChooseSuccessor(std::uint64_t session_term, const std::optional<std::string>& name,
-        const std::vector<MemberIdentity>& tried, bool leaves) const;
+        const std::vector<MemberIdentity>& tried, bool leaves, std::uint64_t settled = 0) const;
     // The same, and begins a handover to it. The members do not change until
     // EndHandover. One handover at a time, and the caller sees to that.
     [[nodiscard]] ElectionSuccessor BeginHandover(std::uint64_t session_term, const std::optional<std::string>& name,
-        const std::vector<MemberIdentity>& tried, bool leaves);
+        const std::vector<MemberIdentity>& tried, bool leaves, std::uint64_t settled = 0);
     // Until the tables of the successor have this entry and no change of a table runs
     // there before it. False if that did not happen in time, or it does not follow or
     // this member does not lead any more.

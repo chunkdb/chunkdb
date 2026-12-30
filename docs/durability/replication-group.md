@@ -24,7 +24,9 @@ A server that joins a group checks its directory before it writes anything. It t
 
 A server whose disk is lost after its request has a new identity. The old one stays in the list as a learner without a vote until the new one takes its place. If it was admitted to replace a voter, the new one waits for another `REPLACE MEMBER`.
 
-A member keeps its identity for good. Startup checks that the inventory and the log belong to this directory and this member. A replication log, inventory, change marker or applied position without a membership fences both the server and the offline tools. A restore never installs the membership of a group. [Replication membership storage format](../storage-format/replication-membership.md)
+A member keeps its identity for good. Startup checks that the inventory and the log belong to this directory and this member. A replication log, inventory, change marker or applied position without a membership fences both the server and the offline tools. [Replication membership storage format](../storage-format/replication-membership.md)
+
+The backup of a member has no membership, log, term or vote, and a restore gives the directory a new ID and every table a new epoch. The genesis digest covers both, and the group ID of `--replication-create` is random. So a group from a backup shares nothing with the old one, and the peer greeting between members of the two is refused on both sides, also with the same peer secret. An interrupted restore leaves its destination absent or guarded, as for a standalone backup. [Back up and restore a replication group](../backup/replication-group.md)
 
 ## Directory log
 

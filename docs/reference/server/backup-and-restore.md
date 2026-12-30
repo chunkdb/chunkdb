@@ -40,7 +40,7 @@ Prefer a follower. While files are linked, a write to a chunk with a full checkp
 
 The copy is an ordinary backup. It has the users, rights and request IDs of the cut and no membership, so restore makes a standalone server. The group and the log entry stay recorded in the restored directory as its origin. A stream has no `replication` field, but its files record the same origin.
 
-To make a new group of a backup, restore it on one server and start that server with [`--replication-create`](replication-group.md#create-a-group). The new group has another ID.
+To make a new group of a backup, restore it on one server and start that server with [`--replication-create`](replication-group.md#create-a-group). The new group has another ID. The [guide](../../backup/replication-group.md) has the steps after the loss of all members or of a majority.
 
 A change of a table or a member that installs the leader's directory can delay the start of a backup. Once the files are linked, an installation goes on beside the copy, and the backup keeps its own cut.
 

@@ -810,13 +810,11 @@ std::string ReplicationGroup::FetchSnapshot(std::uint64_t log_term, std::uint64_
         Protocol::AppendBulk(reply, key);
         Protocol::AppendInteger(reply, value);
     };
-    Protocol::AppendMapHeader(reply, 9U);
+    Protocol::AppendMapHeader(reply, 7U);
     Protocol::AppendBulk(reply, "state");
     Protocol::AppendBulk(reply, "snapshot");
     number("commit_term", stream->position.term);
     number("commit_index", stream->position.index);
-    number("snapshot_term", stream->position.term);
-    number("snapshot_index", stream->position.index);
     number("snapshot_size", bytes.size());
     number("offset", offset);
     Protocol::AppendBulk(reply, "sha256");
@@ -983,15 +981,18 @@ class ReplyMap {
     std::string body_{};
 };
 
-// The members of one kind in member-ID order, which clients see.
+// The order of every list of members that clients see.
+bool ByMemberId(const MemberRecord& first, const MemberRecord& second) {
+    return std::tie(first.name, first.identity) < std::tie(second.name, second.identity);
+}
+
+// The members of one kind.
 template <class Selects>
 std::vector<ReplyMap> MemberMaps(const GroupMembers& group, const Selects& selects) {
     std::vector<const MemberRecord*> selected;
     for (const auto& member : group.members)
         if (selects(member)) selected.push_back(&member);
-    std::ranges::sort(selected, [](const auto* first, const auto* second) {
-        return std::tie(first->name, first->identity) < std::tie(second->name, second->identity);
-    });
+    std::ranges::sort(selected, [](const auto* first, const auto* second) { return ByMemberId(*first, *second); });
     std::vector<ReplyMap> maps;
     for (const auto* member : selected) {
         auto& map = maps.emplace_back();
@@ -1020,7 +1021,6 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
     const auto& members = view.members;
     map.Text("state", "bootstrapped");
     map.Flag("writes_fenced", !view.writable);
-    map.Flag("elections_fenced", !status.enabled);
     map.Text("group_id", StoreIdHex(membership.group));
     map.Text("member_id", membership.local_member);
     map.Text("identity", StoreIdHex(membership.identity));
@@ -1055,8 +1055,10 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
         map.Array("progress", progress);
         if (status.failures_tolerated) map.Number("failures_tolerated", *status.failures_tolerated);
         if (status.role == "leader") {
+            auto applicants = status.joining;
+            std::ranges::sort(applicants, ByMemberId);
             std::vector<ReplyMap> joining;
-            for (const auto& member : status.joining) {
+            for (const auto& member : applicants) {
                 auto& entry = joining.emplace_back();
                 entry.Text("member_id", member.name);
                 entry.Text("identity", StoreIdHex(member.identity));

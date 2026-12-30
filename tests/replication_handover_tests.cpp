@@ -25,6 +25,8 @@
 
 #include "chunk_store_internal.hpp"
 #include "chunkdb/feed_slots.hpp"
+#include "chunkdb/logging.hpp"
+#include "chunkdb/migration_health.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feature_flags.hpp"
 #include "feed_slots.hpp"
@@ -104,7 +106,7 @@ Result Finish(JoinedGroup& group, std::future<Result>& result) {
 
 // The new leader takes writes.
 void AwaitLeader(JoinedGroup& group, const std::string& label) {
-    for (unsigned int i = 0U; i < 16U && group[label].Writes().ServingTerm() == 0U; ++i) group.Turn();
+    for (unsigned int i = 0U; i < 64U && !JoinedGroup::Serves(group[label]); ++i) group.Turn();
     assert(group.Leader() == label);
 }
 
@@ -300,6 +302,12 @@ void Round(const Cluster& group) {
         while (group.Writes(i).Step()) {}
 }
 
+// Until B has told the leader of this term what its tables have. Nobody hands over to a
+// member that has not.
+void AwaitReport(const Cluster& group) {
+    while (group[0].Status().peers.front().applied == 0U) Round(group);
+}
+
 template <class Result>
 Result Finish(const Cluster& group, std::future<Result>& result) {
     while (!Ready(result)) {
@@ -363,11 +371,87 @@ void AMemberThatChangesATableIsWaitedFor() {
     (void)Revision(Finish(group, written));
 }
 
+// B has the most of the log, but changes a table without end. C is ready and gets its
+// turn, although nobody named it.
+void ASlowMemberLeavesTimeForAnother() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    HeldChange held(group.Writes(1U));
+    Session s(group.catalogs[0]);
+    auto created = Start(s, "CREATE TABLE u (n u16) CHUNK 4 x 4");
+    Expect(Finish(group, created), "+OK\r\n");
+    while (!held.reached()) Round(group);
+    const auto settled = group[0].Status().last.index;
+    while (group[0].Status().peers.back().applied < settled) Round(group);
+    // C misses this one.
+    auto written = Start(s, "SET BLOCK 0 0 IN t n = 2");
+    while (!Ready(written)) {
+        (void)group[0].SyncLog();
+        (void)group.Deliver(0U, 1U);
+        (void)group.Writes(0U).Step();
+        std::this_thread::yield();
+    }
+    (void)Revision(written.get());
+    auto& election = group[0];
+    const auto term = group.Writes(0U).ServingTerm();
+    assert(election.ChooseSuccessor(term, std::nullopt, {}, false).member == "b");
+    assert(election.ChooseSuccessor(term, std::nullopt, {}, false, settled).member == "c");
+    // Neither has the last write as this begins, so B is first.
+    HandoverRequest request;
+    request.term = term;
+    request.time = 10s;
+    auto moving = std::async(std::launch::async, [&] { return group.Writes(0U).HandOver(request); });
+    MembershipChange nobody;
+    nobody.kind = MembershipChange::Kind::kRemove;
+    nobody.member = "z";
+    // The members do not change during a handover, whoever is asked for.
+    while (election.Propose(term, nobody).refusal != "membership_pending") {
+        assert(!Ready(moving));
+        std::this_thread::yield();
+    }
+    const auto result = Finish(group, moving);
+    assert(result.state == State::kMoved && result.leader == "c" && result.term == term + 1U);
+    held.Release();
+    assert(group.Writes(1U).AwaitTableChange());
+}
+
+// A candidate asks for the votes and a new leader sends its first entry without the wait
+// for a heartbeat. Each wait here would otherwise end only after an hour.
+void TheFirstMessagesDoNotWait() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    auto& election = group[1];
+    const auto wakes = [&](const char* peer) {
+        const auto until = ElectionClock::now() + 1h;
+        election.WaitForPeerWork(Id(peer), until, {});
+        return ElectionClock::now() < until;
+    };
+    const auto rests = [&](const char* peer) {
+        const auto until = ElectionClock::now() + 1ms;
+        election.WaitForPeerWork(Id(peer), until, {});
+        return ElectionClock::now() >= until;
+    };
+    assert(rests("a") && rests("c"));
+    auto waiting = std::async(std::launch::async, [&] { return wakes("c"); });
+    group.now = election.Status().deadline;
+    election.Tick();
+    assert(election.Status().role == "candidate" && waiting.get() && wakes("a"));
+    const auto question = election.Request(Id("a"));
+    assert(question && question->vote && rests("a"));
+    assert(group.Deliver(1U, 2U) && election.Status().role == "leader");
+    assert(wakes("a") && wakes("c"));
+    const auto first = election.Request(Id("c"));
+    assert(first && !first->vote && first->entries.size() == 1U && rests("c"));
+}
+
 // The leader itself changes a table. The handover does not wait for longer than its
 // time, and nothing has happened then.
 void AChangeOfTheLeaderHasALimit() {
     Cluster group;
     group.Elect(0U, 1U);
+    AwaitReport(group);
     HeldChange held(group.Writes(0U));
     Session s(group.catalogs[0]);
     auto created = Start(s, "CREATE TABLE u (n u16) CHUNK 4 x 4");
@@ -393,6 +477,7 @@ void AnIndexBuildEndsWithTheLeadership() {
     const std::vector<std::string> seeding{"ENABLE FEATURE 'secondary_indexes'"};
     Cluster group(3U, 0U, seeding);
     group.Elect(0U, 1U);
+    AwaitReport(group);
     Session s(group.catalogs[0]);
     const auto term = group.Writes(0U).ServingTerm();
     // No connection passes the offer to the others, so the statement waits for them.
@@ -603,6 +688,78 @@ void TheTimeIsOver(const std::filesystem::path& saved, std::uint64_t written) {
     assert(Term(group, "a") == term);
 }
 
+// The answer takes longer than new writes should wait for the question. They wait on,
+// because the other member can be elected at any moment.
+void ASlowAnswerKeepsTheWritesWaiting(const std::filesystem::path& saved, std::uint64_t written) {
+    constexpr auto kPause = 2s;
+    JoinedGroup group(saved, {"a", "b", "c"}, written, kPause);
+    const auto term = Term(group, "a");
+    auto attempt = Begin(group, "a", "b");
+    const auto question = Question(group, "a", "b");
+    auto waiting = HeldWrite(group, "a");
+    assert(waiting.wait_for(kPause + 200ms) == std::future_status::timeout && group["a"].Writes().Pending() == 0U);
+    Answer(group, "a", "b", question, Ask(group, "a", "b", question));
+    group.Apply("a");
+    ExpectPart(waiting.get(), kNextIsB);
+    assert(Finish(group, attempt.result).leader == "b");
+    AwaitLeader(group, "b");
+    assert(Term(group, "b") == term + 1U);
+    ExpectSettled(group, {"a", "b", "c"});
+}
+
+// B goes away before it is asked, so nothing is to wait for. An answer that B gave
+// late does not count for C.
+void ASuccessorThatIsGoneIsLeft(const std::filesystem::path& saved, std::uint64_t written) {
+    using Handover = ElectionHandover::State;
+    JoinedGroup group(saved, {"a", "b", "c"}, written);
+    auto& election = group["a"].Election();
+    const auto term = Term(group, "a");
+    const auto begin = [&](const std::string& target) {
+        const auto chosen = election.BeginHandover(term, target, {}, false);
+        assert(chosen.member == target && chosen.refusal.empty());
+        election.AskSuccessor();
+    };
+    const auto state = [&] { return election.AwaitHandover(Handover::kWaiting, ElectionClock::now(), {}).state; };
+    begin("b");
+    auto gone = std::async(std::launch::async,
+        [&] { return election.AwaitHandover(Handover::kWaiting, ElectionClock::now() + 1h, {}); });
+    group.Cut("b");
+    const auto seen = gone.get();
+    assert(seen.state == Handover::kSilent && !seen.asked && election.CancelHandover());
+    group.Heal("b");
+    group.Pass(2 * kBeat);
+
+    begin("b");
+    const auto question = election.Request(group["b"].Identity());
+    assert(question && question->transfer);
+    begin("c");
+    const ElectionReply refusal{.term = term};
+    Answer(group, "a", "b", *question, refusal);
+    assert(state() == Handover::kWaiting);
+    const auto next = election.Request(group["c"].Identity());
+    assert(next && next->transfer);
+    Answer(group, "a", "b", *question, refusal);
+    assert(state() == Handover::kWaiting);
+    Answer(group, "a", "c", *next, refusal);
+    assert(state() == Handover::kRefused);
+    const auto beat = election.Request(group["c"].Identity());
+    assert(beat && !beat->transfer);
+    election.EndHandover();
+    ExpectSettled(group, {"a", "b", "c"});
+    assert(Term(group, "a") == term);
+}
+
+// The old leader hears that it is out of the group, but not who leads. It must not name
+// nobody as the new leader.
+void ALeaderWithoutANameIsUnknown(const std::filesystem::path& saved, std::uint64_t written) {
+    JoinedGroup group(saved, {"a", "b", "c"}, written);
+    auto attempt = Begin(group, "a", "b");
+    const auto question = Question(group, "a", "b");
+    Answer(group, "a", "b", question, Ask(group, "a", "b", question));
+    assert(group["a"].Status().role == "follower" && group["a"].Election().NoteRemoved());
+    assert(attempt.result.get().state == State::kUnknown);
+}
+
 // The second statement waits for the first one and is then sent to the new leader.
 void TwoTransfersAtOnce(const std::filesystem::path& saved, std::uint64_t written) {
     JoinedGroup group(saved, {"a", "b", "c"}, written);
@@ -619,6 +776,43 @@ void TwoTransfersAtOnce(const std::filesystem::path& saved, std::uint64_t writte
     Expect(group.Run(kTransfer + " TO 'c'"), Leads("c", term + 2U));
     AwaitLeader(group, "c");
     ExpectSettled(group, {"a", "b", "c"});
+}
+
+// Sees whether a statement closes or scans table t.
+class TableTouched final : public MigrationTestHook {
+  public:
+    explicit TableTouched(TableCatalog& catalog) : catalog_(catalog) { catalog_.SetMigrationTestHook(this); }
+    ~TableTouched() override { catalog_.SetMigrationTestHook(nullptr); }
+    void Run(Point point, std::string_view table) override {
+        if (table == "t" && (point == Point::kBeforeTableExclusive || point == Point::kBeforeNarrowingScan)) touched_.store(true);
+    }
+    [[nodiscard]] bool touched() const { return touched_.load(); }
+
+  private:
+    TableCatalog& catalog_;
+    std::atomic<bool> touched_{false};
+};
+
+// A change of a table that waited behind the handover does no work for a leader that
+// is none any more.
+void AChangeBehindAHandoverIsRefused(const std::filesystem::path& saved, std::uint64_t written) {
+    for (const std::string statement : {"MIGRATE 'small' ALTER TABLE t ADD CHECK small (n < 60000)",
+             "ALTER TABLE t ADD CHECK small (n < 60000)", "COMPACT TOMBSTONES t BEFORE 18446744073709551615"}) {
+        JoinedGroup group(saved, {"a", "b", "c"}, written);
+        {
+            const TableTouched table(*group["a"].catalog);
+            auto first = Begin(group, "a", "b");
+            const auto question = Question(group, "a", "b");
+            auto waiting = std::async(std::launch::async, [&] { return group["a"].Run(statement); });
+            ReplicationWritesTestAccess::AwaitExclusive(group["a"].Writes(), 2U);
+            Answer(group, "a", "b", question, Ask(group, "a", "b", question));
+            assert(Finish(group, first.result).leader == "b");
+            ExpectPart(Finish(group, waiting), kNextIsB);
+            assert(!table.touched());
+        }
+        AwaitLeader(group, "b");
+        ExpectSettled(group, {"a", "b", "c"});
+    }
 }
 
 // B stops too, so it does not take over. A named member gets no substitute.
@@ -645,14 +839,16 @@ void AMemberThatStopsIsPassedOver(const std::filesystem::path& saved, std::uint6
 void APlannedStopHandsOver(const std::filesystem::path& saved, std::uint64_t written) {
     JoinedGroup group(saved, {"a", "b", "c"}, written);
     const auto term = Term(group, "a");
+    // The member that is asked first stops as well, so the other one has to take over.
+    const auto first = group["a"].Election().ChooseSuccessor(term, std::nullopt, {}, true).member;
+    const std::string second = first == "b" ? "c" : "b";
     // A follower has nothing to hand over.
-    group["c"].Writes().LeaveLeadership(1h);
+    group[first].Writes().LeaveLeadership(1h);
     assert(group.Leader() == "a" && Term(group, "a") == term);
     auto leaving = std::async(std::launch::async, [&] { group["a"].Writes().LeaveLeadership(1h); });
     Finish(group, leaving);
-    // C stops as well, so only B could take over.
-    AwaitLeader(group, "b");
-    assert(Term(group, "b") == term + 1U);
+    AwaitLeader(group, second);
+    assert(Term(group, second) == term + 1U);
     // Nobody elects a member that is about to stop, and it does not try.
     Refuses(group, " TO 'a'", "transfer_failed");
     const auto time = std::exchange(group.now, std::max(group.now, group["a"].Status().deadline));
@@ -663,6 +859,30 @@ void APlannedStopHandsOver(const std::filesystem::path& saved, std::uint64_t wri
     group.Kill("a");
     group.Write();
     ExpectSettled(group, {"a", "b", "c"});
+}
+
+// A transfer by a statement is under way when the stop begins. The stop waits for it and
+// reports that another member leads.
+void AStopAfterATransferIsAHandover(const std::filesystem::path& saved, std::uint64_t written) {
+    std::mutex mutex;
+    std::vector<std::string> lines;
+    JoinedGroup group(saved, {"a", "b", "c"}, written);
+    auto attempt = Begin(group, "a", "b");
+    const auto question = Question(group, "a", "b");
+    SetLogSinkForTests([&](const std::string& line) {
+        const std::lock_guard lock(mutex);
+        lines.push_back(line);
+    });
+    auto leaving = std::async(std::launch::async, [&] { group["a"].Writes().LeaveLeadership(1h); });
+    ReplicationWritesTestAccess::AwaitExclusive(group["a"].Writes(), 2U);
+    Answer(group, "a", "b", question, Ask(group, "a", "b", question));
+    assert(Finish(group, attempt.result).leader == "b");
+    Finish(group, leaving);
+    ResetLogSinkForTests();
+    const auto says = [&](std::string_view text) {
+        return std::ranges::any_of(lines, [&](const std::string& line) { return line.find(text) != std::string::npos; });
+    };
+    assert(says("another member leads, so this one can stop") && !says("stops without a handover"));
 }
 
 // Nobody can take over, so there is nothing to wait for.
@@ -704,7 +924,7 @@ void HandOverBeforeTheVoteGoes(JoinedGroup& group) {
     assert(group["c"].Election().WantsSuccessor());
     auto yields = std::async(std::launch::async, [&] { return group["c"].Writes().YieldLeadership(); });
     assert(Finish(group, yields));
-    for (unsigned int i = 0U; i < 16U && group["a"].Writes().ServingTerm() == 0U && group["b"].Writes().ServingTerm() == 0U; ++i)
+    for (unsigned int i = 0U; i < 64U && !JoinedGroup::Serves(group["a"]) && !JoinedGroup::Serves(group["b"]); ++i)
         group.Turn();
     assert(group.Leader() != "c" && Term(group, group.Leader()) == term + 1U);
     // The next leader gives X the vote, or finishes the change that has begun.
@@ -726,8 +946,7 @@ void AReplacedLeaderHandsOver(const std::filesystem::path& saved, std::uint64_t 
 
 // C has the first entry of the change in its log and is elected again. It holds back
 // the entry that ends its vote.
-void ALeaderInTheMiddleOfItsRemovalHandsOver(const std::filesystem::path& saved, std::uint64_t written) {
-    JoinedGroup group(saved, {"c", "a", "b", "x"}, written);
+void ElectInTheMiddle(JoinedGroup& group) {
     group.Write();
     const auto before = group.Status().last;
     group.Pass(kLeaving);
@@ -742,7 +961,72 @@ void ALeaderInTheMiddleOfItsRemovalHandsOver(const std::filesystem::path& saved,
     group.Pass(2 * kBeat);
     assert(group.Leader() == "c" && group.Status().members->joint());
     group.Write();
+}
+
+void ALeaderInTheMiddleOfItsRemovalHandsOver(const std::filesystem::path& saved, std::uint64_t written) {
+    JoinedGroup group(saved, {"c", "a", "b", "x"}, written);
+    ElectInTheMiddle(group);
     HandOverBeforeTheVoteGoes(group);
+}
+
+// Its patience ends while another member gets ready to lead. The entry that ends its
+// vote would move the end of the log, so it comes after the handover.
+void ThePatienceEndsDuringAHandover(const std::filesystem::path& saved, std::uint64_t written) {
+    JoinedGroup group(saved, {"c", "a", "b", "x"}, written);
+    ElectInTheMiddle(group);
+    auto& election = group["c"].Election();
+    assert(election.BeginHandover(Term(group, "c"), std::nullopt, {}, true).refusal.empty());
+    group.Pass(kLeaving);
+    assert(!election.WantsSuccessor());
+    const auto before = group.Status().last.index;
+    group.Write();
+    assert(group.Status().last.index == before + 1U && group.Status().members->joint());
+    election.EndHandover();
+    group.Pass(2 * kBeat);
+    assert(group["c"].Status().role == "removed" && group.Voters("c") == "abx");
+    group.Elect("a");
+    ExpectSettled(group, {"a", "b", "x"});
+}
+
+// B and C both lost their disks, came back with them and are to be replaced. C leads and
+// A is away. If C let B lead, B would do the same, and nobody would ever leave.
+void TwoReplacedVotersDoNotTakeTurns() {
+    JoinedGroup group;
+    Form(group, 3U);
+    group.Write();
+    group.Kill("c");
+    group.Pass(kSilence + kBeat);
+    (void)group.Ask("x", "c");
+    Expect(group.Alter("REPLACE MEMBER 'c'"), "+OK\r\n");
+    group.Start("c");
+    group.Pass(2 * kBeat);
+    {
+        // On a leader that keeps its vote, a voter that is to be replaced comes last.
+        const auto& election = group["a"].Election();
+        const auto term = Term(group, "a");
+        const std::vector<MemberIdentity> tried{group["b"].Identity()};
+        assert(election.ChooseSuccessor(term, std::nullopt, {}, false).member == "b");
+        assert(election.ChooseSuccessor(term, std::nullopt, tried, false).member == "c");
+    }
+    group.Kill("b");
+    group.Pass(kSilence + kBeat);
+    (void)group.Ask("y", "b");
+    Expect(group.Alter("REPLACE MEMBER 'b'"), "+OK\r\n");
+    group.Start("b");
+    group.Pass(2 * kBeat);
+    group.Elect("c");
+    group.Bring("x", "c");
+    group.Bring("y", "b");
+    assert(group.Leader() == "c" && group.Voters() == "abc" && group.Learners() == "xy");
+    group.Cut("a");
+    const auto term = Term(group, "c");
+    group.Pass(kSoon);
+    // It gave up its vote without a wait, and nobody else led meanwhile.
+    assert(group["c"].Status().role == "removed" && group.Voters("c") == "axy");
+    for (const auto* const label : {"b", "c", "x", "y"}) assert(Term(group, label) == term);
+    group.Heal("a");
+    group.Elect("x");
+    ExpectSettled(group, {"a", "x", "y"});
 }
 
 std::uint64_t SaveThree(const std::filesystem::path& saved) {
@@ -767,14 +1051,21 @@ int main(int argc, char** argv) {
         TheOldLeaderDies(three.path(), written);
         APartitionEndsTheElection(three.path(), written);
         TheTimeIsOver(three.path(), written);
+        ASlowAnswerKeepsTheWritesWaiting(three.path(), written);
+        ASuccessorThatIsGoneIsLeft(three.path(), written);
+        ALeaderWithoutANameIsUnknown(three.path(), written);
         TwoTransfersAtOnce(three.path(), written);
+        AChangeBehindAHandoverIsRefused(three.path(), written);
         AMemberThatStopsIsPassedOver(three.path(), written);
         APlannedStopHandsOver(three.path(), written);
         AStopWithoutASuccessorIsQuick(three.path(), written);
+        AStopAfterATransferIsAHandover(three.path(), written);
         const test::ScopedTempDir replaced{"chunkdb-handover"};
         const auto kept = SaveReplacedLeader(replaced.path());
         AReplacedLeaderHandsOver(replaced.path(), kept);
         ALeaderInTheMiddleOfItsRemovalHandsOver(replaced.path(), kept);
+        ThePatienceEndsDuringAHandover(replaced.path(), kept);
+        TwoReplacedVotersDoNotTakeTurns();
         return 0;
     }
     ATransferMovesTheLeadership();
@@ -783,6 +1074,8 @@ int main(int argc, char** argv) {
     NoWriteIsLostOrMadeTwice();
     AcknowledgedPositionsGoAlong();
     AMemberThatChangesATableIsWaitedFor();
+    ASlowMemberLeavesTimeForAnother();
+    TheFirstMessagesDoNotWait();
     AChangeOfTheLeaderHasALimit();
     AnIndexBuildEndsWithTheLeadership();
     return 0;

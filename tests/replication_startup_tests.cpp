@@ -459,7 +459,7 @@ void AWaitingServerAnswersOnlyAboutTheGroup() {
         const auto& group = Item(replication, "group");
         assert(Item(group, "state").text == "waiting" && Item(group, "reason").text == "starting");
         assert(Item(group, "member_id").text == "a" && Item(group, "endpoint").text == Endpoint("a"));
-        assert(Item(group, "writes_fenced").text == "t" && Item(group, "elections_fenced").text == "t");
+        assert(Item(group, "writes_fenced").text == "t");
         // Every user gets the greeting, and only some may see the other servers.
         assert(hello.find("$6\r\ndetail\r\n") == std::string::npos);
         const auto detailed = run(admin, "SHOW REPLICATION GROUP");
@@ -729,7 +729,7 @@ void ADirectoryKeepsItsSlots() {
     check(root, false);
     ExpectVerified(root);
 
-    const auto backup = temp.path() / "backup";
+    const auto backup = std::filesystem::canonical(temp.path()) / "backup";
     {
         const auto catalog = std::make_shared<TableCatalog>(MemberConfig(root));
         (void)catalog->BackupTo(backup, {});

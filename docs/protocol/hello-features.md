@@ -6,6 +6,7 @@ The `features` array of the HELLO reply lists these names. Look a name up by val
 | --- | --- |
 | `area_copy` | [COPY and MOVE over selections](../reference/chunks/copy-area.md) |
 | `area_paging`, `area_scale` | [LIMIT, AFTER and SCALE on area reads](area-paging.md) |
+| `area_within` | [WITHIN on round areas and AFTER outside the area](area-paging.md) |
 | `area_writes` | [Area writes and SET CHUNKS](area-writes.md) |
 | `block_batches` | [GET BLOCKS with a point list and SET CHUNK BLOCKS](block-batches.md) |
 | `block_selection` | [BLOCKS and WHERE selections](scan-chunks.md) |

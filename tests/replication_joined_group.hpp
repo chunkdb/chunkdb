@@ -92,7 +92,8 @@ class JoinedGroup {
         Elect("a");
     }
     // The servers of a group that was saved, led by the first one.
-    JoinedGroup(const Path& saved, const Labels& labels, std::uint64_t written) : written_(written) {
+    JoinedGroup(const Path& saved, const Labels& labels, std::uint64_t written,
+        std::chrono::milliseconds handover_pause = 60s) : written_(written), handover_pause_(handover_pause) {
         for (const auto& label : labels) CopyDirectory(saved / label, Root(label));
         for (const auto& label : labels) Start(label);
         Elect(labels.front());
@@ -120,7 +121,7 @@ class JoinedGroup {
         replication.election.now = [this] { return now; };
         replication.election.seed = 10U + static_cast<unsigned char>(label.front());
         replication.writes = {.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U, .handover_time = 60s,
-            .handover_pause = 60s};
+            .handover_pause = handover_pause_};
         config.replication = std::make_shared<const ReplicationOptions>(std::move(replication));
         servers_[label] = std::make_unique<JoinedServer>(std::move(config));
         labels_[servers_.at(label)->Identity()] = label;
@@ -165,7 +166,7 @@ class JoinedGroup {
     }
     [[nodiscard]] std::string Leader() const {
         for (const auto& [label, server] : servers_)
-            if (!cut_.contains(label) && server->Status().role == "leader" && server->Writes().ServingTerm() != 0U)
+            if (!cut_.contains(label) && Serves(*server))
                 return label;
         assert(false && "the group has no leader");
         return {};
@@ -248,8 +249,15 @@ class JoinedGroup {
                 if (voter != label && election.Status().role == "candidate") (void)Deliver(label, voter);
         }
         assert(election.Status().role == "leader");
-        for (unsigned int i = 0U; i < 16U && (*this)[label].Writes().ServingTerm() == 0U; ++i) Turn();
-        assert((*this)[label].Writes().ServingTerm() == election.Status().state.term);
+        // A leader of an earlier term still serves that one until it applies.
+        for (unsigned int i = 0U; i < 64U && !Serves((*this)[label]); ++i) Turn();
+        assert(Serves((*this)[label]));
+    }
+
+    // Whether it takes writes as the leader of its present term.
+    [[nodiscard]] static bool Serves(const JoinedServer& server) {
+        const auto status = server.Status();
+        return status.role == "leader" && server.Writes().ServingTerm() == status.state.term;
     }
 
     // Runs a statement on the leader while the group goes on.
@@ -425,6 +433,7 @@ class JoinedGroup {
     std::set<std::string> cut_{};
     std::map<std::uint64_t, MemberIdentity> leaders_{};
     std::uint64_t written_ = 0U;
+    std::chrono::milliseconds handover_pause_ = 60s;
 };
 
 }  // namespace chunkdb::replication_test

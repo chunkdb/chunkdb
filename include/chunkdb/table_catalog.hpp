@@ -917,7 +917,8 @@ class TableCatalog {
         std::uint64_t session_term, const std::function<void(std::string_view)>& authorize_owner);
     // What a slot watch needs of the leader of a group in this term. Null on a
     // standalone server.
-    [[nodiscard]] std::shared_ptr<const SlotLeadership> LeadSlots(std::uint64_t session_term) const;
+    [[nodiscard]] std::shared_ptr<const SlotLeadership> LeadSlots(std::uint64_t session_term,
+        std::stop_token stop = {}) const;
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;

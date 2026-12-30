@@ -106,8 +106,7 @@ void NoteRemoved(ReplicationElection& election, const std::string& answered_by) 
 // How long a peer has for one append: a disk sync, and a slow link for a
 // large entry. Heartbeats go on meanwhile on the second connection.
 std::chrono::milliseconds AppendTime(const ElectionRequest& request) {
-    // Its receiver stores a new term and its own vote before it answers.
-    if (request.transfer) return 10 * kReplicationHeartbeat;
+    if (request.transfer) return kReplicationAnswerTime;
     if (request.entries.empty()) return 4 * kReplicationHeartbeat;
     std::size_t bytes = 0U;
     for (const auto& entry : request.entries) bytes += entry.payload.size();
@@ -120,7 +119,7 @@ bool SamePeer(const ChunkReplyMap& greeting, const ReplicationMembership& member
         Field(greeting, "group_id", '$') == StoreIdHex(membership.group) &&
         Field(greeting, "identity", '$') == StoreIdHex(destination.identity) &&
         Field(greeting, "genesis", '$') == ReplicationDigestHex(membership.genesis) &&
-        Field(greeting, "elections_fenced", '#') == "f";
+        Field(greeting, "role", '$') != "fenced";
 }
 
 // Admits a connection to `destination` and returns its greeting.
