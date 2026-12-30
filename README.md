@@ -42,7 +42,7 @@ The write returns the containing chunk's **version**. Read the row and its chunk
 - [Transactions](docs/TRANSACTIONS.md) shows how to read a consistent snapshot and commit several changes together.
 - [Quick start](docs/QUICK_START.md) walks through connecting, writing, reading, and watching a table.
 - [Change feed](docs/CHANGE_FEED.md) and [Event journal](docs/EVENT_JOURNAL.md) show how to follow committed changes and keep a copy of them.
-- [Operate a server](docs/OPERATIONS.md), [Users and rights](docs/USERS.md), [Backup and restore](docs/BACKUP.md), [Replication](docs/REPLICATION.md), and [Export metrics](docs/EXPORTER.md) cover running a server.
+- [Operate a server](docs/OPERATIONS.md), [Users and rights](docs/USERS.md), [Backup and restore](docs/BACKUP.md), [Replication](docs/REPLICATION.md), [Export metrics](docs/EXPORTER.md), and [Monitoring](docs/MONITORING.md) cover running a server.
 - [Read and write behavior](docs/RUNTIME_FLOW.md) summarizes what each statement returns and changes.
 - [Durability](docs/DURABILITY_CONTRACT.md), [Compatibility](docs/COMPATIBILITY.md), and [Known limitations](docs/KNOWN_LIMITATIONS.md) describe runtime guarantees and boundaries.
 - [Server flags](docs/SERVER_FLAGS.md), [Protocol](docs/PROTOCOL.md), and [Storage format](docs/STORAGE_FORMAT.md) are the detailed references.

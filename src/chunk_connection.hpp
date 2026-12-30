@@ -65,6 +65,10 @@ class ChunkConnection {
     ChunkConnection(const ChunkConnection&) = delete;
     ChunkConnection& operator=(const ChunkConnection&) = delete;
 
+    // The values of the HELLO map that ended the login, without its arrays. A
+    // value in a nested map has a name such as replication.read_only.
+    [[nodiscard]] const ChunkReplyMap& Greeting() const noexcept { return greeting_; }
+
     // Both queries throw ServerReplyError for a refusal.
     [[nodiscard]] std::string Query(std::string_view statement, std::chrono::steady_clock::time_point deadline,
         std::stop_token stop);
@@ -75,6 +79,7 @@ class ChunkConnection {
   private:
     struct State;
     std::unique_ptr<State> state_;
+    ChunkReplyMap greeting_{};
 };
 
 }  // namespace chunkdb

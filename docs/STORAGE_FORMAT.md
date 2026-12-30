@@ -49,3 +49,4 @@ See [compatibility](COMPATIBILITY.md) for opening stored data, [durability](DURA
 - [Compacted catalog snapshot base](storage-format/replication-membership.md#compacted-catalog-snapshot-base)
 - [Segmented replication log and write entries](storage-format/replication-log.md)
 - [Managed catalog replay](storage-format/replication-membership.md#managed-catalog-replay)
+- [Ranges of a cluster](storage-format/ranges.md)
