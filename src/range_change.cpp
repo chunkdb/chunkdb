@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <utility>
 
+#include "chunkdb/table_catalog.hpp"
+#include "range_route.hpp"
+
 namespace chunkdb {
 namespace {
 
@@ -166,6 +169,69 @@ void Reopen(LocalRange& range) {
 }
 
 }  // namespace
+
+std::optional<RangeRecords> MakeCluster(const RangeRecords& records, const StoreId& cluster, const StoreId& group,
+    const GroupRecord& own, bool if_not_exists) {
+    if (records.cluster) {
+        const auto& held = *records.cluster;
+        const auto name = records.groups.find(group);
+        if (if_not_exists && held.group == group && held.map_group == group && name != records.groups.end() &&
+                name->second.name == own.name)
+            return std::nullopt;
+        throw TableArgumentError("cluster_exists", "this group already has records of the cluster '" + StoreIdHex(held.id) +
+            "'; nothing was changed");
+    }
+    RangeRecords next;
+    next.cluster = ClusterRecord{.id = cluster, .map_group = group, .group = group, .version = 1U};
+    next.groups.emplace(group, own);
+    CheckRangeRecords(next);
+    return next;
+}
+
+void RequireMapGroup(const RangeRecords& records) {
+    if (!records.cluster)
+        throw TableArgumentError("no_cluster", "this group is in no cluster; CREATE CLUSTER makes one");
+    const auto& cluster = *records.cluster;
+    if (cluster.group == cluster.map_group) return;
+    std::string endpoints;
+    if (const auto group = records.groups.find(cluster.map_group); group != records.groups.end())
+        for (const auto& endpoint : group->second.endpoints) endpoints += (endpoints.empty() ? "" : ",") + endpoint;
+    throw RangeRefusedError("not_map_group", "another group of the cluster has the maps",
+        {{"map_group", StoreIdHex(cluster.map_group)}, {"endpoints", std::move(endpoints)}});
+}
+
+std::optional<RangeRecords> AddRangeMap(const RangeRecords& records, const std::string& map, std::uint8_t dims,
+    bool if_not_exists) {
+    RequireMapGroup(records);
+    if (const auto held = records.maps.find(map); held != records.maps.end()) {
+        if (if_not_exists && held->second.map.dims() == dims) return std::nullopt;
+        throw TableArgumentError("map_exists", "the cluster already has the map '" + map + "' with " +
+            std::to_string(held->second.map.dims()) + " dimensions; nothing was changed");
+    }
+    if (records.maps.size() >= kMaxRangeMaps)
+        throw TableArgumentError("range_limit", "a cluster has at most " + std::to_string(kMaxRangeMaps) + " maps");
+    if (records.ranges.size() >= kMaxHeldRanges)
+        throw TableArgumentError("range_limit", "this group has too many ranges to begin a new one");
+    auto next = records;
+    auto& cluster = *next.cluster;
+    LocalRange range;
+    range.map = map;
+    range.dims = dims;
+    next.maps.emplace(map, MapRecord{RangeMap(dims, ++cluster.last_range, cluster.group), {}});
+    next.ranges.emplace(cluster.last_range, std::move(range));
+    CheckRangeRecords(next);
+    return next;
+}
+
+RangeRecords WithMapVersion(const RangeRecords& before, RangeRecords after) {
+    // A new cluster and a map that is built again bring their own version.
+    if (!before.cluster || !after.cluster || before.cluster->id != after.cluster->id || before.cluster->version == 0U ||
+            after.cluster->version == 0U)
+        return after;
+    if (before.groups != after.groups || before.maps != after.maps || before.tables != after.tables)
+        after.cluster->version = std::max(after.cluster->version, before.cluster->version + 1U);
+    return after;
+}
 
 RangeRecords PlanSplit(const RangeRecords& records, RangeId range, std::uint8_t axis, std::int64_t at,
     const StoreId& upper_group) {

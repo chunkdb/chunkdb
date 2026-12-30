@@ -1,6 +1,6 @@
 # Statements on sharded tables
 
-A sharded table is divided into ranges. A range is a box of chunk coordinates that belongs to one [replication group](../../REPLICATION.md), and a map says which one. Several tables can use one map, so a range holds the same chunks of all of them. No statement makes a map yet.
+A sharded table is divided into ranges. A range is a box of chunk coordinates that belongs to one [replication group](../../REPLICATION.md), and a map says which one. Several tables can use one map, so a range holds the same chunks of all of them. [CREATE RANGE MAP](../server/cluster.md) makes a map, and no statement divides it yet.
 
 A member answers a statement from one range of its group, or refuses it before it reads or writes anything. Only the leader of the group writes, as for every table.
 

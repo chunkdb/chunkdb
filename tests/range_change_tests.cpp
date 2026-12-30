@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "chunkdb/table_catalog.hpp"
 #include "range_change.hpp"
 
 // Each rule by itself. The model test runs them together.
@@ -291,6 +292,52 @@ void Cancels() {
     assert(AnswerAbout(source, 1U, 1U).kind == Kind::kCancelled);
 }
 
+// A cluster, its maps and the version that clients see.
+void NewMaps() {
+    GroupRecord own;
+    own.name = "west";
+    own.endpoints.push_back("chunks://a.example:4242/");
+    const auto cluster = MakeCluster({}, Id(0xc1U), Id(1U), own, false).value();
+    assert(cluster.cluster->version == 1U && cluster.groups.at(Id(1U)) == own && cluster.maps.empty());
+    assert(!MakeCluster(cluster, Id(0xc2U), Id(1U), own, true));
+    const auto refused = [](const auto& change, const std::string& reason) {
+        try {
+            (void)change();
+        } catch (const TableArgumentError& error) {
+            assert(error.reason() == reason);
+            return;
+        }
+        assert(false);
+    };
+    refused([&] { return MakeCluster(cluster, Id(0xc2U), Id(1U), own, false); }, "cluster_exists");
+    // A group that is restored from this one has another ID.
+    refused([&] { return MakeCluster(cluster, Id(0xc2U), Id(2U), own, true); }, "cluster_exists");
+    refused([] { return AddRangeMap({}, "terrain", 2U, false); }, "no_cluster");
+
+    auto records = AddRangeMap(cluster, "terrain", 2U, false).value();
+    assert(records.maps.at("terrain").map.Find(ChunkCoord{}) == (RangePart{1U, Id(1U), RangeBox{}}));
+    assert(records.ranges.at(1U).writable() && records.cluster->last_range == 1U && records.cluster->last_change == 0U);
+    assert(!AddRangeMap(records, "terrain", 2U, true));
+    refused([&] { return AddRangeMap(records, "terrain", 3U, true); }, "map_exists");
+    for (std::size_t i = records.maps.size(); i < kMaxRangeMaps; ++i)
+        records = AddRangeMap(records, "m" + std::to_string(i), 3U, false).value();
+    refused([&] { return AddRangeMap(records, "more", 2U, false); }, "range_limit");
+    auto other = cluster;
+    other.cluster->group = Id(2U);
+    other.cluster->version = 0U;
+    refused([&] { return AddRangeMap(other, "terrain", 2U, false); }, "not_map_group");
+
+    // Only what clients read raises the version, and by one for each entry.
+    assert(WithMapVersion({}, cluster) == cluster && WithMapVersion(cluster, cluster) == cluster && WithMapVersion(other, other) == other);
+    assert(WithMapVersion(cluster, records).cluster->version == 2U);
+    const auto planned = PlanSplit(records, 1U, 0U, 0, Id(1U));
+    assert(WithMapVersion(records, planned) == planned);
+    auto published = planned;
+    ++published.cluster->version;
+    published.groups.at(Id(1U)).endpoints.push_back("chunks://b.example:4242/");
+    assert(WithMapVersion(planned, published) == published);
+}
+
 void Mismatches() {
     Cluster cluster;
     cluster.Begin();
@@ -449,6 +496,7 @@ int main() {
     Plans();
     WholeSplit();
     Cancels();
+    NewMaps();
     Mismatches();
     ReusedChange();
     RevisionsNeverFall();

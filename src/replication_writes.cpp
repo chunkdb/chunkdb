@@ -22,6 +22,7 @@
 #include "commit_owner_bootstrap.hpp"
 #include "feed_slots.hpp"
 #include "file_permissions.hpp"
+#include "range_change.hpp"
 #include "range_route.hpp"
 #include "range_store.hpp"
 #include "replication_catalog_replay.hpp"
@@ -654,6 +655,7 @@ bool ReplicationWrites::ChangeRanges(std::uint64_t session_term, const RangeStep
         const std::lock_guard order(order_mutex_);
         const auto& before = *ranges_.records;
         if (auto next = step(before)) {
+            next = WithMapVersion(before, std::move(*next));
             RequireSameParts(before, *next);
             RequireHeldParts(before, *next, held);
             const auto entry = MakeRangeEntry(before, *next, &ranges_.digest);
@@ -1409,7 +1411,7 @@ ChangeEntry ReplicationWrites::DecideSharedDefinition(std::span<const ChunkStore
     const RangeStep& step) {
     return Decide(stores, std::move(entry), [&](ReplicationWrites& owner, ChangeEntry& decided) -> FollowedRanges {
         const auto& before = owner.ranges_;
-        const auto next = std::make_shared<const RangeRecords>(step(*before.records).value());
+        const auto next = std::make_shared<const RangeRecords>(WithMapVersion(*before.records, step(*before.records).value()));
         decided.ranges = MakeRangeEntry(*before.records, *next, &before.digest);
         RequireDecidedParts(*before.records, *next, decided.tables);
         return {decided.ranges->after, next};

@@ -38,6 +38,7 @@
 #include "replication_group.hpp"
 #include "replication_indexes.hpp"
 #include "replication_metrics.hpp"
+#include "cluster_report.hpp"
 #include "replication_peer_secret.hpp"
 #include "replication_reads.hpp"
 #include "replication_startup.hpp"
@@ -1682,7 +1683,8 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         Protocol::AppendBulk(reply, key);
         Protocol::AppendInteger(reply, value);
     };
-    Protocol::AppendMapHeader(reply, 15);
+    const auto cluster = catalog_->OwnCluster();
+    Protocol::AppendMapHeader(reply, cluster ? 16U : 15U);
     entry("protocol", kProtocolVersion);
     Protocol::AppendBulk(reply, "server_version");
     Protocol::AppendBulk(reply, config_.server_version);
@@ -1739,6 +1741,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         {"replication_apply_maintenance"},
         {"replication_apply_tables"},
         {"replication_watch", 22},
+        {"range_maps"},
         {"read_positions"},
         {"request_ids"},
         {"returning", 13},
@@ -1840,6 +1843,10 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     } else if (group) {
         Protocol::AppendBulk(reply, "group");
         session.replication_term = AppendReplicationGroup(reply, group, ReplicationGroupReply::kHello);
+    }
+    if (cluster) {
+        Protocol::AppendBulk(reply, "cluster");
+        AppendClusterHello(reply, *cluster);
     }
     return reply;
 }

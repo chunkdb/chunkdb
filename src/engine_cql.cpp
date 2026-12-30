@@ -68,6 +68,8 @@
 #include "reply_stream.hpp"
 #include "returning.hpp"
 #include "statement_control.hpp"
+#include "cluster_report.hpp"
+#include "range_change.hpp"
 #include "replication_peer_secret.hpp"
 #include "replication_push.hpp"
 #include "replication_startup.hpp"
@@ -1538,6 +1540,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ShowMigrations>(statement) || std::holds_alternative<cql::ShowMetrics>(statement) ||
            std::holds_alternative<cql::ShowStatus>(statement) ||
            std::holds_alternative<cql::ShowReplicationGroup>(statement) ||
+           std::holds_alternative<cql::ShowCluster>(statement) || std::holds_alternative<cql::ShowRangeMap>(statement) ||
            std::holds_alternative<cql::AlterReplicationGroup>(statement) ||
            std::holds_alternative<cql::ReplicationRpc>(statement) ||
            std::holds_alternative<cql::ReplicationHello>(statement) ||
@@ -1607,7 +1610,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::CreateSlot>(statement) || std::holds_alternative<cql::DropSlot>(statement) ||
            std::holds_alternative<cql::Migrate>(statement) || std::holds_alternative<cql::EnableFeature>(statement) ||
            std::holds_alternative<cql::CreateUser>(statement) || std::holds_alternative<cql::AlterUser>(statement) ||
-           std::holds_alternative<cql::DropUser>(statement) || std::holds_alternative<cql::GrantRight>(statement);
+           std::holds_alternative<cql::DropUser>(statement) || std::holds_alternative<cql::GrantRight>(statement) ||
+           std::holds_alternative<cql::CreateCluster>(statement) || std::holds_alternative<cql::CreateRangeMap>(statement);
 }
 
 // What every member of a group runs besides writes: it reads or copies the
@@ -2065,6 +2069,10 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::ReloadTls&) { info.verb = "RELOAD TLS"; info.audit_event = "reload_tls"; },
             [&](const cql::ShowStatus&) { info.verb = "SHOW STATUS"; },
             [&](const cql::ShowReplicationGroup&) { info.verb = "SHOW REPLICATION GROUP"; },
+            [&](const cql::ShowCluster&) { info.verb = "SHOW CLUSTER"; },
+            [&](const cql::ShowRangeMap& show) { info.verb = "SHOW RANGE MAP"; info.table = show.table; },
+            [&](const cql::CreateCluster&) { info.verb = "CREATE CLUSTER"; info.audit_event = "create_cluster"; },
+            [&](const cql::CreateRangeMap&) { info.verb = "CREATE RANGE MAP"; info.audit_event = "create_range_map"; },
             [&](const cql::AlterReplicationGroup&) {
                 info.verb = "ALTER REPLICATION GROUP";
                 info.audit_event = "alter_replication_group";
@@ -2585,6 +2593,34 @@ std::string CommandEngine::DescribeSharded(SessionState& session, const std::str
     RecheckRight(session, name, Right::kRead);
     if (table == records->tables.end()) throw TableNotFoundError("table '" + name + "' does not exist");
     return DescribeReply(SharedInfo(*catalog_, name, table->second), nullptr, nullptr, true, nullptr, &table->second);
+}
+
+std::string CommandEngine::RangeMapReply(SessionState& session, std::string map, const std::string& table) const {
+    const auto records = catalog_->Ranges();
+    const bool every = HasServerRight(session, ServerRight::kMonitor) || HasAdminOnEveryTable(CurrentUser(session));
+    if (!table.empty()) {
+        if (!every) RequireRight(session, table, Right::kRead);
+        const auto found = records->tables.find(table);
+        if (found == records->tables.end()) {
+            (void)catalog_->Require(table);
+            throw TableArgumentError("not_sharded", "table '" + table + "' is not sharded, so it has no map");
+        }
+        map = found->second.map;
+    } else if (!every && std::ranges::none_of(records->tables, [&](const auto& item) {
+                   return item.second.map == map && RightOnTable(session, item.first, /*read=*/true).has_value();
+               })) {
+        // As for a map that does not exist: names do not leak.
+        throw TableArgumentError("unknown_map", "this group does not know the map '" + map + "'");
+    }
+    // The map of a copy has the cluster ID of the original, and a client would take it for that.
+    if (records->cluster && !catalog_->OwnCluster())
+        throw RangeRefusedError("range_not_here", "this group is a copy that owns no ranges yet");
+    RequireMapGroup(*records);
+    if (!records->maps.contains(map))
+        throw TableArgumentError("unknown_map", "the cluster has no map '" + map + "'");
+    std::string reply;
+    AppendRangeMap(reply, *records, map);
+    return reply;
 }
 
 std::shared_ptr<Table> CommandEngine::RequireNamedTable(SessionState& session, const std::string& name, Right needed) const {
@@ -5627,6 +5663,30 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     AppendReplicationGroup(reply, group, ReplicationGroupReply::kShow, secrets);
                     return reply;
+                },
+                [&](const cql::CreateCluster& create) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    change_directory(CatalogChange::kParts, {}, [&] { RequireRightOnEveryTable(session, Right::kAdmin); },
+                        [&] { catalog_->CreateCluster(create.group, create.if_not_exists); });
+                    return Protocol::SimpleString("OK");
+                },
+                [&](const cql::CreateRangeMap& create) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    change_directory(CatalogChange::kParts, {}, [&] { RequireRightOnEveryTable(session, Right::kAdmin); },
+                        [&] { catalog_->CreateRangeMap(create.map, create.dims, create.if_not_exists); });
+                    return Protocol::SimpleString("OK");
+                },
+                [&](const cql::ShowCluster&) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    RequireMonitor(session);
+                    const auto* const group = catalog_->replication_group();
+                    std::string reply;
+                    AppendCluster(reply, *catalog_->Ranges(), group ? group->membership.group : StoreId{});
+                    return reply;
+                },
+                [&](const cql::ShowRangeMap& show) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    return RangeMapReply(session, show.map, show.table);
                 },
                 [&](const cql::ReplicationProbe&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

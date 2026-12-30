@@ -10,6 +10,7 @@ Check connectivity, make earlier writes durable, inspect metrics and replication
 - [SHOW METRICS](server/metrics.md) · <a name="notes"></a>[Notes](server/metrics.md#notes)
 - [Connection administration](server/connections.md)
 - [Create a group, SHOW REPLICATION GROUP and ALTER REPLICATION GROUP](server/replication-group.md)
+- [Clusters: CREATE CLUSTER, CREATE RANGE MAP, SHOW CLUSTER and SHOW RANGE MAP](server/cluster.md)
 - [RELOAD TLS](server/tls.md)
 - <a name="errors"></a>[Errors](server/errors.md)
 - [Server flags](../SERVER_FLAGS.md), [logs](../server/logs.md), [cache and memory](../server/cache-and-memory.md), [disk space limits](../server/disk-space.md), [read-only server](../server/read-only.md), and [TLS and PROXY protocol](../server/tls-and-proxy.md)

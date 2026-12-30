@@ -1,6 +1,6 @@
 # Ranges of a cluster
 
-A cluster divides chunk space into ranges and gives each range to one [replication group](replication-membership.md). This page describes the records of the ranges, the file and the log entries that hold them, and the steps of a split or a move. The incompatible [feature bit](feature-flags.md) `range_parts` (`0x20000`) admits the file, the entry `CKMR` and the parts. Only a replication group can enable it. [Statements](../reference/tables/range-statements.md) use ranges and make and drop sharded tables, but none makes, splits or moves a range yet, and no server version writes or applies the entry `CKMI`.
+A cluster divides chunk space into ranges and gives each range to one [replication group](replication-membership.md). This page describes the records of the ranges, the file and the log entries that hold them, and the steps of a split or a move. The incompatible [feature bit](feature-flags.md) `range_parts` (`0x20000`) admits the file, the entry `CKMR` and the parts. Only a replication group can enable it. Statements make a [cluster and its maps](../reference/server/cluster.md) and [use ranges](../reference/tables/range-statements.md), but none splits or moves a range yet, and no server version writes or applies the entry `CKMI`.
 
 Integers are little-endian, and signed ones are two's complement. A text is a length (`u8`) and that many bytes. A range ID and a change ID are `u64` and never 0. A cluster, a group and a table epoch have 16 bytes, not all zero.
 
@@ -51,7 +51,7 @@ Numbers in a key have the highest byte first, so that keys sort as numbers do. K
 
 - A node is an axis (`u8`, 0 to 2) and a value (`i64`), or the byte 3, a range ID and a group ID.
 - A box is the lowest and the highest coordinate, both included, each with one `i64` for each axis of the map. A part is a range ID, a group ID and a box.
-- The map version, the last IDs, maps and changes exist only on the group that holds the maps. On other groups the three numbers are 0. The version starts at 1 and rises by one with each published change.
+- The map version, the last IDs, maps and changes exist only on the group that holds the maps. On other groups the three numbers are 0. The version starts at 1. An entry that changes a group, map or table record raises it by one, so it also rises when a split or a move is published.
 - The own group says who owns the ranges. A directory that was restored under another group ID owns none of them.
 - A group that is not the map group keeps only the group records that it needs to name the endpoints of new ranges.
 - The names of maps, groups and tables follow the [rule for table names](directory-layout.md). A table name has at most 47 bytes, because the name of a part adds the range ID. Two groups never have the same name.

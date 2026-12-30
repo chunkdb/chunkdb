@@ -231,6 +231,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/range_records.cpp
     src/range_change.cpp
     src/range_route.cpp
+    src/cluster_report.cpp
     src/shared_definition.cpp
     src/table_catalog_definitions.cpp
     src/range_store.cpp
@@ -968,6 +969,12 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_sharded_definitions_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME sharded_definitions COMMAND chunkdb_sharded_definitions_test)
     set_tests_properties(sharded_definitions PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_cluster_statements_test tests/cluster_statements_tests.cpp)
+    target_link_libraries(chunkdb_cluster_statements_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_cluster_statements_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME cluster_statements COMMAND chunkdb_cluster_statements_test)
+    set_tests_properties(cluster_statements PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_range_records_test tests/range_records_tests.cpp)
     target_link_libraries(chunkdb_range_records_test PRIVATE chunkdb_core)
@@ -1988,6 +1995,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_range_map_test
         chunkdb_range_route_test
         chunkdb_sharded_definitions_test
+        chunkdb_cluster_statements_test
         chunkdb_range_records_test
         chunkdb_range_change_test
         chunkdb_range_change_model_test
@@ -2177,6 +2185,7 @@ if(CHUNKDB_BUILD_TESTS)
         range_map
         range_route
         sharded_definitions
+        cluster_statements
         range_records
         range_change
         range_change_model

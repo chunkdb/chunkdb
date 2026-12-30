@@ -700,6 +700,8 @@ class CommandEngine {
     static void RequireRoutedChunks(const SessionState& session, const std::string& name, const Table& table);
     // DESCRIBE of a sharded table without a range.
     [[nodiscard]] std::string DescribeSharded(SessionState& session, const std::string& name) const;
+    // SHOW RANGE MAP with the name of a map or, if `table` is given, of that table's map.
+    [[nodiscard]] std::string RangeMapReply(SessionState& session, std::string map, const std::string& table) const;
     // Login (engine.cpp): HELLO 3 [USER <name> $1], then AUTH $1.
     [[nodiscard]] std::string HandleHello(
         SessionState& session,

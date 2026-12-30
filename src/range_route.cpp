@@ -215,7 +215,8 @@ TableUse TableUseOf(const cql::Statement& statement) {
         // The catalog refuses a new table with the name of a sharded one, and APPLY
         // finds its tables by epoch.
         [](const OneOf<cql::CreateTable, cql::ShowTables, cql::FlushWal, cql::Backup, cql::ShowMetrics, cql::ShowStatus,
-            cql::ShowReplicationGroup, cql::AlterReplicationGroup, cql::ReplicationRpc, cql::ReplicationHello,
+            cql::ShowReplicationGroup, cql::CreateCluster, cql::CreateRangeMap, cql::ShowCluster, cql::ShowRangeMap,
+            cql::AlterReplicationGroup, cql::ReplicationRpc, cql::ReplicationHello,
             cql::ReplicationProbe, cql::ReplicationJoin, cql::ReplicationPrepare, cql::ReplicationFetch, cql::ShowConnections,
             cql::Cancel, cql::KillConnection, cql::EnableFeature, cql::ReloadTls, cql::Ping, cql::CreateUser, cql::AlterUser,
             cql::DropUser, cql::GrantRight, cql::ShowUsers, cql::Begin, cql::Commit, cql::Rollback, cql::Unwatch, cql::Ack,
