@@ -35,6 +35,7 @@
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
+#include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "replication_election.hpp"
 #include "replication_indexes.hpp"
@@ -1863,6 +1864,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         auto log = ReplicationDirectoryLog::Read(config_.data_dir, directory, std::nullopt);
         if (!log) throw std::runtime_error("a member of a replication group requires its directory log");
         log->Confirm();
+        // Only the next installation needs its contents, and that one could then
+        // not begin.
+        (void)ReplicationGenesis::ReadTables(config_.data_dir / kReplicationInventoryName, log->inventory_digest());
         // A crash can have come before the directory of the last vote was synced.
         // This member must not vote again in a term that it would forget.
         SyncFilePath(DataDirManifestPath(config_.data_dir));
