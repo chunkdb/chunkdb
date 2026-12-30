@@ -497,9 +497,12 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores(features));
     const DirectoryLogEntry enabling{{1U, 1U}, EncodeChangeEntry(features)};
     assert(FeaturesOf(enabling) == kReplicatedFeatures);
+    // A move always has a floor. Without one the entry has no encoding at all.
+    features.version_floor = 50U;
     features.names = Sample().names;
     assert(!stores(features));
     features.names.clear();
+    features.version_floor = 0U;
     features.features = 0U;
     features.users = users.users;
     const DirectoryLogEntry changing{{1U, 1U}, EncodeChangeEntry(features)};
