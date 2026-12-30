@@ -375,6 +375,11 @@ struct PendingLogin {
     // A member of the replication group, against the peer secret. It has no
     // `identity`.
     bool peer = false;
+    // It began on a server without the users of its group. Such a login fails with one
+    // reply, whatever the name and the password are, and shows nothing of a limit.
+    bool early = false;
+    // See AuthFailureKey.
+    std::string failure_key{};
 };
 
 // The data a bound login is checked against on this connection; empty for a
@@ -698,7 +703,7 @@ std::string CommandEngine::ExecutePlanned(
             // A +SCRAM reply only continues the login.
             if (succeeded || (!response.empty() && response[0] == '-')) {
                 AuditLogin(session, succeeded ? std::string_view(session.user) : std::string_view(audit_user),
-                           auth_audit.known_user, auth_audit.unbound_refused, succeeded, response);
+                           auth_audit.known_user, auth_audit.unbound_refused, succeeded, response, auth_audit.limited);
             }
         }
         // Login/grammar failures count toward max_auth_failures (AUTH_FAILED
@@ -921,13 +926,14 @@ void CommandEngine::AuditLogin(
     bool known_user,
     bool unbound_refused,
     bool succeeded,
-    const std::string& response) const {
+    const std::string& response,
+    bool limited) const {
     std::string_view reason;
     const auto code = succeeded ? std::string_view{} : ErrorCodeOf(response);
     if (!succeeded) {
         const auto reply_reason = ErrorFieldOf(response, "reason");
         const auto login_reason = reply_reason == "auth_failure_limit" ? ErrorFieldOf(response, "login_reason") : reply_reason;
-        if (login_reason == "auth_ban") {
+        if (login_reason == "auth_ban" || limited) {
             reason = "banned";
         } else if (login_reason == "channel_binding") {
             reason = "channel_binding";
@@ -989,41 +995,53 @@ void SetAuthClockForTests(const std::chrono::steady_clock::time_point* now) noex
 }
 #endif
 
-std::string CommandEngine::AuthBanReply(SessionState& session) {
-    if (session.remote_address.empty() || config_.max_auth_failures_per_ip == 0) {
-        return {};
-    }
-    const std::string failure_key = SourceAddressKey(session.remote_address);
+bool CommandEngine::WithoutGroupUsers() const noexcept {
+    if (config_.waiting) return true;
+    const auto* const group = catalog_->replication_group();
+    return group != nullptr && group->joining.load();
+}
+
+std::string CommandEngine::AuthFailureKey(
+    const SessionState& session, std::string_view user, bool known, bool early) const {
+    if (session.remote_address.empty() || config_.max_auth_failures_per_ip == 0) return {};
+    auto key = SourceAddressKey(session.remote_address);
+    // No address has a space, and no user has this name of a member.
+    if (early) key.append(" ").append(user == cql::kPeerLogin ? user : known ? "users" : "others");
+    return key;
+}
+
+std::optional<std::chrono::steady_clock::time_point> CommandEngine::AuthBan(const std::string& failure_key) {
+    if (failure_key.empty()) return std::nullopt;
     const auto now = AuthNow();
-    std::chrono::steady_clock::time_point until;
-    {
-        std::lock_guard lock(auth_failures_mutex_);
-        const auto it = auth_failures_by_ip_.find(failure_key);
-        if (it == auth_failures_by_ip_.end() || it->second.banned_until <= now) {
-            return {};
-        }
-        until = it->second.banned_until;
-    }
+    std::lock_guard lock(auth_failures_mutex_);
+    const auto it = auth_failures_by_ip_.find(failure_key);
+    if (it == auth_failures_by_ip_.end() || it->second.banned_until <= now) return std::nullopt;
+    return it->second.banned_until;
+}
+
+std::string CommandEngine::AuthBanReply(SessionState& session, const std::string& failure_key) {
+    const auto until = AuthBan(failure_key);
+    if (!until) return {};
     session.close_after_reply = true;
     if (config_.auth_failure_delay_ms > 0) {
         session.reply_not_before = AuthNow() +
             std::chrono::milliseconds(config_.auth_failure_delay_ms);
     }
     const auto remaining = std::max<std::int64_t>(0, std::chrono::ceil<std::chrono::milliseconds>(
-        until - std::max(AuthNow(), session.reply_not_before)).count());
+        *until - std::max(AuthNow(), session.reply_not_before)).count());
     return Protocol::Error("RATE_LIMITED", "temporary auth ban", {
         {"reason", "auth_ban"}, {"retry_after_ms", std::to_string(remaining)}});
 }
 
-void CommandEngine::RecordAuthSuccess(SessionState& session, std::string_view user) {
+void CommandEngine::RecordAuthSuccess(SessionState& session, std::string_view user, const std::string& failure_key) {
     session.authenticated = true;
     session.failed_auth_attempts = 0;
-    if (!session.remote_address.empty() && config_.max_auth_failures_per_ip > 0 && !user.empty()) {
+    if (!failure_key.empty()) {
         // Only the failures of the name that logged in are cleared: a login
         // under one account does not reset guesses for another from the same
         // source, and an active ban stays.
         std::lock_guard lock(auth_failures_mutex_);
-        const auto it = auth_failures_by_ip_.find(SourceAddressKey(session.remote_address));
+        const auto it = auth_failures_by_ip_.find(failure_key);
         if (it == auth_failures_by_ip_.end()) return;
         auto& by_user = it->second.failures_by_user;
         const auto own = std::find_if(by_user.begin(), by_user.end(), [&](const auto& entry) { return entry.first == user; });
@@ -1035,9 +1053,13 @@ void CommandEngine::RecordAuthSuccess(SessionState& session, std::string_view us
     }
 }
 
-std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_view user, bool channel_mismatch) {
-    const bool track_remote_ip = !session.remote_address.empty() && config_.max_auth_failures_per_ip > 0;
-    const std::string failure_key = track_remote_ip ? SourceAddressKey(session.remote_address) : std::string();
+std::string CommandEngine::RecordAuthFailure(SessionState& session, const PendingLogin& login, bool channel_mismatch) {
+    const std::string_view user = login.user;
+    const auto& failure_key = login.failure_key;
+    const bool track_remote_ip = !failure_key.empty();
+    // The reply hides the limit of such a login, so its time does too, and a client that
+    // goes on during a ban does not make it longer.
+    const bool hidden = login.early && !login.peer;
     const auto now = AuthNow();
     std::chrono::milliseconds auth_failure_delay{0};
     const bool at_failure_limit = ++session.failed_auth_attempts >= config_.max_auth_failures;
@@ -1086,21 +1108,22 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_
             ip_state.failures_by_user.clear();
             ip_state.banned_until = {};
         }
+        const bool counts = !hidden || ip_state.banned_until <= now;
         ip_state.last_update = now;
-        ++ip_state.failures;
+        if (counts) ++ip_state.failures;
         // A name that cannot log in, or one past the per-source bound, is
         // counted but never cleared by a login.
-        if (NamesALogin(user)) {
+        if (counts && NamesALogin(user)) {
             auto& by_user = ip_state.failures_by_user;
             const auto own = std::find_if(by_user.begin(), by_user.end(), [&](const auto& entry) { return entry.first == user; });
             if (own != by_user.end()) ++own->second;
             else if (by_user.size() < kMaxTrackedAuthFailureNamesPerSource) by_user.emplace_back(std::string(user), 1U);
         }
-        if (ip_state.failures >= config_.max_auth_failures_per_ip) {
+        if (counts && ip_state.failures >= config_.max_auth_failures_per_ip) {
             if (config_.auth_failure_ban_ms > 0) {
                 ip_state.banned_until = now + std::chrono::milliseconds(config_.auth_failure_ban_ms);
             }
-            if (config_.auth_failure_delay_ms > 0) {
+            if (config_.auth_failure_delay_ms > 0 && !hidden) {
                 auth_failure_delay = std::chrono::milliseconds(config_.auth_failure_delay_ms);
             }
         }
@@ -1114,9 +1137,12 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, std::string_
             "the login is bound to another TLS connection than the one this server sees: something between the "
             "client and the server ends TLS",
             {{"reason", "channel_binding"}})
-        : user == cql::kPeerLogin
+        : login.peer
         ? Protocol::Error("AUTH_FAILED", "this server does not accept the peer secret; compare the files that "
             "--replication-peer-secret-file names on both servers")
+        : login.early
+        ? Protocol::Error("AUTH_FAILED", "this server has no users of the group yet; use another member",
+            {{"reason", "no_group_users"}})
         : Protocol::Error("AUTH_FAILED", "invalid user or password; check the user name and password your client sends, or reset the password with chunkdb_admin reset-password");
     if (at_failure_limit) CloseAtAuthFailureLimit(session, response);
     return response;
@@ -1481,7 +1507,7 @@ std::string CommandEngine::HandleHello(
         if (config_.require_auth) {
             return Protocol::Error("AUTH_REQUIRED", "log in with a user name and password: name the user in the URI, such as chunk://admin@host:4242/, and give the client the password (clients use HELLO 3 USER <name> $1 with a SCRAM-SHA-256 client-first message)");
         }
-        RecordAuthSuccess(session, {});
+        RecordAuthSuccess(session, {}, {});
         session.hello_options = std::move(options);
         session.greeted = true;
         return HelloReply(session, {});
@@ -1490,11 +1516,17 @@ std::string CommandEngine::HandleHello(
         throw std::invalid_argument("this server runs without users (--auth none): use HELLO 3");
     if (parameters.size() != hello.parameters || parameters.empty() || !parameters[0].has_value())
         return Protocol::Error("PROTOCOL", "HELLO 3 USER is followed by the SCRAM client-first message as $1");
-    if (std::string banned = AuthBanReply(session); !banned.empty()) {
-        return banned;
+    const std::string user(*hello.user);
+    const bool peer = user == cql::kPeerLogin;
+    // Before the look at the users, which a first copy replaces before it ends this.
+    const bool early = WithoutGroupUsers();
+    // A reply about a ban would tell which names this server has, so the login of a user
+    // goes on there and fails at its end.
+    if (peer || !early) {
+        if (std::string banned = AuthBanReply(session, AuthFailureKey(session, user, peer, early)); !banned.empty())
+            return banned;
     }
     auto first = scram::ParseClientFirst(*parameters[0]);
-    const std::string user(*hello.user);
     if (first.user != user) {
         throw std::invalid_argument("the SCRAM client-first message names another user than HELLO");
     }
@@ -1506,7 +1538,6 @@ std::string CommandEngine::HandleHello(
             "this server takes only logins bound to their TLS connection; use a client that supports channel binding",
             {{"reason", "channel_binding"}});
     }
-    const bool peer = user == cql::kPeerLogin;
     // The members of a group dial a server that left it for another directory again
     // and again. That is no failed login, or their address would be banned here.
     if (peer && config_.peer_secret == nullptr) {
@@ -1534,15 +1565,18 @@ std::string CommandEngine::HandleHello(
         verifiers.push_back(found.has_value() ? found->verifier : config_.users->DecoyVerifier(user));
         if (found.has_value() && found->added_verifier.has_value()) verifiers.push_back(*found->added_verifier);
     }
+    const bool known = peer || found.has_value();
     session.pending_login = std::make_shared<PendingLogin>(PendingLogin{
         .user = user,
-        .known = peer || found.has_value(),
+        .known = known,
         .identity = found,
         .bound = bound,
         .exchange = scram::ServerExchange(std::move(first), std::move(verifiers), scram::NewNonce(), binding_data),
         .options = std::move(options),
         .unbound_refused = !bound && found.has_value() && found->requires_channel_binding,
         .peer = peer,
+        .early = early,
+        .failure_key = AuthFailureKey(session, user, known, early),
     });
     return Protocol::SimpleString("SCRAM " + session.pending_login->exchange.ServerFirst());
 }
@@ -1562,8 +1596,8 @@ std::string CommandEngine::HandleAuth(
         throw std::invalid_argument("AUTH is AUTH $1 with the SCRAM client-final message");
     }
     // A source banned since its HELLO does not finish logging in either.
-    if (std::string banned = AuthBanReply(session); !banned.empty()) {
-        return banned;
+    if (pending->peer || !pending->early) {
+        if (std::string banned = AuthBanReply(session, pending->failure_key); !banned.empty()) return banned;
     }
     const auto stale = [] {
         return Protocol::Error("AUTH_FAILED", "login context changed; start HELLO again", {{"reason", "stale_login"}});
@@ -1575,15 +1609,18 @@ std::string CommandEngine::HandleAuth(
     } catch (const scram::ChannelMismatchError&) {
         // Whoever relays this login ends TLS itself: the reply says so, and
         // it depends on neither the user nor the password.
-        return RecordAuthFailure(session, pending->user, true);
+        return RecordAuthFailure(session, *pending, true);
     }
-    if (!server_final.has_value() || !pending->known || pending->unbound_refused) {
-        return RecordAuthFailure(session, pending->user);
+    // Every name gets the same work and the same reply here, also during a ban.
+    const bool limited = pending->early && !pending->peer && AuthBan(pending->failure_key).has_value();
+    if (!server_final.has_value() || !pending->known || pending->unbound_refused || limited) {
+        audit.limited = limited && pending->known;
+        return RecordAuthFailure(session, *pending);
     }
     if (pending->peer) {
         session.hello_options = std::move(pending->options);
         auto reply = HelloReply(session, *server_final);
-        RecordAuthSuccess(session, pending->user);
+        RecordAuthSuccess(session, pending->user, pending->failure_key);
         session.user = pending->user;
         session.peer_login = true;
         session.greeted = true;
@@ -1600,7 +1637,7 @@ std::string CommandEngine::HandleAuth(
         // The audit log gives the reason as of now too, as HELLO would.
         audit.known_user = current.has_value();
         audit.unbound_refused = current.has_value() && !pending->bound && current->user.requires_channel_binding;
-        return RecordAuthFailure(session, pending->user);
+        return RecordAuthFailure(session, *pending);
     }
     // A right proof whose credentials changed in another way since HELLO,
     // or change while AUTH runs, takes no ticket: the client starts again.
@@ -1612,7 +1649,7 @@ std::string CommandEngine::HandleAuth(
     std::string authenticated_user = pending->user;
     session.hello_options = std::move(pending->options);
     auto reply = HelloReply(session, *server_final);
-    RecordAuthSuccess(session, authenticated_user);
+    RecordAuthSuccess(session, authenticated_user, pending->failure_key);
     session.user = std::move(authenticated_user);
     session.user_ticket = std::move(admission.ticket);
     session.user_incarnation = session.user_ticket->incarnation();

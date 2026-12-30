@@ -81,6 +81,14 @@ struct ElectionReply {
     std::uint64_t applied = 0;
 };
 
+// What the program of a member can store, as its greeting says.
+struct MemberVersions {
+    // kReplicationEntryVersion of that program, 0 while unknown.
+    std::uint64_t entry_version = 0;
+    // The incompatible feature bits that it can open.
+    std::uint64_t known_features = 0;
+};
+
 struct ElectionPeerStatus {
     std::string member{};
     MemberIdentity identity{};
@@ -90,6 +98,28 @@ struct ElectionPeerStatus {
     std::uint64_t applied = 0;
     // Its log ends below this member's retained entries.
     bool needs_snapshot = false;
+    // What it said last. A new leader forgets that of a member that is away, because it
+    // can come back with another program.
+    MemberVersions versions{};
+};
+
+// A change of the members that is not complete.
+struct ElectionChange {
+    // `join` for a server that becomes a learner, otherwise the statement that makes
+    // such a change: `add`, `remove` or `replace`.
+    std::string_view kind{};
+    // `proposed`: the first entry is not committed. `joint`: it is, and the final one is
+    // not. `waiting`: a learner has the promise of the vote of `member` and catches up.
+    std::string_view state{};
+    // Whom the change is about. Of a replacement, whoever loses the vote.
+    std::string member{};
+    MemberIdentity identity{};
+    // Of a replacement only: whoever gets the vote.
+    std::string successor{};
+    MemberIdentity successor_identity{};
+    // The configuration before the first entry of the change. Nothing if the log does
+    // not reach back that far.
+    std::optional<std::uint64_t> from{};
 };
 
 // Every value of ElectionStatus::role. The metrics have a sample for each.
@@ -125,6 +155,12 @@ struct ElectionStatus {
     // How many more voters can fail now without a stop of the writes. On the
     // leader only.
     std::optional<std::uint64_t> failures_tolerated{};
+    // In the order of the log, and those that wait last. On the leader only.
+    std::vector<ElectionChange> changes{};
+    // What a program has to know to read the log and the directory of this member, with
+    // the entries that are not committed. The entry version counts every entry that the
+    // log had since the start of this member.
+    MemberVersions needed{};
     // How often this member learned of a leader in another term than that of
     // the leader before, since its start.
     std::uint64_t leader_changes = 0;
@@ -137,14 +173,6 @@ struct ElectionPeer {
     // The version that began with it. A member that left and came back, or that
     // has another endpoint now, needs a new connection.
     std::uint64_t since = 0;
-};
-
-// What the program of a member can store, as its greeting says.
-struct MemberVersions {
-    // kReplicationEntryVersion of that program, 0 while unknown.
-    std::uint64_t entry_version = 0;
-    // The incompatible feature bits that it can open.
-    std::uint64_t known_features = 0;
 };
 
 // The other members that this one has to reach.
@@ -436,9 +464,10 @@ class ReplicationElection {
     // Writes to the tables (docs/design/SYNCHRONOUS_WRITES.md).
     // Puts one write entry at the end of the leader's log, or answers why
     // not. Staging does not wait for the disk or the network. An entry that
-    // enables features gets member_feature while EveryVoterKnows is false for
-    // them. `ranges` are the range records that the leader made an entry from, so
-    // that it need not apply the entry to get them.
+    // enables features or needs a later entry version than the first gets
+    // member_feature while EveryVoterKnows is false for them. `ranges` are the range
+    // records that the leader made an entry from, so that it need not apply the entry
+    // to get them.
     [[nodiscard]] std::string_view StageWrite(std::uint64_t session_term, std::vector<std::uint8_t> payload,
         DirectoryLogPosition& position, std::shared_ptr<const RangeRecords> ranges = {});
     // Writes and syncs every staged entry as one batch. False without work.

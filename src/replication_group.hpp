@@ -193,8 +193,10 @@ class ReplicationGroup {
 };
 
 enum class ReplicationGroupReply { kShow, kHello, kPeerHello };
-// Returns the session term from the very same snapshot as the greeting.
-std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind);
+// Returns the session term from the very same snapshot as the greeting. `secrets` are
+// the texts of PeerSecret::Digests for a user who may see them, for kShow only.
+std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind,
+    const std::optional<std::vector<std::string>>& secrets = std::nullopt);
 // The answer of a member to REPLICATION PROBE. `features` are the incompatible
 // feature bits of its directory.
 void AppendReplicationProbe(std::string& reply, const ReplicationGroup& group, std::uint32_t features);

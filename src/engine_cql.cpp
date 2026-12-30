@@ -68,6 +68,7 @@
 #include "reply_stream.hpp"
 #include "returning.hpp"
 #include "statement_control.hpp"
+#include "replication_peer_secret.hpp"
 #include "replication_push.hpp"
 #include "replication_startup.hpp"
 #include "replication_group.hpp"
@@ -5556,8 +5557,26 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireMonitor(session);
                     std::string reply;
-                    if (config_.waiting) config_.waiting->AppendStatus(reply);
-                    else AppendReplicationGroup(reply, catalog_->replication_group(), ReplicationGroupReply::kShow);
+                    if (config_.waiting) {
+                        config_.waiting->AppendStatus(reply);
+                        return reply;
+                    }
+                    // The users of a group have one random secret, which no statement shows, but
+                    // a backup has it. Whoever may take one and has only MONITOR could test
+                    // guesses of a weak peer secret with these digests. ADMIN on `*` may change
+                    // the members anyway. A member without its first copy has a secret of its own,
+                    // so its digests would look like those of another peer secret. The copy
+                    // brings the users before it clears `joining`. A key of zeros is no secret, and
+                    // digests with it would be open to anybody's guesses.
+                    const auto* const group = catalog_->replication_group();
+                    std::optional<std::vector<std::string>> secrets;
+                    if (group != nullptr && !group->joining.load() && config_.peer_secret && config_.users &&
+                        (!config_.require_auth || HasAdminOnEveryTable(CurrentUser(session)))) {
+                        const auto key = config_.users->Secret();
+                        if (std::ranges::any_of(key, [](std::uint8_t byte) { return byte != 0U; }))
+                            secrets = config_.peer_secret->Digests(key);
+                    }
+                    AppendReplicationGroup(reply, group, ReplicationGroupReply::kShow, secrets);
                     return reply;
                 },
                 [&](const cql::ReplicationProbe&) {

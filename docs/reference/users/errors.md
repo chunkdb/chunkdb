@@ -5,6 +5,7 @@
 | AUTH_FAILED | The user name or password is wrong, or the user requires channel binding and the login is not bound. | Check the password, use `chunks://`, or [reset a forgotten password](../../PASSWORD_RESET.md). |
 | AUTH_FAILED reason=channel_binding | The login is bound to another TLS connection than the one the server sees. | Connect without anything that ends TLS in between, or turn channel binding off in the client. |
 | AUTH_FAILED reason=stale_login | The user's verifiers or channel binding requirement changed, or the user was dropped, while the login ran. | Start again from HELLO. |
+| AUTH_FAILED reason=no_group_users | The server looks for its replication group or still copies the first directory of it, so it does not know the users of the group. It says this for every name and password. | Use another member. Your password can be right. |
 | AUTH_REQUIRED | The login names no user. | Name the user in the URI and give the client its password. |
 | AUTH_REQUIRED reason=channel_binding | The server runs with `--auth-channel-binding require` and the login is not bound. | Use `chunks://` and a client that supports channel binding. |
 | AUTH_REQUIRED reason=user_dropped | Your user was dropped. The connection closes. | Log in as an existing user. |

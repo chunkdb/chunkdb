@@ -478,6 +478,16 @@ void AWaitingServerAnswersOnlyAboutTheGroup() {
         ExpectPart(plan.reject_response, "reason=replication_fenced");
         assert(!std::filesystem::exists(temp.path() / "empty"));
 
+        // It can say nothing about the users of a group, and not which names it has.
+        for (const auto* user : {"admin", "nobody"}) {
+            SessionState stranger;
+            Expect(Login(engine, stranger, user, "a-wrong-password"), "-ERR AUTH_FAILED reason=no_group_users this "
+                "server has no users of the group yet; use another member\r\n");
+        }
+        SessionState wrong;
+        ExpectPart(Login(engine, wrong, std::string(cql::kPeerLogin), "a-secret-of-another-group"),
+            "AUTH_FAILED reason=auth_failed this server does not accept the peer secret");
+
         SessionState peer;
         assert(Login(engine, peer, std::string(cql::kPeerLogin), kSecret).starts_with('%') && peer.peer_login);
         const auto answer = ReadProbeReply(Endpoint("a"), Fields(DecodeReplicationValue(run(peer, "REPLICATION PROBE"))));
@@ -488,6 +498,55 @@ void AWaitingServerAnswersOnlyAboutTheGroup() {
     }
     assert(!std::filesystem::exists(stand_in));
     assert(!std::filesystem::exists(root / kUsersFileName));
+}
+
+// A waiting server can have a users file with many names. All of them share one limit
+// for each address, and nothing in a reply shows it.
+void AWaitingServerLimitsGuesses() {
+    const test::ScopedTempDir temp{"chunkdb-waiting"};
+    const ReplicationWaitingRoom room(temp.path() / "data");
+    CatalogConfig config;
+    config.data_dir = room.path();
+    const auto administrator = Administrator();
+    auto users = FirstUsers(administrator.first, administrator.second, {});
+    for (const auto* name : {"one", "two", "three"}) {
+        User user;
+        user.verifier = Administrator().second;
+        users.users.emplace(name, std::move(user));
+    }
+    EngineConfig engine_config;
+    engine_config.users = std::make_shared<UserRegistry>(std::move(users));
+    engine_config.waiting = std::make_shared<ReplicationWaiting>(Request("a", true, {"b"}), true);
+    engine_config.max_auth_failures_per_ip = 3U;
+    engine_config.auth_failure_ban_ms = 1000U;
+    CommandEngine engine(std::move(engine_config), std::make_shared<TableCatalog>(std::move(config)));
+    std::chrono::steady_clock::time_point now{1s};
+    SetAuthClockForTests(&now);
+    const auto accepts = [&](const std::string& user, std::string_view password, const std::string& address = "198.51.100.7") {
+        SessionState session;
+        session.remote_address = address;
+        const auto reply = Login(engine, session, user, password);
+        if (reply.starts_with('%')) return true;
+        Expect(reply, "-ERR AUTH_FAILED reason=no_group_users this server has no users of the group yet; use another "
+            "member\r\n");
+        assert(session.reply_not_before == SessionState{}.reply_not_before && !session.close_after_reply);
+        return false;
+    };
+    for (unsigned int i = 0U; i < 5U; ++i) assert(!accepts("nobody", "wrong"));
+    assert(accepts("admin", "secret"));
+    // One guess for each of three names. That was all for every name of this server.
+    for (const auto* name : {"one", "two", "three"}) assert(!accepts(name, "wrong"));
+    for (const auto* name : {"admin", "one"}) assert(!accepts(name, "secret"));
+    assert(accepts("one", "secret", "198.51.100.8"));
+    // Tries during the ban do not make it longer. It ends, and the address has all its
+    // tries again.
+    now += 999ms;
+    assert(!accepts("admin", "secret") && !accepts("nobody", "wrong"));
+    now += 1ms;
+    assert(accepts("admin", "secret"));
+    for (unsigned int i = 0U; i < 2U; ++i) assert(!accepts("two", "wrong"));
+    assert(accepts("one", "secret") && accepts("two", "secret"));
+    SetAuthClockForTests(nullptr);
 }
 
 // Users without a directory change nothing.
@@ -583,6 +642,25 @@ void ExpectServes(const std::filesystem::path& root, bool populated) {
     Expect(session.Run("DROP TABLE late"), "+OK\r\n");
     const auto status = group.election->Status();
     assert(status.members->members.size() == 1U && status.failures_tolerated == 0U);
+}
+
+// A name that nobody has keeps its salt while the server waits, joins and creates its
+// group, as the first administrator does.
+void EveryNameKeepsItsSalt() {
+    const test::ScopedTempDir temp{"chunkdb-create"};
+    const auto root = temp.path() / "data";
+    const auto administrator = Administrator();
+    std::array<std::uint8_t, 32> secret{};
+    secret.fill(0x5aU);
+    const UserRegistry waiting(FirstUsers(administrator.first, administrator.second, secret));
+    CreateReplicationGroup(Standalone(root), administrator, Request("a", true), {}, secret);
+    const UserRegistry created(root, std::nullopt, {}, true);
+    assert(created.DecoyVerifier("nobody") == waiting.DecoyVerifier("nobody"));
+    assert(created.Find("admin")->verifier == administrator.second);
+    // Without that, two groups have nothing in common.
+    const auto other = temp.path() / "other";
+    CreateReplicationGroup(Standalone(other), administrator, Request("a", true));
+    assert(ReadUsersFile(other).value().secret != secret);
 }
 
 void AnEmptyDirectoryBecomesAGroup() {
@@ -1003,6 +1081,8 @@ int main(int argc, char** argv) {
     TablesBesideAGroupEndTheStart();
     UsersInMemoryAreReadOnly();
     AWaitingServerAnswersOnlyAboutTheGroup();
+    AWaitingServerLimitsGuesses();
+    EveryNameKeepsItsSalt();
     AnEmptyDirectoryBecomesAGroup();
     APopulatedDirectoryBecomesAGroup();
     ARestoredBackupBecomesAnotherGroup();
