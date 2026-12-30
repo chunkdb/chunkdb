@@ -18,6 +18,7 @@
 #include "crypto.hpp"
 #include "replication_group.hpp"
 #include "replication_log_entry.hpp"
+#include "table_part.hpp"
 
 namespace chunkdb {
 
@@ -74,6 +75,7 @@ inline constexpr std::uint16_t kOptionMaxDiskBytes = 12;           // u64, > 0; 
 
 inline constexpr std::uint16_t kOptionSecondaryIndexes = 17;
 inline constexpr std::uint16_t kOptionPrefixIndexes = 18;
+inline constexpr std::uint16_t kOptionTablePart = 19;              // EncodeTablePart
 
 [[nodiscard]] bool IsValidIndexName(std::string_view name) noexcept;
 [[nodiscard]] std::size_t RequireIndexColumn(const TableSchema& schema, const TableIndexDefinition& index);
@@ -104,6 +106,9 @@ struct StoreManifest {
     // Owned like the lineage: option replacements keep it. 0 when absent.
     std::uint64_t name_floor = 0;
     std::vector<TableIndexDefinition> indexes{};
+    // Only of a part of a sharded table. Owned like the lineage. It is there
+    // exactly if the table has kFeatureRangeParts.
+    std::optional<TablePart> part{};
 };
 
 // Options area holding every option of `options`.

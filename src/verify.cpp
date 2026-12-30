@@ -38,6 +38,7 @@
 #include "feed_prefix.hpp"
 #include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
+#include "range_store.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
@@ -855,6 +856,9 @@ void VerifyTable(const std::filesystem::path& data_dir, VerifyCounters* counters
     std::map<chunkdb::ChunkCoord, std::uint64_t> secondary_checkpoints;
     const auto check_coord = [&](const chunkdb::ChunkCoord& coord) {
         if (!checked_coords.insert(coord).second) return;
+        if (store_manifest->part && !store_manifest->part->box.Contains(coord))
+            Report(counters, true, "chunk_outside_range", chunkdb::ChunkDataPath(data_dir, *store_geometry, coord),
+                "the part of range " + std::to_string(store_manifest->part->range) + " has a chunk that another range owns");
         const auto check = VerifyChunkArtifacts(data_dir, *store_geometry, *store_manifest, coord,
             index ? &*index : nullptr, counters, nullptr, shared_redo ? &*shared_redo : nullptr);
         if (verify_secondary && check.complete && check.revision != 0U)
@@ -1397,6 +1401,9 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     // those of entries that the next start or its leader still completes.
     std::uint32_t enabled_features = 0U;
     std::uint32_t coming_features = 0U;
+    // A change of ranges and their parts, or their first copy, is under way.
+    bool ranges_pending = joining.has_value();
+    bool ranges_readable = true;
     if (Present(install)) {
         ++counters->checked;
         try {
@@ -1451,6 +1458,21 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 else if (log->committed() != log->applied())
                     Report(counters, false, "replication_apply_pending", replication_log_path,
                         "the next start applies the replicated writes that the tables miss");
+                if (marker) {
+                    const auto& begun = log->entries()[static_cast<std::size_t>(
+                        *marker - log->snapshot().entry.position.index - 1U)];
+                    ranges_pending = chunkdb::RangesDigestsOf(begun).has_value() ||
+                        (chunkdb::FeaturesOf(begun) & chunkdb::kFeatureRangeParts) != 0U;
+                }
+                ranges_pending = ranges_pending || (manifest->replication_membership->joined && log->applied() == 0U);
+                std::optional<chunkdb::RangeFile> ranges;
+                try {
+                    ranges = chunkdb::ReadRangeFile(data_dir, manifest->data_dir_id);
+                } catch (const std::exception&) {
+                    // The check of the file reports it.
+                    ranges_readable = false;
+                }
+                if (ranges_readable) chunkdb::CheckRangesOfLog(ranges, *log, finished);
             }
         } catch (const std::exception& error) {
             Report(counters, true, "replication_log_invalid", replication_log_path, error.what());
@@ -1489,6 +1511,8 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             }
             continue;
         }
+        // Checked with the tables below.
+        if (name == chunkdb::kRangesFileName) continue;
         if (name == chunkdb::kUsersFileName) {
             ++counters->checked;
             try {
@@ -1538,6 +1562,16 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     }
 
     const auto tables_dir = data_dir / "tables";
+    if (manifest && ((manifest->features.incompat & chunkdb::kFeatureRangeParts) != 0U ||
+            Present(data_dir / chunkdb::kRangesFileName))) {
+        ++counters->checked;
+        try {
+            if (ranges_pending) (void)chunkdb::ReadRangeFile(data_dir, manifest->data_dir_id);
+            else chunkdb::CheckRangeDirectory(data_dir, *manifest);
+        } catch (const std::exception& error) {
+            Report(counters, true, "ranges_invalid", data_dir / chunkdb::kRangesFileName, error.what());
+        }
+    }
     if (!check_tables) return;
     const auto expected = pending_owner ? pending_owner : owner_scope;
     if (expected) {
@@ -1555,7 +1589,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     bool scopes_valid = true;
     for (const auto& entry : chunkdb::backup_detail::DirectoryEntries(tables_dir)) {
         const auto name = entry.path().filename().string();
-        if (chunkdb::IsValidTableName(name) || name == parked_swap_table) {
+        if (chunkdb::IsTableDirectoryName(name) || name == parked_swap_table) {
             if (expected) {
                 const auto status = entry.symlink_status();
                 if (std::filesystem::is_symlink(status)) {

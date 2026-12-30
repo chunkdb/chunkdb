@@ -640,7 +640,7 @@ std::vector<RangeRecordImage> TakeImages(Reader& input) {
 Bytes EncodeImages(const std::vector<RangeRecordImage>& images) {
     Bytes out;
     for (const auto& image : images) PutImage(out, image);
-    if (out.size() > kMaxRangeFileBytes) Refuse("the records are too large");
+    if (out.size() > kMaxRangeRecordsBytes) Refuse("the records are too large");
     return out;
 }
 
@@ -763,7 +763,6 @@ std::vector<std::uint8_t> EncodeRangeFile(const RangeFile& file) {
     const auto records = EncodeImages(Images(file.records));
     out.insert(out.end(), records.begin(), records.end());
     WriteLe32(out, Crc32(out));
-    if (out.size() > kMaxRangeFileBytes) Refuse("the file is too large");
     return out;
 }
 
@@ -791,9 +790,9 @@ RangeFile DecodeRangeFile(std::span<const std::uint8_t> bytes) {
     });
 }
 
-RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after) {
+RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after, const crypto::Sha256Digest* known) {
     RangeEntry entry;
-    entry.before = RangeRecordsDigest(before);
+    entry.before = known != nullptr ? *known : RangeRecordsDigest(before);
     entry.after = RangeRecordsDigest(after);
     const auto old_images = Images(before);
     auto new_images = Images(after);
@@ -816,8 +815,8 @@ RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after)
     return entry;
 }
 
-RangeRecords ApplyRangeEntry(const RangeRecords& records, const RangeEntry& entry) {
-    const auto digest = RangeRecordsDigest(records);
+RangeRecords ApplyRangeEntry(const RangeRecords& records, const RangeEntry& entry, const crypto::Sha256Digest* known) {
+    const auto digest = known != nullptr ? *known : RangeRecordsDigest(records);
     if (digest == entry.after) return records;
     if (digest != entry.before) Damaged("the entry changes other records than these");
     auto result = records;
@@ -874,6 +873,19 @@ RangeEntry DecodeRangeEntry(std::span<const std::uint8_t> payload) {
 }
 
 bool IsRangeEntry(const DirectoryLogEntry& entry) noexcept { return HasMagic(entry, kEntryMagic); }
+
+bool ChangesTables(const RangeEntry& entry) noexcept {
+    return std::ranges::any_of(entry.records,
+        [](const RangeRecordImage& image) { return image.type == static_cast<std::uint16_t>(Record::kTable); });
+}
+
+std::vector<std::string> RemovedTables(const RangeEntry& entry) {
+    std::vector<std::string> names;
+    for (const auto& image : entry.records)
+        if (image.type == static_cast<std::uint16_t>(Record::kTable) && !image.body)
+            names.emplace_back(image.key.begin(), image.key.end());
+    return names;
+}
 
 std::vector<std::uint8_t> EncodeRangeImportEntry(const RangeImportEntry& entry) {
     CheckImport(entry);

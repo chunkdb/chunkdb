@@ -68,7 +68,7 @@ void ValidateUngroupedTables(const std::filesystem::path& directory, AccessMode 
     const auto tables = directory / "tables";
     std::error_code listed;
     for (const auto& entry : std::filesystem::directory_iterator(tables, listed)) {
-        if (IsValidTableName(entry.path().filename().string())) check(entry.path());
+        if (IsTableDirectoryName(entry.path().filename().string())) check(entry.path());
     }
     if (!parked_swap_table.empty()) check(tables / parked_swap_table);
 }
@@ -86,7 +86,7 @@ void CommitOwnerDirectoryContext::RequireInactive() const {
 }
 
 std::shared_ptr<const CommitOwnerContext> CommitOwnerDirectoryContext::ForTable(std::string_view name) const {
-    if (scope_.role != CommitOwnerRole::kCatalog || !IsValidTableName(name)) Bad("invalid managed table label");
+    if (scope_.role != CommitOwnerRole::kCatalog || !IsTableDirectoryName(name)) Bad("invalid managed table label");
     RequireInactive();
     const std::array<std::string, 2U> components{"tables", std::string(name)};
     auto table = root_->PinDirectories(components);

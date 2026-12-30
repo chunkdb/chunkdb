@@ -183,6 +183,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/table_catalog_restore.cpp
     src/table_catalog_features.cpp
     src/table_catalog_slots.cpp
+    src/table_catalog_ranges.cpp
     src/table_swap_guard.cpp
     src/migrations_records.cpp
     src/migrations_apply.cpp
@@ -229,6 +230,8 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/range_map.cpp
     src/range_records.cpp
     src/range_change.cpp
+    src/range_store.cpp
+    src/table_part.cpp
     src/replication_peer_secret.cpp
     src/replication_snapshot.cpp
     src/replication_startup.cpp
@@ -1124,6 +1127,16 @@ if(CHUNKDB_BUILD_TESTS)
     # About 30 children on the leader. On the follower about 50, 26 of them with a group of three.
     set_tests_properties(replication_migrations_crash replication_migrations_follower_crash PROPERTIES TIMEOUT 600)
 
+    add_executable(chunkdb_replication_ranges_test tests/replication_ranges_tests.cpp)
+    target_link_libraries(chunkdb_replication_ranges_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_ranges_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_ranges COMMAND chunkdb_replication_ranges_test)
+    chunkdb_add_crash_test(replication_ranges_crash chunkdb_replication_ranges_test --crash)
+    chunkdb_add_crash_test(replication_ranges_follower_crash chunkdb_replication_ranges_test --follower-crash)
+    set_tests_properties(replication_ranges PROPERTIES TIMEOUT 300)
+    # About 30 children on the leader. On the follower about 50, 30 of them with a group of three.
+    set_tests_properties(replication_ranges_crash replication_ranges_follower_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_replication_failure_matrix_test tests/replication_failure_matrix_tests.cpp)
     target_link_libraries(chunkdb_replication_failure_matrix_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_failure_matrix_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1983,6 +1996,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_slots_test
         chunkdb_replication_indexes_test
         chunkdb_replication_migrations_test
+        chunkdb_replication_ranges_test
         chunkdb_replication_failure_matrix_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
@@ -2169,6 +2183,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_slots
         replication_indexes
         replication_migrations
+        replication_ranges
         replication_failure_matrix
         migrations_engine
         feed_slot_records

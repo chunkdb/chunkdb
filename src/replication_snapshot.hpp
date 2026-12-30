@@ -14,15 +14,15 @@
 namespace chunkdb {
 
 inline constexpr std::string_view kReplicationInstallName = "chunkdb.replication.install";
-// A snapshot holds metadata and names its table tree. The users at their size
-// limit fit, and as many bytes of the results that request IDs keep.
-inline constexpr std::size_t kReplicationSnapshotBytes = 128U * 1024U * 1024U + 1024U;
+// A snapshot holds metadata and names its table tree. The users and the ranges at
+// their size limits fit, and as many bytes of the results that request IDs keep.
+inline constexpr std::size_t kReplicationSnapshotBytes = 192U * 1024U * 1024U + 1024U;
 
 [[nodiscard]] TableNamespace ReadTableNamespace(const std::filesystem::path& tables);
 
 // What a member keeps besides its tables, users and catalog: the last
 // transaction ID, the results of commits with a request ID, the applied
-// migrations and its feature bits.
+// migrations, its feature bits and the ranges of a cluster.
 struct RetainedCommits {
     std::uint64_t last_txn = 0U;
     // Oldest first, as in the request ID inventory.
@@ -31,8 +31,10 @@ struct RetainedCommits {
     std::vector<std::uint8_t> ledger{};
     // Incompatible bits of the directory manifest.
     std::uint32_t features = 0U;
+    // The bytes of chunkdb.ranges. They are there exactly with range_parts.
+    std::vector<std::uint8_t> ranges{};
 };
-// Reads the last two of them from the directory at `root`.
+// Reads the last three of them from the directory at `root`.
 void ReadDirectoryRecords(const std::filesystem::path& root, RetainedCommits* commits);
 
 // The leader's directory at one position of the log, without its tables.

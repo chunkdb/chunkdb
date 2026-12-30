@@ -72,6 +72,7 @@ An entry of a statement that changes definitions begins with `CKMD`, version `2`
 | 5, users | 0 or 1 | SHA-256 of [`chunkdb.users`](users.md) before and after (32 bytes each), count (`u32`), then each user by name: name (text), flag (`u8`: 1 for a record, 0 for a removed user), length (`u32`) and bytes of the user's complete record as it follows the name in that file |
 | 6, migration | 0 or 1 | Count of [ledger](named-migrations.md) records before this one (`u32`), application time in Unix milliseconds (`u64`), name and user (text), length (`u32`) and bytes of the statement |
 | 7, features | 0 or 1 | Incompatible [feature bits](feature-flags.md) to set (`u32`), nonzero |
+| 8, ranges | 0 or 1 | One complete [`CKMR` entry](ranges.md#log-entries), whose records ask for the parts that the entry creates and drops |
 
 Fields that a table's change does not use are 0. The schema versions are equal when only options or indexes change. An ALTER takes one revision, or as many consecutive ones as it adds schema versions, and the entry has the last of them. New slots of the same table take theirs before that. The position of a slot change is the table revision that it takes, or 0. A new slot starts at that revision, so a creation always has one. The other two changes take none. A slot that one statement drops and creates again has only the creation.
 
@@ -81,9 +82,11 @@ A created table has exactly its manifest on every member. An ALTER takes from it
 
 The digests of the users section are those of the whole file. The digest before is that of the file as it is, also in an older version, and must equal the one that the log reached before the entry. The digest after is that of the current encoding.
 
-CREATE TABLE, ALTER TABLE and DROP TABLE write the header and one table section without the index aspect. A DROP adds the users section if a user has a grant on the table. A user statement writes the header and the users section. ALTER TABLE ... RENAME TO writes the header and one name section, and the users section if a user has a grant on the old name. SWAP TABLES writes the header and two name sections. ENABLE FEATURE writes the header and the features section with one bit. It can have the bits of `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `slot_partitions`, `messages`, `secondary_indexes`, `write_tags` and `catalog_apply`. A member with an unknown bit in the entry refuses to append it. CREATE INDEX and DROP INDEX write an ALTER with the index aspect alone. CREATE SLOT, DROP SLOT and the first owner of a slot write the header and one slot section.
+CREATE TABLE, ALTER TABLE and DROP TABLE write the header and one table section without the index aspect. A DROP adds the users section if a user has a grant on the table. A user statement writes the header and the users section. ALTER TABLE ... RENAME TO writes the header and one name section, and the users section if a user has a grant on the old name. SWAP TABLES writes the header and two name sections. ENABLE FEATURE writes the header and the features section with one bit. It can have the bits of `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `slot_partitions`, `messages`, `secondary_indexes`, `write_tags`, `catalog_apply` and `range_parts`. A member with an unknown bit in the entry refuses to append it. CREATE INDEX and DROP INDEX write an ALTER with the index aspect alone. CREATE SLOT, DROP SLOT and the first owner of a slot write the header and one slot section.
 
 MIGRATE writes the header and the migration section, and beside it what its steps change: at most one created table, altered tables without the index aspect, created and dropped slots of tables that it does not create, and users. A table that ends as it was is not in the entry. MIGRATE with DROP TABLE has the dropped table alone, with the users section if a user has a grant on it. The [ledger](named-migrations.md) of every member has exactly the counted records before this one.
+
+A change of ranges with their [parts](ranges.md#parts) writes the header, the ranges section, one table section for each part that comes or goes, and the users section if a sharded table goes and a user has a grant on it. An entry without the ranges section creates, drops and renames no part.
 
 A member refuses to append an entry with any other combination, because it cannot apply one.
 
@@ -102,9 +105,13 @@ Tables ascend by epoch, positions by slot name and partition. Flag bit 0 marks a
 
 The leader writes at most one of these entries every 100 ms, and only when a slot has something to say. Positions that do not fit go into the next one.
 
+## Range entries
+
+An entry that begins with `CKMR` changes the [ranges of a cluster](ranges.md#log-entries) and no table. It needs the feature `range_parts`. Its digest before must be the one that the log reached, and a member refuses to append any other. The applying thread replaces `chunkdb.ranges` durably, and the file names the entry. So it needs no change marker, and a restart leaves alone what the file has already.
+
 ## Prefix digest
 
-The prefix digest binds a position to everything before it. It starts at 32 zero bytes. That of a write, maintenance, definition or slot progress entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. That of an election record is SHA-256 over the ASCII domain `chunkdb replication applied prefix v1`, the preceding digest, and the term, index, length and payload as in a batch.
+The prefix digest binds a position to everything before it. It starts at 32 zero bytes. That of a write, maintenance, definition, slot progress or range entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. That of an election record is SHA-256 over the ASCII domain `chunkdb replication applied prefix v1`, the preceding digest, and the term, index, length and payload as in a batch.
 
 ## Together with the tables
 

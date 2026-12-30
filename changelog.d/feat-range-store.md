@@ -1,0 +1,1 @@
+- `ENABLE FEATURE 'range_parts'` lets a replication group store ranges of sharded tables on every member, in its copies and in its backups. No statement creates them yet. An older server refuses such a directory. (#490)

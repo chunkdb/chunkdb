@@ -581,7 +581,7 @@ std::vector<std::string> ManagedTableNames(const Native& tables, bool discoverin
     constexpr std::string_view parked_prefix = ".chunkdb.swap.";
     std::vector<std::string> names;
     VisitNativeChildren(tables, [&](std::string_view name) {
-        return IsValidTableName(name) || (discovering_groups && name.starts_with(parked_prefix));
+        return IsTableDirectoryName(name) || (discovering_groups && name.starts_with(parked_prefix));
     }, [&](const std::string& name, bool directory, bool redirected) {
         if (name.starts_with(parked_prefix)) Damage("parked table needs metadata recovery before live WAL discovery");
         if (redirected) Damage("redirected managed table directory");
@@ -2254,7 +2254,7 @@ struct CommitOwnerArtifactIo::Impl {
             return;
         }
 
-        if (!IsValidTableName(table)) Damage("invalid managed table name for recovery proof");
+        if (!IsTableDirectoryName(table)) Damage("invalid managed table name for recovery proof");
         const auto catalog_bytes = ReadManifestAt(root, directory, true);
         if (!catalog_bytes) Damage("missing catalog manifest during proof admission");
         const auto catalog = ParseDataDirManifest(*catalog_bytes);

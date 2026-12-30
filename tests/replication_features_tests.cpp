@@ -88,8 +88,10 @@ constexpr const char* kBeforeRoot = "CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_BEFORE
 constexpr const char* kAfterRoot = "CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_AFTER_PUBLISH_ONCE";
 
 // What a group can lack that was made from an older directory. It always has
-// feature_activation, and new directories lack secondary_indexes too.
-constexpr std::uint32_t kLacking = kReplicatedFeatures & ~(kFeatureActivation | kFeatureSecondaryIndexes);
+// feature_activation, and new directories lack secondary_indexes and range_parts
+// too.
+constexpr std::uint32_t kLacking =
+    kReplicatedFeatures & ~(kFeatureActivation | kFeatureSecondaryIndexes | kFeatureRangeParts);
 
 std::string Enable(std::string_view feature) { return "ENABLE FEATURE '" + std::string(feature) + "'"; }
 

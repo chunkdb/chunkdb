@@ -21,6 +21,7 @@
 #include "commit_owner_bootstrap.hpp"
 #include "feed_slots.hpp"
 #include "file_permissions.hpp"
+#include "range_store.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_group.hpp"
 #include "replication_indexes.hpp"
@@ -28,6 +29,7 @@
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
+#include "table_part.hpp"
 #include "txn_block_deltas.hpp"
 #include "txn_requests.hpp"
 #include "users.hpp"
@@ -78,6 +80,7 @@ thread_local bool background_writer = false;
 // The definition that this thread applies.
 struct AppliedDefinition {
     const ChangeEntry& entry;
+    DirectoryLogPosition position{};
     // Names it as begun.
     const std::function<void()>& mark;
 };
@@ -103,6 +106,8 @@ ChangedDefinitions ChangedBy(const ChangeEntry& entry) {
     changed.tables.assign(names.begin(), names.end());
     // A slot names its table by epoch only. A watch shows no features.
     changed.all = !entry.slots.empty();
+    // A part has a hidden name. Its table comes and goes with it.
+    if (entry.ranges) changed.tables.clear();
     return changed;
 }
 
@@ -448,6 +453,7 @@ void ReplicationWrites::AwaitRequest(const std::pair<std::string, std::string>& 
 std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGroupTable> tables,
     std::chrono::milliseconds remaining, const CommitRequestBinding* request, std::uint64_t session_term) {
     RequireLeader(session_term);
+    NameOneRange(tables);
     const auto deadline = Clock::now() + std::min(remaining, options_.quorum_timeout);
     const auto finish_edits = [&](std::vector<TxnGroupTable>& changed, const CommitGroupDecision& decision) {
         for (auto& table : changed) {
@@ -497,6 +503,25 @@ std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGrou
     Await(*commit.pending);
     finish_edits(commit.tables, commit.decision);
     return std::move(commit.decision);
+}
+
+void ReplicationWrites::NameOneRange(std::vector<TxnGroupTable>& tables) {
+    const TablePart* first = nullptr;
+    bool plain = false;
+    for (auto& table : tables) {
+        const auto* const part = table.store->part();
+        if (part == nullptr) {
+            plain = true;
+        } else {
+            if (first == nullptr) first = part;
+            if (part->range != first->range) plain = true;
+            // The epoch finds the part again, whatever other ranges a member has.
+            table.name = ParsePartName(table.store->data_dir().filename().string()).value().first;
+        }
+        if (first != nullptr && plain)
+            throw TableArgumentError("cross_range",
+                "a transaction uses one range or tables without a map; nothing was changed");
+    }
 }
 
 void ReplicationWrites::ClaimHold::Release() noexcept {
@@ -579,7 +604,65 @@ void ReplicationWrites::Await(PendingWrite& pending) {
     if (state != PendingWrite::State::kApplied) ThrowUnknown(state == PendingWrite::State::kWaiting, reason);
 }
 
+bool ReplicationWrites::TakesWrites(const RangeRecords& records, const TablePart& part) const {
+    if (!records.cluster || records.cluster->group != catalog_.replication_group()->membership.group) return false;
+    const auto range = records.ranges.find(part.range);
+    return range != records.ranges.end() && range->second.writable();
+}
+
+bool ReplicationWrites::GivesRevisions(const ChunkStore& store) const {
+    if (ServingTerm() == 0U) return false;
+    const auto* const part = store.part();
+    return part == nullptr || TakesWrites(*catalog_.ranges_->Records(), *part);
+}
+
+void ReplicationWrites::RefuseRange(const TablePart& part) {
+    throw TableArgumentError("range_not_here", "this group takes no writes in range " + std::to_string(part.range) +
+        " now; nothing was changed");
+}
+
+void ReplicationWrites::RequireServingRange(const TablePart& part) const {
+    if (!TakesWrites(*catalog_.ranges_->Records(), part)) RefuseRange(part);
+}
+
+FollowedRanges ReplicationWrites::StagedRanges() {
+    const std::lock_guard order(order_mutex_);
+    return ranges_;
+}
+
+bool ReplicationWrites::ChangeRanges(std::uint64_t session_term, const RangeStep& step) {
+    RequireLeader(session_term);
+    catalog_.RequireRangeParts();
+    // It has no chunk to claim, but a handover counts it, and the log has limits.
+    ClaimHold hold{*this, std::make_shared<WriteClaims::Request>()};
+    Claim(hold, session_term, Clock::now() + options_.quorum_timeout);
+    // Before the order mutex, under which no lock of the catalog is taken.
+    const auto held = catalog_.HeldNow();
+    std::shared_ptr<PendingWrite> pending;
+    {
+        const std::lock_guard order(order_mutex_);
+        const auto& before = *ranges_.records;
+        if (auto next = step(before)) {
+            RequireSameParts(before, *next);
+            RequireHeldParts(before, *next, held);
+            const auto entry = MakeRangeEntry(before, *next, &ranges_.digest);
+            FollowedRanges staged{entry.after, std::make_shared<const RangeRecords>(std::move(*next))};
+            pending = StagePayload(EncodeRangeEntry(entry), hold.request, std::nullopt, session_term, false, {}, staged.records);
+            hold.Pass();
+            ranges_ = std::move(staged);
+        }
+    }
+    if (!pending) {
+        hold.Release();
+        ConfirmLeadership(session_term);
+        return false;
+    }
+    Await(*pending);
+    return true;
+}
+
 std::uint64_t ReplicationWrites::NextRevision(const ChunkStore& store, std::uint64_t count) {
+    if (const auto* const part = store.part(); part != nullptr && !TakesWrites(*ranges_.records, *part)) RefuseRange(*part);
     auto& next = next_revision_[store.store_id()];
     next = std::max(next, store.ManagedRevisionFloor());
     if (next >= std::numeric_limits<std::uint64_t>::max() - count) throw std::overflow_error("chunk version clock exhausted");
@@ -588,6 +671,17 @@ std::uint64_t ReplicationWrites::NextRevision(const ChunkStore& store, std::uint
 
 void ReplicationWrites::Stage(ManagedCommit& commit, const WriteEntry& entry) {
     // Under the order mutex, with the chunks of the commit locked.
+    auto written = entry.tables.begin();
+    for (const auto& table : commit.tables) {
+        if (!table.writer) continue;
+        // Another range has the chunks outside this box, and perhaps another group.
+        const auto* const part = table.store->part();
+        const auto& chunks = (written++)->chunks;
+        if (part != nullptr && !std::ranges::all_of(chunks,
+                [&](const WriteEntryChunk& chunk) { return part->box.Contains(chunk.coord); }))
+            throw TableArgumentError("cross_range", "the write has a chunk outside range " + std::to_string(part->range) +
+                "; nothing was changed");
+    }
     auto& decision = commit.decision;
     decision.directory_id = catalog_.commit_owner_context_->scope().directory_id;
     decision.id = NewStoreId();
@@ -609,7 +703,7 @@ void ReplicationWrites::Stage(ManagedCommit& commit, const WriteEntry& entry) {
 
 std::shared_ptr<PendingWrite> ReplicationWrites::StagePayload(std::vector<std::uint8_t> payload,
     std::shared_ptr<WriteClaims::Request> claims, const std::optional<CommitRequestBinding>& request,
-    std::uint64_t session_term, bool exclusive, std::set<StoreId> tables) {
+    std::uint64_t session_term, bool exclusive, std::set<StoreId> tables, std::shared_ptr<const RangeRecords> ranges) {
     auto pending = std::make_shared<PendingWrite>();
     pending->claims = std::move(claims);
     pending->bytes = payload.size();
@@ -630,7 +724,7 @@ std::shared_ptr<PendingWrite> ReplicationWrites::StagePayload(std::vector<std::u
         const auto slot = pending_.try_emplace(std::numeric_limits<std::uint64_t>::max(), pending).first;
         if (pending->request) pending_requests_.insert(*pending->request);
         try {
-            reason = election_->StageWrite(session_term, std::move(payload), pending->position);
+            reason = election_->StageWrite(session_term, std::move(payload), pending->position, std::move(ranges));
         } catch (const std::exception&) {
             pending_.erase(slot);
             if (pending->request) pending_requests_.erase(*pending->request);
@@ -680,6 +774,7 @@ void ReplicationWrites::LoseLeadership(std::string_view reason) noexcept {
         room_.notify_all();
         emptied_.clear();
         sweep_ = false;
+        unswept_.clear();
         // Its background thread drops the copy, which can have many files.
         std::lock_guard background(background_mutex_);
         copy_stop_.request_stop();
@@ -701,6 +796,8 @@ bool ReplicationWrites::OpenSequence(std::uint64_t term) {
     // carried them.
     next_revision_.clear();
     next_txn_ = catalog_.last_txn_.load() + 1U;
+    // Every entry before this term is applied here.
+    ranges_ = catalog_.ranges_->Followed();
     serving_term_ = term;
     serving_now_.store(term, std::memory_order_release);
     std::lock_guard background(background_mutex_);
@@ -1239,22 +1336,43 @@ void ReplicationWrites::ApplyCompaction(TableCatalog& catalog, const Maintenance
     });
 }
 
-bool ReplicationWrites::ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry, const Mark& mark,
-    std::stop_token stop) {
+void ReplicationWrites::ApplyRanges(TableCatalog& catalog, const DirectoryLogEntry& entry) {
+    auto& ranges = *catalog.ranges_;
+    if (ranges.applied().index >= entry.position.index) return;
+    const auto before = ranges.Followed();
+    const auto change = DecodeRangeEntry(entry.payload);
+    const auto after = std::make_shared<const RangeRecords>(ApplyRangeEntry(*before.records, change, &before.digest));
+    RequireSameParts(*before.records, *after);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_RANGES_BEFORE_FILE_ONCE");
+    ranges.Write({change.after, after}, entry.position);
+    ranges.Publish();
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_RANGES_AFTER_FILE_ONCE");
+}
+
+bool ReplicationWrites::ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry, DirectoryLogPosition position,
+    const Mark& mark, std::stop_token stop) {
     struct Applying {
         explicit Applying(const AppliedDefinition& value) noexcept { applying_definition = &value; }
         ~Applying() { applying_definition = nullptr; }
         Applying(const Applying&) = delete;
         Applying& operator=(const Applying&) = delete;
     };
-    const AppliedDefinition applied{entry, mark};
+    const AppliedDefinition applied{entry, position, mark};
     const Applying scope(applied);
     return catalog.ApplyReplicatedDefinition(entry, std::move(stop));
 }
 
 bool ReplicationWrites::ApplyingDefinition() noexcept { return applying_definition != nullptr; }
 
-ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry) {
+DirectoryLogPosition ReplicationWrites::DecidedPosition() {
+    if (applying_definition) return applying_definition->position;
+    if (!DefinitionScope::current || !DefinitionScope::current->taken())
+        throw std::logic_error("no definition is decided in this thread");
+    return DefinitionScope::current->position();
+}
+
+ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry,
+    std::shared_ptr<const RangeRecords> ranges) {
     if (applying_definition) {
         applying_definition->mark();
         return applying_definition->entry;
@@ -1263,7 +1381,15 @@ ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* cons
     auto& turn = *DefinitionScope::current;
     entry.created_ms = UnixMillisNow();
     entry.user = std::string(CurrentWriteUser());
+    if (entry.ranges.has_value() != (ranges != nullptr))
+        throw std::logic_error("an entry changes ranges without the records that it was made from");
+    FollowedRanges next;
+    if (entry.ranges) next = {entry.ranges->after, std::move(ranges)};
     turn.Take(ScopeOf(entry), [&] {
+        // The parts were planned for these records.
+        if (entry.ranges && turn.owner().ranges_.digest != entry.ranges->before)
+            throw TableArgumentError("range_busy",
+                "the ranges of this group changed meanwhile; nothing was changed, so try again");
         for (auto& slot : entry.slots) {
             if (slot.action != ChangeSlot::Action::kCreate) continue;
             const auto store = std::ranges::find_if(stores,
@@ -1288,7 +1414,7 @@ ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* cons
         } catch (const std::invalid_argument& error) {
             throw TableArgumentError("entry_too_large", error.what());
         }
-    });
+    }, std::move(next));
     return entry;
 }
 
@@ -1336,7 +1462,8 @@ void ReplicationWrites::RequireDecidingLeader() {
     if (DefinitionScope::current) DefinitionScope::current->RequireTerm();
 }
 
-void ReplicationWrites::Turn::Take(const ChangeScope& scope, const std::function<std::vector<std::uint8_t>()>& encode) {
+void ReplicationWrites::Turn::Take(const ChangeScope& scope, const std::function<std::vector<std::uint8_t>()>& encode,
+    FollowedRanges ranges) {
     if (pending_) throw std::logic_error("a statement took its turn twice");
     {
         // A statement that stopped waiting left its entry behind. The
@@ -1363,7 +1490,8 @@ void ReplicationWrites::Turn::Take(const ChangeScope& scope, const std::function
     {
         std::lock_guard order(owner_.order_mutex_);
         pending = owner_.StagePayload(encode(), std::make_shared<WriteClaims::Request>(), std::nullopt,
-            session_term_, /*exclusive=*/true);
+            session_term_, /*exclusive=*/true, {}, ranges.records);
+        if (ranges.records) owner_.ranges_ = std::move(ranges);
     }
     std::unique_lock lock(owner_.mutex_);
     pending->done.wait(lock, [&] { return pending->state != PendingWrite::State::kWaiting; });
@@ -1570,7 +1698,7 @@ void ReplicationWrites::CompleteLocked(DirectoryLogPosition position) noexcept {
 }
 
 void ReplicationWrites::BeginTableChange(const DirectoryLogEntry& entry, ChangeScope scope, std::string name,
-    ChangeWork work) {
+    ChangeWork work, bool ranges) {
     // The previous one is over, so its thread is about to end.
     if (change_thread_.joinable()) change_thread_.join();
     TableChange change;
@@ -1579,6 +1707,7 @@ void ReplicationWrites::BeginTableChange(const DirectoryLogEntry& entry, ChangeS
     change.scope = std::move(scope);
     change.name = std::move(name);
     change.bytes = entry.payload.size();
+    change.ranges = ranges;
     {
         std::lock_guard lock(mutex_);
         if (stop_changes_) (void)change.stop.request_stop();
@@ -1658,8 +1787,9 @@ void ReplicationWrites::NoteTables() {
 bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
     // Entries of one table keep their order, and only one entry at a time
     // changes tables as a whole. Without `tables` this waits for any such
-    // change. False if that change stopped.
-    const auto await = [&](std::span<const StoreId> tables) {
+    // change, and with `ranges` for one that changes range records. False if
+    // that change stopped.
+    const auto await = [&](std::span<const StoreId> tables, bool ranges = false) {
         bool running = false;
         {
             std::lock_guard lock(mutex_);
@@ -1668,6 +1798,7 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
             running = change_.has_value();
             if (running && !tables.empty() && std::ranges::none_of(tables,
                     [&](const StoreId& epoch) { return change_->scope.Contains(epoch); })) return true;
+            if (running && ranges && !change_->ranges) return true;
         }
         if (running && !AwaitTableChangeOrStop()) return false;
         // Also of a change that ended before this looked: it fails first and
@@ -1682,24 +1813,26 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         if (!await({})) return false;
         auto decoded = DecodeChangeEntry(entry.payload);
         auto scope = ScopeOf(decoded);
+        // The feature brings the file, so a change of the records waits for it too.
+        const bool ranges = decoded.ranges.has_value() || (decoded.features & kFeatureRangeParts) != 0U;
         auto name = !decoded.tables.empty() ? decoded.tables.front().name
             : !decoded.names.empty() ? decoded.names.front().old_name : std::string();
         if (!decoded.slots.empty())
             if (const auto table = catalog_.FindByEpoch(decoded.slots.front().epoch)) name = table->name();
         BeginTableChange(entry, std::move(scope), std::move(name),
-            [this, definition = std::move(decoded)](const Mark& mark, std::stop_token stop) {
+            [this, position = entry.position, definition = std::move(decoded)](const Mark& mark, std::stop_token stop) {
                 const auto changed = ChangedBy(definition);
                 NotifyDefinitions(changed, true);
                 bool done = false;
                 try {
-                    done = ApplyDefinition(catalog_, definition, mark, std::move(stop));
+                    done = ApplyDefinition(catalog_, definition, position, mark, std::move(stop));
                 } catch (const std::exception&) {
                     NotifyDefinitions(changed, false);
                     throw;
                 }
                 NotifyDefinitions(changed, false);
                 return done;
-            });
+            }, ranges);
     } else if (maintenance && maintenance->chunks.empty()) {
         if (!await({})) return false;
         ChangeScope scope;
@@ -1717,6 +1850,10 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
             tables.push_back(maintenance->epoch);
             if (!await(tables)) return false;
             ApplyCollection(catalog_, *maintenance);
+        } else if (IsRangeEntry(entry)) {
+            // The file is durable at once, and no table has a part in it.
+            if (!await({}, /*ranges=*/true)) return false;
+            ApplyRanges(catalog_, entry);
         } else if (IsSlotProgressEntry(entry)) {
             const auto progress = DecodeSlotProgressEntry(entry.payload);
             for (const auto& table : progress.tables) tables.push_back(table.epoch);
@@ -1983,15 +2120,17 @@ std::size_t ReplicationWrites::CollectEmptyChunks() {
     std::uint64_t term = 0U;
     bool sweep = false;
     std::map<StoreId, std::vector<ChunkCoord>> noted;
+    std::set<StoreId> unswept;
     {
         std::lock_guard lock(mutex_);
         term = serving_term_;
         if (term == 0U) return 0U;
         sweep = std::exchange(sweep_, false);
+        unswept.swap(unswept_);
         for (const auto& [epoch, coord] : emptied_) noted[epoch].push_back(coord);
         emptied_.clear();
     }
-    if (!sweep && noted.empty()) return 0U;
+    if (!sweep && noted.empty() && unswept.empty()) return 0U;
     std::vector<std::shared_ptr<Table>> tables;
     {
         std::shared_lock lock(catalog_.tables_mutex_);
@@ -2001,10 +2140,24 @@ std::size_t ReplicationWrites::CollectEmptyChunks() {
     std::size_t collected = 0U;
     try {
         for (const auto& table : tables) {
-            if (sweep) {
-                collected += SweepTable(table, term);
-            } else if (const auto found = noted.find(table->store_id()); found != noted.end()) {
-                collected += CollectChunks(table, std::move(found->second), term);
+            const auto found = noted.find(table->store_id());
+            const bool whole = sweep || unswept.contains(table->store_id());
+            if (!whole && found == noted.end()) continue;
+            // A range that is copied or handed over has its revisions already.
+            const auto later = [&] {
+                std::lock_guard lock(mutex_);
+                if (serving_term_ == term) unswept_.insert(table->store_id());
+            };
+            if (const auto* const part = table->part(); part != nullptr && !TakesWrites(*catalog_.ranges_->Records(), *part)) {
+                later();
+                continue;
+            }
+            try {
+                collected += whole ? SweepTable(table, term) : CollectChunks(table, std::move(found->second), term);
+            } catch (const TableArgumentError& error) {
+                // The range was frozen meanwhile.
+                if (error.reason() != "range_not_here") throw;
+                later();
             }
         }
     } catch (const std::exception&) {
@@ -2367,7 +2520,7 @@ class TableDirectories {
             names_.emplace();
             for (const auto& entry : std::filesystem::directory_iterator(root_ / "tables")) {
                 const auto found = entry.path().filename().string();
-                if (!IsValidTableName(found)) continue;
+                if (!IsTableDirectoryName(found)) continue;
                 if (const auto manifest = Read(found)) names_->emplace(manifest->store_id, found);
             }
         }
@@ -2378,7 +2531,7 @@ class TableDirectories {
 
   private:
     std::optional<StoreManifest> Read(const std::string& name) const {
-        RequireValidTableName(name);
+        if (!IsTableDirectoryName(name)) throw std::runtime_error("the replication log names an invalid table");
         const auto table = root_ / "tables" / name;
         if (std::filesystem::symlink_status(table).type() != std::filesystem::file_type::directory) return std::nullopt;
         RequireNoPathLinks(root_, table.lexically_relative(root_));
@@ -2466,8 +2619,9 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
     std::span<const RepairedChunk> repaired, std::stop_token stop) {
     const auto entries = log.entries();
     const auto marker = ReadChangeMarker(catalog.data_dir(), catalog.commit_owner_context_->scope().directory_id, log);
-    // A member begins a change only once the group has committed it.
-    auto committed = std::max(log.committed(), marker.value_or(0U));
+    // A member begins a change only once the group has committed it, and the same
+    // holds for the ranges.
+    auto committed = std::max({log.committed(), marker.value_or(0U), catalog.ranges_->applied().index});
     // Only committed entries change a table, so a chunk at or above an
     // entry's revision proves that the entry, and all before it, committed.
     // The revisions of a table ascend in log order.
@@ -2531,7 +2685,7 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
                     if (slot.position != 0U) pass(slot.epoch, slot.position);
             } else {
                 // It can scan a whole table for an index.
-                if (!ApplyDefinition(catalog, definition, mark, stop)) throw StartupStoppedError();
+                if (!ApplyDefinition(catalog, definition, entry.position, mark, stop)) throw StartupStoppedError();
             }
             const auto scope = ScopeOf(definition);
             tables.insert(scope.tables.begin(), scope.tables.end());
@@ -2543,6 +2697,8 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
             else if (compaction) ApplyCompaction(catalog, maintenance, mark);
             else ApplyCollection(catalog, maintenance);
             tables.insert(maintenance.epoch);
+        } else if (IsRangeEntry(entry)) {
+            ApplyRanges(catalog, entry);
         } else if (IsSlotProgressEntry(entry)) {
             auto progress = DecodeSlotProgressEntry(entry.payload);
             // A change after them made the positions durable. It can have

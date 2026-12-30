@@ -228,6 +228,7 @@ void WholeSplit() {
     assert(!DropRange(cluster.source, 1U, cluster.Reports()));
     cluster.source = FinishImport(cluster.source, 2U, proof).value();
     cluster.source = DropRange(cluster.source, 1U, cluster.Reports()).value();
+    assert(cluster.source.ranges.at(1U).begins.empty() && cluster.source.ranges.at(1U).ends.empty());
     assert(cluster.source.ranges.at(1U).dropped && !DropRange(cluster.source, 1U, cluster.Reports()));
     // It still tells where the range went, and that it is gone.
     assert(cluster.source.ranges.at(1U).successors == cluster.plan.targets);

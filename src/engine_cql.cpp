@@ -4636,9 +4636,11 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::ShowTables&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    // Only the tables the user has a right on, fenced ones too.
+                    // Only the tables the user has a right on, fenced ones too. The
+                    // name of a part is hidden.
                     std::set<std::string> listed;
-                    for (const auto& info : catalog_->List()) listed.insert(info.name);
+                    for (const auto& info : catalog_->List())
+                        if (!ParsePartName(info.name)) listed.insert(info.name);
                     for (const auto& fence : catalog_->Fences()) listed.insert(fence.table);
                     std::vector<std::string> names;
                     for (const auto& name : listed) {

@@ -20,6 +20,7 @@
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feature_flags.hpp"
+#include "range_store.hpp"
 #include "replication_election.hpp"
 #include "replication_group.hpp"
 #include "replication_write_entry.hpp"
@@ -155,6 +156,8 @@ bool TableCatalog::ChangeFeatures(const ChangeEntry& entry, bool decided) {
         }
         CrashAtFailpoint((prefix + "_AFTER_PUBLISH_ONCE").c_str());
     }
+    // The file before the bit that says that it is there.
+    if ((features & kFeatureRangeParts) != 0U) ranges_->Create();
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_BEFORE_PUBLISH_ONCE");
     PublishDirectoryFeatures(features);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEATURE_ROOT_AFTER_PUBLISH_ONCE");

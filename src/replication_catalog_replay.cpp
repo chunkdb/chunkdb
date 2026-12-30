@@ -11,6 +11,7 @@
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
 #include "migrations_records.hpp"
+#include "range_store.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
 #include "replication_members.hpp"
@@ -128,6 +129,10 @@ void CheckDirectoryRecords(const std::filesystem::path& root, const DataDirManif
         : DecodeMigrationRecords(commits.ledger, manifest.data_dir_id);
     if (held.size() > next.size() || !std::equal(held.begin(), held.end(), next.begin()))
         BadReplay("snapshot migration ledger would lose an applied migration");
+    if (commits.ranges.empty()) return;
+    const auto ranges = DecodeRangeFile(commits.ranges);
+    if (const auto own = ReadRangeFile(root, manifest.data_dir_id); own && own->applied.index > ranges.applied.index)
+        BadReplay("snapshot ranges are older than those of this member");
 }
 
 // Checks the metadata files of a snapshot against its election record and the
@@ -165,6 +170,10 @@ void PublishFeatures(const std::filesystem::path& root, DataDirManifest& manifes
     if (!live || SerializeDataDirManifest(*live) != SerializeDataDirManifest(manifest))
         BadReplay("the directory manifest changed before the installation");
     auto next = WithFeatures(manifest, commits);
+    // The bit says that the file is there. Without records it is what a directory
+    // has right after the group enabled the feature.
+    if ((next.features.incompat & ~manifest.features.incompat & kFeatureRangeParts) != 0U)
+        RangeStore(root, manifest.data_dir_id, /*required=*/false).Create();
     AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(next), true, true, nullptr, nullptr, false);
     manifest = std::move(next);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_AFTER_FEATURES_ONCE");
@@ -178,6 +187,8 @@ void StageElectionDirectory(const std::filesystem::path& root, const DataDirMani
     if (stage) stage(snapshot.tree, snapshot.tables);
     // The tables of the cut have to have what its directory has.
     CheckStagedTables(root, WithFeatures(manifest, snapshot.commits), snapshot.tree, snapshot.tables);
+    CheckHeldTables(snapshot.commits.ranges.empty() ? RangeRecords{} : DecodeRangeFile(snapshot.commits.ranges).records,
+        ReadHeldTables(StagedReplicationTables(root, snapshot.tree.digest)));
 }
 
 void InstallElectionDirectory(const std::filesystem::path& root, DataDirManifest& manifest,

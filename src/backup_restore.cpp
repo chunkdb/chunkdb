@@ -39,6 +39,7 @@
 #include "wal_archive.hpp"
 #include "chunk_coordinate_index.hpp"
 #include "process_lock.hpp"
+#include "range_store.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "area_cursor.hpp"
@@ -1822,7 +1823,7 @@ crypto::Sha256Digest InstalledArchiveRestoreOutput(const std::filesystem::path& 
     std::sort(names.begin(), names.end());
     for (const auto& entry : names) {
         const auto name = entry.string();
-        if (!IsValidTableName(name)) throw BackupPublicationUnknownError("unexpected table in installed restore: " + name);
+        if (!IsTableDirectoryName(name)) throw BackupPublicationUnknownError("unexpected table in installed restore: " + name);
         const auto table = ReadStoreManifest(tables_dir / entry);
         if (!table || !table->lineage) throw BackupPublicationUnknownError("installed restore is missing lineage for '" + name + "'");
         const auto size = static_cast<std::uint8_t>(name.size());
@@ -2041,6 +2042,16 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
             cut.epoch = RebindRestoredTable(temporary / prefix, cut, files, directory_manifest.commit_owner, {},
                 (archived_directory_features & kFeatureWriteTags) != 0U, record.HasSkippedChunks(cut.name), on_transaction);
             epochs.emplace(old_epoch, cut.epoch);
+        }
+        if (auto ranges = ReadRangeFile(temporary, old_directory_id)) {
+            // The new directory has no log and gives its tables new epochs. What the
+            // parents of the ranges had keeps its names, as in the parts.
+            ranges->directory = directory_manifest.data_dir_id;
+            ranges->applied = {};
+            for (auto& [_, range] : ranges->records.ranges)
+                for (auto& end : range.ends)
+                    if (const auto renewed = epochs.find(end.epoch); renewed != epochs.end()) end.epoch = renewed->second;
+            AtomicWrite(temporary / kRangesFileName, EncodeRangeFile(*ranges), true, true);
         }
         if (copied_manifest->commit_owner && directory_manifest.commit_owner)
             RebindTxnGroupFiles(temporary, *copied_manifest->commit_owner, *directory_manifest.commit_owner, epochs);

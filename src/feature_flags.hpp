@@ -57,6 +57,10 @@ inline constexpr std::uint32_t kFeatureQuorumFailover = 0x8000U;
 // Table-local redo records for ordinary writes acknowledged by a shared sync.
 inline constexpr std::uint32_t kFeatureSharedDurabilityLog = 0x10000U;
 
+// The ranges of a cluster in chunkdb.ranges and the log entries that change them.
+// A table has it if it is a part of a sharded table (option 19).
+inline constexpr std::uint32_t kFeatureRangeParts = 0x20000U;
+
 struct FeatureDefinition {
     std::string_view name;
     std::uint32_t incompat;
@@ -64,7 +68,7 @@ struct FeatureDefinition {
     std::string_view ownership;
     bool enabled_by_default = true;
 };
-// Next free incompatibility bit is 0x20000.
+// Next free incompatibility bit is 0x40000.
 inline constexpr auto kFeatureRegistry = [] {
     auto features = std::to_array<FeatureDefinition>({
         {"feed_slots", kFeatureFeedSlots, true, "slot records, feed archive and USER WAL metadata"},
@@ -84,6 +88,7 @@ inline constexpr auto kFeatureRegistry = [] {
         {"catalog_apply", kFeatureCatalogApply, false, "applied upstream catalog position in chunkdb.follow"},
         {"quorum_failover", kFeatureQuorumFailover, false, "fenced replication group membership", false},
         {"shared_durability_log", kFeatureSharedDurabilityLog, true, "table-local shared durability segments", false},
+        {"range_parts", kFeatureRangeParts, false, "ranges of a cluster and the parts of sharded tables", false},
     });
     // SHOW STATUS and chunkdb_verify already report messages before slot_partitions.
     const auto partitions = std::ranges::find(features, kFeatureSlotPartitions, &FeatureDefinition::incompat);

@@ -15,6 +15,7 @@
 #include "crypto.hpp"
 #include "feature_flags.hpp"
 #include "feed_slot_records.hpp"
+#include "range_records.hpp"
 
 namespace chunkdb {
 
@@ -195,6 +196,9 @@ struct ChangeEntry {
     std::optional<ChangeMigration> migration{};
     // Incompatible feature bits to set, 0 for none.
     std::uint32_t features = 0U;
+    // The change of the range records that the tables of this entry, all parts of
+    // sharded tables, come or go with.
+    std::optional<RangeEntry> ranges{};
     friend bool operator==(const ChangeEntry&, const ChangeEntry&) = default;
 };
 
@@ -203,7 +207,7 @@ struct ChangeEntry {
 // work without them. It never gets the shared durability log and the archive.
 inline constexpr std::uint32_t kReplicatedFeatures = kFeatureFeedSlots | kFeatureMigrations | kFeatureTableLineage |
     kFeatureSlotFilters | kFeatureActivation | kFeatureSlotPartitions | kFeatureMessages | kFeatureSecondaryIndexes |
-    kFeatureWriteTags | kFeatureCatalogApply;
+    kFeatureWriteTags | kFeatureCatalogApply | kFeatureRangeParts;
 
 // They throw as the functions of a write entry do.
 [[nodiscard]] std::vector<std::uint8_t> EncodeChangeEntry(const ChangeEntry& entry);
@@ -233,6 +237,13 @@ struct UsersDigests {
 // Moves the digest that the log reached before an entry to the one after it.
 // Throws std::runtime_error if the entry changes other users than those.
 void FollowUsers(const DirectoryLogEntry& entry, crypto::Sha256Digest* users);
+// The digests of the range records around an entry that changes them, alone or
+// with their parts. Nothing for every other entry.
+struct RangesDigests {
+    crypto::Sha256Digest before{};
+    crypto::Sha256Digest after{};
+};
+[[nodiscard]] std::optional<RangesDigests> RangesDigestsOf(const DirectoryLogEntry& entry);
 // The feature bits that an entry sets, 0 for every other entry.
 [[nodiscard]] std::uint32_t FeaturesOf(const DirectoryLogEntry& entry);
 // The lowest kReplicationEntryVersion of a program that can store the entry, an
@@ -295,10 +306,11 @@ inline constexpr std::size_t kSlotProgressHeaderBytes = 12U;
 [[nodiscard]] SlotProgressEntry DecodeSlotProgressEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsSlotProgressEntry(const DirectoryLogEntry& entry) noexcept;
 
-// Any of the four kinds. The others are election records.
+// Any of these kinds, or a change of the ranges (range_records.hpp). The others
+// are election records.
 [[nodiscard]] inline bool IsTableEntry(const DirectoryLogEntry& entry) noexcept {
     return IsWriteEntry(entry) || IsMaintenanceEntry(entry) || IsDefinitionEntry(entry) ||
-        IsSlotProgressEntry(entry);
+        IsSlotProgressEntry(entry) || IsRangeEntry(entry) || IsRangeImportEntry(entry);
 }
 // Throws for a table entry that this version cannot apply.
 void CheckTableEntry(const DirectoryLogEntry& entry);

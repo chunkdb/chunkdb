@@ -21,3 +21,4 @@ The rollback backup is the one to keep if you may return to a binary that lacks 
 | `0x4000` | `wal_archive_time` | Directory: durable time floor for certified WAL archive bounds. | Before the feature was enabled. |
 | `0x8000` | `quorum_failover` | Directory: sealed genesis decision, persisted replication membership, directory log and sealed genesis inventory. | Before publication of the checked feature activation decision. A binary without the feature refuses a surviving decision or manifest bit. |
 | `0x10000` | `shared_durability_log` | Table: [shared redo segments and settled prefix](../storage-format/shared-durability-log.md). | Before the table manifest claims the feature. |
+| `0x20000` | `range_parts` | Directory: [ranges of a cluster](../storage-format/ranges.md). Tables: the range of a part. | Before the feature was enabled. |

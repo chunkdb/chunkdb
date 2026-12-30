@@ -57,6 +57,11 @@ struct ChangeMigration;
 class UserRegistry;
 class DecidedUsersChange;
 struct Users;
+struct RangeRecords;
+struct TablePart;
+class RangeStore;
+struct HeldTables;
+using RangeId = std::uint64_t;
 
 class ProcessLock;
 class TxnGroupJournal;
@@ -81,6 +86,10 @@ inline constexpr std::size_t kMaxTableNameLength = 64;
 // Table names become directory names: `[a-z0-9][a-z0-9_-]{0,63}`, and not a
 // Windows device name (con, prn, aux, nul, com0-com9, lpt0-lpt9).
 [[nodiscard]] bool IsValidTableName(std::string_view name) noexcept;
+// Whether tables/ can have a table directory of this name: a table name, or the
+// hidden name of a part of a sharded table (docs/storage-format/ranges.md),
+// which no statement can use.
+[[nodiscard]] bool IsTableDirectoryName(std::string_view name);
 // Throws std::invalid_argument stating the rule when `name` breaks it.
 void RequireValidTableName(std::string_view name);
 // A name a new table cannot take: WATCH CATALOG reserves it. A table of this
@@ -185,6 +194,9 @@ struct CatalogConfig {
     std::function<void()> replication_transport_check{};
     // For a directory that is a member of a replication group, and only for one.
     std::shared_ptr<const ReplicationOptions> replication{};
+    // The directory becomes a replication group next. Every other standalone
+    // catalog refuses one that has ranges of a cluster.
+    bool precedes_group = false;
     // Ends the start between two tables, between two entries of the log and
     // during the scan of a table for an index from the log.
     std::stop_token startup_stop{};
@@ -379,6 +391,9 @@ class Table : public std::enable_shared_from_this<Table> {
     // under ddl_mutex_.
     void RequireLocalDdl(std::string_view verb) const;
     [[nodiscard]] const std::optional<TableLineage>& lineage() const noexcept { return lineage_; }
+    // The range of a part of a sharded table, or null for any other table. It
+    // never changes.
+    [[nodiscard]] const TablePart* part() const noexcept { return part_.get(); }
     // Changes when the table's columns change.
     [[nodiscard]] Geometry geometry() const;
     [[nodiscard]] TableInfo Info(bool include_build = false) const;
@@ -617,6 +632,7 @@ class Table : public std::enable_shared_from_this<Table> {
     mutable std::mutex file_stats_mutex_;
     FileStats file_stats_{};
     const std::optional<TableLineage> lineage_;
+    const std::shared_ptr<const TablePart> part_;
     const bool follower_;
     const std::size_t feed_buffer_bytes_;
     std::atomic<std::size_t> effective_feed_buffer_bytes_;
@@ -760,6 +776,7 @@ enum class CatalogChange : std::uint8_t {
     kSlot,
     kMigration,
     kFeature,
+    kParts,  // Sharded tables and the parts of a range that comes or goes.
 };
 
 // The tables of one data directory (docs/storage-format/directory-layout.md):
@@ -807,6 +824,18 @@ class TableCatalog {
     // statement, which looks first whether there is anything to do.
     [[nodiscard]] bool ChangeFeatures(const ChangeEntry& entry, bool decided);
     void RequireMembersKnow(std::uint32_t features) const;
+    // The parts of an entry that come and go, with the records of their ranges
+    // and the rights on a table that goes (table_catalog_ranges.cpp). On the
+    // leader the entry is a plan. Then the version floor and the users join it.
+    void MakePartsChange(ChangeEntry entry, std::shared_ptr<const RangeRecords> made = {});
+    // Throws FeatureAdmissionError unless the directory has range_parts.
+    void RequireRangeParts() const;
+    // The tables that this member serves, parts and others.
+    [[nodiscard]] HeldTables HeldNow() const;
+    // Throws std::runtime_error unless the tables are those that the ranges name.
+    void CheckRanges() const;
+    // A table of its own cannot have the name of a sharded one.
+    void RequireUnshardedName(std::string_view name) const;
     // Sets the bits in the directory manifest, which also holds the vote.
     void PublishDirectoryFeatures(std::uint32_t features);
     // Publishes the one index that `image` has beyond the table, from a scan
@@ -904,6 +933,23 @@ class TableCatalog {
     // replication group takes it on the leader of `session_term` only, as one
     // entry of its log.
     void ChangeDirectory(CatalogChange kind, std::uint64_t session_term, const std::function<void()>& change);
+    // What this member's group knows of the ranges of a cluster, after the last
+    // entry that is applied here (docs/storage-format/ranges.md). Never null.
+    // The records name a new part only once Find returns it, and a part that goes
+    // stays there until they no longer do.
+    [[nodiscard]] std::shared_ptr<const RangeRecords> Ranges() const;
+    // Changes the records together with the parts that come and go with them, as
+    // one entry of the log. Runs inside ChangeDirectory on the leader. `step`
+    // returns the next records, or nothing if there is nothing to do, and must
+    // not wait. `define` gives the geometry, the columns, the options and the
+    // indexes of a new part. For a range that is imported this is the manifest of
+    // the part that it is a copy of, with its epoch. The new epoch, the range and
+    // the features are set here. The rights on a table that goes go with it.
+    // False without a change. Throws TableArgumentError with range_busy if the
+    // records changed meanwhile, and what `step` throws.
+    using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
+    using PartDefinition = std::function<StoreManifest(const std::string& table, RangeId range)>;
+    [[nodiscard]] bool ChangeParts(const RangeStep& step, const PartDefinition& define);
     // CREATE SLOT and DROP SLOT on this very table, also when it has another name
     // by then (table_catalog_slots.cpp). In a group they run inside
     // ChangeDirectory. The arguments are those of Table::CreateFeedSlot.
@@ -1143,6 +1189,8 @@ class TableCatalog {
     [[nodiscard]] std::filesystem::path DroppedDir() const;
     void OpenDataDirManifest();
     std::unique_ptr<ReplicationGroup> replication_group_{};
+    // On a member of a replication group.
+    std::unique_ptr<RangeStore> ranges_{};
     // Raises the data directory's version floor (chunkdb.manifest) durably,
     // under operations_mutex_ or at startup.
     void RaiseVersionFloor(std::uint64_t floor);

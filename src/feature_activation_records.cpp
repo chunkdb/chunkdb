@@ -42,7 +42,7 @@ void ValidateStructure(const FeatureActivationJournal& journal) {
     std::string_view previous;
     std::set<StoreId> epochs;
     for (const auto& target : journal.tables) {
-        if (!IsValidTableName(target.name)) Bad("invalid table name");
+        if (!IsTableDirectoryName(target.name)) Bad("invalid table name");
         if (!previous.empty() && previous >= target.name) Bad("tables are duplicated or unordered");
         if (target.table_id == StoreId{}) Bad("zero table identity");
         if (!epochs.insert(target.table_id).second) Bad("duplicate table epoch");
@@ -140,7 +140,7 @@ Participants ValidateParticipants(const std::filesystem::path& root, const Featu
     // are not tables. Listing or inspection errors never become an empty set.
     for (const auto& entry : std::filesystem::directory_iterator(tables_dir)) {
         const auto name = entry.path().filename().string();
-        if (!IsValidTableName(name)) continue;
+        if (!IsTableDirectoryName(name)) continue;
         if (entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
         inventory.emplace(name, entry.path());
         if (inventory.size() > kMaxFeatureJournalTables) Bad("too many tables");

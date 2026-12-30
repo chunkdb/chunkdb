@@ -106,7 +106,7 @@ bool DeferredPayload(const std::filesystem::path& relative) {
     if (extension != ".wal" && extension != ".chk") return false;
     const auto large = relative.parent_path();
     const auto table = large.parent_path();
-    if (table.parent_path() != "tables" || !IsValidTableName(table.filename().string())) return false;
+    if (table.parent_path() != "tables" || !IsTableDirectoryName(table.filename().string())) return false;
     const auto leaf = relative.stem().string();
     const auto parent = large.filename().string();
     ChunkCoord coord;
@@ -119,7 +119,7 @@ bool ArchivedPayload(const std::filesystem::path& relative) {
     const auto archive = relative.parent_path();
     const auto table = archive.parent_path();
     return archive.filename() == kFeedArchiveDirName && table.parent_path() == "tables" &&
-        IsValidTableName(table.filename().string());
+        IsTableDirectoryName(table.filename().string());
 }
 
 std::vector<std::uint8_t> GenesisManifest(const DataDirManifest& manifest) {
@@ -307,7 +307,7 @@ void ReplicationGenesis::ConvertSharedLogs(const std::filesystem::path& root, co
     RequirePlainPath(tables, true);
     std::vector<std::filesystem::path> paths;
     for (const auto& entry : std::filesystem::directory_iterator(tables)) {
-        if (!IsValidTableName(entry.path().filename().string()) ||
+        if (!IsTableDirectoryName(entry.path().filename().string()) ||
             entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
         RequirePlainPath(entry.path(), true);
         paths.push_back(entry.path());

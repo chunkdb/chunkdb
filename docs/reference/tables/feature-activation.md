@@ -21,6 +21,7 @@ These features start disabled:
 | `shared_durability_log` | By default on new `fsync-wal` tables. See [below](#shared-durability-log). |
 | `wal_archive` | Starting a writer with WAL archiving. |
 | `wal_archive_time` | ENABLE FEATURE, for [restores to a point in time](../../BACKUP.md). |
+| `range_parts` | ENABLE FEATURE in a replication group. The group can then keep [ranges of sharded tables](../../storage-format/ranges.md). No statement makes them yet. |
 | `quorum_failover` | Only by the [creation of a replication group](../server/replication-group.md#create-a-group). |
 
 `catalog_revision` keeps the [catalog revision](../feed/watch-catalog.md#watch-catalog) across restarts from the next start after it is enabled.
@@ -42,7 +43,7 @@ In a [replication group](../server/replication-group.md#take-writes-with-a-quoru
 
 Upgrade every member first. Each voter must have been connected to the leader since the last election and know the feature. A learner that is away does not matter. The error names the members that stand in the way.
 
-A feature that tables have too closes all tables on each member until its files are written. Running statements finish first. `migrations`, `secondary_indexes` and `catalog_apply` close no table.
+A feature that tables have too closes all tables on each member until its files are written. Running statements finish first. `migrations`, `secondary_indexes`, `catalog_apply` and `range_parts` close no table.
 
 A feature that closes the tables is refused with `reason=index_build_in_progress` while the leader builds an index.
 
@@ -60,7 +61,7 @@ The server checks the feature name first, then `startup_required`, `feature_requ
 | INVALID_ARGUMENT reason=feature_disabled | Another statement needs the feature named by `feature`. |
 | INVALID_ARGUMENT reason=feature_required | Enable the feature named by `feature` first. |
 | INVALID_ARGUMENT reason=unknown_feature | The server has no feature of that name. |
-| INVALID_ARGUMENT reason=feature_unavailable | A replication group cannot use the feature named by `feature`. |
+| INVALID_ARGUMENT reason=feature_unavailable | A replication group cannot use the feature named by `feature`, or only a group can. |
 | INVALID_ARGUMENT reason=member_feature | The members in the text have not said that they know the feature. Start or upgrade them. |
 | INVALID_ARGUMENT reason=startup_required | `quorum_failover` is enabled only by a start that creates or joins a replication group. |
 | OUTCOME_UNKNOWN stage=barrier_sync | Syncing a table before activation failed. The feature is not enabled, and that table is fenced until RECOVER TABLE. |

@@ -591,6 +591,10 @@ int main(int argc, char** argv) {
     indexed.features.incompat |= kFeatureSecondaryIndexes;
     indexed.indexes.push_back({.name = "by_value", .id = 1U, .column_id = manifest.schema.columns.front().id});
     Fixture("manifest", "indexed-table", SerializeStoreManifest(indexed));
+    auto part = manifest;
+    part.features.incompat |= kFeatureRangeParts;
+    part.part = TablePart{.map = "terrain", .dims = 2U, .range = 7U, .box = {}, .parent_epoch = {5U}};
+    Fixture("manifest", "part-table", SerializeStoreManifest(part));
     Fixture("slots", "active-lost", SerializeFeedSlotRecords(
         {fuzz::kId, 987U, {{"consumer_1", 123U, false}, {"lost", 456U, true}}}));
     Fixture("slots", "owned-filtered", SerializeFeedSlotRecords({fuzz::kId, 987U,

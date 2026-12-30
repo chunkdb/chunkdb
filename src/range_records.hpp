@@ -31,6 +31,8 @@ inline constexpr std::size_t kMaxLocalRanges = 16384U;
 inline constexpr std::size_t kMaxRangeChanges = 512U;
 inline constexpr std::size_t kMaxUnknownRangeRecords = 65536U;
 inline constexpr std::size_t kMaxRangeFileBytes = 64U * 1024U * 1024U;
+// Without the header and the checksum. Records that have a digest fit the file.
+inline constexpr std::size_t kMaxRangeRecordsBytes = kMaxRangeFileBytes - 44U;
 
 // An optional field of a later version. A member that does not know the type
 // keeps the bytes, because it writes the whole record again.
@@ -194,18 +196,25 @@ struct RangeEntry {
     friend bool operator==(const RangeEntry&, const RangeEntry&) = default;
 };
 
-// Throws std::invalid_argument if nothing changes.
-[[nodiscard]] RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after);
+// Throws std::invalid_argument if nothing changes. `known` is the digest of the
+// records before, for a caller that has it.
+[[nodiscard]] RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after,
+    const crypto::Sha256Digest* known = nullptr);
 // The records after the entry, also if they have it already: a stop between the
 // file and the applied position repeats the entry. Throws std::runtime_error
-// for any other records.
-[[nodiscard]] RangeRecords ApplyRangeEntry(const RangeRecords& records, const RangeEntry& entry);
+// for any other records. `known` is their digest, for a caller that has it.
+[[nodiscard]] RangeRecords ApplyRangeEntry(const RangeRecords& records, const RangeEntry& entry,
+    const crypto::Sha256Digest* known = nullptr);
 
 [[nodiscard]] std::vector<std::uint8_t> EncodeRangeEntry(const RangeEntry& entry);
 // Skips sections that their writer marked as optional. The bytes stay in the
 // log.
 [[nodiscard]] RangeEntry DecodeRangeEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsRangeEntry(const DirectoryLogEntry& entry) noexcept;
+// Whether the entry adds, changes or removes the record of a sharded table, and
+// the names of those that it removes.
+[[nodiscard]] bool ChangesTables(const RangeEntry& entry) noexcept;
+[[nodiscard]] std::vector<std::string> RemovedTables(const RangeEntry& entry);
 
 struct ImportChunk {
     ChunkCoord coord{};

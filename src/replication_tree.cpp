@@ -68,7 +68,7 @@ void CheckName(std::string_view name) {
         const auto component = name.substr(0U, slash);
         if (component.empty() || component.size() > 255U || component.back() == '.' || LocalOnly(component) ||
             component == ".chunkdb.durability" || component == kNativeWalConversionFileName ||
-            (first && !IsValidTableName(component)) ||
+            (first && !IsTableDirectoryName(component)) ||
             !std::ranges::all_of(component, [](char c) {
                 return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                     c == '_' || c == '-' || c == '.';

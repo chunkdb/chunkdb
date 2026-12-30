@@ -1,6 +1,6 @@
 # Ranges of a cluster
 
-A cluster divides chunk space into ranges and gives each range to one [replication group](replication-membership.md). This page describes the records of the ranges, the file and the log entries that hold them, and the steps of a split or a move. No server version writes them yet, and no feature bit admits them.
+A cluster divides chunk space into ranges and gives each range to one [replication group](replication-membership.md). This page describes the records of the ranges, the file and the log entries that hold them, and the steps of a split or a move. The incompatible [feature bit](feature-flags.md) `range_parts` (`0x20000`) admits the file, the entry `CKMR` and the parts. Only a replication group can enable it. No statement changes ranges yet, and no server version writes or applies the entry `CKMI`.
 
 Integers are little-endian, and signed ones are two's complement. A text is a length (`u8`) and that many bytes. A range ID and a change ID are `u64` and never 0. A cluster, a group and a table epoch have 16 bytes, not all zero.
 
@@ -24,7 +24,9 @@ A range never changes its box or its group. A split or a move ends the range and
 | 4 | Records in ascending order of type and key |
 | 5 | CRC32 of every preceding byte (`u32`) |
 
-The file has at most 64 MiB. Without a cluster it has no records.
+The file has at most 64 MiB, so the records have at most 44 bytes less. Without a cluster it has no records.
+
+A member writes an empty file right before it sets the feature bit of its directory, so a directory with the bit always has the file. Only a joined member that waits for its first copy lacks it. The file is replaced atomically and synced before anything that follows from it. A member whose file is missing, damaged, of another directory or different from its log does not start.
 
 ## Records
 
@@ -67,17 +69,41 @@ A body ends with optional extensions in ascending type order: type (`u16`), flag
 | 4 | Last change that the range took part in (`u64`), or 0 |
 | 5 | Number of the last freeze (`u64`), or 0 |
 | 6 | Range and group that it came from (`u64`, 16 bytes), or zeros |
-| 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order, at most 64 |
+| 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order, at most 64. None once the data is gone |
 | 8 | Where this range ends, in the same form. Only while it is frozen or retired |
 | 9 | Successors: count (`u8`, 0 to 2) and parts |
 
 Two ranges of the same map that are serving or frozen never have a chunk in common. An importing range can lie inside the range that it comes from.
 
+## Parts
+
+A group keeps the chunks that one range has of one table in a table directory of its own, a part. Its name is the name of the table, a dot and the range ID in 16 lowercase hexadecimal digits, for example `tables/world.0000000000000007`. No statement accepts such a name.
+
+The [table manifest](table-manifest.md) of a part has the feature bit `range_parts` and option 19. The option never changes, also not in a restore.
+
+| Order | Field of option 19 |
+|---|---|
+| 1 | Name of the map (text), dimensions (`u8`), range ID (`u64`) |
+| 2 | Box |
+| 3 | Epoch of the part that this one is a copy of (16 bytes), or zeros |
+
+The records say which parts a group has: one for each table of the map in every range that is importing, serving or frozen. A retired range keeps the parts of the tables that it ends with until its data is gone. A frozen range names the end of each of its tables. No other table has the name of a sharded one.
+
+So a part comes or goes only with the record that asks for it. A [definition entry](replication-log.md#definition-entries) has both: the complete `CKMR` entry in section 8, and the manifest or the drop of each part. `CKMR` as an entry of its own leaves every part and every table record in place. Before a member stores an entry it applies the records to those that its log reached, and refuses an entry whose parts are not the ones that the new records ask for. Only the epochs of parts that stay need the directories, so the leader alone compares them, before it stages the entry. A member does not start if its directories differ from the records.
+
+A table goes while no range of its map changes. A retired range then still keeps its part of the table until its data is gone, and a later table of the name gets higher versions than that part has.
+
+The parts of one transaction are in one range, and no table without a map is among them. The entry, the frames, the retained result and the feed name such a table by its own name, not by the name of the part. The name is unique in the transaction, and the epoch beside it names the part, also on a member that later has other ranges of the table.
+
+The leader makes at most 1,024 parts in a group and 64 in one entry.
+
+A group gives a part new revisions only while its own group ID is that of the cluster record and the range is serving. A write to a chunk outside the box is refused.
+
 ## Log entries
 
 Both entries begin with their magic, version `1` (`u16`) and a reserved zero (`u16`). Sections follow, each with a type (`u16`), flags (`u16`), length (`u32`) and bytes. Flag bit 0 marks a section that a member must understand, and every other flag bit is refused. A section appears once. An entry has at most 20 MiB.
 
-`CKMR` changes records. Section 1 has two SHA-256 digests, of all records before and after the entry. They cover the records as the file has them, without the header, because the header differs between members. Section 2 has the changed records in their complete form. The records ascend as in the file, and the two digests differ. Flag bit 1 of a record removes it, and its body is empty then. A member whose records already have the second digest has applied the entry before.
+`CKMR` changes records. A definition entry can have it as a section. Section 1 has two SHA-256 digests, of all records before and after the entry. They cover the records as the file has them, without the header, because the header differs between members. Section 2 has the changed records in their complete form. The records ascend as in the file, and the two digests differ. Flag bit 1 of a record removes it, and its body is empty then. A member whose records already have the second digest has applied the entry before.
 
 `CKMI` copies a piece of one table into a new range.
 

@@ -19,6 +19,7 @@
 
 namespace chunkdb {
 
+struct RangeRecords;
 struct ReceivedSnapshot;
 
 using ElectionClock = std::chrono::steady_clock;
@@ -464,9 +465,11 @@ class ReplicationElection {
     // Puts one write entry at the end of the leader's log, or answers why
     // not. Staging does not wait for the disk or the network. An entry that
     // enables features or needs a later entry version than the first gets
-    // member_feature while EveryVoterKnows is false for them.
+    // member_feature while EveryVoterKnows is false for them. `ranges` are the range
+    // records that the leader made an entry from, so that it need not apply the entry
+    // to get them.
     [[nodiscard]] std::string_view StageWrite(std::uint64_t session_term, std::vector<std::uint8_t> payload,
-        DirectoryLogPosition& position);
+        DirectoryLogPosition& position, std::shared_ptr<const RangeRecords> ranges = {});
     // Writes and syncs every staged entry as one batch. False without work.
     // Throws when the log failed; this member is then fenced.
     bool SyncLog();

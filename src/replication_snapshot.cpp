@@ -17,6 +17,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "durability_io.hpp"
 #include "migrations_records.hpp"
+#include "range_store.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_members.hpp"
 #include "shared_file_input.hpp"
@@ -38,6 +39,7 @@ constexpr std::uint16_t kSnapshotVersion = 4U;
 // that its writer marked as required.
 constexpr std::uint16_t kLedgerSection = 1U;
 constexpr std::uint16_t kFeaturesSection = 2U;
+constexpr std::uint16_t kRangesSection = 3U;
 constexpr std::uint16_t kRequiredSection = 1U;
 
 [[noreturn]] void Invalid(std::string_view reason) {
@@ -79,7 +81,7 @@ class Reader {
         table.first = Text(static_cast<std::size_t>(Number(1U)));
         std::ranges::copy(Take(table.second.size()), table.second.begin());
         if (table.first.empty() != (table.second == StoreId{}) ||
-            (!table.first.empty() && !IsValidTableName(table.first)))
+            (!table.first.empty() && !IsTableDirectoryName(table.first)))
             Invalid("invalid table name or epoch");
         return table;
     }
@@ -118,6 +120,8 @@ void PutCommits(Bytes& bytes, const RetainedCommits& commits) {
     Bytes features;
     WriteLe32(features, commits.features);
     section(kFeaturesSection, features);
+    // Older members know no such section, and a group without ranges has none.
+    if ((commits.features & kFeatureRangeParts) != 0U) section(kRangesSection, commits.ranges);
 }
 
 // Reads to the end of the input.
@@ -148,11 +152,16 @@ RetainedCommits TakeCommits(Reader& input) {
             Reader section(content);
             commits.features = section.Length();
             features = true;
+        } else if (type == kRangesSection) {
+            if (content.empty() || content.size() > kMaxRangeFileBytes) Invalid("invalid length of the ranges");
+            commits.ranges.assign(content.begin(), content.end());
         } else if (flags == kRequiredSection) {
             Invalid("unknown required snapshot section");
         }
     }
     if (!ledger || !features) Invalid("a required snapshot section is missing");
+    if (((commits.features & kFeatureRangeParts) != 0U) != !commits.ranges.empty())
+        Invalid("the ranges and the feature range_parts must both be present or absent");
     return commits;
 }
 
@@ -192,7 +201,7 @@ TableNamespace ReadTableNamespace(const Path& tables) {
         if (name == ".chunkdb.lock") continue;
         RequirePlainPath(entry.path(), true);
         const auto manifest = ReadStoreManifest(entry.path());
-        if (!manifest || !IsValidTableName(name)) Invalid("missing table manifest or invalid table name");
+        if (!manifest || !IsTableDirectoryName(name)) Invalid("missing table manifest or invalid table name");
         if (!epochs.insert(manifest->store_id).second) Invalid("table epoch appears twice");
         names.emplace(name, manifest->store_id);
     }
@@ -202,7 +211,12 @@ TableNamespace ReadTableNamespace(const Path& tables) {
 void ReadDirectoryRecords(const Path& root, RetainedCommits* commits) {
     commits->ledger = ReadOptionalRegularFile(root / kMigrationsFileName, kMaxMigrationRecordsBytes,
         "migration ledger").value_or(Bytes{});
-    commits->features = ReadDataDirManifest(root).value().features.incompat;
+    const auto manifest = ReadDataDirManifest(root).value();
+    commits->features = manifest.features.incompat;
+    if ((commits->features & kFeatureRangeParts) == 0U) return;
+    const auto ranges = ReadRangeFile(root, manifest.data_dir_id);
+    if (!ranges) Invalid("source has no ranges");
+    commits->ranges = EncodeRangeFile(*ranges);
 }
 
 Bytes EncodeReplicationSnapshot(const Path& root, const ReplicationMembership& membership,
@@ -440,6 +454,16 @@ void PublishStagedCommits(const Path& root, const Path& stage, const DataDirMani
     if (!commits.ledger.empty() &&
             commits.ledger != ReadOptionalRegularFile(ledger, kMaxMigrationRecordsBytes, "migration ledger"))
         AtomicWrite(ledger, commits.ledger, true, true);
+    if (!commits.ranges.empty()) {
+        // The header names the directory, so each member has its own.
+        auto ranges = DecodeRangeFile(commits.ranges);
+        ranges.directory = manifest.data_dir_id;
+        const auto path = root / kRangesFileName;
+        CleanupAtomicTmpArtifacts(path, true);
+        AtomicWrite(path, EncodeRangeFile(ranges), true, true, nullptr, nullptr, false,
+            [] { CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_BEFORE_RANGES_ONCE"); },
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_AFTER_RANGES_ONCE");
+    }
     if (commits.last_txn == 0U) return;
     SettleManagedTxnFiles(root, *manifest.commit_owner);
     PublishManagedTxnFiles(root, *manifest.commit_owner, commits.last_txn, commits.requests);

@@ -246,9 +246,26 @@ A restart that finds the marker makes every part again that is missing, syncs th
 
 After an unknown outcome repeat the statement on the current leader. It answers `skipped` if the migration was applied and applies it otherwise.
 
+## Ranges
+
+With the feature `range_parts` a group keeps [ranges of a cluster](../storage-format/ranges.md) in `chunkdb.ranges`, and one table directory, a part, for each table in each range. After every entry of the log the parts are exactly those that the records ask for.
+
+A change that leaves the parts in place, such as the freeze of a range, is an entry `CKMR`. The leader keeps the records after the last entry of its log and makes the next ones from them under the order mutex, so no write enters the log between the decision and its entry. Like a write, it first waits for a handover that is under way and for room in the log. The applying thread replaces the file and syncs it. It writes no marker and closes no table. The file names its last entry, and that entry is committed. A restart applies only later ones.
+
+A change that adds or removes parts is a definition entry with the new records in a section of its own. It runs like a `DROP TABLE`, for all of its parts together:
+
+1. Plan the entry from the leader's records: the manifests of the new parts, the parts that go and the grants of a table that goes. If other records enter the log before the entry, it is refused with `range_busy`, and nothing has changed.
+2. Close the parts that go, make each new part in a private directory and stage the entry.
+3. In its turn write the marker, move the new parts into `tables/`, replace `chunkdb.ranges`, move the old parts away and publish the users.
+4. Open the new parts, show the new records and end the watches and statements of the old parts.
+
+A crash between two of these steps leaves the marker, and the restart makes what is missing. After the redo the start compares the parts with the records once more.
+
+Only `NextRevision` gives a table a revision. It refuses a part while this group does not serve its range, so no write, expiry, collection, compaction or change of columns can follow a freeze in the log or run on a part that is still a copy. The leader reads such a part for empty chunks once its range serves again.
+
 ## The change marker
 
-A compaction, a change of a definition, a rename, a swap, a migration, a change of a slot, of users or of features is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then, and their writes and slot positions are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
+A compaction, a change of a definition, a rename, a swap, a migration, a change of a slot, of users, of features or of ranges with their parts is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then, and their writes and slot positions are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
 
 The marker stays until the next change. It says that its entry is committed, that every change before it is finished, and that the earlier writes and slot positions of its tables are durable. A member that failed therefore begins no other change before its restart. A marker at or below the applied position says nothing more.
 

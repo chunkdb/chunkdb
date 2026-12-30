@@ -58,7 +58,8 @@ constexpr std::size_t kReplicationOriginBytes = 100U;
 [[nodiscard]] bool IsKnownTableManifestType(std::uint16_t type) noexcept {
     return IsKnownTableOptionType(type) || type == kOptionParentEpoch ||
            type == kOptionForkRevision || type == kOptionCommitOwnerScope || type == kOptionFollower ||
-           type == kOptionNameFloor || type == kOptionSecondaryIndexes || type == kOptionPrefixIndexes;
+           type == kOptionNameFloor || type == kOptionSecondaryIndexes || type == kOptionPrefixIndexes ||
+           type == kOptionTablePart;
 }
 
 void RequireOwnerScope(const FeatureFlags& features, const std::optional<CommitOwnerScope>& scope,
@@ -273,6 +274,34 @@ void ExtractIndexDefinitions(StoreManifest* manifest) {
     manifest->options = std::move(options);
 }
 
+void RequireValidPart(const StoreManifest& manifest) {
+    if (((manifest.features.incompat & kFeatureRangeParts) != 0U) != manifest.part.has_value())
+        throw std::invalid_argument("range_parts feature and the range of a part must both be present or absent");
+    if (!manifest.part) return;
+    if (manifest.follower) throw std::invalid_argument("a part of a sharded table is no follower");
+    if (manifest.geometry.dims < manifest.part->dims)
+        throw std::invalid_argument("a part of a sharded table lacks an axis of its map");
+}
+
+// Moves the owned range of a part out of the options area.
+void ExtractTablePart(StoreManifest* manifest) {
+    std::vector<std::uint8_t> options;
+    options.reserve(manifest->options.size());
+    for (std::size_t at = 0; at < manifest->options.size();) {
+        const auto length = ReadLe16(manifest->options, at + 2U);
+        const auto next = at + kOptionEntryHeaderSize + length;
+        if (ReadLe16(manifest->options, at) == kOptionTablePart) {
+            if (manifest->part) throw std::runtime_error("the range of a part appears twice");
+            manifest->part = DecodeTablePart(std::span(manifest->options).subspan(at + kOptionEntryHeaderSize, length));
+        } else {
+            options.insert(options.end(), manifest->options.begin() + static_cast<std::ptrdiff_t>(at),
+                manifest->options.begin() + static_cast<std::ptrdiff_t>(next));
+        }
+        at = next;
+    }
+    manifest->options = std::move(options);
+}
+
 // Walks a TLV options area: every entry must lie inside it, and an entry of a
 // type `is_known` rejects is allowed only when the manifest carries a feature
 // this build does not know (which may own that type).
@@ -476,6 +505,8 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
     RequireNoRawOption(manifest.options, kOptionCommitOwnerScope);
     RequireNoRawOption(manifest.options, kOptionSecondaryIndexes);
     RequireNoRawOption(manifest.options, kOptionPrefixIndexes);
+    RequireNoRawOption(manifest.options, kOptionTablePart);
+    RequireValidPart(manifest);
     if ((manifest.features.incompat & kFeatureChunkModel) == 0)
         throw std::invalid_argument("table manifest lacks chunk_model feature");
     const auto chunk_schema = manifest.chunk_schema ? *manifest.chunk_schema : EmptyChunkSchemaFor(manifest.schema);
@@ -495,10 +526,12 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
     const bool with_prefix = std::any_of(manifest.indexes.begin(), manifest.indexes.end(),
         [](const auto& index) { return index.prefix != 0U; });
     const auto indexes = EncodeIndexDefinitions(manifest, with_prefix);
+    const auto part = manifest.part ? EncodeTablePart(*manifest.part) : std::vector<std::uint8_t>{};
     const auto owned_bytes = (manifest.lineage ? (manifest.lineage->partial_restore ? 33U : 32U) : 0U)
         + (manifest.commit_owner ? 44U : 0U)
         + (manifest.follower ? 12U : 0U) + (manifest.name_floor != 0U ? 12U : 0U)
-        + (indexes.empty() ? 0U : kOptionEntryHeaderSize + indexes.size());
+        + (indexes.empty() ? 0U : kOptionEntryHeaderSize + indexes.size())
+        + (part.empty() ? 0U : kOptionEntryHeaderSize + part.size());
     if (manifest.options.size() > kStoreManifestMaxSize - owned_bytes)
         throw std::invalid_argument("store manifest options and schema are too large");
     const auto options_size = manifest.options.size() + owned_bytes;
@@ -548,6 +581,11 @@ std::vector<std::uint8_t> SerializeStoreManifest(const StoreManifest& manifest) 
         WriteLe16(bytes, with_prefix ? kOptionPrefixIndexes : kOptionSecondaryIndexes);
         WriteLe16(bytes, static_cast<std::uint16_t>(indexes.size()));
         bytes.insert(bytes.end(), indexes.begin(), indexes.end());
+    }
+    if (!part.empty()) {
+        WriteLe16(bytes, kOptionTablePart);
+        WriteLe16(bytes, static_cast<std::uint16_t>(part.size()));
+        bytes.insert(bytes.end(), part.begin(), part.end());
     }
     WriteLe32(bytes, static_cast<std::uint32_t>(schema.size()));
     bytes.insert(bytes.end(), schema.begin(), schema.end());
@@ -652,8 +690,10 @@ StoreManifest ParseStoreManifest(const std::vector<std::uint8_t>& bytes) {
     DecodeLineage(&manifest);
     DecodeFollowerAndNameFloor(&manifest);
     ExtractIndexDefinitions(&manifest);
+    ExtractTablePart(&manifest);
     try {
         ValidateIndexDefinitions(manifest);
+        RequireValidPart(manifest);
         RequireValidExpireColumn(DecodeTableOptions(manifest.options), manifest.schema);
     } catch (const std::invalid_argument& e) {
         throw std::runtime_error(std::string("invalid options: ") + e.what());

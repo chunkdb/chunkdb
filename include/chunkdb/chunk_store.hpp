@@ -65,6 +65,7 @@ struct ChunkIndexRecord;
 struct ArchiveSyncs;
 struct WriteEntry;
 struct MaintenanceEntry;
+struct TablePart;
 struct ManagedCommit;
 class ReplicationWrites;
 struct VersionClockWaitTestHook;
@@ -945,6 +946,8 @@ class ChunkStore {
         return stored < name_floor_ && stored != 0U ? name_floor_ : stored;
     }
     [[nodiscard]] std::uint64_t name_floor() const noexcept { return name_floor_; }
+    // The range of a part of a sharded table, or null for any other table.
+    [[nodiscard]] const TablePart* part() const noexcept { return part_.get(); }
     [[nodiscard]] const FeatureFlags& features() const noexcept { return features_; }
     [[nodiscard]] const std::filesystem::path& data_dir() const noexcept { return data_dir_; }
     [[nodiscard]] DurabilityMode durability_mode() const noexcept { return durability_mode_; }
@@ -1865,6 +1868,7 @@ class ChunkStore {
     std::mutex replication_apply_mutex_;
     // The effective name floor (ReportedVersion); 0 for followers or when absent.
     std::uint64_t name_floor_ = 0;
+    std::shared_ptr<const TablePart> part_{};
     FeatureFlags features_{};
     std::uint64_t snapshot_generation_ = 0;
     // The generation record existed when the store opened (a writer never
@@ -3014,7 +3018,8 @@ class StoreResources {
     // How background work writes on a member of a replication group. Set by the
     // catalog before it starts any.
     struct ManagedHooks {
-        std::function<bool()> leading{};
+        // Whether this member gives the store new revisions.
+        std::function<bool(const ChunkStore&)> leading{};
         std::function<void(ChunkStore&, TxnGroupEdit&)> commit{};
         // A slot has an acknowledgement that no log entry has yet. Runs under
         // the lock of the slot records.
