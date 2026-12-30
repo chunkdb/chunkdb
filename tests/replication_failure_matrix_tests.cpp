@@ -1,10 +1,12 @@
 // Every change of a definition in a replication group against the failures of its
 // members: a leader that is lost before the group has decided, a member that was
-// away, the end of all servers at once, and each failed sync of a leader or of a
-// follower after the decision. All members have to end with the same state, with the
+// away, the end of all servers at once, and each sync of a file or a directory that the
+// thread of the change makes on a leader or on a follower after the decision. All members have to end with the same state, with the
 // change or without it, and the group goes on.
 //
-// The tests of one kind of change have its other cases and the crash at every step.
+// The syncs of the replication log and those of the other threads of a member, which
+// make its tables durable, belong to other tests. So do the other cases of each kind of
+// change and the crash at every step.
 // The group of replication_cluster.hpp runs step by step.
 
 #include <algorithm>
@@ -20,17 +22,17 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "checkpoint.hpp"
-#include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/feed_slots.hpp"
@@ -39,14 +41,18 @@
 #include "crypto.hpp"
 #include "feature_flags.hpp"
 #include "migrations_records.hpp"
+#include "replication_catalog_replay.hpp"
 #include "replication_cluster.hpp"
 #include "replication_election.hpp"
 #include "replication_group.hpp"
 #include "replication_indexes.hpp"
 #include "replication_writes.hpp"
 #include "scram.hpp"
+#include "secondary_index.hpp"
 #include "store_manifest.hpp"
+#include "table_swap_guard.hpp"
 #include "test_utils.hpp"
+#include "txn_test_utils.hpp"
 #include "user_registry.hpp"
 #include "users.hpp"
 #include "verify.hpp"
@@ -65,17 +71,67 @@ const Statements kSeed{"ENABLE FEATURE 'secondary_indexes'", "CREATE SLOT 's' ON
 struct Pair {
     // `round` gives each migration a new name.
     std::function<Statements(unsigned int round)> statements;
+    // Whether the member whose syncs fail has a file system that exchanges two
+    // directories at once. Windows never has.
+    bool exchange = true;
+};
+
+// A feature cannot be disabled again.
+constexpr std::array<const char*, 2U> kFeatures{"write_tags", "messages"};
+constexpr std::uint32_t kLacking = kFeatureWriteTags | kFeatureMessages;
+constexpr const char* kNoExchange = "CHUNKDB_FAILPOINT_SWAP_TABLES_EXCHANGE_UNSUPPORTED_ONCE";
+
+std::string Enable(const std::string& feature) { return "ENABLE FEATURE '" + feature + "'"; }
+
+void Need(bool holds, const std::string& what) {
+    if (!holds) throw std::runtime_error(what);
+}
+
+// For a loop that waits for something. No machine is so slow.
+class Patience {
+  public:
+    [[nodiscard]] bool Over() const { return std::chrono::steady_clock::now() >= until_; }
+
+  private:
+    const std::chrono::steady_clock::time_point until_ = std::chrono::steady_clock::now() + 2min;
+};
+
+// Runs the cells of a matrix. One that fails does not hide the next ones. A check of
+// the harness ends the whole test, and then the last line names the cell.
+class Cells {
+  public:
+    template <class Run>
+    bool Make(const std::string& name, const Run& run) {
+        std::fprintf(stderr, "%s\n", name.c_str());
+        try {
+            run();
+            return true;
+        } catch (const std::exception& error) {
+            failed_.push_back(name + ": " + error.what());
+            return false;
+        }
+    }
+    // More of them would say nothing new.
+    [[nodiscard]] bool Enough() const { return failed_.size() >= 20U; }
+    [[nodiscard]] int Report() const {
+        for (const auto& text : failed_) std::fprintf(stderr, "FAILED %s\n", text.c_str());
+        return failed_.empty() ? 0 : 1;
+    }
+
+  private:
+    std::vector<std::string> failed_{};
 };
 
 std::vector<Pair> Pairs() {
     const auto fixed = [](std::string change, std::string back) {
         const Statements both{std::move(change), std::move(back)};
-        return Pair{[both](unsigned int) { return both; }};
+        return Pair{.statements = [both](unsigned int) { return both; }};
     };
     const auto verifier = scram::FormatVerifier(scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations));
     const std::string compact = "COMPACT TOMBSTONES t BEFORE 18446744073709551615";
     std::vector<Pair> pairs;
     pairs.push_back(fixed("CREATE USER app VERIFIER '" + verifier + "'", "DROP USER app"));
+    pairs.push_back(fixed("ALTER USER reader LIMIT max_connections = 4", "ALTER USER reader LIMIT max_connections = 5"));
     pairs.push_back(fixed("GRANT WRITE ON t TO reader", "REVOKE READ ON t FROM reader"));
     pairs.push_back(fixed("SWAP TABLES t, other", "SWAP TABLES t, other"));
     pairs.push_back(fixed("CREATE TABLE made (n u16) CHUNK 4 x 4", "DROP TABLE made"));
@@ -83,14 +139,14 @@ std::vector<Pair> Pairs() {
     pairs.push_back(fixed("CREATE INDEX idx ON t (n)", "DROP INDEX idx ON t"));
     pairs.push_back(fixed("CREATE SLOT 'late' ON t", "DROP SLOT 'late' ON t"));
     pairs.push_back(fixed(compact, compact));
-    pairs.push_back({[](unsigned int round) {
+    pairs.push_back({.statements = [](unsigned int round) {
         const auto name = std::to_string(round);
         return Statements{"MIGRATE 'up_" + name + "' ALTER TABLE t ADD COLUMN k u8 NULL; ALTER TABLE words ADD COLUMN k u8 NULL; "
                 "CREATE SLOT 'both' ON words; GRANT READ ON t TO reader",
             "MIGRATE 'down_" + name + "' ALTER TABLE t DROP COLUMN k; ALTER TABLE words DROP COLUMN k; "
                 "DROP SLOT 'both' ON words; REVOKE READ ON t FROM reader"};
     }});
-    pairs.push_back({[](unsigned int round) {
+    pairs.push_back({.statements = [](unsigned int round) {
         const auto name = std::to_string(round);
         return Statements{"MIGRATE 'make_" + name + "' CREATE TABLE fresh (n u16) CHUNK 4 x 4; GRANT READ ON fresh TO reader",
             "MIGRATE 'drop_" + name + "' DROP TABLE fresh"};
@@ -129,18 +185,19 @@ struct Server {
     }
 };
 
-// Lets one sync of a directory fail in the next change of a definition on this member,
-// counted from the marker of the change on.
+// Lets one sync fail in the next change of a definition on this member. The thread of the
+// change counts its syncs of files and directories. That of a leader begins with the
+// marker, and that of a follower with what it does before.
 class FailedSync {
   public:
     FailedSync(const Cluster& group, std::size_t member, unsigned int which) : group_(group), member_(member) {
-        left_->store(which);
-        // In the thread that makes the change, right before the marker.
-        group.Writes(member).SetTableChangeHookForTests([left = left_, hit = hit_](const std::string&) {
-            SetBeforeDirectorySyncHookForTests([left, hit](const std::filesystem::path& path) {
-                if (left->load() == 0U || left->fetch_sub(1U) != 1U) return;
-                hit->store(true);
-                throw std::system_error(std::make_error_code(std::errc::io_error), "injected failure of the sync of " + path.string());
+        state_->left = which;
+        group.Writes(member).SetTableChangeHookForTests([state = state_](const std::string&) {
+            SetSyncFailureHookForTests([state](const std::filesystem::path& path) {
+                const std::lock_guard lock(state->mutex);
+                if (state->left == 0U || --state->left != 0U) return false;
+                state->path = path;
+                return true;
             });
         });
     }
@@ -148,13 +205,21 @@ class FailedSync {
     FailedSync(const FailedSync&) = delete;
     FailedSync& operator=(const FailedSync&) = delete;
 
-    [[nodiscard]] bool hit() const { return hit_->load(); }
+    // What could not be synced, or nothing if the change has fewer syncs.
+    [[nodiscard]] std::optional<std::filesystem::path> path() const {
+        const std::lock_guard lock(state_->mutex);
+        return state_->path;
+    }
 
   private:
+    struct State {
+        std::mutex mutex{};
+        unsigned int left = 0U;
+        std::optional<std::filesystem::path> path{};
+    };
     const Cluster& group_;
     const std::size_t member_;
-    const std::shared_ptr<std::atomic<unsigned int>> left_ = std::make_shared<std::atomic<unsigned int>>(0U);
-    const std::shared_ptr<std::atomic<bool>> hit_ = std::make_shared<std::atomic<bool>>(false);
+    const std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 // Three members of which each one leads in its turn.
@@ -215,8 +280,11 @@ class Trio {
     void Settle() {
         for (const auto member : {voter(), third()}) cluster_.CatchUp(leader_, member);
         const auto want = State(leader_);
-        for (const auto member : {voter(), third()}) Expect(State(member), want);
-        for (std::size_t i = 0U; i < 3U; ++i) assert(!cluster_.Writes(i).Failed());
+        for (const auto member : {voter(), third()}) {
+            const auto got = State(member);
+            Need(got == want, "member " + cluster_.names[member] + " has\n" + got + "and the leader has\n" + want);
+        }
+        for (std::size_t i = 0U; i < 3U; ++i) Need(!cluster_.Writes(i).Failed(), "member " + cluster_.names[i] + " failed");
     }
     // One more write, which every member applies.
     void Write() {
@@ -248,20 +316,25 @@ class Trio {
     }
     // Until the entry of the statement is staged. No other member gets it.
     void AwaitStaged(Statement& statement) {
+        const Patience patience;
         while (cluster_.Writes(leader_).Pending() == 0U) {
-            if (statement.Ended()) Expect(statement.Reply(), "a staged entry");
+            if (statement.Ended()) throw std::runtime_error("ended before its entry was staged: " + statement.Reply());
+            if (patience.Over()) GiveUp("no entry was staged");
             for (const auto member : {voter(), third()}) Offer(member);
             std::this_thread::yield();
         }
     }
-    // Until the statement ends. The member `still` stores the entries and applies none.
-    std::string Finish(Statement& statement, const std::vector<std::size_t>& reached, std::optional<std::size_t> still = {}) {
+    // Until the statement ends. The members `still` store the entries and apply none.
+    std::string Finish(Statement& statement, const std::vector<std::size_t>& reached, const std::vector<std::size_t>& still = {}) {
+        const Patience patience;
         while (!statement.Ended()) {
+            if (patience.Over()) GiveUp("the statement does not end");
             (void)cluster_[leader_].SyncLog();
             for (const auto member : reached) {
                 (void)cluster_.Deliver(leader_, member);
                 Offer(member);
-                while (member != still && cluster_.Writes(member).Step()) {}
+                if (std::ranges::find(still, member) != still.end()) continue;
+                while (cluster_.Writes(member).Step()) {}
             }
             (void)cluster_.Writes(leader_).Step();
             std::this_thread::yield();
@@ -272,7 +345,15 @@ class Trio {
     void Run(const std::string& line) {
         const auto statement = Begin(line);
         const auto reply = Finish(*statement, {voter(), third()});
-        if (!Succeeded(reply)) Expect(line + " got " + reply, "a success");
+        Need(Succeeded(reply), line + " got " + reply);
+    }
+    // The member stores and knows as committed all that the leader has.
+    void Commit(std::size_t member) const {
+        const Patience patience;
+        while (cluster_[member].Status().committed != cluster_[leader_].Status().committed) {
+            Need(!patience.Over(), "member " + cluster_.names[member] + " does not get the entries");
+            (void)cluster_.Deliver(leader_, member);
+        }
     }
     // The voter stores all that the leader has, and the leader does not hear of it.
     void StoreUnheard() const {
@@ -295,7 +376,7 @@ class Trio {
         cluster_.Kill(member);
         // What the member left behind is not damaged.
         std::ostringstream report;
-        if (VerifyDataDirectory(cluster_.Path(member), report).errors != 0U) Expect(report.str(), "a clean directory");
+        Need(VerifyDataDirectory(cluster_.Path(member), report).errors == 0U, "a damaged directory:\n" + report.str());
         cluster_.Open(member);
     }
     // No message passes between the third member and any other one.
@@ -331,6 +412,11 @@ class Trio {
     }
 
   private:
+    // Ends the statement too, so that its thread does not wait for ever.
+    [[noreturn]] void GiveUp(const std::string& what) {
+        cluster_.Writes(leader_).Stop();
+        throw std::runtime_error(what);
+    }
     // Ends what this member still does beside the steps of a test. A copy of its files is
     // not made in one moment, so nothing may change them meanwhile. A build of an index
     // begins again after a change that failed, also on a member that needs a restart.
@@ -361,46 +447,64 @@ class Trio {
 };
 
 void ExpectChanged(const Trio& group, const std::string& before, bool changed, const std::string& line) {
-    if ((group.State(group.leader()) != before) == changed) return;
-    Expect(line + (changed ? " left everything as it was" : " was made after all"), "the other outcome");
+    Need((group.State(group.leader()) != before) == changed,
+        line + (changed ? " left everything as it was" : " was made after all"));
 }
 
 // The leadership ends while a change waits for its quorum. The entry is lost with the old
 // leader, or the next one keeps it. The old leader follows it in both cases.
-void ANewLeaderDecidesEveryChange() {
-    Trio group(kSeed);
+void ANewLeaderDecides(Trio& group, const std::string& line, bool kept) {
+    group.Write();
+    const auto before = group.State(group.leader());
+    std::string reply;
+    {
+        const auto statement = group.Begin(line);
+        group.AwaitStaged(*statement);
+        assert(group.cluster()[group.leader()].SyncLog());
+        if (kept) group.StoreUnheard();
+        group.Lead(group.voter());
+        group.Settle();
+        reply = statement->Reply();
+    }
+    Need(reply.find("OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed") != std::string::npos, "got " + reply);
+    ExpectChanged(group, before, kept, line);
+}
+
+void ANewLeaderDecidesEveryChange(Cells& cells) {
+    const auto decides = [&](Trio& group, const std::string& line) {
+        for (const bool kept : {false, true})
+            if (!cells.Make(line + ", the next leader " + (kept ? "has" : "lacks") + " the entry",
+                    [&] { ANewLeaderDecides(group, line, kept); })) return false;
+        return true;
+    };
+    std::unique_ptr<Trio> group;
     unsigned int round = 0U;
     for (const auto& pair : Pairs()) {
+        if (cells.Enough()) return;
+        if (!group) group = std::make_unique<Trio>(kSeed);
         for (const auto& line : pair.statements(++round)) {
-            for (const bool kept : {false, true}) {
-                group.Write();
-                const auto before = group.State(group.leader());
-                {
-                    const auto statement = group.Begin(line);
-                    group.AwaitStaged(*statement);
-                    assert(group.cluster()[group.leader()].SyncLog());
-                    if (kept) group.StoreUnheard();
-                    group.Lead(group.voter());
-                    group.Settle();
-                    ExpectPart(statement->Reply(), "OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed");
-                }
-                ExpectChanged(group, before, kept, line);
-            }
+            if (decides(*group, line)) continue;
+            // Nobody knows the state of this group.
+            group.reset();
+            break;
         }
     }
+    Trio lacking({}, kLacking);
+    for (const std::string feature : kFeatures)
+        if (!decides(lacking, Enable(feature))) return;
 }
 
 // One member hears nothing while the others make every change. It gets all of them from
 // the log at once, or with a copy of the directory, and can lead then.
 void AMemberThatWasAwayHasEveryChange(bool copies) {
-    Trio group(kSeed, 0U, copies);
+    Trio group(kSeed, kLacking, copies);
     group.Write();
     const auto away = group.third();
     group.CutThird();
     const auto run = [&](const std::string& line) {
         const auto statement = group.Begin(line);
         const auto reply = group.Finish(*statement, {group.voter()});
-        if (!Succeeded(reply)) Expect(line + " got " + reply, "a success");
+        Need(Succeeded(reply), line + " got " + reply);
     };
     unsigned int round = 0U;
     // At the end every change is made and not taken back.
@@ -412,6 +516,7 @@ void AMemberThatWasAwayHasEveryChange(bool copies) {
             if (back) run(lines.back());
         }
     }
+    for (const std::string feature : kFeatures) run(Enable(feature));
     group.HealThird();
     if (copies) {
         group.cluster().Writes(group.leader()).MakeAppliedDurable();
@@ -440,7 +545,7 @@ void MakeAndKillAll(Trio& group, const std::string& line, Reach reach) {
         const auto statement = group.Begin(line);
         if (reach == Reach::kApplied) {
             const auto reply = group.Finish(*statement, {group.voter(), group.third()});
-            if (!Succeeded(reply)) Expect(line + " got " + reply, "a success");
+            Need(Succeeded(reply), "got " + reply);
             group.SaveAll();
         } else {
             group.AwaitStaged(*statement);
@@ -458,140 +563,226 @@ void MakeAndKillAll(Trio& group, const std::string& line, Reach reach) {
     ExpectChanged(group, before, reach != Reach::kLeaderAlone, line);
 }
 
-void EveryChangeSurvivesTheEndOfAllServers() {
-    Trio group(kSeed);
+std::string Where(Reach reach) {
+    return reach == Reach::kLeaderAlone ? "the leader alone has the entry"
+        : reach == Reach::kQuorum ? "a majority has the entry" : "all have the change";
+}
+
+void EveryChangeSurvivesTheEndOfAllServers(Cells& cells) {
+    std::unique_ptr<Trio> group;
+    const auto make = [&](const std::string& line, Reach reach) {
+        return cells.Make(line + ", all servers end, " + Where(reach), [&] { MakeAndKillAll(*group, line, reach); });
+    };
     unsigned int round = 0U;
     for (const auto& pair : Pairs()) {
         for (const auto reach : {Reach::kQuorum, Reach::kApplied}) {
+            if (cells.Enough()) return;
+            if (!group) group = std::make_unique<Trio>(kSeed);
             for (const auto& line : pair.statements(++round)) {
-                if (reach == Reach::kQuorum) MakeAndKillAll(group, line, Reach::kLeaderAlone);
-                MakeAndKillAll(group, line, reach);
+                if ((reach != Reach::kQuorum || make(line, Reach::kLeaderAlone)) && make(line, reach)) continue;
+                group.reset();
+                break;
             }
         }
     }
+    group = std::make_unique<Trio>(Statements{}, kLacking);
+    if (make(Enable(kFeatures[0]), Reach::kLeaderAlone) && make(Enable(kFeatures[0]), Reach::kQuorum))
+        (void)make(Enable(kFeatures[1]), Reach::kApplied);
 }
 
-// A feature cannot be disabled again.
-constexpr std::array<const char*, 2U> kFeatures{"write_tags", "messages"};
-constexpr std::uint32_t kLacking = kFeatureWriteTags | kFeatureMessages;
+// A member votes for the next leader while another thread of it moves the tables of a
+// swap one after the other, which a file system without an exchange needs.
+void AMemberVotesWhileItMovesTables() {
+    Trio group(kSeed);
+    group.Write();
+    const auto before = group.State(group.leader());
+    const auto moving = group.third();
+    const auto& cluster = group.cluster();
+    const std::string line = "SWAP TABLES t, other";
+    {
+        const auto statement = group.Begin(line);
+        const auto reply = group.Finish(*statement, {group.voter(), moving}, {moving});
+        Need(Succeeded(reply), "got " + reply);
+    }
+    cluster.Drain(group.voter());
+    std::promise<void> reached;
+    std::promise<void> released;
+    const auto stop = [&, root = cluster.Path(moving), seen = false](const std::filesystem::path&) mutable {
+        if (seen || !TableSwapPending(root)) return;
+        seen = true;
+        reached.set_value();
+        released.get_future().wait();
+    };
+    cluster.Writes(moving).SetTableChangeHookForTests([&](const std::string&) { SetBeforeDirectorySyncHookForTests(stop); });
+    {
+        const txn_test::ScopedEnv missing(kNoExchange, "1");
+        group.Commit(moving);
+        while (cluster.Writes(moving).Step()) {}
+        const bool moves = reached.get_future().wait_for(2min) == std::future_status::ready;
+        // It fails here if the member refuses to vote now.
+        if (moves) group.Lead(group.voter());
+        released.set_value();
+        Need(moves, "the member does not move the tables one after the other");
+        assert(cluster.Writes(moving).AwaitTableChange());
+    }
+    cluster.Writes(moving).SetTableChangeHookForTests({});
+    group.Settle();
+    ExpectChanged(group, before, true, line);
+}
 
-std::string Enable(const std::string& feature) { return "ENABLE FEATURE '" + feature + "'"; }
+// The syncs without which a member goes on. Every other one that fails has to stop it.
+bool CanDoWithout(const std::string& line, const std::filesystem::path& path) {
+    // The last record of a closed table, for servers that only read. The next start
+    // recovers the table without it.
+    if (path.filename().string().starts_with("chunkdb.snapshot")) return true;
+    // A start builds an index again from the blocks.
+    const auto within = [&](std::string_view directory) {
+        return std::ranges::any_of(path, [&](const std::filesystem::path& part) { return part.string() == directory; });
+    };
+    if (within(kIndexesDirectoryName)) return true;
+    // A change of an index syncs the directory of its table once more before it gives up.
+    if (line.find(" INDEX ") != std::string::npos && path.parent_path().filename() == "tables") return true;
+    // Nothing of a dropped table is needed again.
+    constexpr std::string_view kDrop = "DROP TABLE ";
+    const auto drop = line.find(kDrop);
+    return drop != std::string::npos && within(std::string_view(line).substr(drop + kDrop.size()));
+}
 
-void EveryFeatureSurvivesTheEndOfAllServers() {
-    Trio group({}, kLacking);
-    MakeAndKillAll(group, Enable(kFeatures[0]), Reach::kLeaderAlone);
-    MakeAndKillAll(group, Enable(kFeatures[0]), Reach::kQuorum);
-    MakeAndKillAll(group, Enable(kFeatures[1]), Reach::kApplied);
+void ExpectStopped(const std::string& line, const std::optional<std::filesystem::path>& path, bool failed) {
+    if (failed) Need(path.has_value(), "the member failed without a failed sync");
+    else if (path) Need(CanDoWithout(line, *path), "the member went on without the sync of " + path->string());
 }
 
 // A sync of the leader fails after the group has decided the change. The leader stops
 // and cannot say that the change is made, although it is, and its start finishes it.
-// Returns whether the change had so many syncs.
-bool FailOnLeader(Trio& group, const std::string& line, unsigned int which) {
+// The others get the change later. Returns what was not synced.
+std::optional<std::filesystem::path> FailOnLeader(Trio& group, const std::string& line, unsigned int which, bool exchange) {
     group.Write();
     const auto failing = group.leader();
     const auto before = group.State(failing);
-    bool hit = false;
+    std::optional<std::filesystem::path> path;
     {
         const FailedSync failure(group.cluster(), failing, which);
+        std::optional<txn_test::ScopedEnv> missing;
+        if (!exchange) missing.emplace(kNoExchange, "1");
+        const std::vector<std::size_t> others{group.voter(), group.third()};
         std::string reply;
         {
             const auto statement = group.Begin(line);
-            reply = group.Finish(*statement, {group.voter(), group.third()});
+            reply = group.Finish(*statement, others, others);
         }
-        hit = failure.hit();
+        path = failure.path();
         const bool failed = group.cluster().Writes(failing).Failed();
+        ExpectStopped(line, path, failed);
         if (failed) {
-            assert(hit);
-            ExpectPart(reply, "OUTCOME_UNKNOWN stage=replication_quorum reason=storage");
+            Need(reply.find("OUTCOME_UNKNOWN stage=replication_quorum reason=storage") != std::string::npos, "got " + reply);
             group.Lead(group.voter());
             group.Restart(failing);
-        } else if (!Succeeded(reply)) {
-            // Without a failure, or after one that the change can do without.
-            Expect(line + " got " + reply, "a success");
+        } else {
+            Need(Succeeded(reply), "got " + reply);
         }
     }
     group.Settle();
     ExpectChanged(group, before, true, line);
-    return hit;
+    return path;
 }
 
 // The same on a member that follows. The others go on without it.
-bool FailOnFollower(Trio& group, const std::string& line, unsigned int which) {
+std::optional<std::filesystem::path> FailOnFollower(Trio& group, const std::string& line, unsigned int which, bool exchange) {
     group.Write();
     const auto failing = group.third();
     const auto before = group.State(group.leader());
-    bool hit = false;
+    std::optional<std::filesystem::path> path;
     {
         const FailedSync failure(group.cluster(), failing, which);
+        const std::vector<std::size_t> others{group.voter(), failing};
         {
             const auto statement = group.Begin(line);
-            const auto reply = group.Finish(*statement, {group.voter(), failing}, failing);
-            if (!Succeeded(reply)) Expect(line + " got " + reply, "a success");
+            const auto reply = group.Finish(*statement, others, others);
+            Need(Succeeded(reply), "got " + reply);
         }
-        const auto& cluster = group.cluster();
-        while (cluster[failing].Status().committed != cluster[group.leader()].Status().committed)
-            (void)cluster.Deliver(group.leader(), failing);
-        cluster.Drain(failing);
-        hit = failure.hit();
-        const bool failed = cluster.Writes(failing).Failed();
-        assert(!failed || hit);
+        // The next swap of any member takes it.
+        std::optional<txn_test::ScopedEnv> missing;
+        if (!exchange) missing.emplace(kNoExchange, "1");
+        group.Commit(failing);
+        group.cluster().Drain(failing);
+        path = failure.path();
+        const bool failed = group.cluster().Writes(failing).Failed();
+        ExpectStopped(line, path, failed);
         if (failed) group.Restart(failing);
     }
     group.Settle();
     ExpectChanged(group, before, true, line);
-    return hit;
+    return path;
 }
 
-using FailOnce = bool (*)(Trio& group, const std::string& line, unsigned int which);
+using FailOnce = std::optional<std::filesystem::path> (*)(Trio& group, const std::string& line, unsigned int which, bool exchange);
 
 // More syncs than any change has.
-constexpr unsigned int kManySyncs = 200U;
+constexpr unsigned int kManySyncs = 400U;
 
-void EveryFailedSync(FailOnce fail) {
-    {
-        Trio group(kSeed);
-        unsigned int round = 0U;
-        for (const auto& pair : Pairs()) {
-            unsigned int which = 0U;
-            for (bool more = true; more;) {
-                more = false;
-                ++which;
-                assert(which < kManySyncs);
-                for (const auto& line : pair.statements(++round)) more = fail(group, line, which) || more;
+void EveryFailedSync(Cells& cells, FailOnce fail) {
+    std::unique_ptr<Trio> group;
+    unsigned int round = 0U;
+    // `once` is for changes that nothing takes back.
+    const auto every = [&](const Pair& pair, const std::function<std::unique_ptr<Trio>()>& found, bool once) {
+        std::size_t markers = 0U;
+        std::size_t lines = 0U;
+        unsigned int which = 0U;
+        for (bool more = true; more && !cells.Enough();) {
+            more = false;
+            ++which;
+            const auto statements = pair.statements(++round);
+            lines = statements.size();
+            for (const auto& line : statements) {
+                if (!group) group = found();
+                const bool made = cells.Make(line + (pair.exchange ? "" : ", no exchange") + ", sync " + std::to_string(which), [&] {
+                    Need(which < kManySyncs, "the change has no end of syncs");
+                    const auto path = fail(*group, line, which, pair.exchange);
+                    if (!path) return;
+                    more = true;
+                    std::fprintf(stderr, "  failed for %s\n", path->string().c_str());
+                    if (path->filename().string().starts_with(kReplicationApplyName)) ++markers;
+                });
+                if (!made || once) group.reset();
+                if (made) continue;
+                more = which < kManySyncs;
+                break;
             }
-            // The marker alone has one.
-            assert(which > 1U);
         }
-    }
-    unsigned int which = 0U;
-    for (bool more = true; more;) {
-        ++which;
-        assert(which < kManySyncs);
-        Trio group({}, kLacking);
-        more = fail(group, Enable(kFeatures[0]), which);
-    }
-    assert(which > 1U);
+        // It is the first record that every change needs.
+        if (!cells.Enough())
+            (void)cells.Make("the marker of " + pair.statements(++round).front(),
+                [&] { Need(markers >= lines, "the sync of the marker never failed"); });
+    };
+    const auto usual = [] { return std::make_unique<Trio>(kSeed); };
+    for (const auto& pair : Pairs()) every(pair, usual, false);
+#ifndef _WIN32
+    const Statements swaps{"SWAP TABLES t, other", "SWAP TABLES t, other"};
+    every({.statements = [swaps](unsigned int) { return swaps; }, .exchange = false}, usual, false);
+#endif
+    group.reset();
+    every({.statements = [](unsigned int) { return Statements{Enable(kFeatures[0])}; }},
+        [] { return std::make_unique<Trio>(Statements{}, kLacking); }, true);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
     const std::string_view mode = argc == 2 ? argv[1] : "";
+    Cells cells;
     if (mode == "--all-servers") {
-        EveryChangeSurvivesTheEndOfAllServers();
-        EveryFeatureSurvivesTheEndOfAllServers();
-        return 0;
+        EveryChangeSurvivesTheEndOfAllServers(cells);
+    } else if (mode == "--leader-syncs") {
+        EveryFailedSync(cells, FailOnLeader);
+    } else if (mode == "--follower-syncs") {
+        EveryFailedSync(cells, FailOnFollower);
+    } else {
+        ANewLeaderDecidesEveryChange(cells);
+        for (const bool copies : {false, true})
+            (void)cells.Make(std::string("a member that was away gets everything ") + (copies ? "with a copy" : "from the log"),
+                [&] { AMemberThatWasAwayHasEveryChange(copies); });
+        (void)cells.Make("a member votes while it moves tables", AMemberVotesWhileItMovesTables);
     }
-    if (mode == "--leader-syncs") {
-        EveryFailedSync(FailOnLeader);
-        return 0;
-    }
-    if (mode == "--follower-syncs") {
-        EveryFailedSync(FailOnFollower);
-        return 0;
-    }
-    ANewLeaderDecidesEveryChange();
-    for (const bool copies : {false, true}) AMemberThatWasAwayHasEveryChange(copies);
-    return 0;
+    return cells.Report();
 }

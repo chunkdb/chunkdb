@@ -128,7 +128,7 @@ These are the complete replies of a member that is not the leader, of a leader w
 -ERR INVALID_ARGUMENT reason=not_leader leader_id=a leader_endpoint=chunks://a.example:4242/ the write was not applied: this member is not the leader
 -ERR INVALID_ARGUMENT reason=no_quorum the write was not applied: the group has no quorum for it now
 -ERR INVALID_ARGUMENT reason=stale_term the write was not applied: the leadership changed since this session logged in
--ERR OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout write outcome unknown: no quorum confirmed it in time; read the data or repeat the write with its ID
+-ERR OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout write outcome unknown: no quorum confirmed it in time; read the data, or repeat a write that has an ID
 ```
 
 Every `INVALID_ARGUMENT` below is final: the write is not applied and never will be, so it is safe to send again. The connection stays open after each of these replies, except when `not_leader` [ends an open slot watch](ending-a-watch.md). Read the code and the fields. The text is for people and can change.

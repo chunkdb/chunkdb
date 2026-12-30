@@ -1,3 +1,5 @@
 - `COMPACT TOMBSTONES` in a replication group answers `OUTCOME_UNKNOWN stage=replication_quorum` when the leader cannot make a compaction that the group has decided. It answered `INTERNAL` or `DISK_FULL`, although the other members compact the table. (#483)
 - A member of a replication group whose slot file cannot be synced stops taking part and logs the cause. The server process ended without a message before. (#483)
+- A member of a replication group that moves the tables of a `SWAP TABLES` one after the other, as on Windows and on file systems without a directory exchange, can vote meanwhile. An election in that moment stopped the member until a restart. (#483)
+- The text of `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` says that the member needs a restart, and it no longer advises to repeat a statement that takes no ID. (#483)
 - Add docs/REPLICATION_GROUP.md, a guide from the first three servers to an upgrade, the loss of a server and the loss of the majority. (#485)

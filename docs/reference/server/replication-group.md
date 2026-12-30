@@ -4,7 +4,7 @@ The members of a replication group have the same tables, users and definitions. 
 
 ## Create a group
 
-One command turns a data directory into a group with this server as its only member. The directory can be new, in use on a standalone server, or restored from a [backup](../../backup/replication-group.md). Stop a standalone server and its read-only servers first, and take a backup, because there is no way back except a backup and its restore.
+One command turns a data directory into a group with this server as its only member. The directory can be new, in use on a standalone server, or restored from a [backup](../../backup/replication-group.md). For a standalone server stop the writes of its clients, take a [backup](../../BACKUP.md), and then stop it and its read-only servers. There is no way back except a restore of that backup.
 
 ```sh
 (umask 077 && openssl rand -base64 32 > ./peer-secret)

@@ -4560,8 +4560,9 @@ class GroupHistory {
 
 // The whole life of a group under a constant load. Its first server dies while it creates
 // the group. Then the leadership moves by a statement, with the death of the leader and
-// with a cut network, a follower is cut off, a new server takes the vote of a live member
-// while the leader is cut off, a server that lost its disk is replaced, and at last all
+// with a cut network, a follower is cut off, every server stops and starts as for an
+// upgrade, a new server takes the vote of a live member while the leader is cut off, a
+// server that lost its disk is replaced and is cut off before it has its vote, and at last all
 // servers die at once. Nothing acknowledged is lost or made twice, and all members end
 // with the same.
 void TestAWholeHistory(const std::string& binary) {
@@ -4688,6 +4689,20 @@ void TestAWholeHistory(const std::string& binary) {
         servers.Heal(lonely);
         (void)complete(founders);
     }
+    {
+        // As for an upgrade, the leader last.
+        const auto last = complete(founders);
+        for (std::size_t step = 1U; step <= founders.size(); ++step) {
+            const auto next = (last + step) % founders.size();
+            history.Down(next);
+            servers.Stop(next);
+            history.Await();
+            history.Rest([&] { again(next); });
+            up(next);
+            (void)complete(founders);
+        }
+        history.Await();
+    }
 
     // The leader is cut off right after it got the statement. The others have the change or
     // not, and then make it. A member that is to leave can lead by then.
@@ -4744,6 +4759,10 @@ void TestAWholeHistory(const std::string& binary) {
             (void)client.Command("ALTER REPLICATION GROUP REPLACE MEMBER '" + name(lost) + "'");
             return false;
         });
+        // It copies the data and gets the vote by itself. The network fails meanwhile.
+        servers.Cut(lost);
+        history.Await();
+        servers.Heal(lost);
         (void)complete(members);
         history.Await();
     }
