@@ -882,6 +882,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_dependencies(chunkdb_admin_rebuild_version_clock_test chunkdb_admin)
     add_test(NAME admin_rebuild_version_clock COMMAND chunkdb_admin_rebuild_version_clock_test $<TARGET_FILE:chunkdb_admin>)
 
+    add_executable(chunkdb_admin_set_administrator_test tests/admin_set_administrator_tests.cpp)
+    target_link_libraries(chunkdb_admin_set_administrator_test PRIVATE chunkdb_tools)
+    target_include_directories(chunkdb_admin_set_administrator_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_dependencies(chunkdb_admin_set_administrator_test chunkdb_admin)
+    add_test(NAME admin_set_administrator COMMAND chunkdb_admin_set_administrator_test $<TARGET_FILE:chunkdb_admin>)
+    set_tests_properties(admin_set_administrator PROPERTIES TIMEOUT 120 LABELS "smoke")
+
     add_executable(chunkdb_admin_quarantine_test tests/admin_quarantine_tests.cpp)
     target_link_libraries(chunkdb_admin_quarantine_test PRIVATE chunkdb_tools)
     target_include_directories(chunkdb_admin_quarantine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1757,6 +1764,7 @@ if(CHUNKDB_BUILD_TESTS)
     set(CHUNKDB_TEST_TARGETS
         chunkdb_admin_quarantine_test
         chunkdb_admin_rebuild_version_clock_test
+        chunkdb_admin_set_administrator_test
         chunkdb_aggregate_test
         chunkdb_alter_column_test
         chunkdb_archive_base_format_test

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The image's entrypoint and health check against stand-ins for the server, nc
-# and openssl; no container runs.
+# The image's user, and its entrypoint and health check against stand-ins for the
+# server, nc and openssl; no container runs.
 set -euo pipefail
 
 scripts=$1
@@ -42,6 +42,12 @@ entry() { # expected arguments, then the given ones
     sh "$scripts/entrypoint.sh" "$@"
     [[ "$(cat "$RECORD")" == "$expected" ]] || fail "expected '$expected', got '$(cat "$RECORD")'"
 }
+# The image creates the user with the numbers that it runs as.
+dockerfile="$scripts/../../Dockerfile"
+[[ "$(sed -n 's/^USER //p' "$dockerfile")" == 999:999 ]] || fail "the image does not run as 999:999"
+grep -qF -- 'groupadd --system --gid 999 chunkdb' "$dockerfile" || fail "the image has no group 999"
+grep -qF -- 'useradd --system --uid 999 --gid 999 ' "$dockerfile" || fail "the image has no user 999"
+
 unset CHUNKDB_DURABILITY CHUNKDB_ADMIN_USER CHUNKDB_ADMIN_PASSWORD CHUNKDB_ADMIN_PASSWORD_FILE
 entry "--auth none --workers 4" --auth none --workers 4
 CHUNKDB_DURABILITY="" entry "--auth none" --auth none

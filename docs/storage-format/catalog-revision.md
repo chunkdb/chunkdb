@@ -17,7 +17,7 @@ A writer that cancels a marked statement before its decision clears the mark at 
 A start writes no record and advances past the stored revision if the record is marked or the startup digest differs.
 A whole-catalog read advances again while the record is marked or still behind the startup revision.
 A missing or unreadable record starts a new epoch at revision 0, written by the first mark or read.
-`chunkdb_admin reset-password` and offline table restore into an existing directory mark a present record, so the next start takes a new revision.
+`chunkdb_admin reset-password`, `chunkdb_admin set-administrator` and offline table restore into an existing directory mark a present record, so the next start takes a new revision.
 Backups do not copy it, so a restored directory starts a new epoch.
 
 ## Applied catalog position

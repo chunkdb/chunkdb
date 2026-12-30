@@ -59,8 +59,9 @@ std::string Quote(const std::string& argument) {
     return result + "'";
 #endif
 }
-int Child(const std::string& executable, const std::vector<std::string>& arguments) {
+int Child(const std::string& executable, const std::vector<std::string>& arguments, const std::filesystem::path& output = {}) {
     std::string command = Quote(executable); for (const auto& argument : arguments) command += " " + Quote(argument);
+    if (!output.empty()) command += " > " + Quote(output.string());
 #ifdef _WIN32
     return std::system(("\"" + command + "\"").c_str());
 #else
@@ -284,6 +285,34 @@ void BackupCrashes(const std::string& executable) {
         RefusesOpen(fixture.backup, complete);
     }
 }
+void CheckTool(const std::string& tool) {
+    Fixture fixture;
+    auto directory = ParseDataDirManifest(LoadFile(DataDirManifestPath(fixture.backup)));
+    const auto group = NewStoreId();
+    SetDataDirReplicationOrigin(&directory, {.group = group, .genesis = crypto::Sha256Of(Bytes{1U}),
+        .position = {.term = 4U, .index = 18U}, .prefix = crypto::Sha256Of(Bytes{2U})});
+    Save(DataDirManifestPath(fixture.backup), SerializeDataDirManifest(directory));
+    fixture.Remark();
+    const auto log = fixture.root / "check.log";
+    assert(Child(tool, {"--check", fixture.backup.string()}, log) == 0);
+    const auto bytes = LoadFile(log);
+    const std::string output(bytes.begin(), bytes.end());
+    std::uint64_t size = 0U;
+    for (const auto& file : fixture.record.files) size += file.size;
+    const std::vector<std::string> lines{
+        "replication origin: copied from group=" + StoreIdHex(group) + " term=4 index=18",
+        "table default: epoch " + StoreIdHex(fixture.manifest.store_id) + " at revision 3",
+        "backup checked: tables=1 files=" + std::to_string(fixture.record.files.size()) + " bytes=" + std::to_string(size) +
+            " skipped_chunks=0 created_at_ms=123"};
+    for (const auto& line : lines) assert(output.find(line) != std::string::npos);
+    const auto target = fixture.root / "unwanted";
+    assert(Child(tool, {"--check"}) == 2);
+    assert(Child(tool, {"--check", fixture.backup.string(), target.string()}) == 2);
+    assert(Child(tool, {"--check", fixture.backup.string(), "--allow-split"}) == 2);
+    assert(!std::filesystem::exists(target));
+    Save(fixture.backup / kUsersFileName, {1U});
+    assert(Child(tool, {"--check", fixture.backup.string()}) == 1);
+}
 void RestoreTool(const std::string& executable) {
     auto tool = std::filesystem::absolute(executable).parent_path() / "chunkdb_restore";
 #ifdef _WIN32
@@ -291,6 +320,7 @@ void RestoreTool(const std::string& executable) {
 #endif
     assert(Child(tool.string(), {"--help"}) == 0);
     assert(Child(tool.string(), {}) == 2);
+    CheckTool(tool.string());
     Fixture fixture; const auto target = fixture.root / "tool-restored";
     assert(Child(tool.string(), {fixture.backup.string(), target.string()}) == 0);
     assert(Verify(target).errors == 0U);
