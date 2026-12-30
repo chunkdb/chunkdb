@@ -78,6 +78,10 @@ struct TableIndexTestAccess {
         std::lock_guard lock(store.secondary_indexes_->staging);
         store.secondary_indexes_->capture_budget = bytes;
     }
+    static void FlushReady(ChunkStore& store) {
+        std::lock_guard lock(store.secondary_indexes_->mutex);
+        store.secondary_indexes_->FlushLocked(store, /*include_capture=*/false);
+    }
     static void WithLargeCacheLock(ChunkStore& store, const ChunkCoord& chunk, const std::function<void()>& action) {
         const auto large = store.GetOrCreateLargeChunk(store.geometry_.ChunkToLarge(chunk), std::nullopt, {});
         std::lock_guard lock(large->mutex);
@@ -2477,6 +2481,55 @@ void OnlineIndexBuildCaptureLimits() {
     }
 }
 
+// The files of a private build are no part of the table. A merge that fails ends
+// the build, and the checkpoint that wanted it goes on.
+void OnlineIndexBuildSurvivesNoFailedMerge() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-index-capture-merge");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(fixture.Run("CREATE INDEX ready ON t (n)") == "+OK\r\n");
+    std::latch scanned(1), resume(1);
+    const IndexBuildTestHook hook = [&](IndexBuildTestPoint point, std::stop_token) {
+        if (point != IndexBuildTestPoint::kAfterScan) return;
+        scanned.count_down();
+        resume.wait();
+    };
+    SetIndexBuildHookForTests(&hook);
+    SessionState builder;
+    assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
+    auto create = std::async(std::launch::async,
+        [&] { return fixture.engine.Execute(builder, "CREATE INDEX idx ON t (n)\r\n"); });
+    scanned.wait();
+    {
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        const auto change = [&](std::size_t n) {
+            assert(fixture.Run("SET BLOCK 0 0 IN t n = " + std::to_string(20U + n)).starts_with(":"));
+        };
+        // The ready index merges on its way, so only the last checkpoint can fail.
+        for (std::size_t n = 1U; n < kMaxIndexRuns; ++n) {
+            change(n);
+            store.CheckpointForTests(0, 0);
+        }
+        TableIndexTestAccess::FlushReady(store);
+        change(kMaxIndexRuns);
+        TableIndexTestAccess::FlushReady(store);
+        const txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_MERGE_FAIL_ONCE", "1");
+        store.CheckpointForTests(0, 0);
+    }
+    resume.count_down();
+    assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
+    SetIndexBuildHookForTests(nullptr);
+    assert(!fixture.catalog->Fence("t") && fixture.catalog->Require("t")->Info().indexes.size() == 1U);
+    const auto rows = "GET BLOCKS FROM t COLUMNS n WHERE n = " + std::to_string(20U + kMaxIndexRuns);
+    assert(fixture.Run(rows).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+    assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+}
+
 void OnlineIndexBuildDrainsInFlightCheckpoint() {
     test::ScopedTempDir directory("chunkdb-index-eviction-cut");
     TableFixture fixture(directory.path());
@@ -2509,13 +2562,10 @@ void OnlineIndexBuildDrainsInFlightCheckpoint() {
     TableIndexTestAccess::WithEvictionRegistry(*store, [&] {
         publish.count_down();
         // The builder tried the exclusive lock while this simulated
-        // eviction pass held it shared. Fail the checkpoint before releasing it.
+        // eviction pass held it shared. Its checkpoint ends the build.
         contended.wait();
         const txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", "1");
-        bool failed = false;
-        try { store->CheckpointForTests(1, 0); }
-        catch (const std::runtime_error&) { failed = true; }
-        assert(failed);
+        store->CheckpointForTests(1, 0);
     });
     assert(create.get() == "index_build_cancelled");
     SetIndexBuildHookForTests(nullptr);
@@ -4253,6 +4303,7 @@ int main(int argc, char** argv) {
         run("DropCancelsOnlineIndexBuild", DropCancelsOnlineIndexBuild);
         run("DropCancelsColdIndexLoad", DropCancelsColdIndexLoad);
         run("OnlineIndexBuildCaptureLimits", OnlineIndexBuildCaptureLimits);
+        run("OnlineIndexBuildSurvivesNoFailedMerge", OnlineIndexBuildSurvivesNoFailedMerge);
         run("OnlineIndexBuildDrainsInFlightCheckpoint", OnlineIndexBuildDrainsInFlightCheckpoint);
         run("CatalogHealthDuringIndexBuild", CatalogHealthDuringIndexBuild);
         run("OnlineIndexBuildFencesFailedMaintenanceRestart", OnlineIndexBuildFencesFailedMaintenanceRestart);

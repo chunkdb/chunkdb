@@ -3580,16 +3580,20 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
     }
     discard_uninstalled.Dismiss();
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_AFTER_CAPTURE_ONCE");
-    ddl.unlock();
-    metadata.unlock();
     SecondaryIndex::BuildBase base;
     std::exception_ptr failure;
-    try {
-        if (captured) captured({.table = table, .build = build}, change);
-        base = build->Scan(store, last, destination, generation);
-    }
+    // Whoever gets the DDL mutex next has to find the owner of the build.
+    try { if (captured) captured({.table = table, .build = build}, change); }
     catch (const std::exception&) {
         failure = std::current_exception();
+    }
+    ddl.unlock();
+    metadata.unlock();
+    if (!failure) {
+        try { base = build->Scan(store, last, destination, generation); }
+        catch (const std::exception&) {
+            failure = std::current_exception();
+        }
     }
     // The pin goes before anyone reacquires DDL. Another table operation
     // may already hold DDL while it waits for this pin.
@@ -3739,8 +3743,7 @@ void TableCatalog::EndIndexBuild(const PreparedIndex& index, bool publish, const
     if (!publish) return;
     CheckStatementCancellation();
     if (build->stop.stop_requested())
-        throw TableArgumentError("index_build_cancelled", "the index build was stopped by another statement, or by more than "
-            "64 MiB of changes to the table since it began; repeat it when the table has fewer writes");
+        throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
     if (build->failure) std::rethrow_exception(build->failure);
     std::unique_lock operations(operations_mutex_);
     migration_health_->Check();

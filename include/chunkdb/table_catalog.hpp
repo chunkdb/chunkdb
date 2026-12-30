@@ -721,7 +721,7 @@ struct PreparedIndex {
 };
 
 // Runs once the table captures its writes for a build, before the scan and
-// without a lock. `change` is the ALTER that would publish the index. Its
+// before the DDL mutex of the table is free. It takes no lock of the catalog. `change` is the ALTER that would publish the index. Its
 // revision is the first one that the table had not given by then.
 using IndexCaptured = std::function<void(const PreparedIndex& index, const ChangeTable& change)>;
 

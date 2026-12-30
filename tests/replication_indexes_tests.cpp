@@ -50,6 +50,7 @@
 #include "txn_test_utils.hpp"
 #include "user_registry.hpp"
 #include "verify.hpp"
+#include "wait_test_utils.hpp"
 
 namespace chunkdb {
 struct TableIndexTestAccess {
@@ -795,6 +796,67 @@ void AnInstallationBeginsABuildAgain() {
     ExpectIndex(group, {0U, 1U, 2U});
 }
 
+// A change waits for the DDL mutex while a build starts. Once it has the mutex
+// the build has its owner, so the change is refused and the build goes on.
+void AChangeMeetsABuildThatStarts() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session other(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto table = group.catalogs[0]->Require("t");
+    for (unsigned int i = 0U; i < 8U; ++i) {
+        // The capture waits for this lease, with the DDL mutex.
+        auto lease = table->Acquire();
+        auto reply = Start(s, kCreate);
+        Until([&] { return !table->TryAcquire(); });
+        auto refused = test::RunUntilWaiting(test::WaitPoint::kStatementMutex,
+            [&] { return other.Run("ALTER TABLE t SET checkpoint_updates = 7"); });
+        lease.reset();
+        ExpectPart(refused.get(), "reason=index_build_in_progress");
+        // B and C are not asked, so the statement still waits.
+        AwaitOwnBuild(group, 0U);
+        Expect(group.Write(0U, 1U, other, "DROP INDEX idx ON t"), "+OK\r\n");
+        ExpectPart(reply.get(), "reason=index_build_cancelled");
+    }
+}
+
+// B needs a merge of what its build captured to apply an entry, and that merge
+// fails. The build is over, and B goes on with the log.
+void AFailedMergeEndsOnlyTheBuild() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session writer(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto links = Connect(group, 0U, {1U, 2U});
+    auto reply = Start(s, kCreate);
+    AwaitOffer(group, 0U);
+    links[0]->AwaitState(ReportState::kReady);
+    const auto write = [&](const std::string& line) {
+        (void)Revision(group.Write(0U, 1U, writer, line));
+        group.CatchUp(0U, 1U);
+    };
+    for (std::size_t n = 1U; n < kMaxIndexRuns; ++n) {
+        write("SET BLOCK 0 0 IN t n = " + std::to_string(20U + n));
+        group.catalogs[1]->Require("t")->Acquire()->store().CheckpointForTests(0, 0);
+    }
+    write("DELETE BLOCK 4 0 FROM t");
+    assert(group.Pump(0U, 1U, [&] { return group.Writes(0U).CollectEmptyChunks(); }) == 1U);
+    {
+        const txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_MERGE_FAIL_ONCE", "1");
+        group.CatchUp(0U, 1U);
+    }
+    assert(!group.Writes(1U).Failed() && group.Writes(1U).Applied() == group[0].Status().committed.index);
+    links[0]->AwaitState(ReportState::kFailed);
+    ExpectPart(reply.get(), "INVALID_ARGUMENT reason=index_build_failed member=b");
+    write("SET BLOCK 0 0 IN t n = 7");
+    Expect(Run(group, 0U, links, s, kCreate), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    ExpectIndex(group, {0U, 1U, 2U});
+}
+
 // DROP INDEX and DROP TABLE end a build at every member.
 void ADropEndsABuild() {
     Cluster group(3U, 0U, kSeed);
@@ -1312,6 +1374,8 @@ int main(int argc, char** argv) {
     ARestartForgetsAPreparation();
     AnInstallationBeginsABuildAgain();
     ADropEndsABuild();
+    AChangeMeetsABuildThatStarts();
+    AFailedMergeEndsOnlyTheBuild();
     ADefinitionInTheLogKeepsItsBuild();
     ARemovedMemberIsNotWaitedFor();
     AFinishedBuildWaitsForItsTurn();

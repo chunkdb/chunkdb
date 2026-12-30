@@ -849,7 +849,7 @@ void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::
     if (!exclusive) {
         // The end of the leadership ends the build too.
         if (ServingTerm() != session_term) Refuse("not_leader");
-        throw TableArgumentError("index_build_cancelled", "another change ended the index build");
+        throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
     }
     Turn turn(*this, session_term);
     {
