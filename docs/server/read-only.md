@@ -8,7 +8,7 @@ chunkdb_server --read-only --data-dir ./data --port 4243
 
 ## Statements
 
-GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, the SHOW statements except SHOW COMMIT, PING, RELOAD TLS, CANCEL and KILL CONNECTION work.
+GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, EXPLAIN, DESCRIBE, the SHOW statements except SHOW COMMIT, PING, RELOAD TLS, CANCEL and KILL CONNECTION work.
 [GET BLOCKS WHERE](../reference/blocks/block-value-lookups.md) uses a secondary index while its saved coverage matches the chunk files. Otherwise use ALLOW SCAN from the first page.
 COMMIT, ROLLBACK, UNWATCH and ACK answer as they do when nothing is open.
 Every other statement, such as a write, WATCH, BEGIN, FLUSH WAL, CHECK TABLE or BACKUP, returns `INVALID_ARGUMENT reason=invalid_argument`.

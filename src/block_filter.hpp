@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "chunkdb/chunk_columns.hpp"
@@ -24,6 +26,9 @@ struct BlockIndexPlan {
     std::uint32_t prefix = 0U;
     std::size_t key_bytes = 0U;
     std::vector<IndexKeyRange> ranges{};
+    // The conjunct that the ranges decide, a node of the condition. None for a
+    // prefix index: its keys hold cut values.
+    std::optional<std::uint32_t> decided{};
 };
 
 // Rows in table-wide value lookups use block coordinates within int64.
@@ -46,8 +51,9 @@ class BlockFilter {
     void Bind(std::vector<ColumnValue> parameters, std::uint64_t now_ms);
 
     // Admit prefix range storage before constructing any prefix endpoints.
+    // Without a plan, `*no_plan` says why in words.
     [[nodiscard]] std::optional<BlockIndexPlan> IndexPlan(std::span<const TableIndexDefinition> definitions,
-        const std::function<void(std::size_t)>& reserve_ranges = {}) const;
+        const std::function<void(std::size_t)>& reserve_ranges = {}, std::string_view* no_plan = nullptr) const;
     void PrepareChunk(const ChunkColumnState* chunk_columns);
     [[nodiscard]] bool Matches(const ChunkCoord& coord, std::size_t block, std::span<const std::uint8_t> payload,
         const ChunkVars& vars);
