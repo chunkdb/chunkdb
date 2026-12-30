@@ -43,7 +43,7 @@ Numbers in a key have the highest byte first, so that keys sort as numbers do. K
 | 1 cluster | empty | Cluster ID, map group, own group, map version (`u64`), last range ID and last change ID that were given out (`u64` each) |
 | 2 group | group ID | Name (text), endpoint count (`u8`, 1 to 64), endpoints (texts) |
 | 3 map | name | Dimensions (`u8`), node count (`u16`), nodes in preorder |
-| 4 table | name | Name of its map (text) |
+| 4 table | name | Name of its map (text), then its [definition](#definition) |
 | 5 change | change ID | Name of the map (text), dimensions (`u8`), the range as a part, target count (`u8`), targets as parts |
 | 6 range | range ID | See [below](#a-range-of-the-group) |
 
@@ -58,6 +58,20 @@ Numbers in a key have the highest byte first, so that keys sort as numbers do. K
 - The last IDs that were given out are never below an ID in the records. A map that is built again has to go on above every range ID and every change ID that any group has. A group takes a repeated change ID for the change that it knows.
 
 A body ends with optional extensions in ascending type order: type (`u16`), flags (`u16`), length (`u32`) and bytes. A reader refuses an unknown record or extension with flag bit 0. It keeps an unknown one without the flag and writes it again. It refuses every other flag bit, and more than 65,536 unknown records.
+
+### Definition
+
+Every group of the cluster has the record of a sharded table, also without a range of it. After the name of the map the record has:
+
+| Order | Field |
+|---|---|
+| 1 | ID of the table (16 bytes). It is drawn once and is the same in every group. No two tables of the records have the same one |
+| 2 | Number of the definition (`u64`), from 1. Each change adds 1 |
+| 3 | SHA-256 of the statement that made this definition: its text and the step of a migration, from 1, or 0 (`u64`) |
+| 4 | Length (`u32`) and bytes of a [table manifest](table-manifest.md) with the geometry, the columns with their history, the options and the indexes. Its epoch is the table ID. It has only the feature bits `chunk_model` and, with an index, `secondary_indexes`, and nothing that belongs to one directory |
+| 5 | Length (`u32`) and bytes of a [slot file](feed-slots.md) with the slots in ascending name order, or length 0 without a slot. Its epoch is the table ID, and every position is 0 |
+
+A definition has one encoding, and a reader refuses any other. The manifest and the slots have at most 1 MiB each. Every part in a range that is importing, serving or frozen has the geometry, columns, options and indexes of the definition, and a member does not start otherwise. The part of a range that ended keeps the definition that it had then. The owner that a slot without one gets by its first watch belongs to one part and not to the definition.
 
 ### A range of the group
 
@@ -79,7 +93,7 @@ Two ranges of the same map that are serving or frozen never have a chunk in comm
 
 A group keeps the chunks that one range has of one table in a table directory of its own, a part. Its name is the name of the table, a dot and the range ID in 16 lowercase hexadecimal digits, for example `tables/world.0000000000000007`. No statement accepts such a name.
 
-The [table manifest](table-manifest.md) of a part has the feature bit `range_parts` and option 19. The option never changes, also not in a restore.
+The [table manifest](table-manifest.md) of a part has the definition of its table, the feature bits of its directory, `range_parts` and option 19. The option never changes, also not in a restore.
 
 | Order | Field of option 19 |
 |---|---|
@@ -89,7 +103,7 @@ The [table manifest](table-manifest.md) of a part has the feature bit `range_par
 
 The records say which parts a group has: one for each table of the map in every range that is importing, serving or frozen. A retired range keeps the parts of the tables that it ends with until its data is gone. A frozen range names the end of each of its tables. No other table has the name of a sharded one.
 
-So a part comes or goes only with the record that asks for it. A [definition entry](replication-log.md#definition-entries) has both: the complete `CKMR` entry in section 8, and the manifest or the drop of each part. `CKMR` as an entry of its own leaves every part and every table record in place. Before a member stores an entry it applies the records to those that its log reached, and refuses an entry whose parts are not the ones that the new records ask for. Only the epochs of parts that stay need the directories, so the leader alone compares them, before it stages the entry. A member does not start if its directories differ from the records.
+So a part comes or goes only with the record that asks for it. A [definition entry](replication-log.md#definition-entries) has both: the complete `CKMR` entry in section 8, and each part that comes or goes. A new definition is such an entry too, with each part that gets it. `CKMR` as an entry of its own leaves every part and every table record in place. Before a member stores an entry it applies the records to those that its log reached, and refuses an entry whose parts are not the ones that the new records ask for. Only the epochs of parts that stay need the directories, so the leader alone compares them, before it stages the entry. A member does not start if its directories differ from the records.
 
 A table goes while no range of its map changes. A retired range then still keeps its part of the table until its data is gone, and a later table of the name gets higher versions than that part has.
 
@@ -103,7 +117,7 @@ A group gives a part new revisions only while its own group ID is that of the cl
 
 Both entries begin with their magic, version `1` (`u16`) and a reserved zero (`u16`). Sections follow, each with a type (`u16`), flags (`u16`), length (`u32`) and bytes. Flag bit 0 marks a section that a member must understand, and every other flag bit is refused. A section appears once. An entry has at most 20 MiB.
 
-`CKMR` changes records. A definition entry can have it as a section. Section 1 has two SHA-256 digests, of all records before and after the entry. They cover the records as the file has them, without the header, because the header differs between members. Section 2 has the changed records in their complete form. The records ascend as in the file, and the two digests differ. Flag bit 1 of a record removes it, and its body is empty then. A member whose records already have the second digest has applied the entry before.
+`CKMR` changes records. A definition entry can have it as a section. Section 1 has two SHA-256 digests, of all records before and after the entry. They cover the records as the file has them, without the header, because the header differs between members. Fields 4 and 5 of a definition, with their lengths, count as their own SHA-256 there. Section 2 has the changed records in their complete form. The records ascend as in the file, and the two digests differ. Flag bit 1 of a record removes it, and its body is empty then. A member whose records already have the second digest has applied the entry before.
 
 `CKMI` copies a piece of one table into a new range.
 
@@ -118,7 +132,7 @@ The header is required. An entry has at least one chunk or the end. A coordinate
 ## Steps of a change
 
 1. The map group commits the change with the IDs of the new ranges.
-2. The group of the range records the change and the successors. The groups of the new ranges then record them as importing, while the leader of the source says that this change is open with these successors.
+2. The group of the range records the change and the successors. From then on the tables of the map keep their definitions in this group. A target begins its copy only if it knows the same tables of the map with the same IDs, numbers and definitions. The groups of the new ranges then record them as importing, while the leader of the source says that this change is open with these successors.
 3. Each target copies its box and follows the writes of the source.
 4. The source freezes the range. The entry has a new freeze number and the last revision of each table, which is never below the one where the range began. Reads go on.
 5. Each target records the freeze number once it has exactly these revisions.

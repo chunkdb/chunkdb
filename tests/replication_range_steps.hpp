@@ -58,11 +58,11 @@ struct Leader {
         return changed;
     }
     // One entry with the parts that come and go too.
-    [[nodiscard]] bool Parts(const TableCatalog::RangeStep& step, const TableCatalog::PartDefinition& define = {}) const {
+    [[nodiscard]] bool Parts(const TableCatalog::RangeStep& step, const TableCatalog::PartSource& source = {}) const {
         bool changed = false;
         pump([&] {
             catalog->ChangeDirectory(CatalogChange::kParts, Writes().ServingTerm(),
-                [&] { changed = catalog->ChangeParts(step, define); });
+                [&] { changed = catalog->ChangeParts(step, source); });
         });
         return changed;
     }
@@ -107,11 +107,20 @@ inline Leader Of(const Cluster& group, std::size_t leader, std::size_t voter) {
     }};
 }
 
-// The columns and the options of a table of the seed, for one without content.
-inline StoreManifest Definition(const std::filesystem::path& root, const std::string& like) {
-    auto manifest = ReadStoreManifest(root / "tables" / like).value();
-    manifest.store_id = StoreId{};
-    return manifest;
+// A new table of the map with the definition of another one.
+inline TableRecord RecordLike(const StoreManifest& manifest, const StoreId& id = NewStoreId()) {
+    TableRecord record;
+    record.map = "terrain";
+    record.id = id;
+    record.definition = SharedDefinition(id, manifest, {});
+    return record;
+}
+// A definition with one column and 4 x 4 chunks, for records without a directory.
+inline TableRecord SmallTable(std::uint8_t id = 0xaaU) {
+    StoreManifest manifest;
+    manifest.geometry.chunk_width_blocks = manifest.geometry.chunk_height_blocks = 4U;
+    manifest.schema = SingleBitsColumnSchema(manifest.geometry.block_bits);
+    return RecordLike(manifest, Number(id));
 }
 
 inline void EnableRanges(const Leader& leader) {
@@ -151,8 +160,8 @@ inline void MakeCluster(const Leader& leader) {
 }
 
 inline bool AddTable(const Leader& leader, const std::string& table, const std::string& like = "t") {
-    return leader.Parts([&](const RangeRecords& records) { return AddShardedTable(records, table, "terrain"); },
-        [&](const std::string&, RangeId) { return Definition(leader.Root(), like); });
+    const auto record = RecordLike(ReadStoreManifest(leader.Root() / "tables" / like).value());
+    return leader.Parts([&](const RangeRecords& records) { return AddShardedTable(records, table, record); });
 }
 
 inline bool RemoveTable(const Leader& leader, const std::string& table) {
@@ -195,7 +204,7 @@ inline void BeginImports(const Leader& leader) {
                 return BeginImport(records, range, kSplit, records.changes.at(kSplit), AnswerAbout(records, kFirst, kSplit));
             },
             [&](const std::string& table, RangeId) {
-                return ReadStoreManifest(leader.Root() / "tables" / PartName(table, kFirst)).value();
+                return leader.catalog->Require(PartName(table, kFirst))->store_id();
             });
         assert(changed);
     }

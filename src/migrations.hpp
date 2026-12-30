@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -50,8 +51,14 @@ struct MigrationRequest {
     std::uint32_t slot_partitions = 1U;
     std::string index{};
     std::function<TableDefinition()> definition;
-    // kCreate of a sharded table.
+    // Of a sharded table (TableCatalog::ChangeSharded). The map of a kCreate.
     std::optional<std::string> map{};
+    // ID '...': the table that a kCreate makes or a kDrop removes.
+    std::optional<StoreId> table_id{};
+    // AT DEFINITION n: the definition that the step changes.
+    std::optional<std::uint64_t> at_definition{};
+    // SHA-256 of the statement, by which its repeat is known.
+    crypto::Sha256Digest statement{};
     std::function<bool(const TableSchema&)> columns_if_needed;
     bool chunk_column = false;
     // Throws when the caller may not learn whether a recorded name is skipped
@@ -66,5 +73,16 @@ struct MigrationRequest {
 // Whether the ledger in `root` has the name of this migration with the same
 // statement. Throws MigrationConflictError if it has the name for another one.
 [[nodiscard]] bool HasAppliedMigration(const MigrationRequest& request, const std::filesystem::path& root);
+
+// The parts of a step that a change of a sharded table shares with one of any other
+// table. The slot filters of `step` for a table of `dims` with block columns `schema`:
+[[nodiscard]] FeedSlotFilters MigrationSlotFilters(const MigrationRequest& step, std::uint8_t dims, const TableSchema& schema);
+// The columns with the check of stored values that the step needs first, or nothing
+// for a step without one.
+[[nodiscard]] std::optional<TableSchema> WithStoredValueCheck(const MigrationRequest& step, const TableSchema& schema);
+// `misfit` is the first stored value that fails the check of `step`.
+[[noreturn]] void RefuseStoredValue(const MigrationRequest& step, const PendingNarrowing& check, const std::string& misfit);
+// Checks the shape of the steps before the wait for any table.
+void RequireMigrationUnit(const std::vector<const MigrationRequest*>& steps);
 
 }  // namespace chunkdb

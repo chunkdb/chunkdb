@@ -492,6 +492,10 @@ void RangeSeeds() {
     records.maps.emplace("terrain", MapRecord{RangeMap(2U, 1U, fuzz::kId), {}});
     TableRecord table;
     table.map = "terrain";
+    table.id = StoreId{8U};
+    StoreManifest definition;
+    definition.schema = SingleBitsColumnSchema(definition.geometry.block_bits);
+    table.definition = SharedDefinition(table.id, definition, {});
     records.tables.emplace("world", table);
     LocalRange range;
     range.map = "terrain";

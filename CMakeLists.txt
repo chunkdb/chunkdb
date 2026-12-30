@@ -231,6 +231,8 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/range_records.cpp
     src/range_change.cpp
     src/range_route.cpp
+    src/shared_definition.cpp
+    src/table_catalog_definitions.cpp
     src/range_store.cpp
     src/table_part.cpp
     src/replication_peer_secret.cpp

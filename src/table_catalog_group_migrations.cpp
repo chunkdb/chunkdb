@@ -41,10 +41,12 @@
 #include "migration_unit.hpp"
 #include "migrations.hpp"
 #include "migrations_records.hpp"
+#include "range_store.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "table_part.hpp"
 #include "user_registry.hpp"
 #include "users.hpp"
 
@@ -66,23 +68,23 @@ class PartSteps {
 
 // A member takes from the manifest of the entry only what the change is about,
 // like an ALTER.
-void ReplaceDefinition(const std::filesystem::path& dir, const ChangeTable& change) {
+// `shared` is the definition of the sharded table that a part belongs to, or null.
+void ReplaceDefinition(const std::filesystem::path& dir, const ChangeTable& change, const SharedDefinition* shared) {
     const auto path = StoreManifestPath(dir);
     auto manifest = ReadStoreManifest(dir);
     if (!manifest || manifest->store_id != change.epoch)
         throw std::runtime_error("the manifest of table '" + change.name + "' is not that of the migration");
     const auto before = SerializeStoreManifest(*manifest);
-    const auto image = ParseStoreManifest(change.manifest);
-    if (change.aspects == kChangeIndexes) {
+    const auto image = shared != nullptr ? shared->manifest() : ParseStoreManifest(change.manifest);
+    ReplaceTableOptions(&*manifest, DecodeTableOptions(image.options));
+    manifest->geometry.block_bits = image.geometry.block_bits;
+    manifest->schema = image.schema;
+    manifest->chunk_schema = image.chunk_schema;
+    if (shared != nullptr) {
         // The table opens without the files of an index that is gone.
         manifest->indexes = image.indexes;
         if (image.indexes.empty()) manifest->features.incompat &= ~kFeatureSecondaryIndexes;
         else manifest->features.incompat |= kFeatureSecondaryIndexes;
-    } else {
-        ReplaceTableOptions(&*manifest, DecodeTableOptions(image.options));
-        manifest->geometry.block_bits = image.geometry.block_bits;
-        manifest->schema = image.schema;
-        manifest->chunk_schema = image.chunk_schema;
     }
     const auto after = SerializeStoreManifest(*manifest);
     if (after == before) {
@@ -227,7 +229,7 @@ void TableCatalog::AddMemberChanges(PreparedUnit& unit, ChangeEntry* entry) {
         if (member.manifest_changed) {
             auto& altered = entry->tables.emplace_back();
             altered.action = ChangeTable::Action::kAlter;
-            altered.aspects = member.indexes_changed ? kChangeIndexes : kChangeColumns;
+            altered.aspects = kChangeColumns;
             altered.epoch = epoch;
             altered.name = name;
             altered.schema_before = member.table->Info().schema.version;
@@ -267,7 +269,8 @@ void TableCatalog::AddMemberChanges(PreparedUnit& unit, ChangeEntry* entry) {
     });
 }
 
-void TableCatalog::PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, DecidedUsersChange* users, bool& decided) {
+void TableCatalog::PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, DecidedUsersChange* users, bool& decided,
+    const RangeStep& step) {
     if (!unit.images.staged.empty()) {
         // After the decision this member could only stop.
         const auto target = TablesDir() / unit.images.first_table;
@@ -286,7 +289,8 @@ void TableCatalog::PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, 
         stores.push_back(member.store.get());
     }
     PublishUnit(unit, [&](const std::function<void()>& after_decision) {
-        entry = ReplicationWrites::DecideDefinition(stores, std::move(entry));
+        entry = step ? ReplicationWrites::DecideSharedDefinition(stores, std::move(entry), step)
+                     : ReplicationWrites::DecideDefinition(stores, std::move(entry));
         decided = true;
         for (auto& [_, member] : unit.members) {
             if (!member.admitted) continue;
@@ -297,6 +301,8 @@ void TableCatalog::PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, 
         after_decision();
         MakeReplicatedParts(unit, entry, users);
     });
+    // Statements find the new chunk sizes, columns and versions with the parts open.
+    if (entry.ranges) ranges_->Publish();
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_AFTER_OPEN_ONCE");
     const auto tables = std::to_string(entry.tables.size());
     const auto slots = std::to_string(entry.slots.size());
@@ -325,12 +331,15 @@ void TableCatalog::MakeReplicatedParts(const PreparedUnit& unit, const ChangeEnt
         SyncDirectoryPath(TablesDir());
         SyncDirectoryPath(StagingDir());
     }
+    std::optional<FollowedRanges> ranges;
+    if (entry.ranges) ranges = RangesAfter(*entry.ranges);
     // The columns before the slots, because a table that opens between the two
     // marks a slot of an unknown column as lost.
     for (const auto& table : entry.tables) {
         if (table.action != ChangeTable::Action::kAlter) continue;
         parts.Next();
-        ReplaceDefinition(table_of(table.epoch).dir_, table);
+        ReplaceDefinition(table_of(table.epoch).dir_, table,
+            ranges ? &ranges->records->tables.at(ParsePartName(table.name).value().first).definition : nullptr);
     }
     for (auto first = entry.slots.begin(); first != entry.slots.end();) {
         const auto last = std::find_if(first, entry.slots.end(),
@@ -339,6 +348,12 @@ void TableCatalog::MakeReplicatedParts(const PreparedUnit& unit, const ChangeEnt
         const auto& table = table_of(first->epoch);
         ReplaceSlots(table.dir_, table.geometry().dims(), std::span(first, last));
         first = last;
+    }
+    if (ranges) {
+        parts.Next();
+        // A restart can find it changed.
+        if (ranges_->applied().index < ReplicationWrites::DecidedPosition().index)
+            ranges_->Write(std::move(*ranges), ReplicationWrites::DecidedPosition());
     }
     if (entry.users) {
         parts.Next();
@@ -359,6 +374,9 @@ void TableCatalog::ApplyReplicatedUnit(const ChangeEntry& entry) {
     if (!backup_metadata_gate_.lock_shared(StatementStopToken())) CheckStatementCancellation();
     const std::shared_lock backup_metadata(backup_metadata_gate_, std::adopt_lock);
 
+    // The definitions of the parts in the entry. A restart can find them recorded.
+    std::optional<FollowedRanges> ranges;
+    if (entry.ranges) ranges = RangesAfter(*entry.ranges);
     std::map<std::string, MigrationMember> members;
     const auto join = [&](const StoreId& epoch, const std::string& what) -> MigrationMember& {
         auto table = FindByEpoch(epoch);
@@ -384,7 +402,8 @@ void TableCatalog::ApplyReplicatedUnit(const ChangeEntry& entry) {
     for (const auto& table : entry.tables) {
         if (table.action != Action::kAlter) continue;
         auto& member = join(table.epoch, "columns or options");
-        const auto image = ParseStoreManifest(table.manifest);
+        const auto image = ranges ? ranges->records->tables.at(ParsePartName(table.name).value().first).definition.manifest()
+                                  : ParseStoreManifest(table.manifest);
         const auto version = member.table->Info().schema.version;
         // Changes run one after another, so the table is right before this one or
         // right after it.

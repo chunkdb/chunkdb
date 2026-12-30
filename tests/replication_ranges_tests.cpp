@@ -123,7 +123,7 @@ void ExpectSameRanges(const Cluster& group, const std::vector<std::size_t>& memb
 void EveryMemberKeepsTheRanges() {
     Cluster group;
     group.Elect(0U, 1U);
-    const auto leader = Of(group, 0U, 1U);
+    auto leader = Of(group, 0U, 1U);
     const auto same = [&] {
         group.CatchUp(0U, 1U);
         ExpectSameRanges(group, {0U, 1U});
@@ -192,6 +192,7 @@ void EveryMemberKeepsTheRanges() {
     group.CatchUp(0U, 2U);
     group.CatchUp(0U, 1U);
     ExpectSameRanges(group, {0U, 1U, 2U});
+    leader.catalog.reset();
     for (std::size_t i = 0U; i < 3U; ++i) {
         group.Crash(i);
         ExpectSameRanges(group, {0U, 1U, 2U});
@@ -309,7 +310,7 @@ void WhatDoesNotFitIsRefused() {
                         [](const RangeRecords& records) { return CancelChange(records, kFirst, kSplit); });
                     assert(cancelled);
                 }
-                return ReadStoreManifest(leader.Root() / "tables" / PartName(table, kFirst)).value();
+                return leader.catalog->Require(PartName(table, kFirst))->store_id();
             });
     });
     assert(group[0].Status().last.index == last.index + 1U && !group.Writes(0U).Failed());
@@ -323,7 +324,7 @@ void WhatDoesNotFitIsRefused() {
 void WrongEntriesAreNotStored() {
     const auto group = Number(1U);
     const auto before = FirstRecords(group);
-    auto after = AddShardedTable(before, "world", "terrain");
+    auto after = AddShardedTable(before, "world", SmallTable());
     const auto stored = [](std::vector<std::uint8_t> payload) { return DirectoryLogEntry{{1U, 2U}, std::move(payload)}; };
 
     const auto records = stored(EncodeRangeEntry(MakeRangeEntry({}, before)));
@@ -352,7 +353,7 @@ void WrongEntriesAreNotStored() {
     ChangeEntry change;
     change.version_floor = 1U;
     change.tables.push_back({.action = ChangeTable::Action::kDrop, .epoch = Number(7U), .name = PartName("world", kFirst)});
-    Refused<std::runtime_error>("only with its range", [&] { CheckTableEntry(stored(EncodeChangeEntry(change))); });
+    Refused<std::runtime_error>("only with the range records", [&] { CheckTableEntry(stored(EncodeChangeEntry(change))); });
     change.ranges = MakeRangeEntry(after, before);
     const auto dropping = stored(EncodeChangeEntry(change));
     CheckTableEntry(dropping);
@@ -373,7 +374,7 @@ void WrongEntriesAreNotStored() {
     });
     assert(*at.records == after);
     change.tables.front().name = "world";
-    Refused<std::runtime_error>("only with new and dropped parts", [&] { CheckTableEntry(stored(EncodeChangeEntry(change))); });
+    Refused<std::runtime_error>("only with parts of sharded tables", [&] { CheckTableEntry(stored(EncodeChangeEntry(change))); });
 
     RangeImportEntry piece;
     piece.change = kSplit;
@@ -429,7 +430,7 @@ void OneEntryHasSixtyFourParts() {
 
 // The parts that a table has in ranges that ended do not count for its drop.
 void ATableWithManyRangesGoes() {
-    auto records = AddShardedTable(FirstRecords(Number(1U)), "world", "terrain");
+    auto records = AddShardedTable(FirstRecords(Number(1U)), "world", SmallTable());
     std::vector<RangePart> parts{{kFirst, Number(1U), RangeBox{}}};
     records.ranges.clear();
     for (RangeId id = 2U; id <= kMaxGroupMapRanges; ++id) {
@@ -594,33 +595,26 @@ void ARangeThatDoesNotServeStaysAsItIs() {
     unchanged();
     assert(collect() == 0U);
     unchanged();
-    const auto refused = [&](CatalogChange kind, const std::function<void()>& change) {
+    const auto refused = [&](const std::function<void()>& change) {
         std::string reason;
         try {
-            leader.pump([&] {
-                if (kind == CatalogChange::kIndex) change();
-                else group.catalogs[0]->ChangeDirectory(kind, writes.ServingTerm(), change);
-            });
+            leader.pump(change);
         } catch (const TableArgumentError& error) {
             reason = error.reason();
         }
         Expect(reason, "range_busy");
         unchanged();
     };
-    refused(CatalogChange::kTable, [&] {
-        TableOptionsUpdate update;
-        update.checkpoint_update_interval = 77U;
-        group.catalogs[0]->SetOptions(name, update);
-    });
-    refused(CatalogChange::kSlot, [&] {
-        const auto table = group.catalogs[0]->Require(name);
-        group.catalogs[0]->CreateFeedSlot(table, "s", false, {}, std::nullopt, false, 1U);
-    });
+    Session session(group.catalogs[0]);
+    for (const std::string line : {"ALTER TABLE jobs SET checkpoint_updates = 77", "CREATE SLOT 's' ON jobs"}) {
+        ExpectPart(group.Write(0U, 1U, session, line), "-ERR INVALID_ARGUMENT reason=range_busy ");
+        unchanged();
+    }
     // These take the gate of a change by themselves.
-    refused(CatalogChange::kIndex, [&] {
+    refused([&] {
         (void)group.catalogs[0]->CompactTombstones(name, 2U, writes.ServingTerm());
     });
-    refused(CatalogChange::kIndex, [&] {
+    refused([&] {
         group.catalogs[0]->CreateIndex(name, "by_n", "n", false, {}, 0U, writes.ServingTerm());
     });
 
@@ -948,6 +942,7 @@ struct Point {
 constexpr const char* kPart1 = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_1_ONCE";
 constexpr const char* kPart2 = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_2_ONCE";
 constexpr const char* kPart3 = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_3_ONCE";
+constexpr const char* kPart4 = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_4_ONCE";
 constexpr const char* kPartWritten = "CHUNKDB_FAILPOINT_CRASH_TABLE_ALTER_AFTER_RENAME_ONCE";
 constexpr const char* kPartsOpened = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_AFTER_OPEN_ONCE";
 constexpr const char* kLedgerBefore = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_LEDGER_BEFORE_REPLACE_ONCE";
@@ -991,7 +986,8 @@ std::vector<Point> Points(std::string_view change) {
     if (StatementOf(change) != nullptr) {
         std::vector<Point> points{{kBeforeMarker, false}, {kAfterMarker}, {kPart1}};
         if (change != "slot") points.push_back({kPartWritten});
-        for (const auto* const later : {kPart2, kPart3}) points.push_back({later});
+        // The records come after the parts.
+        for (const auto* const later : {kPart2, kPart3, kFileBefore, kFileAfter, kPart4}) points.push_back({later});
         if (change == "migrate")
             for (const auto* const later : {kLedgerBefore, kLedgerAfter}) points.push_back({later});
         points.push_back({kPartsOpened});
@@ -1061,6 +1057,7 @@ void ExpectState(const TableCatalog& catalog, std::string_view change, bool made
             const auto manifest = ReadStoreManifest(root / "tables" / PartName("world", range)).value();
             assert(manifest.schema == info.schema && manifest.indexes == info.indexes);
         }
+        assert(records->tables.at("world").version == (made ? 2U : 1U));
         assert(catalog.Migrations().size() == (made && change == "migrate" ? 1U : 0U));
         return;
     }

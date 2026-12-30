@@ -161,8 +161,8 @@ void TheRangeOfChunks() {
     records.cluster = ClusterRecord{};
     records.cluster->group = own;
     records.groups[kOther].endpoints.push_back("chunks://b.example:4242/");
-    records.tables["world"].map = "terrain";
-    records.tables["empty"].map = "void";
+    records.tables.emplace("world", SmallTable(1U));
+    records.tables.emplace("empty", SmallTable(2U)).first->second.map = "void";
     const auto add = [&](RangeId id, const RangeBox& box, RangeState state, RangeId parent, RangeChangeId change) -> LocalRange& {
         LocalRange range;
         range.map = "terrain";
@@ -364,7 +364,7 @@ struct Fixture {
                 return BeginImport(records, kLower, kSplit, records.changes.at(kSplit), AnswerAbout(records, kFirst, kSplit));
             },
             [&](const std::string& table, RangeId) {
-                return ReadStoreManifest(leader.Root() / "tables" / PartName(table, kFirst)).value();
+                return leader.catalog->Require(PartName(table, kFirst))->store_id();
             });
         assert(changed);
     }

@@ -56,6 +56,15 @@ class RangeStepRefusedError : public std::runtime_error {
     const StoreId& upper_group);
 [[nodiscard]] RangeRecords PlanMove(const RangeRecords& records, RangeId range, const StoreId& group);
 
+// A table of a map as one group knows it.
+struct RangeTable {
+    std::string name{};
+    StoreId id{};
+    std::uint64_t version = 0U;
+    crypto::Sha256Digest definition{};
+    friend bool operator==(const RangeTable&, const RangeTable&) = default;
+};
+
 // What the group of a range says about one change of it.
 struct RangeAnswer {
     enum class Kind : std::uint8_t {
@@ -77,6 +86,9 @@ struct RangeAnswer {
     // of one range has the same successors for good. They tell this change from
     // another one to which a rebuilt map gave the same ID.
     std::vector<RangePart> successors{};
+    // Of an open change: the tables of the map, in ascending name order. They stay as
+    // they are until the change ends.
+    std::vector<RangeTable> tables{};
     friend bool operator==(const RangeAnswer&, const RangeAnswer&) = default;
 };
 [[nodiscard]] RangeAnswer AnswerAbout(const RangeRecords& records, RangeId range, RangeChangeId change);
@@ -126,7 +138,10 @@ struct RangeReport {
     std::span<const RangeReport> reports, std::size_t keep = kMaxDroppedRanges);
 
 // On the group of a new range. The import begins only while the source has the
-// change open, so that a late plan leaves no copy behind.
+// change open, so that a late plan leaves no copy behind. Both groups have to know the
+// same tables of the map with the same definitions, or the copy would miss a change
+// that its group answered already. It refuses with range_differs otherwise, and then
+// only the end of the change lets the older group catch up.
 [[nodiscard]] std::optional<RangeRecords> BeginImport(const RangeRecords& records, RangeId range, RangeChangeId change,
     const RangePlan& plan, const RangeAnswer& answer);
 // `applied` has the revision through which each table of the source is here. It

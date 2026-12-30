@@ -145,11 +145,13 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
     }
     if (entry.features != 0U) return ChangeFeatures(entry, /*decided=*/true);
     if (entry.ranges) {
-        MakePartsChange(entry);
+        // Parts that stay get a new definition, or parts come and go. Without a part here
+        // only the records change.
+        if (!entry.slots.empty() || (!entry.tables.empty() && entry.tables.front().action == Action::kAlter)) ApplyReplicatedUnit(entry);
+        else MakePartsChange(entry);
         return true;
     }
-    if (entry.tables.size() + entry.slots.size() > 1U ||
-            (entry.migration && (entry.tables.empty() || entry.tables.front().action != Action::kDrop))) {
+    if (entry.migration && (entry.tables.empty() || entry.tables.front().action != Action::kDrop)) {
         ApplyReplicatedUnit(entry);
         return true;
     }

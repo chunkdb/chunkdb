@@ -18,6 +18,8 @@
 
 #include "chunkdb/table_catalog.hpp"
 #include "feed_slots.hpp"
+#include "chunkdb/change_feed.hpp"
+#include "chunkdb/schema.hpp"
 #include "migrations_records.hpp"
 #include "range_change.hpp"
 #include "range_records.hpp"
@@ -221,14 +223,18 @@ void AMigrationHasOneEntry() {
     HandOverAll(f.leader);
     PublishTheSplit(f.leader);
     f.Writes("SET BLOCK 32 0 IN world n = 500");
-    f.Makes(1U, "MIGRATE 'both' ALTER TABLE world ADD COLUMN x u8 DEFAULT 1; ALTER TABLE t ADD COLUMN x u8 DEFAULT 2; "
+    f.Makes(1U, "CREATE TABLE extra (n u16) IN MAP terrain");
+    f.Makes(1U, "MIGRATE 'both' ALTER TABLE world ADD COLUMN x u8 DEFAULT 1; ALTER TABLE extra ADD COLUMN x u8 DEFAULT 2; "
         "CREATE SLOT 's' ON world; ALTER TABLE world RENAME COLUMN x TO y", "+applied\r\n");
     f.ExpectEqualParts();
+    f.ExpectEqualParts("extra");
     for (const auto range : {kLower, kUpper}) assert(f.Slots(1U, range) == std::vector<std::string>{"s"});
-    assert(f.group.catalogs[1]->Require("t")->Info().schema.columns.size() == 2U);
+    assert(f.group.catalogs[1]->Ranges()->tables.at("world").version == 4U);
+    // Other tables belong to this group alone.
+    f.Refused("MIGRATE 'mixed' ALTER TABLE world ADD COLUMN z u8 NULL; ALTER TABLE t ADD COLUMN z u8 NULL", "INVALID_ARGUMENT ");
     // One step that fails takes the others with it.
-    f.Refused("MIGRATE 'no' ALTER TABLE world ALTER COLUMN n TYPE u8; ALTER TABLE t DROP COLUMN x", "INVALID_ARGUMENT ");
-    f.Refused("MIGRATE 'no' ALTER TABLE world ADD COLUMN z u8 NULL; ALTER TABLE t DROP COLUMN z", "INVALID_ARGUMENT ");
+    f.Refused("MIGRATE 'no' ALTER TABLE world ALTER COLUMN n TYPE u8; ALTER TABLE extra DROP COLUMN x", "INVALID_ARGUMENT ");
+    f.Refused("MIGRATE 'no' ALTER TABLE world ADD COLUMN z u8 NULL; ALTER TABLE extra DROP COLUMN z", "INVALID_ARGUMENT ");
     f.Makes(1U, "MIGRATE 'gone' DROP TABLE world", "+applied\r\n");
     f.Makes(0U, "MIGRATE 'gone' DROP TABLE world", "+skipped\r\n");
     f.Makes(1U, "MIGRATE 'nothing' DROP TABLE IF EXISTS world", "+applied\r\n");
@@ -238,7 +244,7 @@ void AMigrationHasOneEntry() {
 
 const std::vector<std::string> kDefinitions{"ALTER TABLE world ADD COLUMN x u8 NULL", "ALTER TABLE world SET checkpoint_updates = 9",
     "DROP TABLE world", "CREATE TABLE late (n u16) IN MAP terrain", "CREATE SLOT 's' ON world", "DROP SLOT 'kept' ON world",
-    "MIGRATE 'm' ALTER TABLE t ADD COLUMN x u8 NULL; ALTER TABLE world ADD COLUMN x u8 NULL", "MIGRATE 'd' DROP TABLE world"};
+    "MIGRATE 'm' ALTER TABLE world ADD COLUMN x u8 NULL; ALTER TABLE world ADD COLUMN y u8 NULL", "MIGRATE 'd' DROP TABLE world"};
 
 // While a range changes, its copies and a range that could serve again would miss
 // the definition.
@@ -289,35 +295,37 @@ void ACancelledChangeServesAgain() {
     ExpectPart(f.Run("GET BLOCK 0 0 FROM world"), ":3\r\n");
 }
 
-void ANewPartIsLikeTheOthers() {
+// Both groups of a move have to know the same tables with the same definitions.
+void AnImportNeedsTheSameDefinitions() {
     Fixture f;
     f.Makes(1U, kCreate);
     PlanTheSplit(f.leader);
-    const auto import = [&](RangeId range, const std::function<void(StoreManifest&)>& change) {
+    const auto import = [&](const std::function<void(std::vector<RangeTable>&)>& change) {
         return f.leader.Parts(
             [&](const RangeRecords& records) {
-                return BeginImport(records, range, kSplit, records.changes.at(kSplit), AnswerAbout(records, kFirst, kSplit));
+                auto answer = AnswerAbout(records, kFirst, kSplit);
+                change(answer.tables);
+                return BeginImport(records, kLower, kSplit, records.changes.at(kSplit), answer);
             },
-            [&](const std::string& table, RangeId) {
-                auto manifest = ReadStoreManifest(f.leader.Root() / "tables" / PartName(table, kFirst)).value();
-                change(manifest);
-                return manifest;
-            });
+            [&](const std::string& table, RangeId) { return f.Part(0U, kFirst, table).store_id; });
     };
     const auto before = f.Last();
-    std::string reason;
-    try {
-        (void)import(kLower, [](StoreManifest& manifest) {
-            auto options = DecodeTableOptions(manifest.options);
-            options.checkpoint_update_interval = 77U;
-            ReplaceTableOptions(&manifest, options);
-        });
-    } catch (const RangeStepRefusedError& error) {
-        reason = error.reason();
-    }
-    Expect(reason, "range_differs");
-    assert(f.Last() == before && !f.group.catalogs[0]->Find(PartName("world", kLower)));
-    const bool imported = import(kLower, [](StoreManifest&) {});
+    const auto differs = [&](const std::function<void(std::vector<RangeTable>&)>& change) {
+        std::string reason;
+        try {
+            (void)import(change);
+        } catch (const RangeStepRefusedError& error) {
+            reason = error.reason();
+        }
+        Expect(reason, "range_differs");
+        assert(f.Last() == before && !f.group.catalogs[0]->Find(PartName("world", kLower)));
+    };
+    differs([](auto& tables) { tables.clear(); });
+    differs([](auto& tables) { tables.front().id = Number(9U); });
+    differs([](auto& tables) { ++tables.front().version; });
+    differs([](auto& tables) { tables.front().definition.front() ^= 1U; });
+    differs([](auto& tables) { tables.push_back({"zoo", Number(8U), 1U, {}}); });
+    const bool imported = import([](auto&) {});
     assert(imported);
 }
 
@@ -341,23 +349,28 @@ void ACompactionHasOneRange() {
     assert(floor(kLower) != 0U && reply == ":" + std::to_string(floor(kLower)) + "\r\n" && floor(kUpper) == other);
 }
 
-// This group knows the table and has no range of it any more.
-void AGroupWithoutAPartAnswersOk() {
-    Fixture f;
-    f.Makes(1U, kCreate);
-    const auto other = Number(0xbU);
-    bool changed = f.leader.Records([&](const RangeRecords& records) {
+const auto kOther = Number(0xbU);
+
+// The cluster gets a second group, which this one knows.
+void AddGroup(const Leader& leader) {
+    const bool changed = leader.Records([](const RangeRecords& records) {
         auto known = records;
         GroupRecord two;
         two.name = "two";
         two.endpoints.push_back("chunks://b.example:4242/");
-        known.groups.emplace(other, two);
-        return PlanMove(known, kFirst, other);
+        known.groups.emplace(kOther, two);
+        return known;
     });
     assert(changed);
-    changed = f.leader.Records([](const RangeRecords& records) { return AcceptPlan(records, kSplit, records.changes.at(kSplit)); });
-    assert(changed && Freeze(f.leader));
-    changed = f.leader.Records([&](const RangeRecords& records) {
+}
+
+// The only range goes to the other group.
+void MoveAway(const Leader& leader) {
+    bool changed = leader.Records([](const RangeRecords& records) { return PlanMove(records, kFirst, kOther); });
+    assert(changed);
+    changed = leader.Records([](const RangeRecords& records) { return AcceptPlan(records, kSplit, records.changes.at(kSplit)); });
+    assert(changed && Freeze(leader));
+    changed = leader.Records([](const RangeRecords& records) {
         const auto& source = records.ranges.at(kFirst);
         RangeReport report;
         report.range = records.changes.at(kSplit).targets.front().range;
@@ -366,73 +379,315 @@ void AGroupWithoutAPartAnswersOk() {
         return HandOver(records, kFirst, std::vector<RangeReport>{report});
     });
     assert(changed);
-    changed = f.leader.Records([&](const RangeRecords& records) {
+    changed = leader.Records([](const RangeRecords& records) {
         return CloseChange(records, kSplit, AnswerAbout(records, kFirst, kSplit));
     });
     assert(changed);
-
-    f.Makes(0U, "ALTER TABLE world ADD COLUMN x u8 NULL");
-    f.Makes(0U, "CREATE SLOT 's' ON world");
-    f.Makes(0U, "DROP SLOT 's' ON world");
-    f.Makes(1U, "MIGRATE 'm' ALTER TABLE world ADD COLUMN x u8 NULL", "+applied\r\n");
-    f.Makes(1U, "CREATE TABLE late (n u16) IN MAP terrain");
-    f.Makes(1U, "DROP TABLE world");
-    assert(!f.group.catalogs[0]->Ranges()->tables.contains("world"));
 }
 
-// What no leader decides, a member refuses before it stores the entry.
-void AnEntryChangesPartsOfOneTable() {
+const TableRecord& Record(const RangeRecords& records) { return records.tables.at("world"); }
+
+// A group without a range of the table keeps its definition, and a part that comes
+// later has it.
+void AGroupWithoutAPartKeepsTheDefinition() {
+    Fixture f({"ENABLE FEATURE 'secondary_indexes'"});
+    f.Makes(1U, kCreate);
+    AddGroup(f.leader);
+    MoveAway(f.leader);
+    f.Makes(1U, "ALTER TABLE world AT DEFINITION 1 ADD COLUMN x u8 DEFAULT 7");
+    f.Makes(1U, "CREATE SLOT 's' ON world AT DEFINITION 2 NO BEFORE");
+    f.Makes(1U, "MIGRATE 'm' ALTER TABLE world AT DEFINITION 3 ADD COLUMN y u8 NULL; ALTER TABLE world AT DEFINITION 4 "
+        "SET checkpoint_updates = 9", "+applied\r\n");
+    // Stored values are a matter of the group that has them.
+    f.Makes(1U, "ALTER TABLE world AT DEFINITION 5 ADD CHECK small (n < 100)");
+    const auto described = f.Run("DESCRIBE world");
+    for (const std::string part : {"$10\r\ndefinition\r\n:6\r\n", "$1\r\nx\r\n", "$1\r\ny\r\n", "$5\r\nsmall\r\n"}) ExpectPart(described, part);
+    // The chunk size is known here, so the client learns where the chunk went.
+    ExpectError("a read", f.Run("GET BLOCK 0 0 FROM world"), "INVALID_ARGUMENT reason=range_moved ");
+    f.group.CatchUp(0U, 1U);
+    f.group.Crash(1U);
+    f.group.CatchUp(0U, 1U);
+    const auto records = f.group.catalogs[1]->Ranges();
+    const auto& table = Record(*records);
+    assert(table.version == 6U && table.definition.slots().slots.size() == 1U && *records == *f.group.catalogs[0]->Ranges());
+
+    // The range comes back under another ID.
+    bool changed = f.leader.Records([](const RangeRecords& held) {
+        return PlanMove(held, 2U, held.cluster->group);
+    });
+    assert(changed);
+    changed = f.leader.Parts(
+        [](const RangeRecords& held) {
+            const auto& plan = held.changes.at(2U);
+            RangeAnswer answer;
+            answer.kind = RangeAnswer::Kind::kOpen;
+            answer.successors = plan.targets;
+            answer.tables.push_back({"world", Record(held).id, Record(held).version, Record(held).definition.digest()});
+            return BeginImport(held, 3U, 2U, plan, answer);
+        },
+        [](const std::string&, RangeId) { return Number(0xeeU); });
+    assert(changed);
+    const auto part = f.Part(0U, 3U);
+    assert(part.schema.columns.size() == 4U && part.schema.checks.size() == 1U && part.options.checkpoint_update_interval == 9U);
+    f.Refused("ALTER TABLE world AT DEFINITION 6 ADD COLUMN z u8 NULL", "INVALID_ARGUMENT reason=range_busy ");
+}
+
+// Each group gets the statements one after another, and some of them twice.
+void AStatementNamesTheDefinitionThatItChanges() {
+    Fixture f;
+    const std::string id = "ID '" + StoreIdHex(Number(0x51U)) + "'";
+    const std::string create = std::string(kCreate) + " " + id;
+    AddGroup(f.leader);
+    f.Refused(kCreate, "INVALID_ARGUMENT reason=table_id_required ");
+    f.Makes(1U, create);
+    f.Makes(0U, create);
+    assert(Record(*f.group.catalogs[0]->Ranges()).id == Number(0x51U));
+    f.Refused("CREATE TABLE world (n u8) IN MAP terrain " + id, "INVALID_ARGUMENT reason=other_table ");
+    f.Refused("CREATE TABLE IF NOT EXISTS world (n u16, w text(8) NULL) CHUNK 4 x 4 IN MAP terrain ID '" + StoreIdHex(Number(9U)) + "'",
+        "INVALID_ARGUMENT reason=other_table ");
+    f.Refused("CREATE TABLE late (n u16) IN MAP terrain " + id, "INVALID_ARGUMENT reason=other_table ");
+
+    f.Refused("ALTER TABLE world ADD COLUMN x u8 NULL", "INVALID_ARGUMENT reason=definition_required definition=1 ");
+    f.Refused("DROP INDEX i ON world", "INVALID_ARGUMENT reason=definition_required ");
+    f.Refused("MIGRATE 'm' ALTER TABLE world ADD COLUMN x u8 NULL", "INVALID_ARGUMENT reason=definition_required ");
+    f.Refused("ALTER TABLE world AT DEFINITION 2 ADD COLUMN x u8 NULL", "INVALID_ARGUMENT reason=definition_version definition=1 ");
+    const std::string alter = "ALTER TABLE world AT DEFINITION 1 ADD COLUMN x u8 NULL";
+    f.Makes(1U, alter);
+    f.Makes(0U, alter);
+    // Another statement cannot pass for a repeat.
+    f.Refused("ALTER TABLE world AT DEFINITION 1 ADD COLUMN y u8 NULL", "INVALID_ARGUMENT reason=definition_version definition=2 ");
+    // What changes nothing leaves the number as it is.
+    f.Makes(0U, "ALTER TABLE world AT DEFINITION 2 ADD COLUMN IF NOT EXISTS x u8 NULL");
+    f.Makes(1U, "CREATE SLOT 's' ON world AT DEFINITION 2");
+    f.Refused(alter, "INVALID_ARGUMENT reason=definition_version definition=3 ");
+    f.Refused("ALTER TABLE t AT DEFINITION 1 ADD COLUMN x u8 NULL", "INVALID_ARGUMENT reason=not_sharded ");
+    f.Refused("ALTER TABLE nowhere AT DEFINITION 1 ADD COLUMN x u8 NULL", "NO_TABLE ");
+    f.Refused("ALTER TABLE world AT DEFINITION 0 ADD COLUMN x u8 NULL", "SYNTAX ");
+
+    f.Refused("DROP TABLE world", "INVALID_ARGUMENT reason=table_id_required ");
+    f.Refused("DROP TABLE world ID '" + StoreIdHex(Number(9U)) + "'", "NO_TABLE ");
+    f.Makes(1U, "DROP TABLE world " + id);
+    f.Makes(0U, "DROP TABLE IF EXISTS world " + id);
+    // A late repeat leaves the next table of the name alone.
+    f.Makes(1U, std::string(kCreate) + " ID '" + StoreIdHex(Number(0x52U)) + "'");
+    f.Makes(0U, "DROP TABLE IF EXISTS world " + id);
+    assert(Record(*f.group.catalogs[0]->Ranges()).id == Number(0x52U));
+}
+
+// Runs once when a statement is about to read the stored values.
+struct AtScan final : MigrationTestHook {
+    std::function<void()> run;
+    void Run(Point point, std::string_view) override {
+        if (point == Point::kBeforeNarrowingScan && run) std::exchange(run, nullptr)();
+    }
+};
+
+// A restart makes the last change of a table again, and the ranges can have changed
+// after it.
+void LaterRangesStayAfterARestart() {
+    Fixture f;
+    f.Makes(1U, kCreate);
+    f.Makes(1U, "ALTER TABLE world ADD COLUMN x u8 DEFAULT 7");
+    f.Writes("SET BLOCK 0 0 IN world n = 1");
+    PlanTheSplit(f.leader);
+    assert(Freeze(f.leader));
+    f.group.CatchUp(0U, 1U);
+    f.group.Crash(1U);
+    f.group.CatchUp(0U, 1U);
+    const auto records = f.group.catalogs[1]->Ranges();
+    assert(*records == *f.group.catalogs[0]->Ranges() && records->ranges.at(kFirst).state == RangeState::kFrozen);
+    assert(Record(*records).version == 2U && f.Part(1U, kFirst).schema.columns.size() == 3U);
+}
+
+// Records can change while a statement reads its parts. The last look is under the
+// lock that orders the log.
+void ARangeChangesDuringACheck() {
+    Fixture f;
+    f.Makes(1U, kCreate);
+    f.Writes("SET BLOCK 0 0 IN world n = 1");
+    auto& writes = f.group.Writes(0U);
+    AtScan hook;
+    f.group.catalogs[0]->SetMigrationTestHook(&hook);
+    const auto during = [&](const ReplicationWrites::RangeStep& step) {
+        hook.run = [&writes, step] {
+            // The test drives the thread of this statement already.
+            const bool changed = writes.ChangeRanges(writes.ServingTerm(), step);
+            assert(changed);
+        };
+    };
+    // One that does not concern the map.
+    during([](const RangeRecords& records) {
+        auto next = records;
+        GroupRecord two;
+        two.name = "two";
+        two.endpoints.push_back("chunks://b.example:4242/");
+        next.groups.emplace(kOther, two);
+        return next;
+    });
+    f.Makes(2U, "ALTER TABLE world ADD CHECK small (n < 100)");
+    assert(!hook.run);
+    during([](const RangeRecords& records) { return PlanMove(records, kFirst, kOther); });
+    const auto before = f.Last();
+    ExpectError("ADD CHECK", f.Run("ALTER TABLE world AT DEFINITION 2 ADD CHECK big (n > 0)"), "INVALID_ARGUMENT reason=range_busy ");
+    assert(!hook.run && f.Last() == before + 1U && !writes.Failed());
+    f.group.catalogs[0]->SetMigrationTestHook(nullptr);
+    const auto part = f.Part(0U, kFirst);
+    assert(part.schema.checks.size() == 1U && Record(*f.group.catalogs[0]->Ranges()).version == 2U);
+    f.Writes("SET BLOCK 0 0 IN world n = 2");
+}
+
+// What has a part open sees a definition as with any other table.
+void OthersUseThePartsMeanwhile() {
+    Fixture f;
+    f.Makes(1U, kCreate);
+    f.Makes(1U, "CREATE SLOT 's' ON world");
+    f.Split();
+    f.Writes("SET BLOCK 0 0 IN world n = 1");
+    Session reader(f.group.catalogs[0]);
+    Session writer(f.group.catalogs[0]);
+    Session watcher(f.group.catalogs[0]);
+    const auto begin = [&] {
+        for (auto* const session : {&reader, &writer}) Expect(session->Run("BEGIN"), "+OK\r\n");
+        assert(reader.Run("GET BLOCK 0 0 FROM world").starts_with('*'));
+        assert(!writer.Run("SET BLOCK 1 0 IN world n = 2").starts_with('-'));
+    };
+    assert(watcher.Run("WATCH world RANGE 2").starts_with('%'));
+    begin();
+    f.Makes(1U, "ALTER TABLE world ADD COLUMN x u8 DEFAULT 7");
+    ExpectPart(reader.Run("GET BLOCK 0 0 FROM world"), "CONFLICT reason=table_changed");
+    ExpectPart(f.group.Write(0U, 1U, writer, "COMMIT"), "CONFLICT reason=table_changed");
+    Expect(reader.Run("ROLLBACK"), "+OK\r\n");
+    Expect(f.Run("GET BLOCK 1 0 FROM world"), "_\r\n");
+    // The watch goes on.
+    const auto written = Revision(f.Run("SET BLOCK 0 0 IN world n = 3"));
+    for (;;) {
+        const auto entry = watcher.state.watch->Next(10s);
+        assert(entry);
+        if (entry->position.revision >= written) break;
+    }
+    begin();
+    f.Makes(1U, "DROP TABLE world");
+    ExpectPart(f.group.Write(0U, 1U, writer, "COMMIT"), "CONFLICT reason=");
+    ExpectPart(reader.Run("GET BLOCK 0 0 FROM world"), "-ERR ");
+}
+
+// The limits count before a part closes or an entry is staged.
+void AChangeThatIsTooLargeIsRefused() {
+    Fixture f;
+    std::vector<std::string> steps;
+    for (unsigned int i = 0U; i < 22U; ++i) {
+        const auto name = "world" + std::to_string(i);
+        f.Makes(1U, "CREATE TABLE " + name + " (n u16) IN MAP terrain");
+        steps.push_back("ALTER TABLE " + name + " ADD COLUMN x u8 NULL");
+    }
+    const auto migrate = [&](std::size_t count) {
+        std::string line = "MIGRATE 'm" + std::to_string(count) + "' ";
+        for (std::size_t i = 0U; i < count; ++i) line += (i == 0U ? "" : "; ") + steps[i];
+        return line;
+    };
+    // Three parts for each table.
+    PlanTheSplit(f.leader);
+    BeginImports(f.leader);
+    assert(Freeze(f.leader));
+    HandOverAll(f.leader);
+    PublishTheSplit(f.leader);
+    const auto group = f.group.Group(0U).membership.group;
+    bool changed = f.leader.Records([&](const RangeRecords& records) { return PlanSplit(records, kUpper, 1U, 0, group); });
+    assert(changed);
+    changed = f.leader.Records([](const RangeRecords& records) { return AcceptPlan(records, 2U, records.changes.at(2U)); });
+    assert(changed);
+    for (const RangeId range : {RangeId{4U}, RangeId{5U}}) {
+        changed = f.leader.Parts(
+            [&](const RangeRecords& records) {
+                return BeginImport(records, range, 2U, records.changes.at(2U), AnswerAbout(records, kUpper, 2U));
+            },
+            [&](const std::string& table, RangeId) { return f.Part(0U, kUpper, table).store_id; });
+        assert(changed);
+    }
+    auto ends = Ends(f.leader, kUpper);
+    changed = f.leader.Records([&](const RangeRecords& records) { return FreezeRange(records, kUpper, 2U, ends); });
+    assert(changed);
+    for (const RangeId range : {RangeId{4U}, RangeId{5U}}) {
+        changed = f.leader.Records([&](const RangeRecords& records) {
+            const auto answer = AnswerAbout(records, kUpper, 2U);
+            return CompleteImport(records, range, answer, answer.ends);
+        });
+        assert(changed);
+    }
+    changed = f.leader.Records([](const RangeRecords& records) {
+        const std::vector<RangeReport> reports{ReportOf(records, 4U).value(), ReportOf(records, 5U).value()};
+        return HandOver(records, kUpper, reports);
+    });
+    assert(changed);
+    for (const RangeId range : {RangeId{4U}, RangeId{5U}}) {
+        changed = f.leader.Records([&](const RangeRecords& records) {
+            return FinishImport(records, range, AnswerAbout(records, kUpper, 2U));
+        });
+        assert(changed);
+    }
+    changed = f.leader.Records([](const RangeRecords& records) {
+        return CloseChange(records, 2U, AnswerAbout(records, kUpper, 2U));
+    });
+    assert(changed);
+    // 66 parts, and then 63.
+    f.Refused(migrate(22U), "INVALID_ARGUMENT reason=range_limit ");
+    f.Makes(1U, migrate(21U), "+applied\r\n");
+    f.group.CatchUp(0U, 1U);
+    for (const RangeId range : {kLower, RangeId{4U}, RangeId{5U}}) {
+        assert(f.Part(1U, range, "world20").schema.columns.size() == 2U);
+        assert(f.Part(1U, range, "world21").schema.columns.size() == 1U);
+    }
+}
+
+// The entry has a definition once, however many parts there are. A member checks that
+// all of them get it.
+void AnEntryHasTheDefinitionOnce() {
     Fixture f;
     f.Makes(1U, kCreate);
     f.Split();
-    const auto altered = [&](RangeId range) {
-        const auto name = PartName("world", range);
-        ChangeTable table;
-        table.action = ChangeTable::Action::kAlter;
-        table.aspects = kChangeColumns;
-        table.name = name;
-        const auto manifest = ReadStoreManifest(f.leader.Root() / "tables" / name).value();
-        table.epoch = manifest.store_id;
-        table.schema_before = manifest.schema.version;
-        table.schema_after = manifest.schema.version;
-        table.manifest = SerializeStoreManifest(manifest);
-        return table;
-    };
+    const auto records = f.group.catalogs[0]->Ranges();
+    auto manifest = Record(*records).definition.manifest();
+    manifest.schema = AddColumn(manifest.schema, Column{.id = manifest.schema.next_column_id, .name = "x",
+        .type = {.kind = ColumnKind::kUnsigned, .size = 8U}, .nullable = true}, true);
+    manifest.geometry.block_bits = FixedBitsPerBlock(manifest.schema);
+    auto after = *records;
+    auto& table = after.tables.at("world");
+    ++table.version;
+    table.definition = SharedDefinition(table.id, manifest, {});
+
     ChangeEntry entry;
-    entry.tables = {altered(kLower), altered(kUpper)};
-    RequireApplicable(entry);
+    entry.ranges = MakeRangeEntry(*records, after);
+    for (const auto range : {kLower, kUpper})
+        entry.tables.push_back({.action = ChangeTable::Action::kAlter, .aspects = kChangeColumns, .epoch = f.Part(0U, range).store_id,
+            .name = PartName("world", range), .revision = 9U, .schema_before = 1U, .schema_after = 2U});
+    std::ranges::sort(entry.tables, {}, &ChangeTable::epoch);
+    const auto follow = [&](const ChangeEntry& made) {
+        FollowedRanges ranges{RangeRecordsDigest(*records), records};
+        const DirectoryLogEntry stored{{1U, 2U}, EncodeChangeEntry(made)};
+        CheckTableEntry(stored);
+        FollowRanges(stored, kFeatureRangeParts, &ranges);
+        assert(*ranges.records == after);
+    };
+    follow(entry);
     const auto refused = [&](const std::function<void(ChangeEntry&)>& change) {
         auto other = entry;
         change(other);
         try {
-            RequireApplicable(other);
+            follow(other);
         } catch (const std::runtime_error&) {
             return;
         }
         assert(false);
     };
-    refused([](ChangeEntry& other) { other.tables[1].name = PartName("extra", kUpper); });
-    refused([](ChangeEntry& other) { other.tables[1].name = "t"; });
-    refused([](ChangeEntry& other) { other.tables[1].aspects = kChangeIndexes; });
-    refused([](ChangeEntry& other) { ++other.tables[1].schema_after; });
+    refused([](ChangeEntry& other) { other.tables.pop_back(); });
+    refused([](ChangeEntry& other) { other.tables.clear(); });
+    refused([](ChangeEntry& other) { other.tables[0].name = PartName("world", kFirst); });
+    refused([](ChangeEntry& other) { other.tables[0].schema_after = 1U; });
+    refused([](ChangeEntry& other) { other.ranges.reset(); });
     refused([](ChangeEntry& other) {
-        ChangeSlot slot;
-        slot.action = ChangeSlot::Action::kDrop;
-        slot.epoch = other.tables[0].epoch;
-        slot.name = "s";
-        other.slots.push_back(slot);
+        other.tables[0] = {.action = ChangeTable::Action::kDrop, .epoch = other.tables[0].epoch, .name = other.tables[0].name};
+        other.version_floor = 1U;
     });
-
-    const auto records = f.group.catalogs[0]->Ranges();
-    RequireWholeTables(*records, entry.tables);
-    entry.tables.pop_back();
-    bool incomplete = false;
-    try {
-        RequireWholeTables(*records, entry.tables);
-    } catch (const std::logic_error&) {
-        incomplete = true;
-    }
-    assert(incomplete);
 }
 
 }  // namespace
@@ -444,9 +699,14 @@ int main() {
     AMigrationHasOneEntry();
     ARangeThatChangesKeepsItsDefinition();
     ACancelledChangeServesAgain();
-    ANewPartIsLikeTheOthers();
+    AnImportNeedsTheSameDefinitions();
     ACompactionHasOneRange();
-    AGroupWithoutAPartAnswersOk();
-    AnEntryChangesPartsOfOneTable();
+    AGroupWithoutAPartKeepsTheDefinition();
+    AStatementNamesTheDefinitionThatItChanges();
+    LaterRangesStayAfterARestart();
+    ARangeChangesDuringACheck();
+    OthersUseThePartsMeanwhile();
+    AChangeThatIsTooLargeIsRefused();
+    AnEntryHasTheDefinitionOnce();
     return 0;
 }

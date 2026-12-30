@@ -348,6 +348,12 @@ class ReplicationWrites {
     // exception nothing may change here.
     [[nodiscard]] static ChangeEntry DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry,
         std::shared_ptr<const RangeRecords> ranges = {});
+    // The same for new definitions of sharded tables. `step` makes the records after
+    // the entry from those before it, under the order mutex, so a change of a range
+    // meanwhile either comes first and `step` refuses it, or finds the definition.
+    using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
+    [[nodiscard]] static ChangeEntry DecideSharedDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry,
+        const RangeStep& step);
     // The position of the definition that this thread makes, once it is decided.
     // On an applying thread also before that.
     [[nodiscard]] static DirectoryLogPosition DecidedPosition();
@@ -359,7 +365,6 @@ class ReplicationWrites {
     // wait. Like a write, the change waits for a handover and for room in the log. Returns once this member applied the entry, false without one. Throws
     // ReplicationWriteRefused, the unknown outcome after a wait, or what `step`
     // throws, and then nothing changed.
-    using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
     [[nodiscard]] bool ChangeRanges(std::uint64_t session_term, const RangeStep& step);
     // On the leader: the records after the last entry of its log.
     [[nodiscard]] FollowedRanges StagedRanges();
@@ -573,9 +578,9 @@ class ReplicationWrites {
         // for its turn and marks it as begun. `scope` has the tables that the
         // statement holds closed. After an exception nothing may change here. If
         // the entry is committed by then, this member has failed already.
-        // `ranges` are the range records after an entry that changes them.
+        // `encode` sets `ranges` to the range records after an entry that changes them.
         void Take(const ChangeScope& scope, const std::function<std::vector<std::uint8_t>()>& encode,
-            FollowedRanges ranges = {});
+            FollowedRanges* ranges = nullptr);
         // Of its entry, once it was taken.
         [[nodiscard]] DirectoryLogPosition position() const noexcept { return pending_->position; }
         [[nodiscard]] ReplicationWrites& owner() const noexcept { return owner_; }
@@ -590,6 +595,11 @@ class ReplicationWrites {
         std::shared_ptr<PendingWrite> pending_{};
     };
     class DefinitionScope;
+    // Follows the range records under the order mutex, before the entry gets its
+    // revisions. Returns the records after an entry that changes them.
+    using RangeFollower = std::function<FollowedRanges(ReplicationWrites& owner, ChangeEntry& entry)>;
+    [[nodiscard]] static ChangeEntry Decide(std::span<const ChunkStore* const> stores, ChangeEntry entry,
+        const RangeFollower& follow);
     class CopyCut;
     // Owns claims until an entry takes them over.
     struct ClaimHold {

@@ -586,6 +586,26 @@ class Parser {
         return Take().text;
     }
 
+    // Of a sharded table: AT DEFINITION n, or nothing.
+    [[nodiscard]] std::optional<std::uint64_t> DefinitionClause() {
+        if (!Accept("at")) return std::nullopt;
+        Expect("definition");
+        const auto column = Peek().column;
+        const auto version = Unsigned("a definition", std::numeric_limits<std::uint64_t>::max());
+        if (version == 0U) Fail(column, "definitions count from 1");
+        return version;
+    }
+
+    // Of a sharded table: ID '...', or nothing.
+    [[nodiscard]] std::optional<StoreId> TableIdClause() {
+        if (!Accept("id")) return std::nullopt;
+        const auto& token = Peek();
+        const auto id = token.kind == TokenKind::kText ? ParseEpochHex(token.text) : std::nullopt;
+        if (!id || *id == StoreId{}) Fail(token.column, "ID requires 32 quoted hex digits, not all of them 0");
+        Take();
+        return id;
+    }
+
     [[nodiscard]] std::optional<StoreId> IfSlotEpoch() {
         if (!IsKeyword(Peek(), "if") || !IsKeyword(PeekSecond(), "epoch")) return std::nullopt;
         if (steps_) Fail(Peek().column, "MIGRATE does not take IF EPOCH");
@@ -1588,6 +1608,7 @@ class Parser {
                 Expect("on");
                 create.table = Name("a table name");
                 create.if_epoch = IfSlotEpoch();
+                create.at_definition = DefinitionClause();
                 while (true) {
                     const auto column = Peek().column;
                     if (Accept("owner")) {
@@ -1629,6 +1650,7 @@ class Parser {
                 create.name = Name("an index name");
                 Expect("on");
                 create.table = Name("a table name");
+                create.at_definition = DefinitionClause();
                 ExpectToken(TokenKind::kOpen, "(");
                 create.column = Name("a block column name");
                 if (Accept("prefix")) {
@@ -1690,6 +1712,7 @@ class Parser {
                     if (create.map) Fail(column, "IN MAP is given twice");
                     Expect("map");
                     create.map = Name("a map name");
+                    create.id = TableIdClause();
                 } else break;
             }
             if (large_dims && *large_dims != create.dims) Fail(1, "CHUNK and LARGE have different dimensions");
@@ -1767,6 +1790,7 @@ class Parser {
             Expect("table");
             AlterTable alter;
             alter.table = Name("a table name");
+            alter.at_definition = DefinitionClause();
             if (Accept("add")) {
                 if (Accept("check")) {
                     alter.change = AddCheck{.check = Check()};
@@ -1853,6 +1877,7 @@ class Parser {
                 Expect("on");
                 drop.table = Name("a table name");
                 drop.if_epoch = IfSlotEpoch();
+                drop.at_definition = DefinitionClause();
                 return drop;
             }
             if (Accept("user")) {
@@ -1865,11 +1890,14 @@ class Parser {
                 drop.name = Name("an index name");
                 Expect("on");
                 drop.table = Name("a table name");
+                drop.at_definition = DefinitionClause();
                 return drop;
             }
             Expect("table");
             const bool conditional = IfExists();
-            return DropTable{.table = Name("a table name"), .if_exists = conditional};
+            DropTable drop{.table = Name("a table name"), .if_exists = conditional};
+            drop.id = TableIdClause();
+            return drop;
         }
         if (Accept("grant")) {
             return GrantOrRevoke(false);

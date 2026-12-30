@@ -14,6 +14,7 @@
 #include "crypto.hpp"
 #include "range_map.hpp"
 #include "replication_log_entry.hpp"
+#include "shared_definition.hpp"
 
 namespace chunkdb {
 
@@ -75,8 +76,18 @@ struct MapRecord {
     friend bool operator==(const MapRecord&, const MapRecord&) = default;
 };
 
+// A sharded table. Every group of the cluster has the record, also without a range of
+// its map, so a part that a group makes or gets later has the definition from here.
 struct TableRecord {
     std::string map{};
+    // Drawn once for the table and the same in every group. A later table of the name
+    // has another one.
+    StoreId id{};
+    // Rises by one with each change of the definition.
+    std::uint64_t version = 1U;
+    // SHA-256 of the statement that made this version, so that its repeat is known.
+    crypto::Sha256Digest change{};
+    SharedDefinition definition{};
     RangeExtensions extensions{};
     friend bool operator==(const TableRecord&, const TableRecord&) = default;
 };
@@ -160,7 +171,8 @@ struct RangeRecords {
 
 // Throws std::invalid_argument unless a group can have these records together.
 void CheckRangeRecords(const RangeRecords& records);
-// SHA-256 of the encoded records. It is the same on every member of a group.
+// SHA-256 of the encoded records, with each definition by its digest. It is the same
+// on every member of a group.
 [[nodiscard]] crypto::Sha256Digest RangeRecordsDigest(const RangeRecords& records);
 
 struct RangeFile {
@@ -211,8 +223,9 @@ struct RangeEntry {
 // log.
 [[nodiscard]] RangeEntry DecodeRangeEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsRangeEntry(const DirectoryLogEntry& entry) noexcept;
-// Whether the entry adds, changes or removes the record of a sharded table, and
-// the names of those that it removes.
+// The sharded tables whose records the entry adds, changes or removes, whether it has
+// one, and those that it removes.
+[[nodiscard]] std::vector<std::string> ChangedTables(const RangeEntry& entry);
 [[nodiscard]] bool ChangesTables(const RangeEntry& entry) noexcept;
 [[nodiscard]] std::vector<std::string> RemovedTables(const RangeEntry& entry);
 

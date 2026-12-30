@@ -42,8 +42,6 @@ struct TableCatalog::MigrationMember {
     bool admitted = false;
     bool maintenance_stopped = false;
     bool manifest_changed = false;
-    // The manifest changed only in its indexes.
-    bool indexes_changed = false;
     bool slots_changed = false;
     bool baseline_prepared = false;
 };

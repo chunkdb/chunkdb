@@ -3,8 +3,8 @@
 ## Syntax
 
 ```text
-CREATE SLOT [IF NOT EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user] [PARTITIONS n] [CHANNEL 'name' [, 'name' ...]]
-DROP SLOT [IF EXISTS] 'name' ON table [IF EPOCH 'epoch']
+CREATE SLOT [IF NOT EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AT DEFINITION n] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user] [PARTITIONS n] [CHANNEL 'name' [, 'name' ...]]
+DROP SLOT [IF EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AT DEFINITION n]
 SHOW SLOTS [ON table] [PREFIX 'name']
 WATCH table [RANGE n] [SLOT 'name'] [PARTITION p [, p ...] | MEMBER 'worker'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER] [CHANNEL 'name' [, 'name' ...]]
 WATCH CATALOG [AFTER epoch revision]
@@ -67,7 +67,7 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 
 ## Notes
 
-CREATE SLOT accepts an AREA list, COLUMNS, NO BEFORE, CHUNKS, OWNER, PARTITIONS, and CHANNEL once each, in any order after the table name and optional IF EPOCH clause.
+CREATE SLOT accepts an AREA list, COLUMNS, NO BEFORE, CHUNKS, OWNER, PARTITIONS, and CHANNEL once each, in any order after the table name and optional IF EPOCH clause. AT DEFINITION is for [sharded tables](../tables/range-statements.md#several-groups).
 WATCH table accepts its options once each in any order. COLUMNS on both statements accepts parentheses around its names. SHOW SLOTS accepts ON and PREFIX in either order.
 Under `--auth none`, CREATE SLOT without OWNER records no owner.
 A slot without a recorded owner takes the user of its first authenticated attachment, saved before the watch starts. Concurrent attachments use the saved owner when checking access.

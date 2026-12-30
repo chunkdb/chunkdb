@@ -23,7 +23,7 @@ COMPACT TOMBSTONES table RANGE n BEFORE revision
 
 RANGE with coordinates checks that the chunks are in that range. The `epoch`, `revision`, `position` and counts in a reply belong to the range and say nothing about other ranges. AFTER in SCAN CHUNKS and GET AREA takes a coordinate, which can lie in another range.
 
-DESCRIBE without RANGE shows the table: its columns, sizes, options and indexes, with `map` for the name of the map and null for `epoch` and `revision`. With RANGE it adds `range` and has the values of that range.
+DESCRIBE without RANGE shows the table: its columns, sizes, options and indexes, with `map` for the name of the map, `id` for the table, `definition` for the number of its [definition](#several-groups), and null for `epoch` and `revision`. Every group answers it, also without a range of the table. With RANGE it has `range` and the values of that range.
 
 SHOW TABLES lists a sharded table once. SHOW SLOTS, SHOW TABLE STATS, SHOW STATUS and the reply of BACKUP show each range that the member has, with its number in `range`. SHOW SLOTS ON a sharded table is refused with `range_not_here` if the group serves no range of it. In the metrics a table has one sample, the sum of what this member has.
 
@@ -33,13 +33,37 @@ A transaction uses one range, or tables that are not sharded. Its first statemen
 
 ## Statements on a whole table
 
-`CREATE TABLE table (...) [CHUNK ...] [WITH ...] IN MAP map` makes a sharded table with an empty part in each range of the map that the group has. The name has at most 47 bytes. The chunk sizes of the tables of a map can differ. A table with three axes can use a map with two, which then does not divide the third axis. A map has at most 64 tables. With IF NOT EXISTS the table has to be in the same map.
+A sharded table has one definition in the whole cluster: its chunk size, columns, checks, options, indexes and slots. Each group keeps this definition, also without a range of the table, and a range that comes to a group later gets its table from it.
 
-ALTER TABLE, DROP TABLE, DROP INDEX, CREATE SLOT, DROP SLOT and MIGRATE change all parts that the group has, or none. A check of stored values, such as ADD CHECK, reads all of them first. CREATE SLOT makes a slot with this name in each range, and each has its own positions, partitions and consumers. The statement answers for its own group only. Send it to each group that has ranges of the map. A group that knows the table and has no range of it answers `OK`.
+```text
+CREATE TABLE [IF NOT EXISTS] table (...) [CHUNK ...] [WITH ...] IN MAP map [ID 'id']
+DROP TABLE [IF EXISTS] table [ID 'id']
+ALTER TABLE table [AT DEFINITION n] ...
+DROP INDEX [IF EXISTS] name ON table [AT DEFINITION n]
+CREATE SLOT [IF NOT EXISTS] 'name' ON table [AT DEFINITION n] ...
+DROP SLOT [IF EXISTS] 'name' ON table [AT DEFINITION n]
+```
+
+A statement changes the definition in one group and, in the same step, all parts that this group has, or it changes nothing. A check of stored values, such as ADD CHECK, reads all of these parts first. CREATE SLOT makes a slot with this name in each range, and each has its own positions, partitions and consumers.
+
+CREATE TABLE makes an empty part in each range of the map that the group has. The name has at most 47 bytes. A map has at most 64 tables, and their chunk sizes can differ. A table with three axes can use a map with two, which then does not divide the third axis. Options that the statement does not name have the built-in defaults, not those of the server flags.
+
+### Several groups
+
+Send each statement to every group of the cluster, one statement after another. The second one starts after every group has answered the first one with `OK`.
+
+- `ID` is 32 hexadecimal digits that you draw once for the table. Give the same ID to every group. DROP TABLE removes only the table with this ID, so a late repeat leaves a later table of the name alone. DESCRIBE shows it as `id`.
+- `AT DEFINITION n` names the definition that the statement changes. Definitions count from 1, and DESCRIBE shows the present one as `definition`. A group at `n` makes the change and is then at `n + 1`. A group that is at `n + 1` because of the same statement answers `OK` and does nothing, so you can repeat a statement with the same text. Every other group refuses it with its own number. A statement that changes nothing, such as ADD COLUMN IF NOT EXISTS of a column that exists, leaves the number as it is.
+
+A cluster with more than one group refuses these statements without ID or AT DEFINITION. If one group refuses a change because of its stored values, change these values and repeat the statement there before you send another one. A range moves only between groups that have the same definitions.
+
+### Changes of ranges
 
 While a range of the map is split or moved, all of these statements get `reason=range_busy`, and nothing changes. The same holds for COMPACT TOMBSTONES on one of its ranges and for the first WATCH that becomes the owner of a slot.
 
-A migration can have steps on several tables. It changes at most 64 tables and 64 slots, and each part counts as one. CREATE TABLE ... IN MAP and DROP TABLE of a sharded table are migrations of their own.
+### Migrations
+
+MIGRATE takes these statements as steps, each with its own AT DEFINITION. The first step can change definition 3 and the second one definition 4. A migration changes sharded tables or other tables, not both. It changes at most 64 parts and 64 slots in them. CREATE TABLE ... IN MAP and DROP TABLE of a sharded table are migrations of their own, and a migration cannot drop a slot and create it again.
 
 ## Statements that do not work
 
@@ -56,10 +80,14 @@ Each of these replies means that nothing was read or written.
 | INVALID_ARGUMENT `reason=range_moved` | The range was divided or went to another group. | Put the ranges in `next` in its place and send the statement to them. |
 | INVALID_ARGUMENT `reason=range_not_here` | The group does not have the range, or does not serve it yet, or the table was dropped and created again while the statement began. | Read the map again and retry after a pause. |
 | INVALID_ARGUMENT `reason=range_busy` | A statement on the whole table, COMPACT TOMBSTONES or the first owner of a slot meets a split or a move in the map. | Repeat it after the end of that change. |
-| INVALID_ARGUMENT `reason=range_limit` | The change has more than 64 tables or 64 slots, or the group would have more than 1,024 parts. | Use several migrations, or fewer tables. |
+| INVALID_ARGUMENT `reason=definition_required` | The cluster has several groups, and the statement has no AT DEFINITION. `definition` is the present number. | Name the definition and send the statement to every group. |
+| INVALID_ARGUMENT `reason=definition_version` | The table has another definition here than the statement names. `definition` is the present number. | A group with a lower number misses earlier statements. Send them first. |
+| INVALID_ARGUMENT `reason=table_id_required` | The cluster has several groups, and CREATE TABLE or DROP TABLE has no ID. | Give every group the same ID. |
+| INVALID_ARGUMENT `reason=other_table` | CREATE TABLE finds another table with the name or the ID. | Use another name, or a new ID. |
+| INVALID_ARGUMENT `reason=range_limit` | The change has more than 64 parts or 64 slots, the group would have more than 1,024 parts, or the records of the ranges would have more than 64 MiB. | Use several migrations, or fewer tables. |
 | INVALID_ARGUMENT `reason=unknown_map` | CREATE TABLE names a map that this group does not know. | Check the name of the map. |
 | INVALID_ARGUMENT `reason=other_map` | CREATE TABLE IF NOT EXISTS finds the table in another map. | Use another name. |
-| INVALID_ARGUMENT `reason=not_sharded` | RANGE follows the name of a table that is not sharded. | Leave out RANGE. |
+| INVALID_ARGUMENT `reason=not_sharded` | RANGE or AT DEFINITION follows the name of a table that is not sharded. | Leave it out. |
 | BUSY `reason=range_frozen` | A write meets a range that is being handed over. `range` names it. Reads go on. | Send the write again. |
 | CONFLICT `reason=range_frozen` | COMMIT meets a range that is being handed over. The transaction is gone. | Run the transaction again. |
 | CONFLICT `reason=range_moved` | The range of the transaction went to another group. | Run the transaction again there. |

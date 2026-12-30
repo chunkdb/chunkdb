@@ -105,7 +105,7 @@ ChangedDefinitions ChangedBy(const ChangeEntry& entry) {
         names.insert(part ? part->first : table.name);
     }
     if (entry.ranges)
-        for (const auto& name : RemovedTables(*entry.ranges)) names.insert(name);
+        for (const auto& name : ChangedTables(*entry.ranges)) names.insert(name);
     for (const auto& name : entry.names) {
         names.insert(name.old_name);
         names.insert(name.new_name);
@@ -1391,6 +1391,39 @@ DirectoryLogPosition ReplicationWrites::DecidedPosition() {
 
 ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry,
     std::shared_ptr<const RangeRecords> ranges) {
+    return Decide(stores, std::move(entry), [&](ReplicationWrites& owner, ChangeEntry& decided) -> FollowedRanges {
+        if (decided.ranges.has_value() != (ranges != nullptr))
+            throw std::logic_error("an entry changes ranges without the records that it was made from");
+        if (!decided.ranges) {
+            if (std::ranges::any_of(decided.tables, [](const ChangeTable& table) { return ParsePartName(table.name).has_value(); }))
+                throw std::logic_error("a part of a sharded table changes only with its table");
+            if (std::ranges::any_of(decided.slots, [](const ChangeSlot& slot) { return slot.action != ChangeSlot::Action::kOwner; }) &&
+                std::ranges::any_of(stores, [](const ChunkStore* store) { return store->part() != nullptr; }))
+                throw std::logic_error("a slot of a sharded table comes and goes only with its table");
+            owner.RequireQuietParts(stores);
+            return {};
+        }
+        // The parts were planned for these records.
+        if (owner.ranges_.digest != decided.ranges->before)
+            throw TableArgumentError("range_busy",
+                "the ranges of this group changed meanwhile; nothing was changed, so try again");
+        return {decided.ranges->after, ranges};
+    });
+}
+
+ChangeEntry ReplicationWrites::DecideSharedDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry,
+    const RangeStep& step) {
+    return Decide(stores, std::move(entry), [&](ReplicationWrites& owner, ChangeEntry& decided) -> FollowedRanges {
+        const auto& before = owner.ranges_;
+        const auto next = std::make_shared<const RangeRecords>(step(*before.records).value());
+        decided.ranges = MakeRangeEntry(*before.records, *next, &before.digest);
+        RequireDecidedParts(*before.records, *next, decided.tables);
+        return {decided.ranges->after, next};
+    });
+}
+
+ChangeEntry ReplicationWrites::Decide(std::span<const ChunkStore* const> stores, ChangeEntry entry,
+    const RangeFollower& follow) {
     if (applying_definition) {
         applying_definition->mark();
         return applying_definition->entry;
@@ -1399,19 +1432,9 @@ ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* cons
     auto& turn = *DefinitionScope::current;
     entry.created_ms = UnixMillisNow();
     entry.user = std::string(CurrentWriteUser());
-    if (entry.ranges.has_value() != (ranges != nullptr))
-        throw std::logic_error("an entry changes ranges without the records that it was made from");
     FollowedRanges next;
-    if (entry.ranges) next = {entry.ranges->after, std::move(ranges)};
     turn.Take(ScopeOf(entry), [&] {
-        // The parts were planned for these records.
-        if (entry.ranges && turn.owner().ranges_.digest != entry.ranges->before)
-            throw TableArgumentError("range_busy",
-                "the ranges of this group changed meanwhile; nothing was changed, so try again");
-        if (!entry.ranges) {
-            turn.owner().RequireQuietParts(stores);
-            RequireWholeTables(*turn.owner().ranges_.records, entry.tables);
-        }
+        next = follow(turn.owner(), entry);
         for (auto& slot : entry.slots) {
             if (slot.action != ChangeSlot::Action::kCreate) continue;
             const auto store = std::ranges::find_if(stores,
@@ -1436,7 +1459,7 @@ ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* cons
         } catch (const std::invalid_argument& error) {
             throw TableArgumentError("entry_too_large", error.what());
         }
-    }, std::move(next));
+    }, &next);
     return entry;
 }
 
@@ -1485,7 +1508,7 @@ void ReplicationWrites::RequireDecidingLeader() {
 }
 
 void ReplicationWrites::Turn::Take(const ChangeScope& scope, const std::function<std::vector<std::uint8_t>()>& encode,
-    FollowedRanges ranges) {
+    FollowedRanges* ranges) {
     if (pending_) throw std::logic_error("a statement took its turn twice");
     {
         // A statement that stopped waiting left its entry behind. The
@@ -1511,9 +1534,11 @@ void ReplicationWrites::Turn::Take(const ChangeScope& scope, const std::function
     std::shared_ptr<PendingWrite> pending;
     {
         std::lock_guard order(owner_.order_mutex_);
-        pending = owner_.StagePayload(encode(), std::make_shared<WriteClaims::Request>(), std::nullopt,
-            session_term_, /*exclusive=*/true, {}, ranges.records);
-        if (ranges.records) owner_.ranges_ = std::move(ranges);
+        auto payload = encode();
+        const auto records = ranges != nullptr ? ranges->records : nullptr;
+        pending = owner_.StagePayload(std::move(payload), std::make_shared<WriteClaims::Request>(), std::nullopt,
+            session_term_, /*exclusive=*/true, {}, records);
+        if (records) owner_.ranges_ = std::move(*ranges);
     }
     std::unique_lock lock(owner_.mutex_);
     pending->done.wait(lock, [&] { return pending->state != PendingWrite::State::kWaiting; });
@@ -2188,6 +2213,8 @@ std::size_t ReplicationWrites::CollectEmptyChunks() {
 std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>& table, std::uint64_t before,
     std::uint64_t session_term) {
     RequireLeader(session_term);
+    // Before the sweep, which writes entries of its own.
+    if (const auto* const part = table->part()) RequireQuietMap(*StagedRanges().records, part->map);
     (void)SweepTable(table, session_term);
     auto exclusive = EnterExclusive();
     Turn turn(*this, session_term);

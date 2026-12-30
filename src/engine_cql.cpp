@@ -1063,16 +1063,32 @@ void SetCommitTimeDefault(Column& column) {
     return update;
 }
 
+// A sharded table as its definition says, for DescribeReply with this record.
+[[nodiscard]] TableInfo SharedInfo(const TableCatalog& catalog, const std::string& name, const TableRecord& record) {
+    const auto& manifest = record.definition.manifest();
+    TableInfo info;
+    info.name = name;
+    info.store_id = record.id;
+    info.geometry = manifest.geometry;
+    info.schema = manifest.schema;
+    info.options = DecodeTableOptions(manifest.options);
+    info.feed_buffer_bytes = info.options.feed_buffer_bytes.value_or(catalog.feed_buffer_bytes());
+    info.slot_max_bytes = info.options.slot_max_bytes.value_or(catalog.slot_max_bytes());
+    info.chunk_schema = manifest.chunk_schema.value();
+    info.indexes = manifest.indexes;
+    return info;
+}
+
 // The value a column's encoded DEFAULT holds.
 // DESCRIBE: a map of the table's name, schema version, columns, chunk and
 // large-chunk sizes, options, epoch and completed revision, and why it is
 // fenced when it is. A fenced table has no `store` and a null revision. A
 // catalog record (`revision` false) has no revision: it describes the table,
-// not its data. `info` can be of a part of a sharded table. With `whole` it
-// stands for the table, which has no epoch and no revision of its own.
+// not its data. `info` can be of a part of a sharded table. With `whole` it is the
+// table itself (SharedInfo), which has no epoch and no revision of its own.
 [[nodiscard]] std::string DescribeReply(
     const TableInfo& info, const ChunkStore* store, const std::string* fenced, bool revision = true,
-    const TxnSnapshot* snapshot = nullptr, bool whole = false) {
+    const TxnSnapshot* snapshot = nullptr, const TableRecord* whole = nullptr) {
     std::string reply;
     const auto key = [&reply](std::string_view name) { Protocol::AppendBulk(reply, name); };
     const auto sides = [&reply, &info](std::uint64_t first, std::uint64_t second, std::uint64_t third) {
@@ -1084,17 +1100,22 @@ void SetCommitTimeDefault(Column& column) {
     const auto& checks = info.schema.checks;
     const bool history = !revision && info.schema.version > 1U;
     Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) +
-        (info.part ? (whole ? 1U : 2U) : 0U) +
+        (whole != nullptr ? 3U : info.part ? 2U : 0U) +
         (checks.empty() ? 0U : 1U) + (info.indexes.empty() && !info.building_index ? 0U : 1U) + (history ? 2U : 0U));
     key("table");
     Protocol::AppendBulk(reply, info.part ? ParsePartName(info.name).value().first : info.name);
-    if (info.part) {
+    if (whole != nullptr) {
+        key("map");
+        Protocol::AppendBulk(reply, whole->map);
+        key("id");
+        Protocol::AppendBulk(reply, StoreIdHex(whole->id));
+        key("definition");
+        Protocol::AppendInteger(reply, whole->version);
+    } else if (info.part) {
         key("map");
         Protocol::AppendBulk(reply, info.part->map);
-        if (!whole) {
-            key("range");
-            Protocol::AppendInteger(reply, info.part->range);
-        }
+        key("range");
+        Protocol::AppendInteger(reply, info.part->range);
     }
     key("version");
     Protocol::AppendInteger(reply, info.schema.version);
@@ -1141,7 +1162,7 @@ void SetCommitTimeDefault(Column& column) {
         Protocol::AppendInteger(reply, static_cast<std::uint64_t>(*info.options.max_disk_bytes));
     }
     key("epoch");
-    if (whole) Protocol::AppendNull(reply);
+    if (whole != nullptr) Protocol::AppendNull(reply);
     else Protocol::AppendBulk(reply, StoreIdHex(store != nullptr ? store->store_id() : info.store_id));
     if (revision) {
         key("revision");
@@ -2359,26 +2380,12 @@ CatalogState CommandEngine::ReadCatalog(const CatalogScope& scope) const {
         }
     }
     if (catalog_->RoutesVersion() != 0U) {
-        // One record for each sharded table, without anything of a range. The group
-        // can lose its last part of a table that others still have. The record stays
-        // then, because the table did not end, but nobody here knows the columns.
+        // One record for each sharded table, without anything of a range, also where
+        // the group has none.
         const auto routes = catalog_->Routes();
         for (const auto& [name, table] : routes->records().tables) {
             if (!scope.all_tables && !std::ranges::binary_search(names, name)) continue;
-            std::string record;
-            if (const auto part = catalog_->FindPart(name)) {
-                record = DescribeReply(part->Info(), nullptr, nullptr, false, nullptr, /*whole=*/true);
-            } else {
-                Protocol::AppendMapHeader(record, 5U);
-                Protocol::AppendBulk(record, "table");
-                Protocol::AppendBulk(record, name);
-                Protocol::AppendBulk(record, "map");
-                Protocol::AppendBulk(record, table.map);
-                for (const auto* const field : {"version", "columns", "epoch"}) {
-                    Protocol::AppendBulk(record, field);
-                    Protocol::AppendNull(record);
-                }
-            }
+            const auto record = DescribeReply(SharedInfo(*catalog_, name, table), nullptr, nullptr, false, nullptr, &table);
             state.records.emplace(CatalogKey{.kind = CatalogKind::kTable, .table = name, .name = {}},
                 CatalogValue{.full = record, .limited = record});
         }
@@ -2491,26 +2498,19 @@ void CommandEngine::RouteStatement(SessionState& session, const cql::Parsed& par
         return;
     }
 
-    // The size of a chunk, which each part of the present table knows.
-    const auto shape_of = [&](const std::string& name) {
-        for (const auto range : routes->Held(name))
-            if (const auto part = catalog_->FindPart(name, range)) return std::optional(part->shape());
-        return std::optional<GeometryConfig>{};
+    // The size of a chunk comes from the definition, also without a part here.
+    const auto shape_of = [&](const std::string& name) -> const GeometryConfig& {
+        return routes->records().tables.at(name).definition.manifest().geometry;
     };
     NamedChunks chunks;
     if (use.kind == TableUse::Kind::kRange) {
-        const auto shape = shape_of(*use.table);
-        const auto source = use.other == nullptr ? shape : shape_of(*use.other);
-        if (shape && source) {
-            chunks = ChunksOf(parsed.statement, *shape, *source);
-            if (chunks.box) session.route.chunks.emplace(chunks.box->first, chunks.box->last);
-            session.route.shape = *shape;
-            if (use.other != nullptr) session.route.source = *use.other;
-            session.route.source_shape = *source;
-        } else if (!use.range) {
-            throw RangeRefusedError("range_not_here", "this group has no range of table '" + *use.table +
-                "'; nothing was read or written. Load the map of the ranges and try again");
-        }
+        const auto& shape = shape_of(*use.table);
+        const auto& source = use.other == nullptr ? shape : shape_of(*use.other);
+        chunks = ChunksOf(parsed.statement, shape, source);
+        if (chunks.box) session.route.chunks.emplace(chunks.box->first, chunks.box->last);
+        session.route.shape = shape;
+        if (use.other != nullptr) session.route.source = *use.other;
+        session.route.source_shape = source;
     }
     if (txn != nullptr && txn->range) {
         if (use.range && *use.range != *txn->range)
@@ -2578,12 +2578,11 @@ void CommandEngine::RequireRoutedChunks(const SessionState& session, const std::
 }
 
 std::string CommandEngine::DescribeSharded(SessionState& session, const std::string& name) const {
-    const auto part = catalog_->FindPart(name);
+    const auto records = catalog_->Ranges();
+    const auto table = records->tables.find(name);
     RecheckRight(session, name, Right::kRead);
-    if (part == nullptr)
-        throw RangeRefusedError("range_not_here", "this group has no range of table '" + name +
-            "', so it does not know its columns. Load the map of the ranges and ask another group");
-    return DescribeReply(part->Info(), nullptr, nullptr, true, nullptr, /*whole=*/true);
+    if (table == records->tables.end()) throw TableNotFoundError("table '" + name + "' does not exist");
+    return DescribeReply(SharedInfo(*catalog_, name, table->second), nullptr, nullptr, true, nullptr, &table->second);
 }
 
 std::shared_ptr<Table> CommandEngine::RequireNamedTable(SessionState& session, const std::string& name, Right needed) const {
@@ -2989,10 +2988,19 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
 
 namespace {
 
+// By which a repeat of a statement on a sharded table is known. `step` counts the steps
+// of a migration from 1.
+crypto::Sha256Digest StatementDigest(std::string_view text, std::uint64_t step = 0U) {
+    std::vector<std::uint8_t> bytes(text.begin(), text.end());
+    WriteLe64(bytes, step);
+    return crypto::Sha256Of(bytes);
+}
+
 // One step of a unit that alters a table. It refers to the statement.
 void FillAlterStep(const cql::AlterTable& alter, MigrationRequest& step) {
     step.kind = MigrationRequest::Kind::kAlter;
     step.table = alter.table;
+    step.at_definition = alter.at_definition;
     std::visit(Overloaded{
         [&](const cql::AddColumn& add) {
             step.chunk_column = add.chunk_column;
@@ -3064,6 +3072,7 @@ void FillSlotStep(const cql::CreateSlot& slot, bool require_auth, const std::str
     step.table = slot.table;
     step.slot = slot.name;
     step.if_not_exists = slot.if_not_exists;
+    step.at_definition = slot.at_definition;
     step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks, .channels = slot.channels};
     step.slot_columns = slot.columns;
     step.slot_owner = SlotOwner(slot, require_auth, user);
@@ -3336,6 +3345,7 @@ std::string CommandEngine::ExecuteStatement(
             change.recorded = false;
             change.cancelled = StatementStopToken();
             change.table = table;
+            change.statement = StatementDigest(StatementOf(line));
             fill(change);
             change_directory(kind, table, [&] { RequireRight(session, table, Right::kAdmin); },
                 [&] { catalog_->ChangeSharded(change); });
@@ -3389,12 +3399,16 @@ std::string CommandEngine::ExecuteStatement(
                                 step.kind = MigrationRequest::Kind::kCreate;
                                 step.table = create.table;
                                 step.map = create.map;
+                                step.table_id = create.id;
                                 step.if_not_exists = create.if_not_exists;
-                                step.definition = [&] { return DefinitionFrom(create, catalog_->default_options()); };
+                                step.definition = [&] {
+                                    return DefinitionFrom(create, create.map ? TableOptions{} : catalog_->default_options());
+                                };
                             },
                             [&](const cql::AlterTable& alter) { FillAlterStep(alter, step); },
                             [&](const cql::DropTable& drop) {
                                 step.kind = MigrationRequest::Kind::kDrop; step.table = drop.table; step.if_exists = drop.if_exists;
+                                step.table_id = drop.id;
                             },
                             [&](const cql::GrantRight& grant) {
                                 step.kind = MigrationRequest::Kind::kGrant;
@@ -3408,12 +3422,15 @@ std::string CommandEngine::ExecuteStatement(
                             },
                             [&](const cql::DropSlot& slot) {
                                 step.kind = MigrationRequest::Kind::kDropSlot; step.table = slot.table; step.slot = slot.name; step.if_exists = slot.if_exists;
+                                step.at_definition = slot.at_definition;
                             }
                         }, migration_step);
                     };
                     fill(migration.statement, request);
                     request.then.reserve(migration.then.size());
                     for (const auto& migration_step : migration.then) fill(migration_step, request.then.emplace_back());
+                    request.statement = StatementDigest(migration.text, 1U);
+                    for (std::size_t i = 0U; i < request.then.size(); ++i) request.then[i].statement = StatementDigest(migration.text, i + 2U);
                     // The rights just checked, so the lookup reads no user state.
                     (void)CurrentUser(session);
                     request.require_recorded_access = [require_auth = config_.require_auth, user = session.user_rights](const MigrationRecord& record) {
@@ -3615,7 +3632,7 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::CreateSlot& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, create.table, Right::kAdmin);
-                    if (session.route.sharded) {
+                    if (session.route.sharded || create.at_definition) {
                         if (create.if_epoch) throw ShardedEpochError(create.table);
                         return change_sharded(CatalogChange::kSlot, create.table, [&](MigrationRequest& change) {
                             FillSlotStep(create, config_.require_auth, session.user, change);
@@ -3637,12 +3654,13 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::DropSlot& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, drop.table, Right::kAdmin);
-                    if (session.route.sharded) {
+                    if (session.route.sharded || drop.at_definition) {
                         if (drop.if_epoch) throw ShardedEpochError(drop.table);
                         return change_sharded(CatalogChange::kSlot, drop.table, [&](MigrationRequest& change) {
                             change.kind = MigrationRequest::Kind::kDropSlot;
                             change.slot = drop.name;
                             change.if_exists = drop.if_exists;
+                            change.at_definition = drop.at_definition;
                         });
                     }
                     const auto table = RequireNamedTable(session, drop.table, Right::kAdmin);
@@ -4640,11 +4658,22 @@ std::string CommandEngine::ExecuteStatement(
                         if (follower) RequireReplication(session);
                         catalog_->RequireDiskRoom();
                         if (create.map) {
-                            (void)catalog_->CreateSharded(create.table, *create.map, [&] {
-                                auto definition = DefinitionFrom(plain, catalog_->default_options());
+                            MigrationRequest change;
+                            change.recorded = false;
+                            change.kind = MigrationRequest::Kind::kCreate;
+                            change.table = create.table;
+                            change.map = create.map;
+                            change.table_id = create.id;
+                            change.if_not_exists = create.if_not_exists;
+                            change.statement = StatementDigest(StatementOf(line));
+                            // The flags of one server are no part of a definition that
+                            // every group has to have.
+                            change.definition = [&] {
+                                auto definition = DefinitionFrom(plain, TableOptions{});
                                 definition.follower_epoch = follower;
                                 return definition;
-                            }, create.if_not_exists);
+                            };
+                            (void)catalog_->ChangeSharded(change);
                             return;
                         }
                         (void)catalog_->Create(create.table, [&] {
@@ -4657,7 +4686,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::AlterTable& alter) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    if (session.route.sharded)
+                    if (session.route.sharded || alter.at_definition)
                         return change_sharded(CatalogChange::kTable, alter.table,
                             [&](MigrationRequest& change) { FillAlterStep(alter, change); });
                     const auto require = [&] {
@@ -4766,6 +4795,9 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateIndex& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (create.at_definition)
+                        throw TableArgumentError("not_sharded", "table '" + create.table + "' is not sharded, so it has no numbered "
+                            "definition; leave out AT DEFINITION");
                     // In a group only the publication takes its turn among the
                     // changes of the log, so the catalog enters it by itself.
                     change_catalog(create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
@@ -4776,11 +4808,12 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::DropIndex& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    if (session.route.sharded)
+                    if (session.route.sharded || drop.at_definition)
                         return change_sharded(CatalogChange::kIndex, drop.table, [&](MigrationRequest& change) {
                             change.kind = MigrationRequest::Kind::kDropIndex;
                             change.index = drop.name;
                             change.if_exists = drop.if_exists;
+                            change.at_definition = drop.at_definition;
                         });
                     change_directory(CatalogChange::kIndex, drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); }, [&] {
                         catalog_->DropIndex(drop.table, drop.name, drop.if_exists,
@@ -4790,11 +4823,14 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::DropTable& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_directory(CatalogChange::kTable, drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
-                        [&] {
-                            if (session.route.sharded) (void)catalog_->DropSharded(drop.table, drop.if_exists);
-                            else catalog_->Drop(drop.table, config_.users.get(), drop.if_exists);
+                    if (session.route.sharded || drop.id)
+                        return change_sharded(CatalogChange::kTable, drop.table, [&](MigrationRequest& change) {
+                            change.kind = MigrationRequest::Kind::kDrop;
+                            change.if_exists = drop.if_exists;
+                            change.table_id = drop.id;
                         });
+                    change_directory(CatalogChange::kTable, drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
+                        [&] { catalog_->Drop(drop.table, config_.users.get(), drop.if_exists); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::RecoverTable& recover) {

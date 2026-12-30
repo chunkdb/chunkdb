@@ -63,19 +63,28 @@ struct HeldTables {
         std::string name{};
         StoreId epoch{};
         TablePart part{};
+        // Read from the directory, to be compared with the definition of the table.
+        std::shared_ptr<const StoreManifest> manifest{};
     };
     std::vector<Part> parts{};
     // The other tables.
     std::set<std::string> names{};
 };
+// What the manifest of a new part has for it. `parent` is the epoch of the part that it
+// is a copy of, or zero.
+[[nodiscard]] TablePart PartOfTable(const WantedPart& wanted, const StoreId& parent);
 [[nodiscard]] HeldTables ReadHeldTables(const std::filesystem::path& tables);
 // Throws std::runtime_error unless these are exactly the parts that the records
-// ask for, and no other table has the name of a sharded one.
+// ask for, no other table has the name of a sharded one, and each part with a
+// manifest here has the definition of its table. The part of a range that ended keeps
+// the one that it had then.
 void CheckHeldTables(const RangeRecords& records, const HeldTables& held);
 
 // Both throw std::invalid_argument. The first one is for an entry that changes
 // records alone: every part stays, and so do the records of the tables. The
-// second one compares the parts that come and go with the tables of an entry.
+// second one compares the parts that come, go and change with the tables of an entry.
+// A new definition is in every part of the table that can serve, and comes only while
+// no range of its map changes.
 void RequireSameParts(const RangeRecords& before, const RangeRecords& after);
 void RequireDecidedParts(const RangeRecords& before, const RangeRecords& after, std::span<const ChangeTable> tables);
 
@@ -104,16 +113,13 @@ void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, Follow
 [[nodiscard]] std::optional<RangeId> ChangingRange(const RangeRecords& records, const std::string& map);
 // Throws TableArgumentError with range_busy for such a range.
 void RequireQuietMap(const RangeRecords& records, const std::string& map);
-// Throws std::logic_error if the entry alters some parts of a sharded table that can
-// serve, and not all of them.
-void RequireWholeTables(const RangeRecords& records, std::span<const ChangeTable> tables);
 
 // The records with a new table in a map, and those without a table. A table
 // comes and goes only while no range of its map changes: this throws
 // RangeStepRefusedError with range_busy, and std::invalid_argument for a table
 // that exists or does not exist. A range that ended keeps its part of a table that
 // goes until its own data goes, so one entry has room for the drop of any table.
-[[nodiscard]] RangeRecords AddShardedTable(const RangeRecords& records, const std::string& table, const std::string& map);
+[[nodiscard]] RangeRecords AddShardedTable(const RangeRecords& records, const std::string& table, TableRecord record);
 [[nodiscard]] RangeRecords RemoveShardedTable(const RangeRecords& records, const std::string& table);
 
 // Nothing without the file. Throws std::runtime_error for a damaged file and for

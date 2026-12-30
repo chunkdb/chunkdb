@@ -347,6 +347,8 @@ struct CreateTable {
     std::vector<CheckDefinition> checks{};
     // IN MAP m: a sharded table with a part in each range of the map.
     std::optional<std::string> map{};
+    // ID '...' after the map: the same for this table in every group.
+    std::optional<StoreId> id{};
 };
 struct AddColumn {
     ColumnDefinition column;
@@ -393,8 +395,11 @@ struct DropCheck {
     std::string name;
     bool if_exists = false;
 };
+// AT DEFINITION n after the name of a sharded table: the definition that the statement
+// changes, in this struct and those below.
 struct AlterTable {
     std::string table;
+    std::optional<std::uint64_t> at_definition{};
     std::variant<AddColumn, DropColumn, RenameColumn, AlterColumnType, SetOption, AlterColumnAttribute, RenameTable,
         AddCheck, DropCheck>
         change;
@@ -405,16 +410,20 @@ struct CreateIndex {
     std::string column{};
     bool if_not_exists = false;
     std::uint32_t prefix = 0U;
+    std::optional<std::uint64_t> at_definition{};
 };
 struct DropIndex {
     std::string table{};
     std::string name{};
     bool if_exists = false;
+    std::optional<std::uint64_t> at_definition{};
 };
 
 struct DropTable {
     std::string table;
     bool if_exists = false;
+    // ID '...': only the sharded table with this ID.
+    std::optional<StoreId> id{};
 };
 struct ShowTables {};
 // Runs the recovery a restart runs, for one fenced table.
@@ -435,12 +444,14 @@ struct CreateSlot {
     std::optional<std::uint32_t> partitions{};
     std::vector<std::string> channels{};
     std::optional<StoreId> if_epoch{};
+    std::optional<std::uint64_t> at_definition{};
 };
 struct DropSlot {
     std::string name;
     std::string table;
     bool if_exists = false;
     std::optional<StoreId> if_epoch{};
+    std::optional<std::uint64_t> at_definition{};
 };
 struct ShowSlots {
     std::optional<std::string> table;

@@ -58,6 +58,8 @@ class UserRegistry;
 class DecidedUsersChange;
 struct Users;
 struct RangeRecords;
+struct RangeEntry;
+struct FollowedRanges;
 class RangeRoutes;
 struct TablePart;
 class RangeStore;
@@ -966,32 +968,24 @@ class TableCatalog {
     // Changes the records together with the parts that come and go with them, as
     // one entry of the log. Runs inside ChangeDirectory on the leader. `step`
     // returns the next records, or nothing if there is nothing to do, and must
-    // not wait. `define` gives the geometry, the columns, the options and the
-    // indexes of a new part. For a range that is imported this is the manifest of
-    // the part that it is a copy of, with its epoch. The new epoch, the range and
-    // the features are set here. The rights on a table that goes go with it.
-    // False without a change. Throws TableArgumentError with range_busy if the
-    // records changed meanwhile, and what `step` throws.
-    using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
-    using PartDefinition = std::function<StoreManifest(const std::string& table, RangeId range)>;
+    // not wait. A new part gets the definition of its table in these records. `source`
+    // gives the epoch of the part that a new part of an imported range is a copy of.
+    // The rights on a table that goes go with it. False without a change. Throws
+    // TableArgumentError with range_busy if the records changed meanwhile, and what
+    // `step` throws.
     //
     // With `migration` the entry also has its record. It is then false if the ledger
     // has the record already, and without a change the entry has the record alone.
-    [[nodiscard]] bool ChangeParts(const RangeStep& step, const PartDefinition& define,
+    using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
+    using PartSource = std::function<StoreId(const std::string& table, RangeId range)>;
+    [[nodiscard]] bool ChangeParts(const RangeStep& step, const PartSource& source = {},
         const MigrationRequest* migration = nullptr);
-    // Statements on a sharded table, inside ChangeDirectory on the leader. Each is one
-    // entry for all parts that this group has, and does nothing in a group that knows
-    // the table and has none. They throw TableArgumentError with range_busy while a
-    // range of the map is split or moved.
-    //
-    // CREATE TABLE ... IN MAP, with a part in each range of the map here. `migration`
-    // is as in ChangeParts. False if nothing changed.
-    bool CreateSharded(const std::string& name, const std::string& map, const std::function<TableDefinition()>& definition,
-        bool if_not_exists, const MigrationRequest* migration = nullptr);
-    bool DropSharded(const std::string& name, bool if_exists, const MigrationRequest* migration = nullptr);
-    // One step that changes the columns, the options, an index or a slot: ALTER TABLE,
-    // DROP INDEX, CREATE SLOT or DROP SLOT. `change` has no record.
-    void ChangeSharded(const MigrationRequest& change);
+    // A statement on sharded tables or a migration of them, inside ChangeDirectory on
+    // the leader (table_catalog_definitions.cpp). It changes the definition in the
+    // range records and, in the same entry, every part that this group has. False if
+    // nothing changed. Throws RangeRefusedError or TableArgumentError with the reasons of
+    // docs/reference/tables/range-statements.md.
+    bool ChangeSharded(const MigrationRequest& change, UserRegistry* users = nullptr);
     // CREATE SLOT and DROP SLOT on this very table, also when it has another name
     // by then (table_catalog_slots.cpp). In a group they run inside
     // ChangeDirectory. The arguments are those of Table::CreateFeedSlot.
@@ -1296,14 +1290,17 @@ class TableCatalog {
     // applied under one migration decision, or none is. In a replication group
     // also for one step, except DROP TABLE.
     [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
-    // The names of the parts of a sharded table that a definition changes: one in each
-    // range that did not end here. A range that ended never serves again, so its part
-    // stays as it is until it goes. Throws RangeRefusedError if this group owns
-    // nothing, TableArgumentError with range_busy while a range of the map changes, and
-    // std::runtime_error unless the parts have the same definition.
-    [[nodiscard]] std::vector<std::string> PartsToChange(const std::string& table) const;
+    // The parts of ChangeSharded. Whether the request has a sharded table; one that has
+    // others too is refused.
+    [[nodiscard]] bool ChangesSharded(const MigrationRequest& request) const;
+    bool CreateSharded(const MigrationRequest& request);
+    bool DropSharded(const MigrationRequest& request);
+    bool ChangeDefinitions(const MigrationRequest& request, UserRegistry* users);
     // Throws RangeRefusedError for a group that owns no ranges, such as a restored one.
     void RequireOwnRanges(const RangeRecords& records) const;
+    // The records after the definition entry that this thread makes, or later ones that
+    // a restart finds.
+    [[nodiscard]] FollowedRanges RangesAfter(const RangeEntry& entry) const;
     struct MigrationMember;
     struct PreparedUnit;
     // Publishes a prepared unit and returns its tables to service together.
@@ -1332,7 +1329,9 @@ class TableCatalog {
     // Decides the entry, or takes it as decided, makes its parts in the files and
     // opens the tables. `decided` tells whether a failure came after the decision.
     // Needs operations_mutex_.
-    void PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, DecidedUsersChange* users, bool& decided);
+    // `step` makes the records of an entry that changes sharded tables.
+    void PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, DecidedUsersChange* users, bool& decided,
+        const RangeStep& step = {});
     void MakeReplicatedParts(const PreparedUnit& unit, const ChangeEntry& entry, DecidedUsersChange* users);
     // Waits for the table's commands, writes its batched writes to their WALs,
     // replaces its manifest with `change` applied (atomically, synced) and
