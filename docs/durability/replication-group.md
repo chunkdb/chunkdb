@@ -19,7 +19,7 @@ A server that joins a group checks its directory before it writes anything. It t
 | before its request is durable | The directory is empty. The server makes a new identity. |
 | after it, before or after the leader commits the entry | The server asks again with the same identity. The leader answers from its log and adds no second entry. |
 | after the admission is durable | The server finishes the directory without another member. It needs only the peer secret and its TLS files. |
-| as a member without its first copy | The server refuses reads and copies the directory when a leader appears. |
+| as a member without its first copy | The server refuses reads and copies the directory when a leader connects to it. While nobody does, it asks the listed servers and the member that admitted it. If another server has taken its place meanwhile, it shows the role `removed`. Stop it then, and start on an empty directory. |
 | during the first installation | The guard decides: still no copy, or the complete one. |
 
 A server whose disk is lost after its request has a new identity. The old one stays in the list as a learner without a vote until the new one takes its place.

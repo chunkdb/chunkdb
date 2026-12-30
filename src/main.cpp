@@ -957,7 +957,7 @@ int main(int argc, char** argv) {
                         }
                         throw;
                     }
-                });
+                }, replication.peers);
         // A member that cannot store or apply a committed write is out of the group. A
         // restart applies its log again.
         Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); });

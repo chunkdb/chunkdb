@@ -542,6 +542,7 @@ void AnEmptyDirectoryJoins() {
         assert(membership.local_member == "b" && membership.endpoint == Endpoint("b") &&
             membership.identity != common.identity);
         assert(membership.admitted == group.Members().Find(membership.identity)->admitted);
+        assert(membership.admitted_by == Endpoint("a"));
         assert(!std::filesystem::exists(root / kUsersFileName) && !std::filesystem::exists(root / kReplicationGenesisFileName));
         ExpectPart(Verified(root), "replication_copy_pending");
         // No other start changes it, and none opens it without the group.
@@ -879,6 +880,98 @@ void TheJoinerDoesNotSlowDown() {
     assert(!done && asked == 12U && std::chrono::steady_clock::now() - start < 5s);
 }
 
+ElectionJoin AskMember(const Cluster& group, std::size_t member, const MemberRecord& request) {
+    const MemberVersions versions{kReplicationEntryVersion, kKnownFeatures.incompat};
+    return group[member].Join(request, true, versions, versions);
+}
+
+MemberRecord Newcomer() {
+    MemberRecord request;
+    request.identity = NewStoreId();
+    request.name = "d";
+    request.endpoint = Endpoint("d");
+    return request;
+}
+
+// Commits what the leader staged with the help of one voter.
+void Commit(const Cluster& group, std::size_t leader, std::size_t voter) {
+    for (unsigned int i = 0U; i < 4U; ++i) {
+        while (group[leader].SyncLog()) {}
+        (void)group.Deliver(leader, voter);
+        while (group.Writes(leader).Step()) {}
+    }
+}
+
+// Only the leader writes the entry. The others name it, once they know it.
+void FollowersNameTheLeader() {
+    using Answer = ElectionJoin::State;
+    Cluster group;
+    const auto request = Newcomer();
+    for (std::size_t i = 0U; i < 3U; ++i) assert(AskMember(group, i, request).state == Answer::kNoLeader);
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    const auto last = group[0].Status().last;
+    for (std::size_t i = 1U; i < 3U; ++i) {
+        const auto answer = AskMember(group, i, request);
+        assert(answer.state == Answer::kRedirect && answer.leader == "a");
+        assert(answer.leader_endpoint == group[0].Status().leader_endpoint && !answer.leader_endpoint.empty());
+        assert(group[i].Status().last == last);
+    }
+    // A leader without its majority cannot admit anyone, and knows no better one.
+    group.now += 10 * kSilence;
+    const auto alone = AskMember(group, 0U, request);
+    assert(alone.state == Answer::kNoLeader && group[0].Status().last == last);
+}
+
+// The server asks each new leader with the same identity. Whatever became of the
+// entry of the old one, the group has it once in the end.
+void ALeaderChangeAdmitsOnce() {
+    using Answer = ElectionJoin::State;
+    for (const bool committed : {false, true}) {
+        Cluster group;
+        group.Elect(0U, 1U);
+        group.CatchUp(0U, 1U);
+        group.CatchUp(0U, 2U);
+        const auto request = Newcomer();
+        assert(AskMember(group, 0U, request).state == Answer::kPending);
+        const auto staged = group[0].Status().last.index;
+        if (committed) {
+            // B has the entry, and only A knows that it is committed.
+            (void)group[0].SyncLog();
+            assert(group.Deliver(0U, 1U));
+            const auto answer = AskMember(group, 0U, request);
+            assert(answer.state == Answer::kAdmitted && answer.admitted == staged);
+            assert(group[1].Status().last.index == staged && group[1].Status().committed.index < staged);
+        }
+        // A is lost, and C votes for B.
+        group.Elect(1U, 2U);
+        auto answer = AskMember(group, 1U, request);
+        if (committed) {
+            assert(answer.state == Answer::kAdmitted && answer.admitted == staged);
+        } else {
+            assert(answer.state == Answer::kPending && answer.admitted == 0U);
+            assert(AskMember(group, 1U, request).state == Answer::kPending);
+            Commit(group, 1U, 2U);
+            answer = AskMember(group, 1U, request);
+            assert(answer.state == Answer::kAdmitted);
+        }
+        const auto end = group[1].Status().last;
+        assert(AskMember(group, 1U, request).admitted == answer.admitted && group[1].Status().last == end);
+
+        // A comes back, drops its own entry if nobody had it, and sends the server on.
+        group.CatchUp(1U, 0U);
+        group.CatchUp(1U, 2U);
+        const auto members = *group[1].Status().members;
+        assert(members.members.size() == 4U && members.Find(request.identity)->admitted == answer.admitted);
+        for (const std::size_t i : {std::size_t{0U}, std::size_t{2U}}) {
+            assert(*group[i].Status().members == members);
+            const auto elsewhere = AskMember(group, i, request);
+            assert(elsewhere.state == Answer::kRedirect && elsewhere.leader == "b");
+        }
+    }
+}
+
 // The leader and the joiner run in the child. The point counts from the first step
 // of the joiner on.
 int JoinChild(const Path& base, const char* point) {
@@ -963,6 +1056,27 @@ void CrashBoundaries(const std::string& executable) {
             (void)Verified(root);
             assert(Throws([&] { (void)TableCatalog(Standalone(root)); }));
         }
+        if (std::string_view(name).ends_with("JOIN_BEFORE_REQUEST_ONCE")) {
+            // The file without its last name is there, and it locks nobody out.
+            const auto unpublished = [](const Path& directory) {
+                return std::ranges::any_of(std::filesystem::directory_iterator(directory), [](const auto& entry) {
+                    return entry.path().filename().string().starts_with(std::string(kReplicationGenesisFileName) + ".tmp.");
+                });
+            };
+            assert(unpublished(root));
+            const auto alone = temp.path() / "alone";
+            CopyDirectory(root, alone);
+            { const TableCatalog standalone(Standalone(alone)); }
+            const auto founder = temp.path() / "founder";
+            CopyDirectory(root, founder);
+            auto request = Request("b", {});
+            request.create = true;
+            CreateReplicationGroup(Standalone(founder), User("admin"), request);
+            assert(!unpublished(founder));
+            (void)Verified(founder);
+            const ReplicationWaitingRoom room(root);
+            assert(!unpublished(root));
+        }
         const auto identity = state.membership ? std::optional(state.membership->identity)
             : state.join ? std::optional(state.join->self.identity) : std::nullopt;
 
@@ -1006,6 +1120,8 @@ int main(int argc, char** argv) {
     EqualAnswersAreAuditedOnce();
     TheLeaderAdmitsOnce();
     ANameIsTakenOnlyFromALostLearner();
+    FollowersNameTheLeader();
+    ALeaderChangeAdmitsOnce();
     AnEmptyDirectoryJoins();
     UsersComeWithTheCopy();
     UsedDirectoriesDoNotJoin();

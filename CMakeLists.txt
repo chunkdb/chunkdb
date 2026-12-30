@@ -64,6 +64,7 @@ endif()
 
 add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/aggregate.cpp
+    src/area_copy.cpp
     src/atomic_write.cpp
     src/barrier.cpp
     src/backup_create.cpp
@@ -535,6 +536,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     foreach(format IN ITEMS
         archive_base_format
+        area_copy
         area_cursor
         atomic_stream
         block_coordinates
@@ -591,6 +593,8 @@ if(CHUNKDB_BUILD_TESTS)
         add_test(NAME ${format} COMMAND chunkdb_${format}_test)
         set_tests_properties(${format} PROPERTIES TIMEOUT 60 LABELS "smoke")
     endforeach()
+    # Many commits, each with its syncs.
+    set_tests_properties(area_copy PROPERTIES TIMEOUT 180)
     # Several archives and restores beside the format checks.
     set_tests_properties(txn_requests PROPERTIES TIMEOUT 180)
 
@@ -1281,7 +1285,8 @@ if(CHUNKDB_BUILD_TESTS)
     # instrumentation can make the progressing full suite exceed 180 seconds.
     set_tests_properties(feed_watch PROPERTIES TIMEOUT 300 LABELS "smoke")
     # A listen that unexpectedly succeeds would otherwise wait forever.
-    set_tests_properties(server_integration PROPERTIES TIMEOUT 300)
+    # These two count on short server deadlines, so no other test runs beside them.
+    set_tests_properties(server_integration PROPERTIES TIMEOUT 300 RUN_SERIAL ON)
 
     add_executable(chunkdb_feed_completed_prefix_reader_test tests/feed_completed_prefix_reader_tests.cpp)
     target_link_libraries(chunkdb_feed_completed_prefix_reader_test PRIVATE chunkdb_core)
@@ -1305,7 +1310,7 @@ if(CHUNKDB_BUILD_TESTS)
         target_compile_definitions(chunkdb_server_slots_protocol_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
     endif()
     add_test(NAME feed_slots_protocol COMMAND chunkdb_server_slots_protocol_test)
-    set_tests_properties(feed_slots_protocol PROPERTIES TIMEOUT 180 LABELS "smoke")
+    set_tests_properties(feed_slots_protocol PROPERTIES TIMEOUT 180 LABELS "smoke" RUN_SERIAL ON)
     add_test(NAME feed_migrations_fence COMMAND chunkdb_server_slots_protocol_test --migration-fence-only)
     set_tests_properties(feed_migrations_fence PROPERTIES TIMEOUT 90)
     add_test(NAME feed_slots_shares COMMAND chunkdb_server_slots_protocol_test --shares-only)
@@ -1682,6 +1687,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_alter_column_test
         chunkdb_archive_base_format_test
         chunkdb_archive_txn_cuts_test
+        chunkdb_area_copy_test
         chunkdb_area_cursor_test
         chunkdb_area_paging_test
         chunkdb_area_scale_test
@@ -1974,6 +1980,7 @@ if(CHUNKDB_BUILD_TESTS)
         rollback_preflight
         table_tombstones
         cql_chunk_model
+        area_copy
         feed_chunk_model
         feed_chunk_protocol
         chunk_model_persistence_3d

@@ -47,7 +47,7 @@ Two transactions can commit changes to different blocks in the same chunk.
 For block statements, COMMIT compares presence and stored values with the original snapshot, including the exact bits of floating-point values.
 A block changed and then restored to that same state can still pass the check.
 
-GET CHUNK, SET CHUNK, SET CHUNKS, GET AREA, every GET BLOCKS form, AGGREGATE, [area writes](reference/chunks/area-writes.md) and expressions that read chunk columns depend on the original revisions of the chunks they cover, even if the values were restored.
+GET CHUNK, SET CHUNK, SET CHUNKS, GET AREA, every GET BLOCKS form, AGGREGATE, [area writes](reference/chunks/area-writes.md), [COPY and MOVE](reference/chunks/copy-area.md) and expressions that read chunk columns depend on the original revisions of the chunks they cover, even if the values were restored.
 
 ## 4. Reread and recompute
 

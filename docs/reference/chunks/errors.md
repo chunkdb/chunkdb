@@ -9,13 +9,15 @@ An error without a `reason` in this table carries its own code in lowercase as t
 | CANCELLED or TIMEOUT, with `applied=false` | CANCEL or the statement timeout stopped the statement. | Retry, or read less at once. See [Deadlines](../../protocol/deadlines.md). |
 | CHECK_FAILED check=name | A write would leave a block for which a [check](../tables/checks.md#checks) is false. Nothing changed. | Change the values. |
 | CONFLICT | Your transaction loses its snapshot. | Follow [Retry a transaction](../../TRANSACTION_RETRY.md). |
+| CONFLICT `reason=table_changed` | A table of a COPY was dropped, renamed or replaced while the statement started. Nothing changed. | Check the tables and send it again. |
 | DISK_FULL reason=disk_full | The filesystem ran out of space during the request, including a WAL write or close during eviction that could be rolled back. | Free space before retrying. |
 | DISK_FULL `reason=min_free_disk` or `reason=max_disk_bytes` | Free space is below the server's floor, or the table reached its size limit. Nothing changed. | See [Disk-full replies](../../protocol/disk-full.md). |
 | INTERNAL | The table is fenced, a conditional write could not make the chunk's earlier writes durable, or its own sync failed and its frame was removed. | If SHOW STATUS reports a fence, run RECOVER TABLE or restart the writer before retrying. |
 | INVALID_ARGUMENT | The geometry, values, or arguments are invalid. | Check the table and syntax. |
 | INVALID_ARGUMENT | The corners of an AREA or BLOCKS selection are reversed. | Give the lower corner first on every axis. |
 | INVALID_ARGUMENT | An area exceeds the requested-chunk limit, or the page LIMIT or AFTER is invalid for the selector. | Check the page arguments or use smaller areas. |
-| INVALID_ARGUMENT | An area write or SET CHUNKS exceeds `txn_max_written_chunks` or a transaction memory limit. | Write fewer chunks per statement. |
+| INVALID_ARGUMENT `reason=incompatible_columns` | The source table of COPY has a column that the target lacks or has with another type, or the target has a REQUIRED column that the source lacks. | See [Columns](copy-area.md#columns). |
+| INVALID_ARGUMENT | An area write, COPY, MOVE or SET CHUNKS exceeds `txn_max_written_chunks` or a transaction memory limit. | Write fewer chunks per statement. |
 | INVALID_ARGUMENT | SCALE does not divide every chunk side, or a column type does not accept the reduction. | Choose another factor, reduction or COLUMNS. |
 | INVALID_ARGUMENT | WHERE names an unknown column, mixes types, uses a parameter with no column to infer its type from or a short fixed-width parameter, or divides an integer by zero. | Check DESCRIBE and the condition. |
 | INVALID_ARGUMENT | You run a write or COMPACT TOMBSTONES on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
@@ -25,10 +27,11 @@ An error without a `reason` in this table carries its own code in lowercase as t
 | INVALID_ARGUMENT reason=id_reused | The ID names an earlier commit with another request. Nothing changed. | See [Request IDs](../../protocol/request-ids.md). |
 | NO_TABLE | The table is absent or inaccessible. | Create it or request access. |
 | OUT_OF_RANGE | The encoded area reply or scan reply exceeds its limit, or the first scan candidate exceeds the scan's data budget. | Read a smaller area, scan with a narrower result, or read chunk forms individually with GET CHUNK. |
+| OUT_OF_RANGE | A block of COPY or MOVE lies outside the 64-bit coordinates. | Choose another position. |
 | OUT_OF_RANGE | A computed value does not fit its column, or integer arithmetic overflows. | Change the expression or add a condition. |
 | OUT_OF_RANGE reason=area_entry_too_large | One chunk cannot fit the response limit. | Read it with GET CHUNK or fewer COLUMNS; continue AFTER it. |
 | OUT_OF_RANGE reason=returning_limit | The rows or encoded reply would exceed a RETURNING limit. `bound` and `limit` name it. Nothing changed. | Narrow the selection or projection. |
-| OUTCOME_UNKNOWN stage=transaction_commit_sync | An area write or SET CHUNKS made its decision visible and could not confirm its durability. | Run RECOVER TABLE or restart the writer, then check whether the statement applied before retrying. |
+| OUTCOME_UNKNOWN stage=transaction_commit_sync | An area write, COPY, MOVE or SET CHUNKS made its decision visible and could not confirm its durability. | Run RECOVER TABLE or restart the writer, then check whether the statement applied before retrying. |
 | OUTCOME_UNKNOWN stage=wal_append_repair | The write's WAL append failed and its bytes could not be removed. | Run RECOVER TABLE or restart the writer, then read the chunk before retrying. |
 | PERMISSION_DENIED | You lack the right named by `right`. | Request access. |
 | PROTOCOL reason=parameter_frame_limit | A parameter frame exceeds the size of its column or chunk form and the connection closes. | Reconnect and use the [parameter encoding](../../protocol/parameters.md). |

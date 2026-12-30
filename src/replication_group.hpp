@@ -51,6 +51,9 @@ struct ReplicationMembership {
     // Index of the log entry that admitted a joined member, 0 for a founder. Its
     // own log lacks that entry until the first copy is here.
     std::uint64_t admitted = 0U;
+    // The endpoint of the leader that admitted a joined member, and empty for a
+    // founder. Until the first copy it is the only member that this one knows.
+    std::string admitted_by{};
     // The roster of a bootstrap file in member-ID order: the members before the
     // first election record. Empty without such a file.
     std::vector<MemberRecord> founders{};
@@ -117,6 +120,9 @@ struct ReplicationJoinDecision {
 // directory is empty but for an earlier decision of the same server. The caller
 // holds the writer lock.
 void DecideReplicationJoin(const std::filesystem::path& root, const ReplicationJoinDecision& decision);
+// Removes what a crash left of a decision that was not published. The caller holds
+// the writer lock.
+void RemoveUnpublishedDecision(const std::filesystem::path& root);
 // The first entry that belongs to chunkdb, besides locks and a decision to join.
 // Other files, such as lost+found on a volume, do not count.
 [[nodiscard]] std::optional<std::string> FindJoinObstacle(const std::filesystem::path& root);

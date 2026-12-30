@@ -97,6 +97,12 @@ void WaitUntil(std::stop_token stop, Clock::time_point deadline) {
     timer.wait_until(lock, stop, deadline, [] { return false; });
 }
 
+void NoteRemoved(ReplicationElection& election, const std::string& answered_by) {
+    if (!election.NoteRemoved()) return;
+    LogMessage(LogLevel::kWarn, LogComponent::kServer, "this member was removed from the replication group",
+        {{"answered_by", answered_by}});
+}
+
 // How long a peer has for one append: a disk sync, and a slow link for a
 // large entry. Heartbeats go on meanwhile on the second connection.
 std::chrono::milliseconds AppendTime(const ElectionRequest& request) {
@@ -237,9 +243,7 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const MemberRe
             // Whoever holds that endpoint can refuse the login. Only a member
             // can say that the group took this one out.
             const bool removed = proven && SaysRemoved(error);
-            if (removed && election.NoteRemoved())
-                LogMessage(LogLevel::kWarn, LogComponent::kServer, "this member was removed from the replication group",
-                    {{"answered_by", destination.name}});
+            if (removed) NoteRemoved(election, destination.name);
             if (!stop.stop_requested() && !disconnected && !removed) {
                 LogMessage(LogLevel::kWarn, LogComponent::kServer, "replication peer disconnected",
                     {{"member", destination.name}, {"error", error.what()}});
@@ -371,6 +375,42 @@ void RunPeers(std::stop_token stop, const ReplicationGroup& group, const Replica
     // All at once, so that the end takes one connection timeout at most.
     for (auto& worker : workers)
         for (auto& thread : worker.second.threads) thread.request_stop();
+}
+
+// A member without its first copy knows nobody until another one connects to it.
+// If a server with a new disk has taken its member ID meanwhile, nobody ever does.
+// So it asks by itself, less and less often, because each time is a login there.
+void AskForPlace(std::stop_token stop, const ReplicationGroup& group, const ReplicationPeerCredentials& credentials,
+    const std::vector<std::string>& endpoints) {
+    constexpr std::chrono::milliseconds kLongestPause{60000};
+    auto& election = *group.election;
+    auto pause = 10 * kReplicationHeartbeat;
+    while (group.joining.load() && election.Status().enabled) {
+        WaitUntil(stop, Clock::now() + pause);
+        if (stop.stop_requested()) return;
+        // The connections to those that found it tell the same.
+        if (!election.Peers().members.empty()) continue;
+        pause = std::min(2 * pause, kLongestPause);
+        for (const auto& endpoint : endpoints) {
+            // Only a server that knows the peer secret can say so.
+            bool proven = false;
+            try {
+#ifdef _WIN32
+                const WinsockSession sockets;
+#endif
+                const auto deadline = Clock::now() + kProbeTimeout;
+                ChunkConnection peer(PeerOptions(endpoint, credentials, kMaxControlReplyBytes), deadline, stop);
+                proven = true;
+                (void)QueryPeer(peer, PeerHelloStatement(*group.membership, election.Self()), deadline, stop);
+            } catch (const std::exception& error) {
+                // One that is away, waits or is in another group knows nothing
+                // about this member. The next one can.
+                if (!proven || !SaysRemoved(error)) continue;
+                NoteRemoved(election, endpoint);
+                return;
+            }
+        }
+    }
 }
 
 // Fetch the leader's directory when appends cannot bring this member up to
@@ -528,7 +568,8 @@ ReplicationJoinAnswer ReplicationPeerClient::Join(const std::string& endpoint, c
 }
 
 std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
-    const ReplicationPeerCredentials& credentials, const std::filesystem::path& root, ElectionDirectoryInstall install) {
+    const ReplicationPeerCredentials& credentials, const std::filesystem::path& root, ElectionDirectoryInstall install,
+    std::vector<std::string> peers) {
     // Before any thread, which could not report it.
     if (!credentials.secret) throw std::invalid_argument("the members of a group need a peer secret");
     std::vector<std::jthread> workers;
@@ -548,6 +589,17 @@ std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
     workers.emplace_back([&group, credentials, root, install = std::move(install)](std::stop_token stop) {
         RunDirectoryInstalls(std::move(stop), group, credentials, root, install);
     });
+    if (group.joining.load()) {
+        // The one that admitted it can be gone by now, and the flags can be.
+        std::erase_if(peers, [&](const std::string& peer) {
+            return EndpointKey(peer) == EndpointKey(group.membership->endpoint);
+        });
+        if (std::ranges::find(peers, group.membership->admitted_by) == peers.end())
+            peers.push_back(group.membership->admitted_by);
+        workers.emplace_back([&group, credentials, peers = std::move(peers)](std::stop_token stop) {
+            AskForPlace(std::move(stop), group, credentials, peers);
+        });
+    }
     return workers;
 }
 

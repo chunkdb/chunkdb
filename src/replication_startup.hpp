@@ -180,7 +180,8 @@ class ReplicationJoin {
     }
 
   private:
-    void Admit(const ReplicationJoinRequest& request, const ReplicationJoinAnswer& answer);
+    // `endpoint` is the leader that gave the answer.
+    void Admit(const ReplicationJoinRequest& request, const ReplicationJoinAnswer& answer, const std::string& endpoint);
 
     const std::filesystem::path root_;
     const ReplicationStartupRequest request_;

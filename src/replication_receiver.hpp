@@ -44,6 +44,7 @@ class ReplicationPeerClient {
         std::stop_token stop);
 
   private:
+    // Complete in the source file alone, so nothing here may destroy one.
     struct Line;
     [[nodiscard]] Line& Open(const std::string& endpoint);
     [[nodiscard]] ChunkReplyMap Query(Line& line, const std::string& endpoint, const ReplicationStatement& statement,
@@ -51,7 +52,7 @@ class ReplicationPeerClient {
 
     const ReplicationPeerCredentials credentials_;
     std::mutex mutex_;
-    std::map<std::string, std::unique_ptr<Line>> lines_{};
+    std::map<std::string, std::unique_ptr<Line>> lines_;
 };
 
 // Installs a complete directory from the elected leader, with a stager that
@@ -60,8 +61,10 @@ using ElectionDirectoryInstall = std::function<void(const ElectionDirectory&, Re
     const ReplicationTreeStager&)>;
 
 // The caller owns the directory at `root` and stops all workers before closing
-// it.
+// it. A joined member that no member connects to asks at `peers`, and at the
+// endpoint that admitted it, whether it still has its place.
 [[nodiscard]] std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
-    const ReplicationPeerCredentials& credentials, const std::filesystem::path& root, ElectionDirectoryInstall install);
+    const ReplicationPeerCredentials& credentials, const std::filesystem::path& root, ElectionDirectoryInstall install,
+    std::vector<std::string> peers = {});
 
 }  // namespace chunkdb

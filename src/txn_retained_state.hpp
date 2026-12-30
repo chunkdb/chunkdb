@@ -20,6 +20,8 @@ struct TxnRetainedStateView {
     bool metadata_present = false;
     std::span<const std::uint8_t> metadata_bytes;
     std::size_t metadata_variable_bytes = 0U;
+    // Only of a transaction's private state (ChunkState::unset_times).
+    std::span<const std::uint8_t> unset_times{};
 
     [[nodiscard]] std::shared_ptr<const ChunkColumnState> CopyMetadata() const;
     [[nodiscard]] ChunkState CopyState(const detail::ChunkStoragePolicyPtr& policy = {}) const;

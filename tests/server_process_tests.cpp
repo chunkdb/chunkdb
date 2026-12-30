@@ -63,6 +63,7 @@
 #include "replication_group.hpp"
 #include "replication_peer_secret.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_startup.hpp"
 #include "replication_tree.hpp"
 #include "replication_write_entry.hpp"
 #include "scram.hpp"
@@ -1601,9 +1602,10 @@ class CreatedServers {
         if (!list.empty()) options.insert(options.end(), {"--replication-peers", list});
         return options;
     }
-    void Start(std::size_t i, const std::vector<std::string>& options) {
+    void Start(std::size_t i, const std::vector<std::string>& options, const char* failpoint = nullptr) {
         relays_.at(i).clear();
-        servers_.at(i) = std::make_unique<ServerProcess>(binary_, Path(i), options);
+        servers_.at(i) = std::make_unique<ServerProcess>(binary_, Path(i), options, std::filesystem::path{}, 0,
+            failpoint);
         // Two other members with their copies, probes and requests at once.
         for (unsigned int j = 0U; j < 8U; ++j)
             relays_.at(i).push_back(std::make_unique<RosterRelay>(listeners_.at(i), servers_.at(i)->port()));
@@ -1945,6 +1947,37 @@ void TestIndexesOverTheNetwork(const std::string& binary) {
     assert(servers.Connect(1U)->Command("DROP INDEX idx ON t").value.find("reason=not_leader") != std::string::npos);
     servers.Connect(0U)->Ok("DROP INDEX idx ON t");
     agree("no_index");
+}
+
+// A server stops between its admission and its first copy, and another one with the
+// same member ID and its own endpoint takes the place. The first one learns it when
+// it comes back, although nobody connects to it any more.
+void TestALostPlaceIsNoticed(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    CreatedServers servers(binary);
+    servers.Start(0U, servers.Options(0U, true, {}));
+    (void)servers.Await(0U, "writes_fenced", "f");
+    servers.Start(2U, servers.Options(2U, false, {0U}), "CHUNKDB_FAILPOINT_CRASH_REPLICATION_JOIN_BEFORE_SEAL_ONCE");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (servers.Server(2U).Alive()) {
+        assert(std::chrono::steady_clock::now() < until);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const auto lost = InspectReplicationDirectory(servers.Path(2U));
+    assert(lost.unfinished && lost.membership->joined && lost.membership->admitted_by == servers.Endpoint(0U));
+
+    auto successor = servers.Options(3U, false, {0U});
+    std::ranges::replace(successor, std::string("d"), std::string("c"));
+    servers.Start(3U, successor);
+    const auto taken = servers.Await(3U, "role", "learner");
+    assert(Field(taken, "member_id").value == "c");
+    // Without a peer list it still knows who admitted it.
+    servers.Start(2U, servers.Options(2U, false, {}));
+    const auto removed = servers.Await(2U, "role", "removed");
+    assert(Field(removed, "identity").value == StoreIdHex(lost.membership->identity));
+    const auto learners = Field(servers.Await(0U, "role", "leader"), "learners");
+    assert(learners.items.size() == 1U && Field(learners.items.front(), "identity") == Field(taken, "identity"));
 }
 
 void TestTwoPopulatedServersRefuse(const std::string& binary) {
@@ -2898,6 +2931,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-join") {
         TestJoinOverTheNetwork(argv[2]);
+        TestALostPlaceIsNoticed(argv[2]);
         TestIndexesOverTheNetwork(argv[2]);
         std::puts("replication group join test passed");
         return 0;

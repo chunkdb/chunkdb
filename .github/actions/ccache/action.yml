@@ -6,7 +6,7 @@ inputs:
     required: true
   max-size:
     description: Size limit of the ccache directory.
-    default: 400M
+    default: 1G
 runs:
   using: composite
   steps:
@@ -36,6 +36,8 @@ runs:
           echo "CCACHE_DIR=$CCACHE_ROOT"
           echo "CCACHE_MAXSIZE=$CCACHE_LIMIT"
           echo "CCACHE_COMPRESS=1"
+          # A build that does not fit evicts its own entries. A higher level keeps the caches of all jobs within the space of the repository.
+          echo "CCACHE_COMPRESSLEVEL=9"
           echo "CCACHE_KEY=ccache-${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}-${{ hashFiles('CMakeLists.txt') }}-${{ github.sha }}"
           if [ -z "${CCACHE_MISSING:-}" ]; then
             echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
