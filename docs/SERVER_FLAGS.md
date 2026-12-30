@@ -67,7 +67,7 @@ A successful login from a source address clears the failures of its own user nam
 | `--replication-endpoint` | unset | The `chunks://host:port/` URI at which the other members and clients reach this server. A member cannot change it. |
 | `--replication-create` | off | Make the data directory a new group with this server as its only member. With `--replication-peers` it does so only if every listed server answers, none has a group, and this one is first. Needs the first administrator if the directory has no users. |
 | `--replication-peers` | unset | Up to 64 comma-separated endpoints where the server looks for its group. Give every server the same list. It can include the server itself. A server with an empty directory [joins the group](reference/server/replication-group.md#join-a-group) that it finds. |
-| `--replication-join-as` | `voter` | `voter` or `learner`. Whether a server that joins a group asks for a vote. The first request to the group counts. |
+| `--replication-join-as` | `voter` | `voter` or `learner`. A server that joins as `voter` [gets a vote](reference/server/replication-group.md#how-a-member-gets-its-vote) by itself once it has caught up. A `learner` stays without one until a statement gives it one. The first request to the group counts. |
 | `--replication-group` | unset | Group ID of 32 lowercase hexadecimal digits. The server accepts no other group and creates none. |
 | `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, settle its catalog baseline if needed, print its genesis SHA-256, and exit. |
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |

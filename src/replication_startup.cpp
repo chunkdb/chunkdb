@@ -392,7 +392,8 @@ ReplicationJoin::Step ReplicationJoin::Ask(std::span<const ReplicationProbeAnswe
                 return step("admission_pending", "the leader at " + endpoint + " adds this server to the group");
             case Join::kWaiting:
                 return step("name_in_use", "the group has another member '" + request_.member + "' that has a vote or is in "
-                    "contact; remove that member, or give this server another --replication-member");
+                    "contact; if that member is lost, run ALTER REPLICATION GROUP REPLACE MEMBER '" + request_.member +
+                    "' on the leader, else give this server another --replication-member");
             case Join::kNoLeader:
                 break;
         }

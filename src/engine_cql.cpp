@@ -5226,7 +5226,15 @@ std::string CommandEngine::ExecuteStatement(
                     if (!group || !group->election)
                         return Protocol::Error("INVALID_ARGUMENT", "membership changes require elections",
                             {{"reason", "replication_fenced"}});
-                    const auto proposal = group->election->Propose(session.replication_term, change.add, change.member);
+                    using Change = cql::AlterReplicationGroup::Change;
+                    using Kind = MembershipChange::Kind;
+                    MembershipChange asked;
+                    asked.kind = change.change == Change::kAdd ? Kind::kAdd
+                        : change.change == Change::kRemove ? Kind::kRemove : Kind::kReplace;
+                    asked.member = change.member;
+                    asked.successor = change.successor;
+                    asked.configuration = change.configuration;
+                    const auto proposal = group->election->Propose(session.replication_term, asked);
                     const auto reason = group->election->Result(proposal, true);
                     if (reason == "outcome_unknown")
                         return Protocol::Error("OUTCOME_UNKNOWN", "check the committed group membership",

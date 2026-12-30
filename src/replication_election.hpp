@@ -210,6 +210,18 @@ struct ElectionJoin {
     std::uint64_t admitted = 0;
 };
 
+// A change of the voters or learners that an administrator asks for.
+struct MembershipChange {
+    enum class Kind { kAdd, kRemove, kReplace };
+    Kind kind = Kind::kAdd;
+    std::string member{};
+    // Of a replacement: the learner that takes the vote. Without it the server
+    // that waits under the name of the lost member does.
+    std::optional<std::string> successor{};
+    // The committed configuration for which the change was decided.
+    std::optional<std::uint64_t> configuration{};
+};
+
 struct MembershipProposal {
     std::uint64_t term = 0;
     // The final entry, or the joint one where other entries can come between.
@@ -253,7 +265,10 @@ class ReplicationElection {
     // committed, also another leader, and never gets a second one. It takes the
     // name of a learner that has been away for an election timeout, so that a
     // server with a new disk comes back by itself. A name with a vote stays: only
-    // an operator knows whether that member is lost.
+    // an operator knows whether that member is lost. An identity that was taken out
+    // before its server heard of the admission gets a new entry. Such a server has
+    // nothing of the group yet, so it cannot have voted. Every later one is a
+    // member that shows its admitted index, and Introduce tells it.
     [[nodiscard]] ElectionJoin Join(const MemberRecord& request, bool wants_vote, const MemberVersions& versions,
         const MemberVersions& needed);
     // Every member of both configurations but this one, and those that
@@ -262,6 +277,8 @@ class ReplicationElection {
     [[nodiscard]] ElectionPeers Peers() const;
     [[nodiscard]] ElectionPeers WaitForPeers(std::uint64_t seen, std::stop_token stop);
     [[nodiscard]] ElectionStatus Status() const;
+    // Starts and ends elections. A leader also gives votes to the learners that
+    // want one and have caught up.
     void Tick();
 
     // Raises the version floor of the directory manifest, which also holds
@@ -328,8 +345,17 @@ class ReplicationElection {
     void FinishInstall();
 
     [[nodiscard]] std::string_view WriteFence(std::uint64_t session_term) const;
-    // Gives the learner of this name a vote, or takes the voter out.
-    [[nodiscard]] MembershipProposal Propose(std::uint64_t session_term, bool add, std::string_view member);
+    // Stages one change of the members, or answers why not. A vote moves through a
+    // joint entry. A learner that leaves, or a server that is admitted to replace a
+    // lost voter, needs one entry that changes no majority. The new member gets
+    // the vote later like every learner that wants one.
+    [[nodiscard]] MembershipProposal Propose(std::uint64_t session_term, const MembershipChange& change);
+    [[nodiscard]] MembershipProposal Propose(std::uint64_t session_term, bool add, std::string_view member) {
+        MembershipChange change;
+        change.kind = add ? MembershipChange::Kind::kAdd : MembershipChange::Kind::kRemove;
+        change.member = member;
+        return Propose(session_term, change);
+    }
     // The caller can poll or wait for commitment and a current-term quorum
     // confirming the final cut. A lost term leaves a staged outcome unknown.
     [[nodiscard]] std::string_view Result(const MembershipProposal& proposal, bool wait);

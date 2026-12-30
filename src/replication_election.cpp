@@ -77,6 +77,19 @@ struct Peer {
     // The last round of reads in a request to it, and in one that it answered.
     std::uint64_t reads_sent = 0;
     std::uint64_t reads_answered = 0;
+    // On the leader, as its last tick saw it: since when the member has confirmed
+    // positions without a break.
+    std::optional<Time> steady{};
+    // The log says that its vote waits for a voter that does not keep up.
+    bool held = false;
+};
+
+// A server that waits for the name of a member.
+struct Applicant {
+    MemberRecord record{};
+    MemberVersions versions{};
+    // When it last asked.
+    Time asked{};
 };
 
 // A learner this far behind the commit index counts as caught up when
@@ -85,6 +98,14 @@ constexpr std::uint64_t kLearnerLag = 1024U;
 
 // The longest time that a voter waits for its leader.
 constexpr auto kLongestSilence = 10 * kReplicationHeartbeat;
+
+// How long a learner has to follow without a break before it gets its vote. A
+// vote of a server that comes and goes would only make writes wait.
+constexpr auto kVoteTrial = kLongestSilence;
+
+// How long a learner waits for a second one if its vote alone would make the
+// number of voters even. Servers that start together so become voters together.
+constexpr auto kVotePairing = 150 * kReplicationHeartbeat;
 
 // How much longer a voter waits that could not serve yet as a leader.
 constexpr auto kCampaignDelay = 3 * kLongestSilence;
@@ -143,8 +164,8 @@ struct ReplicationElection::State {
     // One stays even while the log names it, because a later entry that is not
     // committed either can take it out again.
     std::map<MemberIdentity, MemberRecord> introduced{};
-    // On the leader: servers that wait for a name, and when they last asked.
-    std::map<MemberIdentity, std::pair<MemberRecord, Time>> joining{};
+    // On the leader: servers that wait for a name.
+    std::map<MemberIdentity, Applicant> joining{};
     // Both configurations as SyncPeers last saw them, and how often the set of
     // peers has changed.
     std::array<Members, 2U> dialed{};
@@ -339,24 +360,39 @@ struct ReplicationElection::State {
     // Whether the peer follows this leader closely. One that is away, or waits
     // for a copy of the directory, has confirmed nothing in this term.
     bool Follows(const Peer& peer) const {
-        return !peer.instance.empty() && peer.synchronous && peer.matched != 0U &&
+        return !peer.instance.empty() && (peer.synchronous || !synchronous) && peer.matched != 0U &&
             peer.matched + kLearnerLag >= committed;
     }
-    std::uint64_t FailuresTolerated() const {
-        const auto spare = [this](bool MemberRecord::*set) {
-            std::uint64_t all = 0U;
-            std::uint64_t healthy = 0U;
-            for (const auto& member : Latest().members) {
+    // Whether this voter can confirm writes now. A connection alone is not enough.
+    bool Healthy(const MemberIdentity& identity) const {
+        const auto found = peers.find(identity);
+        return identity == local || (found != peers.end() && Follows(*found->second));
+    }
+    // How many healthy voters the group has above the majority that it needs,
+    // the lower number during a joint change. Below zero no write can commit.
+    std::int64_t Spare(const GroupMembers& group) const {
+        const auto spare = [&](bool MemberRecord::*set) {
+            std::int64_t all = 0;
+            std::int64_t healthy = 0;
+            for (const auto& member : group.members) {
                 if (!(member.*set)) continue;
                 ++all;
-                const auto found = peers.find(member.identity);
-                if (member.identity == local || (found != peers.end() && Follows(*found->second))) ++healthy;
+                if (Healthy(member.identity)) ++healthy;
             }
-            const auto majority = all / 2U + 1U;
-            return healthy > majority ? healthy - majority : 0U;
+            return healthy - (all / 2 + 1);
         };
         const auto voters = spare(&MemberRecord::voter);
-        return Latest().joint() ? std::min(voters, spare(&MemberRecord::incoming)) : voters;
+        return group.joint() ? std::min(voters, spare(&MemberRecord::incoming)) : voters;
+    }
+    std::uint64_t FailuresTolerated() const {
+        return static_cast<std::uint64_t>(std::max<std::int64_t>(Spare(Latest()), 0));
+    }
+    // Whether another member has this address.
+    bool EndpointTaken(const MemberRecord& request) const {
+        const auto endpoint = EndpointKey(request.endpoint);
+        return std::ranges::any_of(Latest().members, [&](const MemberRecord& member) {
+            return member.name != request.name && EndpointKey(member.endpoint) == endpoint;
+        });
     }
     // The peers of the current configurations. Whoever connects to them learns
     // of a change.
@@ -746,6 +782,99 @@ struct ReplicationElection::State {
         Stage(Kind::kFinal, std::make_shared<const GroupMembers>(Latest().Final(Last().index + 1U)));
     }
 
+    // The latest members with the next set of voters: the present ones without
+    // `out`, and `in`.
+    std::shared_ptr<GroupMembers> Moved(const std::vector<MemberIdentity>& in,
+        const std::vector<MemberIdentity>& out) const {
+        const auto next = std::make_shared<GroupMembers>(Latest());
+        next->index = Last().index + 1U;
+        const auto has = [](const std::vector<MemberIdentity>& list, const MemberIdentity& identity) {
+            return std::ranges::find(list, identity) != list.end();
+        };
+        for (auto& member : next->members)
+            member.incoming = member.voter ? !has(out, member.identity) : has(in, member.identity);
+        return next;
+    }
+
+    // Gives votes to the learners that want one. What a learner waits for is in
+    // the log, so a new leader goes on where the last one stopped. A vote is taken
+    // away only for a replacement that an administrator ordered, so a voter that
+    // comes and goes changes no configuration.
+    void GiveVotes() {
+        if (!enabled || !synchronous || role != Role::kLeader) return;
+        const auto time = now();
+        struct Vote {
+            const MemberRecord* member;
+            Peer* peer;
+        };
+        std::vector<Vote> ready;
+        for (const auto& member : Latest().members) {
+            const auto found = peers.find(member.identity);
+            if (found == peers.end()) continue;
+            auto& peer = *found->second;
+            if (peer.instance.empty() || peer.matched == 0U) {
+                peer.steady.reset();
+                continue;
+            }
+            if (!peer.steady) peer.steady = time;
+            if (!member.wants_vote) continue;
+            // Its program must be able to store whatever the log has.
+            const bool knows = peer.versions.entry_version >= kReplicationEntryVersion &&
+                (Features() & ~peer.versions.known_features) == 0U;
+            // A lag that comes and goes under load does not begin the trial anew, or a
+            // busy group would never give a vote.
+            if (time - *peer.steady >= kVoteTrial && Follows(peer) && peer.applied != 0U && knows)
+                ready.push_back({&member, &peer});
+        }
+        if (ready.empty() || Latest().joint() || Latest().index > committed || !Fence(Hard().term).empty() ||
+                Last().index > std::numeric_limits<std::uint64_t>::max() - 2U) return;
+        // Replacements first. They do not change the number of voters.
+        const auto adds = [](const Vote& vote) { return vote.member->replaces == MemberIdentity{}; };
+        std::ranges::sort(ready, {}, [&](const Vote& vote) { return std::pair(adds(vote), vote.member->admitted); });
+        const auto voters = std::ranges::count_if(Latest().members, &MemberRecord::voter);
+        const auto added = std::ranges::count_if(ready, adds);
+        // An even number of voters tolerates no more failures than the odd one
+        // below it, and every write needs one member more. So the last learner waits
+        // for a second one, but not for ever: a group can be meant to have two
+        // members, or to grow one by one. While a voter is away the extra vote would
+        // only make the group depend on the learner too. It then waits until
+        // that voter returns or an administrator takes it out or replaces it. One good
+        // moment is no return, so every voter has to pass the trial of a learner.
+        if (added != 0 && (voters + added) % 2 == 0) {
+            auto& last = *ready.back().peer;
+            const bool waited = time - *last.steady >= kVotePairing;
+            const auto away = std::ranges::find_if(Latest().members, [&](const MemberRecord& member) {
+                if (!member.voter || member.identity == local) return false;
+                const auto peer = FindPeer(member.identity);
+                return !peer || !Follows(*peer) || !peer->steady || time - *peer->steady < kVoteTrial;
+            });
+            // Under the mutex a log that blocks would stop the leader.
+            if (waited && away != Latest().members.end() && !std::exchange(last.held, true))
+                DeferLogMessage(LogLevel::kWarn, LogComponent::kServer,
+                    "a learner gets no vote while a voter does not keep up; replace or remove that voter if it is lost",
+                    {{"learner", ready.back().member->name}, {"voter", away->name}});
+            if (!waited || away != Latest().members.end()) ready.pop_back();
+        }
+        if (ready.empty()) return;
+        std::vector<MemberIdentity> in;
+        std::vector<MemberIdentity> out;
+        std::string names;
+        for (const auto& vote : ready) {
+            in.push_back(vote.member->identity);
+            if (!adds(vote)) out.push_back(vote.member->replaces);
+            names += (names.empty() ? "" : ", ") + vote.member->name;
+        }
+        const auto next = Moved(in, out);
+        // The change never costs a tolerated failure. It can take out this leader, if
+        // the member that is replaced came back and was elected. The leader then steps
+        // down when the change commits.
+        if (const auto spare = Spare(Latest()); spare < 0 || Spare(*next) < spare) return;
+        Stage(Kind::kJoint, next);
+        DeferLogMessage(LogLevel::kInfo, LogComponent::kServer, "members that caught up get a vote",
+            {{"members", names}});
+        Advance();
+    }
+
     // `after` has the position of the entry.
     void StageEntry(DirectoryLogEntry entry, Boundary after) {
         boundaries.push_back(std::move(after));
@@ -824,7 +953,8 @@ struct ReplicationElection::State {
         for (const auto& [identity, peer] : peers) {
             peer->probe = Last().index;
             peer->matched = peer->confirmed = peer->announced = peer->applied = 0;
-            peer->stalled = peer->in_flight = peer->empty = false;
+            peer->stalled = peer->in_flight = peer->empty = peer->held = false;
+            peer->steady.reset();
             // One that is away can return with another program.
             if (peer->instance.empty()) peer->versions = {};
         }
@@ -883,13 +1013,12 @@ struct ReplicationElection::State {
     std::string_view Outcome(const MembershipProposal& proposal) const {
         if (!proposal.refusal.empty()) return proposal.refusal;
         if (!Fence(proposal.term).empty()) return "outcome_unknown";
-        auto index = proposal.index;
-        if (proposal.joint) {
-            // The final entry follows once the joint one commits. Both leave
-            // the log only after every table is durable through them.
-            if (index < boundaries.front().position.index) return {};
+        // The entry can have left the log since, because the tables are durable
+        // through it. The base then has the members after it.
+        auto index = std::max(proposal.index, boundaries.front().position.index);
+        // The final entry follows once the joint one commits.
+        if (proposal.joint)
             while (index <= Last().index && At(index).members->joint()) ++index;
-        }
         if (committed < index || !Stored(*At(index).members, index, true)) return "pending";
         return {};
     }
@@ -1004,18 +1133,15 @@ ElectionJoin ReplicationElection::Join(const MemberRecord& request, bool wants_v
     if (versions.entry_version < needed.entry_version || (features & ~versions.known_features) != 0U)
         return refuse("member_feature");
     if (members.joint() || members.index > s.committed) return reply(Answer::kPending);
-    const auto endpoint = EndpointKey(request.endpoint);
-    if (std::ranges::any_of(members.members, [&](const MemberRecord& member) {
-            return member.name != request.name && EndpointKey(member.endpoint) == endpoint;
-        })) return refuse("endpoint_in_use");
+    if (s.EndpointTaken(request)) return refuse("endpoint_in_use");
     const auto named = [&](const MemberRecord& member) { return member.name == request.name; };
     if (std::ranges::any_of(members.members, [&](const MemberRecord& member) {
             return named(member) && (member.voter || !s.Away(member.identity));
         })) {
         const auto now = s.now();
-        std::erase_if(s.joining, [&](const auto& entry) { return now - entry.second.second >= kJoinMemory; });
+        std::erase_if(s.joining, [&](const auto& entry) { return now - entry.second.asked >= kJoinMemory; });
         if (s.joining.contains(request.identity) || s.joining.size() < kMaxGroupMembers)
-            s.joining.insert_or_assign(request.identity, std::pair(request, now));
+            s.joining.insert_or_assign(request.identity, Applicant{request, versions, now});
         return reply(Answer::kWaiting);
     }
     const auto next = std::make_shared<GroupMembers>(members);
@@ -1221,7 +1347,7 @@ ElectionStatus ReplicationElection::Status() const {
     });
     status.failures_tolerated = s.FailuresTolerated();
     for (const auto& [identity, entry] : s.joining)
-        if (s.now() - entry.second < kJoinMemory) status.joining.push_back(entry.first);
+        if (s.now() - entry.asked < kJoinMemory) status.joining.push_back(entry.record);
     return status;
 }
 
@@ -1229,6 +1355,7 @@ void ReplicationElection::Tick() {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     s.Tick();
+    s.GiveVotes();
 }
 
 void ReplicationElection::RaiseVersionFloor(std::uint64_t floor) {
@@ -1269,6 +1396,7 @@ void ReplicationElection::SetPeerInstance(const MemberIdentity& identity, std::s
         ++peer.sequence;
         peer.matched = peer.confirmed = peer.announced = 0;
         peer.stalled = peer.in_flight = peer.empty = false;
+        peer.steady.reset();
     }
 }
 
@@ -1513,6 +1641,7 @@ void ReplicationElection::Observe(const MemberIdentity& identity, const Election
         else if (peer.probe) peer.probe = std::min(peer.probe - 1U, reply.index);
         // Probe again at the heartbeat, not at once.
         if (s.synchronous) peer.matched = 0U;
+        peer.steady.reset();
         peer.stalled = false;
         return;
     }
@@ -1571,46 +1700,133 @@ std::string_view ReplicationElection::WriteFence(std::uint64_t session_term) con
     return s.Fence(session_term);
 }
 
-MembershipProposal ReplicationElection::Propose(std::uint64_t session_term, bool add, std::string_view member) {
+MembershipProposal ReplicationElection::Propose(std::uint64_t session_term, const MembershipChange& change) {
+    using Change = MembershipChange::Kind;
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     if (const auto reason = s.Fence(session_term); !reason.empty()) return {.refusal = reason};
-    const auto joint = std::make_shared<GroupMembers>(s.Latest());
-    if (joint->joint() || (s.synchronous ? joint->index > s.committed : s.committed != s.Last().index))
+    // The committed configuration, as SHOW reports it. A change on its way has the
+    // next reason, because it can still be replaced.
+    if (change.configuration && *change.configuration != s.Settled().index) return {.refusal = "configuration_changed"};
+    const auto& members = s.Latest();
+    if (members.joint() || (s.synchronous ? members.index > s.committed : s.committed != s.Last().index))
         return {.refusal = "membership_pending"};
-    // A voter and its replacement share one name.
-    const auto named = [&](const MemberRecord& record) { return record.name == member; };
-    if (std::ranges::none_of(joint->members, named)) return {.refusal = "unknown_member"};
-    const auto target = std::ranges::find_if(joint->members,
-        [&](const MemberRecord& record) { return named(record) && record.voter != add; });
-    if (target == joint->members.end() || (!add && s.Alone())) return {.refusal = "invalid_membership"};
-    if (add) {
-        const auto peer = s.FindPeer(target->identity);
+    if (s.Last().index > std::numeric_limits<std::uint64_t>::max() - 2U) return {.refusal = "log_exhausted"};
+    const auto stage = [&](Kind kind, const std::shared_ptr<GroupMembers>& next) -> MembershipProposal {
+        const bool joint = kind == Kind::kJoint;
+        const MembershipProposal proposal{session_term, next->index + (joint && !s.synchronous ? 1U : 0U),
+            joint && s.synchronous};
+        EnterStatementDecision();
+        try {
+            s.Stage(kind, next);
+            s.Advance();
+        } catch (const std::runtime_error& failure) {
+            if (s.enabled) throw;
+            DeferLogMessage(LogLevel::kError, LogComponent::kRecovery, "membership publication requires recovery",
+                {{"error", failure.what()}});
+            return {.refusal = "outcome_unknown"};
+        }
+        return proposal;
+    };
+    // A voter and the learner that replaces it share one name.
+    const auto find = [&](std::string_view name, bool votes) -> const MemberRecord* {
+        const auto found = std::ranges::find_if(members.members,
+            [&](const MemberRecord& record) { return record.voter == votes && record.name == name; });
+        return found == members.members.end() ? nullptr : &*found;
+    };
+    const auto* const voter = find(change.member, true);
+    const auto* const learner = find(change.member, false);
+    if (voter == nullptr && learner == nullptr) return {.refusal = "unknown_member"};
+    const auto next = std::make_shared<GroupMembers>(members);
+    next->index = s.Last().index + 1U;
+    // Whoever gets a vote, and whoever loses it.
+    const MemberRecord* in = nullptr;
+    const MemberRecord* out = nullptr;
+    switch (change.kind) {
+        case Change::kAdd:
+            if (learner == nullptr) return {.refusal = "invalid_membership"};
+            in = learner;
+            out = members.Find(learner->replaces);
+            break;
+        case Change::kRemove:
+            if (learner != nullptr) {
+                // Also one that would replace a voter, which then keeps its vote.
+                std::erase_if(next->members,
+                    [&](const MemberRecord& record) { return record.identity == learner->identity; });
+                return stage(Kind::kLearners, next);
+            }
+            if (std::ranges::count_if(members.members, &MemberRecord::voter) == 1)
+                return {.refusal = "invalid_membership"};
+            out = voter;
+            break;
+        case Change::kReplace: {
+            if (voter == nullptr) return {.refusal = "invalid_membership"};
+            if (change.successor) {
+                in = find(*change.successor, false);
+                if (in == nullptr)
+                    return {.refusal = find(*change.successor, true) ? "invalid_membership" : "unknown_member"};
+                // The vote is promised to another learner, or this one waits for
+                // another vote.
+                if ((learner != nullptr && learner != in) ||
+                        (in->replaces != MemberIdentity{} && in->replaces != voter->identity))
+                    return {.refusal = "ambiguous_replacement"};
+                out = voter;
+                break;
+            }
+            // Two servers with one name would both answer the clients, and mostly at one
+            // address. So the old one has to be away.
+            if (voter->identity == s.local || !s.Away(voter->identity)) return {.refusal = "member_alive"};
+            if (learner != nullptr && !s.Away(learner->identity)) return {.refusal = "membership_pending"};
+            const Applicant* found = nullptr;
+            const auto time = s.now();
+            for (const auto& entry : s.joining) {
+                const auto& applicant = entry.second;
+                if (applicant.record.name != change.member || time - applicant.asked >= kJoinMemory) continue;
+                if (found != nullptr) return {.refusal = "ambiguous_replacement"};
+                found = &applicant;
+            }
+            if (found == nullptr) return {.refusal = "no_replacement"};
+            // A copy, because a failure below ends the leadership and clears the list.
+            const auto applicant = *found;
+            // The group can have changed since it asked.
+            if (applicant.versions.entry_version < kReplicationEntryVersion ||
+                    (s.Features() & ~applicant.versions.known_features) != 0U) return {.refusal = "member_feature"};
+            if (s.EndpointTaken(applicant.record)) return {.refusal = "endpoint_in_use"};
+            // An earlier replacement that was lost too gives its place.
+            if (learner != nullptr)
+                std::erase_if(next->members,
+                    [&](const MemberRecord& record) { return record.identity == learner->identity; });
+            if (next->members.size() >= kMaxGroupMembers) return {.refusal = "group_full"};
+            auto& added = next->members.emplace_back(applicant.record);
+            added.wants_vote = true;
+            added.replaces = voter->identity;
+            added.admitted = next->index;
+            std::ranges::sort(next->members, {}, &MemberRecord::identity);
+            const auto proposal = stage(Kind::kLearners, next);
+            if (const auto peer = s.FindPeer(applicant.record.identity)) peer->versions = applicant.versions;
+            s.joining.erase(applicant.record.identity);
+            return proposal;
+        }
+    }
+    // It would step down with writes on their way. Another member leads first.
+    if (out != nullptr && out->identity == s.local) return {.refusal = "leader_removal"};
+    std::vector<MemberIdentity> gains;
+    std::vector<MemberIdentity> loses;
+    if (in != nullptr) {
+        const auto peer = s.FindPeer(in->identity);
         if (!peer || (s.synchronous ? !s.Follows(*peer) : peer->confirmed < s.committed))
             return {.refusal = "learner_behind"};
         // It can still lack an entry that its program would refuse.
         if (s.synchronous && (s.Features() & ~peer->versions.known_features) != 0U)
             return {.refusal = "member_feature"};
+        gains.push_back(in->identity);
     }
-    if (s.Last().index > std::numeric_limits<std::uint64_t>::max() - 2U)
-        return {.refusal = "log_exhausted"};
-    const auto identity = target->identity;
-    const auto replaced = add ? target->replaces : MemberIdentity{};
-    joint->index = s.Last().index + 1U;
-    for (auto& record : joint->members)
-        record.incoming = record.identity == identity ? add : record.voter && record.identity != replaced;
-    const MembershipProposal proposal{session_term, s.Last().index + (s.synchronous ? 1U : 2U), s.synchronous};
-    EnterStatementDecision();
-    try {
-        s.Stage(Kind::kJoint, joint);
-        s.Advance();
-    } catch (const std::runtime_error& failure) {
-        if (s.enabled) throw;
-        LogMessage(LogLevel::kError, LogComponent::kRecovery, "membership publication requires recovery",
-            {{"error", failure.what()}});
-        return {.refusal = "outcome_unknown"};
-    }
-    return proposal;
+    if (out != nullptr) loses.push_back(out->identity);
+    const auto moved = s.Moved(gains, loses);
+    // The change itself needs both majorities, and a voter that is connected but
+    // far behind confirms nothing.
+    if (s.Spare(*moved) < 0) return {.refusal = "would_lose_quorum"};
+    return stage(Kind::kJoint, moved);
 }
 
 std::string_view ReplicationElection::Result(const MembershipProposal& proposal, bool wait) {

@@ -30,7 +30,7 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 | `durable_index`, `applied_durable_index` | SHOW with `synchronous` only. Unsigned ends of the synced local log and of the entries that the tables hold durably. Both are 0 while `elections_fenced` is true, because the log can have failed. |
 | `progress` | SHOW with `synchronous` only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, and boolean `needs_snapshot`. `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
 | `joining` | SHOW on a `synchronous` leader only. Array of the servers that asked to join under the ID of another member and wait, each a map with `member_id`, `identity` and `endpoint`. A server that has not asked for 10 seconds is left out. |
-| `failures_tolerated` | SHOW on a `synchronous` leader only. Unsigned number of voters that can fail now before writes stop. It counts voters that are connected and at most 1,024 entries behind, less the majority. During a joint change the smaller set decides. |
+| `failures_tolerated` | SHOW on a `synchronous` leader only. Unsigned number of voters that can fail now before writes stop. It counts voters that are connected and at most 1,024 entries behind, less the majority. During a joint change the lower number of both sets counts. |
 
 ## A server without a group
 
@@ -62,7 +62,20 @@ A member with the role `joining` answers its users in the same way until its fir
 
 ## Membership writes
 
-`ALTER REPLICATION GROUP ADD MEMBER 'id'` and `ALTER REPLICATION GROUP REMOVE MEMBER 'id'` require ADMIN on `*`. A simple `OK` confirms a committed change. [Operating instructions](../reference/server/replication-group.md#elect-a-leader-and-change-voters)
+These statements require ADMIN on `*` and run on the leader. A simple `OK` confirms a committed change.
+
+```sql
+ALTER REPLICATION GROUP ADD MEMBER 'id' [AT CONFIGURATION n]
+ALTER REPLICATION GROUP REMOVE MEMBER 'id' [AT CONFIGURATION n]
+ALTER REPLICATION GROUP REPLACE MEMBER 'id' [WITH 'successor'] [AT CONFIGURATION n]
+```
+
+- `ADD` gives a learner a vote. If the learner replaces a voter, that voter leaves in the same change.
+- `REMOVE` takes out a voter or a learner. While a learner replaces the voter of that member ID, it takes out the learner and keeps the voter.
+- `REPLACE` with `WITH` moves the vote of the voter `id` to the learner `successor` in one change. Without `WITH` it admits the one server in `joining` that has this member ID, as a learner with `replaces`. That learner takes the vote once it has caught up. Then `voters` has its identity, and `configuration_index` rises again.
+- `AT CONFIGURATION` makes the change only if `n` is the present `configuration_index`.
+
+The leader also gives votes without a statement to learners that joined as `VOTER`, which raises `configuration_index` too. Operating instructions: [change voters](../reference/server/replication-group.md#elect-a-leader-and-change-voters), [replace a lost member](../reference/server/replication-group.md#replace-a-lost-member).
 
 | Error | Action |
 |---|---|
@@ -72,9 +85,16 @@ A member with the role `joining` answers its users in the same way until its fir
 | `INVALID_ARGUMENT reason=replication_fenced` | Check election admission. Only group membership changes are writable. |
 | `INVALID_ARGUMENT reason=membership_pending` | Let the current change settle before starting another. |
 | `INVALID_ARGUMENT reason=unknown_member` | The group has no member with this ID. A removed member is no member any more, and its identity cannot return. |
-| `INVALID_ARGUMENT reason=invalid_membership` | The member already has a vote, or has none to take away. Keep at least one voter. |
+| `INVALID_ARGUMENT reason=configuration_changed` | The committed members are not those of `AT CONFIGURATION`. Read SHOW and decide again. |
+| `INVALID_ARGUMENT reason=invalid_membership` | The member to add or the successor already has a vote, or the member to replace has none. Keep at least one voter. |
+| `INVALID_ARGUMENT reason=would_lose_quorum` | The voters that are connected and at most 1,024 entries behind are no majority of the new voters or of the present ones. Bring a voter back first. |
+| `INVALID_ARGUMENT reason=leader_removal` | The change would take out the leader that got the statement. Let another member lead first. |
+| `INVALID_ARGUMENT reason=member_alive` | `REPLACE` without `WITH` only: the leader heard of the old member within the last 2 seconds. Stop that server and repeat the statement. |
+| `INVALID_ARGUMENT reason=no_replacement` | No server with this member ID has asked to join within the last 10 seconds. Start it. A new leader knows of it after its next request. |
+| `INVALID_ARGUMENT reason=ambiguous_replacement` | Several servers in `joining` have this member ID, or another learner already replaces the voter. Stop or remove the wrong one. |
+| `INVALID_ARGUMENT reason=endpoint_in_use`, `group_full` | The server to admit has the endpoint of another member, or the group has 64 members. |
 | `INVALID_ARGUMENT reason=learner_behind` | Wait for the learner to confirm the leader's committed cut. |
-| `INVALID_ARGUMENT reason=member_feature` | The program of the learner lacks a feature of the group. Upgrade it. |
+| `INVALID_ARGUMENT reason=member_feature` | The program of the new voter or replacement lacks a feature of the group. Upgrade it. |
 | `INVALID_ARGUMENT reason=log_exhausted` | The remaining index space cannot hold a joint and final entry. |
 | `OUTCOME_UNKNOWN stage=replication_membership` | A proposal may survive a timeout or leadership change. Inspect the committed members on the next serving leader before making another change. |
 
@@ -146,7 +166,7 @@ The group ID can be empty. The two numbers are the `entry_version` and `known_fe
 | `redirect` | Ask the leader. It is in `leader_id` and `leader_endpoint`. |
 | `no_leader` | This member knows no leader that can commit an entry. |
 | `pending` | The entry that adds the member is not committed yet, or another change of the members is on its way. |
-| `waiting` | The member ID belongs to a member that has a vote, or that the leader heard of within the last 2 seconds. A learner that is away longer loses its place to the new identity. |
+| `waiting` | The member ID belongs to a member that has a vote, or that the leader heard of within the last 2 seconds. A learner that is away longer loses its place to the new identity. A voter loses it with `REPLACE MEMBER`, and then the answer is `pending`. |
 | `admitted` | The server is a learner. The map has `group_id`, `genesis`, the unsigned `admitted_index`, and as binary bulk strings `manifest` and `catalog`. The first is the [directory manifest](../storage-format/data-directory-manifest.md) of the group without the bit `quorum_failover` and the membership, the second the `chunkdb.catalog` record. |
 
 | Error | Meaning |
@@ -160,6 +180,8 @@ The group ID can be empty. The two numbers are the `entry_version` and `known_fe
 | `INVALID_ARGUMENT reason=group_full` | The group has 64 members. |
 | `INVALID_ARGUMENT reason=log_exhausted` | The log has no index left. |
 | `INVALID_ARGUMENT reason=replication_fenced` | The server is in no group, or its group has no elections or no synchronous writes. |
+
+No answer says that the group removed the identity. A server that still asks has nothing of the group, and if it was removed before it heard `admitted`, it gets a new entry with a higher `admitted_index`. A server that heard it stops asking. It learns of its removal from `REPLICATION HELLO`.
 
 The users are not in the answer. They come with the first [copy of the directory](#fetch-a-snapshot).
 

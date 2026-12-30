@@ -93,7 +93,7 @@ Step 3 is what makes reads safe without contacting a peer: a crash in the middle
 
 A leader that sees a higher term or loses quorum contact completes every waiter as unknown, discards the claims and drops uncommitted entries it never wrote. A quorum of peers can commit an entry before the leader's own sync. The former leader keeps such an entry and writes it before it confirms anything to the new leader. Writes that were still planning get a definite refusal. It then applies what the new leader commits like any follower, including entries it staged itself. Its watches stay open: they carried committed events only, and events continue in the same order.
 
-A configuration change can overlap writes. A proposal needs no earlier configuration change in flight instead of an empty log. A learner counts as caught up once it has confirmed a position in this term within 1,024 entries of the commit index.
+A configuration change can overlap writes. A proposal needs no earlier configuration change in flight instead of an empty log. A learner counts as caught up once it has confirmed a position in this term within 1,024 entries of the commit index. [When the leader gives votes by itself](FAILOVER.md#membership-changes)
 
 ## Statements and replies
 
