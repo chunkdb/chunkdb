@@ -548,8 +548,7 @@ ChunkAreaPage ChunkStore::VisitChunkArea(
     // A terminal cursor or a page served from staged writes may never read history.
     if (snapshot != nullptr) RequireRegisteredTxnSnapshot(*snapshot);
     const detail::AreaCursor cursor(selector);
-    if (after && !cursor.Contains(*after)) throw std::invalid_argument("area cursor is outside its selector");
-    auto current = after ? cursor.Next(*after) : std::optional{cursor.First()};
+    auto current = cursor.After(after);
     auto admitted = after;
     const auto index = CoordinateIndexForArea(snapshot);
     for (std::size_t visited = 0U; current && visited < limit; ++visited) {
@@ -594,7 +593,7 @@ std::vector<ChunkRangeEntry> ChunkStore::ReadChunkAreaEntriesImpl(
     std::vector<ChunkRangeEntry> entries;
     std::size_t variable_bytes = 0U;
     const auto index = CoordinateIndexForArea(snapshot);
-    for (auto current = std::optional{cursor.First()}; current; current = cursor.Next(*current)) {
+    for (auto current = cursor.First(); current; current = cursor.Next(*current)) {
         CheckStatementCancellation();
         AppendPopulatedChunkRangeEntry(index.get(), *current, max_entries, "GET AREA", with_vars,
             &variable_bytes, &entries, snapshot, txn_read);

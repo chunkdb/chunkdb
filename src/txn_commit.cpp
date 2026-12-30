@@ -423,9 +423,15 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
 
 void ChunkStore::CommitStatementGroup(std::vector<TxnChunkWrite> writes, const StatementGroup& group,
     const std::vector<ChunkCoord>& reads, std::vector<TxnTableReads> other_reads) {
-    if (writes.empty()) throw std::logic_error("a statement group needs a target");
     if (allow_multiple_processes_)
         throw std::invalid_argument("grouped writes require an exclusive writer process");
+    if (writes.empty()) {
+        // WITHIN can leave a selection without chunks.
+        if (access_mode_ == AccessMode::kReadOnly) throw std::invalid_argument("store is read-only");
+        ThrowIfDurabilityPoisoned();
+        group.reply(0U, {});
+        return;
+    }
     (void)WithSecondaryIndexMutation([&]<bool Indexed>() {
         return CommitTransactionAdmitted<Indexed>(nullptr, reads, std::move(writes), nullptr, std::move(other_reads),
             nullptr, nullptr, false, &group);

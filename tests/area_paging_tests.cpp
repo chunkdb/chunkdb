@@ -88,7 +88,11 @@ void EmptyProgressAndCompatibility() {
     assert(f.Run("GET AREA 0 0 TO 5 0 FROM t AFTER 5 0") == Expected({}, {}));
     assert(f.Run("GET AREA 0 0 TO 5 0 FROM t") == Expected({{{5, 0}, form}}, {}, 2U, false));
     assert(f.Run("GET AREA 0 0 TO 5 0 FROM t WITH SCHEMA LIMIT 6") == Expected({{{5, 0}, form}}, {}, 2U, true, true));
-    Error(f.Run("GET AREA 0 0 TO 5 0 FROM t AFTER 6 0"), "INVALID_ARGUMENT");
+    // A cursor outside the area names the place where the page continues.
+    assert(f.Run("GET AREA 0 0 TO 5 0 FROM t AFTER 6 0") == Expected({}, {}));
+    assert(f.Run("GET AREA 0 0 TO 5 0 FROM t AFTER -9 7 LIMIT 2") == Expected({}, ChunkCoord{1, 0}));
+    assert(f.Run("GET AREA 0 0 TO 5 0 FROM t AFTER 2 -1 LIMIT 2") == Expected({}, ChunkCoord{3, 0}));
+    assert(f.Run("GET AREA 0 0 TO 5 0 FROM t AFTER 4 9 LIMIT 2") == Expected({{{5, 0}, form}}, {}));
     Error(f.Run("GET AREA 0 0 TO 5 0 FROM t LIMIT 0"), "INVALID_ARGUMENT");
     Error(f.Run("GET AREA 0 0 TO 5 0 FROM t LIMIT 4097"), "INVALID_ARGUMENT");
     Error(f.Run("GET AREA 0 0 TO 4096 0 FROM t"), "INVALID_ARGUMENT");
@@ -143,7 +147,8 @@ void ThreeDimensionsAndProjection() {
         Expected({{{0, 0, 0}, last}}, {}, 3U));
     assert(f.Run("GET AREA AROUND 0 0 0 RADIUS 1 FROM t COLUMNS v LIMIT 1") ==
         Expected({{{-1, 0, 0}, first}}, ChunkCoord{-1, 0, 0}, 3U));
-    Error(f.Run("GET AREA AROUND 0 0 0 RADIUS 1 FROM t AFTER 1 1 0 LIMIT 1"), "INVALID_ARGUMENT");
+    assert(f.Run("GET AREA AROUND 0 0 0 RADIUS 1 FROM t AFTER 1 1 0 LIMIT 1") == Expected({}, {}, 3U));
+    assert(f.Run("GET AREA AROUND 0 0 0 RADIUS 1 FROM t AFTER 0 -1 5 LIMIT 1") == Expected({}, ChunkCoord{0, 0, -1}, 3U));
     const auto body = first.find("\r\n") + 2U;
     const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(first.data() + body), first.size() - body - 2U);
     const auto form = ParseChunkFormSections(bytes, bytes.size(), ChunkFormReadMode::kRead);

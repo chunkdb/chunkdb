@@ -1126,6 +1126,7 @@ class ChunkStore {
         bool with_vars = false);
 
     // Visits requested cells, including empty cells; the caller owns encoding.
+    // `after` can lie outside the selector: the page starts at the next cell.
     // A false result leaves that cell beyond the returned continuation cursor;
     // for the page's first visited cell it throws AreaEntryTooLargeError when
     // that cell is populated, and std::out_of_range when it is empty.
@@ -2459,7 +2460,7 @@ class ChunkStore {
         std::function<void(std::uint64_t, std::span<const ChunkCoord>)> reply;
     };
     // `reads` of this table and `other_reads`, without a snapshot, are locked
-    // shared with the written chunks.
+    // shared with the written chunks. Without any only `reply` runs.
     void CommitStatementGroup(std::vector<TxnChunkWrite> writes, const StatementGroup& group,
         const std::vector<ChunkCoord>& reads = {}, std::vector<TxnTableReads> other_reads = {});
     // Makes the new state of one locked chunk; false leaves the chunk alone.
