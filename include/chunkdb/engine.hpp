@@ -177,6 +177,8 @@ class CommitRequestFingerprint;
 struct CommitRequestBinding;
 class TxnRequestHold;
 class ReplicationWrites;
+struct CommitGroupDecision;
+struct TxnGroupTable;
 struct TxnGroupEdit;
 class TxnOverlayCharge;
 enum class TxnBlockAction;
@@ -686,8 +688,12 @@ class CommandEngine {
     // The same for COMMIT, from the transaction's statements.
     [[nodiscard]] TxnRequestHold AdmitCommit(const SessionState& session, const SessionTransaction& txn) const;
     // Commits one write with its ID on a leased store.
-    void CommitEdit(const SessionState& session, ChunkStore& store, const std::string& table, const TxnRequestHold* once,
+    void CommitEdit(SessionState& session, ChunkStore& store, const std::string& table, const TxnRequestHold* once,
         bool publishes_message, TxnGroupEdit& edit);
+    // Every write of a group with synchronous writes. The user still needs the
+    // right to each written table when the entry is staged.
+    [[nodiscard]] std::optional<CommitGroupDecision> CommitReplicated(SessionState& session, ReplicationWrites& writes,
+        std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining, const CommitRequestBinding* request) const;
     // The conflict a transaction past --txn-max-duration-ms ends with.
     [[nodiscard]] TransactionConflictError TxnDurationConflict() const;
     // Whether the transaction is --txn-max-duration-ms old.

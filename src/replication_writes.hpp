@@ -94,6 +94,7 @@ class WriteClaims {
     void Discard() noexcept;
 
   private:
+    friend struct ReplicationWritesTestAccess;
     std::map<Key, std::deque<std::shared_ptr<Request>>> queues_{};
 };
 
@@ -182,6 +183,23 @@ struct DirectoryCopy {
     crypto::Sha256Digest digest{};
 };
 
+// What the statement of this thread still needs when it stages an entry or ends
+// without one, above all the rights of its user. It can have waited for chunks,
+// for a table or for its turn since it checked them, and a change of users can
+// have been acknowledged meanwhile. The check throws the answer. It runs under
+// the order mutex, so it takes no lock of a writer.
+class StageCheck {
+  public:
+    // `check` outlives this object.
+    explicit StageCheck(const std::function<void()>& check) noexcept;
+    ~StageCheck();
+    StageCheck(const StageCheck&) = delete;
+    StageCheck& operator=(const StageCheck&) = delete;
+
+  private:
+    const std::function<void()>* previous_;
+};
+
 // The definitions that one entry changes, for those who watch them. Users can
 // change with every entry, also without a table.
 struct ChangedDefinitions {
@@ -227,6 +245,13 @@ class ReplicationWrites {
     // wait without a decision.
     [[nodiscard]] std::optional<CommitGroupDecision> Commit(std::vector<TxnGroupTable> tables,
         std::chrono::milliseconds remaining, const CommitRequestBinding* request, std::uint64_t session_term);
+    // For a statement that found nothing to do and answers without an entry. A
+    // member that lost the leadership without knowing it can have found that in
+    // an old state. Returns once a quorum has answered this leader in a round
+    // that began after the call, whatever the clocks say, and throws
+    // ReplicationWriteRefused otherwise. Every way of a statement through this
+    // class calls it when nothing was staged.
+    void ConfirmLeadership(std::uint64_t session_term);
     // Waits for the decision of a staged commit with this ID.
     void AwaitRequest(const std::pair<std::string, std::string>& key, std::chrono::steady_clock::time_point deadline);
 
@@ -321,6 +346,8 @@ class ReplicationWrites {
     [[nodiscard]] bool Failed() const noexcept { return failed_.load(std::memory_order_acquire); }
     // The entries that are staged and not decided yet.
     [[nodiscard]] std::size_t Pending() const;
+    // The statements that wait in ConfirmLeadership.
+    [[nodiscard]] std::size_t Confirming() const noexcept { return confirming_.load(); }
     // The term this member accepts writes in, 0 while it does not.
     [[nodiscard]] std::uint64_t ServingTerm() const;
 
@@ -389,7 +416,8 @@ class ReplicationWrites {
         ReplicationWrites& owner;
         std::shared_ptr<WriteClaims::Request> request;
         bool active = false;
-        ~ClaimHold();
+        ~ClaimHold() { Release(); }
+        void Release() noexcept;
     };
     void Claim(ClaimHold& hold, std::uint64_t session_term, std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] std::size_t CollectChunks(const std::shared_ptr<Table>& table, std::vector<ChunkCoord> chunks,
@@ -506,6 +534,7 @@ class ReplicationWrites {
     DirectoryLogPosition cursor_{};
     std::atomic<std::uint64_t> applied_{0U};
     std::atomic<bool> failed_{false};
+    std::atomic<std::size_t> confirming_{0U};
 
     std::mutex durable_mutex_;
     std::mutex dirty_mutex_;

@@ -68,6 +68,8 @@ struct AppliedDefinition {
 };
 thread_local const AppliedDefinition* applying_definition = nullptr;
 
+thread_local const std::function<void()>* stage_check = nullptr;
+
 // Follows its epoch, because a later change can have given it another name.
 // The name in the entry only finds it faster.
 std::shared_ptr<Table> FindTable(const TableCatalog& catalog, const std::string& name, const StoreId& epoch) {
@@ -150,6 +152,9 @@ ReplicationWriteRefused::ReplicationWriteRefused(std::string_view reason, std::s
           : reason == "no_quorum" ? "the group has no quorum for it now"
           : "managed replication has fenced writes")),
       reason_(reason), leader_(std::move(leader)), endpoint_(std::move(endpoint)) {}
+
+StageCheck::StageCheck(const std::function<void()>& check) noexcept : previous_(std::exchange(stage_check, &check)) {}
+StageCheck::~StageCheck() { stage_check = previous_; }
 
 bool WriteGate::Enter(std::stop_token stop, std::optional<Clock::time_point> deadline) {
     std::unique_lock lock(mutex_);
@@ -290,6 +295,37 @@ void ReplicationWrites::RequireLeader(std::uint64_t session_term) const {
     Refuse("no_quorum");
 }
 
+void ReplicationWrites::ConfirmLeadership(std::uint64_t session_term) {
+    // Background work answers nobody, and it must not ask the election.
+    if (background_writer) return;
+    if (stage_check != nullptr) (*stage_check)();
+    const auto read = election_->RequestRead();
+    if (!read.refusal.empty() || read.term != session_term) {
+        RequireLeader(session_term);
+        Refuse("stale_term");
+    }
+    struct Waiting {
+        explicit Waiting(std::atomic<std::size_t>& waiting) noexcept : count(waiting) { count.fetch_add(1U); }
+        ~Waiting() { count.fetch_sub(1U); }
+        Waiting(const Waiting&) = delete;
+        Waiting& operator=(const Waiting&) = delete;
+        std::atomic<std::size_t>& count;
+    };
+    const Waiting waiting(confirming_);
+    const auto stop = StatementStopToken();
+    const auto deadline = Clock::now() + options_.quorum_timeout;
+    const auto leads = [&](const ElectionProgress& progress) {
+        return progress.enabled && progress.leading && progress.term == read.term;
+    };
+    auto progress = election_->Progress();
+    while (leads(progress) && progress.reads < read.round && !stop.stop_requested() && Clock::now() < deadline)
+        progress = election_->WaitForProgress(progress, deadline, stop);
+    if (leads(progress) && progress.reads >= read.round) return;
+    CheckStatementCancellation();
+    if (!leads(progress)) RequireLeader(session_term);
+    Refuse("no_quorum");
+}
+
 std::size_t ReplicationWrites::Pending() const {
     std::lock_guard lock(mutex_);
     return pending_.size();
@@ -352,7 +388,11 @@ std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGrou
     ManagedCommit commit{.tables = std::move(tables), .deadline = Clock::now() + remaining, .request = request,
         .session_term = session_term, .claims = claims};
     ChunkStore::StageManagedCommit(*this, commit);
-    if (!commit.pending) return std::nullopt;
+    if (!commit.pending) {
+        hold.Release();
+        ConfirmLeadership(session_term);
+        return std::nullopt;
+    }
     // The entry owns the claims now, whatever this statement does.
     hold.active = false;
     Await(*commit.pending);
@@ -360,8 +400,8 @@ std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGrou
     return std::move(commit.decision);
 }
 
-ReplicationWrites::ClaimHold::~ClaimHold() {
-    if (!active) return;
+void ReplicationWrites::ClaimHold::Release() noexcept {
+    if (!std::exchange(active, false)) return;
     std::lock_guard lock(owner.mutex_);
     owner.claims_.Leave(*request);
 }
@@ -448,6 +488,7 @@ std::shared_ptr<PendingWrite> ReplicationWrites::StagePayload(std::vector<std::u
     pending->exclusive = exclusive;
     if (request) pending->request.emplace(request->user, std::string(request->id.begin(), request->id.end()));
 
+    if (stage_check != nullptr) (*stage_check)();
     // From here a stop cannot say "not applied".
     EnterStatementDecision();
     std::unique_lock lock(mutex_);
@@ -730,18 +771,23 @@ WriteGate::Hold ReplicationWrites::EnterExclusive() {
 
 void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change) {
     RequireLeader(session_term);
-    const auto exclusive = EnterExclusive();
+    auto exclusive = EnterExclusive();
     Turn turn(*this, session_term);
-    const DefinitionScope scope(turn);
-    try {
-        change();
-    } catch (const std::exception&) {
-        turn.Finish(std::current_exception());
-        // The group has the change. Only this member failed to make it.
-        if (turn.taken()) ThrowUnknown(false, "storage");
-        throw;
+    {
+        const DefinitionScope scope(turn);
+        try {
+            change();
+        } catch (const std::exception&) {
+            turn.Finish(std::current_exception());
+            // The group has the change. Only this member failed to make it.
+            if (turn.taken()) ThrowUnknown(false, "storage");
+            throw;
+        }
     }
     turn.Finish(nullptr);
+    if (turn.taken()) return;
+    exclusive.Release();
+    ConfirmLeadership(session_term);
 }
 
 bool ReplicationWrites::AwaitTableChange(std::stop_token stop) {
@@ -1210,7 +1256,7 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
     std::uint64_t session_term) {
     RequireLeader(session_term);
     (void)SweepTable(table, session_term);
-    const auto exclusive = EnterExclusive();
+    auto exclusive = EnterExclusive();
     Turn turn(*this, session_term);
     const auto decide = [&](ChunkStore& store, std::uint64_t completed) {
         MaintenanceEntry entry{.epoch = store.store_id(), .name = table->name(),
@@ -1223,14 +1269,18 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
         });
         return std::pair(entry.before, entry.revision);
     };
+    std::uint64_t floor = 0U;
     try {
-        const auto floor = catalog_.CompactTableTombstones(table, before, std::nullopt, decide).value();
-        turn.Finish(nullptr);
-        return floor;
+        floor = catalog_.CompactTableTombstones(table, before, std::nullopt, decide).value();
     } catch (const std::exception&) {
         turn.Finish(std::current_exception());
         throw;
     }
+    turn.Finish(nullptr);
+    if (turn.taken()) return floor;
+    exclusive.Release();
+    ConfirmLeadership(session_term);
+    return floor;
 }
 
 std::shared_ptr<const DirectoryCopy> ReplicationWrites::RequestCopy(std::uint64_t term, std::uint64_t index) {

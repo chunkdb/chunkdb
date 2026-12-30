@@ -51,12 +51,28 @@ namespace chunkdb {
 struct ReplicationWritesTestAccess {
     // The statement whose turn it is, and `count` - 1 that wait for theirs.
     static void AwaitStatements(ReplicationWrites& writes, std::size_t count) {
-        const auto queued = [&] {
+        Await([&] {
             std::lock_guard lock(writes.exclusive_.mutex_);
-            return writes.exclusive_.queue_.size();
-        };
+            return writes.exclusive_.queue_.size() >= count;
+        });
+    }
+    // The write that has a chunk, and `count` - 1 that wait for the same one.
+    static void AwaitClaims(ReplicationWrites& writes, std::size_t count) {
+        Await([&] {
+            std::lock_guard lock(writes.mutex_);
+            return std::ranges::any_of(writes.claims_.queues_, [&](const auto& queue) { return queue.second.size() >= count; });
+        });
+    }
+    static bool AnyClaim(ReplicationWrites& writes) {
+        std::lock_guard lock(writes.mutex_);
+        return !writes.claims_.queues_.empty();
+    }
+    static void AwaitConfirming(ReplicationWrites& writes) { Await([&] { return writes.Confirming() != 0U; }); }
+
+  private:
+    static void Await(const std::function<bool()>& reached) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while (queued() < count) {
+        while (!reached()) {
             assert(std::chrono::steady_clock::now() < deadline);
             std::this_thread::yield();
         }
@@ -546,6 +562,177 @@ void OtherStatementsAreRefused() {
     assert(group[0].Status().last == last && group.Writes(0U).Pending() == 0U);
 }
 
+// Statements that find nothing to do on A.
+const std::vector<std::string>& Idle() {
+    static const std::vector<std::string> lines{"REVOKE READ ON t FROM reader", "GRANT READ ON words TO reader",
+        "DROP USER IF EXISTS nobody", "ALTER USER reader DROP OLD VERIFIER", "CREATE TABLE IF NOT EXISTS t (n u16) CHUNK 4 x 4",
+        "DROP TABLE IF EXISTS nothing", "ALTER TABLE t DROP COLUMN IF EXISTS nothing", "SET BLOCK 0 0 IN t n = 1",
+        "SET BLOCK 0 0 IN t n = 2 IF VERSION 0", "DELETE BLOCK 1 0 FROM t", "SET AREA 0 0 TO 0 0 IN t n = n",
+        "COMPACT TOMBSTONES t BEFORE 1"};
+    return lines;
+}
+
+// A leader whose clock stands still does not know that B leads by now and has
+// given the right. It answers no statement as done before a quorum has answered
+// it, and here a member tells it of the later term.
+void AnOldLeaderFindsNothingToDo() {
+    for (const auto& line : Idle()) {
+        Cluster group;
+        group.Elect(0U, 1U);
+        group.CatchUp(0U, 1U);
+        group.CatchUp(0U, 2U);
+        group.slow[0] = 1h;
+        const Server a(group.catalogs[0]);
+        const Server b(group.catalogs[1]);
+        const auto old = a.Open("admin");
+        group.Elect(1U, 2U);
+        const auto next = b.Open("admin");
+        Expect(group.Pump(1U, 2U, [&] { return b.Run(*next, "GRANT READ ON t TO reader"); }), "+OK\r\n");
+        assert(group[0].Status().role == "leader" && group.Writes(0U).ServingTerm() != 0U);
+        auto reply = std::async(std::launch::async, [&] { return a.Run(*old, line); });
+        ReplicationWritesTestAccess::AwaitConfirming(group.Writes(0U));
+        (void)group.Deliver(0U, 2U);
+        ExpectPart(reply.get(), "INVALID_ARGUMENT reason=stale_term");
+        assert(b.users->Find("reader")->grants.contains("t"));
+    }
+}
+
+// Alone it gives up at the wait limit. With a quorum the same statements answer
+// as on a standalone server and leave no entry.
+void NothingToDoNeedsAQuorum() {
+    Cluster group;
+    group.options.quorum_timeout = 1ms;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    const auto last = group[0].Status().last;
+    {
+        const Server a(group.catalogs[0]);
+        const auto admin = a.Open("admin");
+        for (const auto& line : Idle()) ExpectPart(a.Run(*admin, line), "INVALID_ARGUMENT reason=no_quorum");
+    }
+    group.options.quorum_timeout = 60s;
+    group.Crash(0U);
+    group.Elect(0U, 1U);
+    const auto begun = group[0].Status().last;
+    assert(begun.index == last.index + 1U);
+    const Server a(group.catalogs[0]);
+    const auto admin = a.Open("admin");
+    for (const auto& line : Idle()) {
+        const auto reply = group.Pump(0U, 1U, [&] { return a.Run(*admin, line); });
+        if (reply.starts_with('-')) ExpectPart(reply, "VERSION_MISMATCH");
+    }
+    assert(group[0].Status().last == begun && group.Writes(0U).Confirming() == 0U);
+
+    // An answer to a request from before the statement proves nothing.
+    const auto early = group[0].Request(Id("b")).value();
+    auto reply = std::async(std::launch::async, [&] { return a.Run(*admin, "DROP USER IF EXISTS nobody"); });
+    ReplicationWritesTestAccess::AwaitConfirming(group.Writes(0U));
+    const auto confirmed = group[0].Progress().reads;
+    const auto receipt = group[1].Receive(Id("a"), group[0].instance, early);
+    assert(receipt.accepted);
+    group[0].Observe(Id("b"), early, receipt);
+    assert(group[0].Progress().reads == confirmed && group.Writes(0U).Confirming() == 1U);
+    assert(group.Deliver(0U, 1U) && group[0].Progress().reads == confirmed + 1U);
+    Expect(reply.get(), "+OK\r\n");
+}
+
+// A write waits for the chunk of another one, and the right to it goes
+// meanwhile. The change of the user comes first in the log and is acknowledged
+// before the chunk is free, so the write must not follow it.
+void AWaitingWriteLosesItsRight() {
+    const auto form = [](const std::string& reply) {
+        const auto start = reply.find("\r\n") + 2U;
+        assert(reply.starts_with('$'));
+        return reply.substr(start, reply.size() - start - 2U);
+    };
+    for (const bool dropped : {false, true}) {
+        Cluster group;
+        group.Elect(0U, 1U);
+        const Server a(group.catalogs[0]);
+        const auto admin = a.Open("admin");
+        const auto writer = a.Open("admin");
+        const auto run = [&](const std::string& line, const Parameters& parameters = {}) {
+            Expect(group.Pump(0U, 1U, [&] { return a.Run(*admin, line, parameters); }), "+OK\r\n");
+        };
+        // The applying thread takes the next entry once the change is over.
+        group.Writes(0U).SetEntryHookForTests([&](DirectoryLogPosition) { group.Writes(0U).AwaitTableChange(); });
+        std::uint64_t value = 1U;
+        for (const std::string line : {"SET BLOCK 0 0 IN t n = 60000", "DELETE BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = n + 1",
+                 "SET BLOCKS 0 0 TO 1 1 IN t n = 60000", "SET CHUNK 0 0 IN t $1", "SET CHUNKS IN t (0 0 $1)", "COMMIT"}) {
+            run("CREATE USER bot VERIFIER $1", {Verifier("bot")});
+            run("GRANT WRITE ON t TO bot");
+            run("GRANT WRITE ON other TO bot");
+            const auto bot = a.Open("bot", "bot");
+            Parameters parameters;
+            if (line.find("$1") != std::string::npos) parameters.push_back(form(a.Run(*bot, "GET CHUNK 0 0 FROM t")));
+            if (line == "COMMIT") {
+                Expect(a.Run(*bot, "BEGIN"), "+OK\r\n");
+                // The same chunk, but no conflict.
+                Expect(a.Run(*bot, "SET BLOCK 1 0 IN t n = 60000"), "_\r\n");
+                Expect(a.Run(*bot, "SET BLOCK 0 0 IN other n = 60000"), "_\r\n");
+            }
+            const auto change = std::async(std::launch::async,
+                [&] { return a.Run(*admin, dropped ? "DROP USER bot" : "REVOKE WRITE ON t FROM bot"); });
+            group.AwaitPending(0U, 1U);
+            ++value;
+            const auto first = std::async(std::launch::async,
+                [&] { return a.Run(*writer, "SET BLOCK 0 0 IN t n = " + std::to_string(value)); });
+            group.AwaitPending(0U, 2U);
+            const auto last = group[0].Status().last;
+            auto late = std::async(std::launch::async, [&] { return a.Run(*bot, line, parameters); });
+            ReplicationWritesTestAccess::AwaitClaims(group.Writes(0U), 2U);
+            group.Pump(0U, 1U, [&] {
+                change.wait();
+                first.wait();
+                late.wait();
+                return true;
+            });
+            // As before its wait: without any right the table is not named.
+            ExpectPart(late.get(), dropped ? "NO_TABLE" : "PERMISSION_DENIED");
+            assert(group[0].Status().last == last && !ReplicationWritesTestAccess::AnyClaim(group.Writes(0U)));
+            Expect(a.Run(*admin, "GET BLOCK 0 0 FROM t"), Row(value));
+            Expect(a.Run(*admin, "GET BLOCK 0 0 FROM other"), "_\r\n");
+            if (!dropped) run("DROP USER bot");
+        }
+        group.Writes(0U).SetEntryHookForTests({});
+    }
+}
+
+// A compaction first collects empty chunks with an entry of its own. The right
+// can go between that one and the entry of the compaction.
+void ACompactionLosesItsRight() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    const Server a(group.catalogs[0]);
+    const auto admin = a.Open("admin");
+    const auto run = [&](const std::string& line, const Parameters& parameters = {}) {
+        return group.Pump(0U, 1U, [&] { return a.Run(*admin, line, parameters); });
+    };
+    Expect(run("CREATE USER bot VERIFIER $1", {Verifier("bot")}), "+OK\r\n");
+    Expect(run("GRANT ADMIN ON t TO bot"), "+OK\r\n");
+    (void)Revision(run("SET BLOCK 40 0 IN t n = 3"));
+    (void)Revision(run("DELETE BLOCK 40 0 FROM t"));
+    const auto bot = a.Open("bot", "bot");
+    group.Writes(0U).SetEntryHookForTests([&](DirectoryLogPosition) { group.Writes(0U).AwaitTableChange(); });
+    auto change = std::async(std::launch::async, [&] { return a.Run(*admin, "REVOKE ADMIN ON t FROM bot"); });
+    group.AwaitPending(0U, 1U);
+    auto late = std::async(std::launch::async, [&] { return a.Run(*bot, "COMPACT TOMBSTONES t BEFORE 18446744073709551615"); });
+    group.AwaitPending(0U, 2U);
+    const auto last = group[0].Status().last;
+    group.Pump(0U, 1U, [&] {
+        change.wait();
+        late.wait();
+        return true;
+    });
+    Expect(change.get(), "+OK\r\n");
+    ExpectPart(late.get(), "PERMISSION_DENIED");
+    assert(group[0].Status().last == last);
+    group.Writes(0U).SetEntryHookForTests({});
+    // The table is open again.
+    (void)Revision(run("SET BLOCK 40 0 IN t n = 4"));
+}
+
 // Stops a copy or a backup after its cut, until the test lets it go.
 class HeldCopy final : public BackupTestHook {
   public:
@@ -805,6 +992,10 @@ int main(int argc, char** argv) {
     ARestartFindsItsPlaceInTheLog();
     ARestartRefusesOtherUsers();
     OtherStatementsAreRefused();
+    AnOldLeaderFindsNothingToDo();
+    NothingToDoNeedsAQuorum();
+    AWaitingWriteLosesItsRight();
+    ACompactionLosesItsRight();
     ACopyHasTheUsersOfItsCut();
     return 0;
 }
