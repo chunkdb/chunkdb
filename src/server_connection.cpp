@@ -136,6 +136,25 @@ bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connecti
                 connection->record->state = "running";
             }
             connection->worker_queued = false;
+            std::optional<std::string> refused_read;
+            if (connection->payload.after && connection->payload_rejection.empty()) {
+                ScopedStatementControl context(control.get());
+                refused_read = engine_->AdmitRead(connection->read_ticket, *connection->payload.after,
+                    [weak_io = std::weak_ptr<IdleIo>(io), weak = std::weak_ptr<ServerConnection>(connection)] {
+                        const auto owner = weak_io.lock();
+                        const auto waiting = weak.lock();
+                        if (owner && waiting) owner->Touch(waiting);
+                    });
+                if (!refused_read && connection->read_ticket) {
+                    // It can wait for long, so it does not keep this worker.
+                    if (io->HoldWaitingRead(*connection)) return park();
+                    connection->read_ticket.reset();
+                    refused_read = Protocol::Error("BUSY",
+                        "too many statements wait for a position here; ask another member or try again",
+                        {{"reason", "read_wait_budget"}});
+                    engine_->ObserveReply(MetricsRegistry::CommandClass::kOther, std::chrono::steady_clock::now(), *refused_read);
+                }
+            }
             if (!io->ReserveReply(*connection, 65536U, false)) {
                 if (record_lock.owns_lock()) record_lock.unlock();
                 const auto stopped = control->Complete();
@@ -182,7 +201,8 @@ bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connecti
                         std::chrono::steady_clock::now() >= prefix->deadline)) return false;
                 }
                 const auto execute = [&] {
-                    connection->response = plan.plan == CommandEngine::PayloadPlan::kDiscard ?
+                    connection->response = refused_read ? std::move(*refused_read) :
+                        plan.plan == CommandEngine::PayloadPlan::kDiscard ?
                         engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
                         !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
                             std::move(connection->payload_rejection)) :
@@ -292,7 +312,8 @@ bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connecti
                 if (!pack_replies()) return false;
                 if (!keep_connection) return park();
                 if (!io->Write<Measure>(*connection, true, replied)) return false;
-                if (connection->phase != ServerConnection::Phase::kInput || session.Watching()) return park();
+                if (connection->phase != ServerConnection::Phase::kInput || session.Watching() ||
+                    connection->waiting_line_credit) return park();
                 if constexpr (Spin) {
                     if (!connection->tls && !session.transaction && !connection->pending.empty() &&
                         worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort) return park();

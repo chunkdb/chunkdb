@@ -3,7 +3,7 @@
 # server, nc and openssl; no container runs.
 set -euo pipefail
 
-scripts=$1
+scripts=$(cd "$1" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/bin"
@@ -132,4 +132,84 @@ refuse "unknown check readiness" readiness "$tmp/cmdline"
 refuse "cannot read the arguments" "$tmp/missing"
 refuse "cannot read the arguments" live "$tmp/missing"
 refuse "cannot read the arguments" live "$tmp/bin"
+refuse "cannot read the arguments" started "$tmp/missing"
+
+# started reads a file of the server alone. It counts only for the process that wrote
+# it: the same number, the same start time and the same boot.
+proc="$tmp/proc"
+data="$tmp/data dir"
+mkdir -p "$proc/1" "$proc/7" "$proc/sys/kernel/random" "$data/.chunkdb.lock"
+arguments() { printf '%s\0' chunkdb_server "$@" > "$proc/1/cmdline"; }
+process() { # number, name, start time
+    printf '%s (%s) S 0 1 1 0 -1 4194560 9 0 0 0 1 2 0 0 20 0 24 0 %s 99 12 18446744073709551615 1 1 0\n' "$1" "$2" "$3" \
+        > "$proc/$1/stat"
+}
+phase() { # phase, started, process, start time, boot
+    printf 'version=1\nphase=%s\nstarted=%s\npid=%s\nstart_ticks=%s\nboot_id=%s\n' "$@" > "$data/.chunkdb.lock/server.phase"
+}
+started() {
+    : > "$RECORD"
+    sh "$scripts/healthcheck.sh" started "$proc/1/cmdline" || fail "the server counts as not started"
+    [[ ! -s "$RECORD" ]] || fail "started asked with '$(cat "$RECORD")'"
+}
+pending() { refuse "the server has not started: $1" started "$proc/1/cmdline"; }
+arguments --data-dir "$data" --listen-uri chunks://0.0.0.0:4242/ --proxy-protocol v2
+echo boot-a > "$proc/sys/kernel/random/boot_id"
+process 1 chunkdb_server 5000
+pending "phase starting, without"
+phase serving 1 1 5000 boot-a
+started
+phase caught_up 1 1 5000 boot-a
+started
+# A name with spaces, parentheses and numbers moves no field.
+process 1 "x) S 5 (5000 y" 5000
+started
+for step in waiting converting joining copying serving; do
+    phase "$step" 0 1 5000 boot-a
+    pending "phase $step"
+done
+# The first process of the next container, of another host, and a number in use again.
+phase serving 1 1 5000 boot-a
+process 1 chunkdb_server 5001
+pending "phase starting, .* is of an earlier process"
+process 1 chunkdb_server 5000
+echo boot-b > "$proc/sys/kernel/random/boot_id"
+pending "phase starting, .* is of another boot or host"
+rm "$proc/sys/kernel/random/boot_id"
+pending "phase starting, .* is of another boot or host"
+echo boot-a > "$proc/sys/kernel/random/boot_id"
+rm "$proc/1/stat"
+pending "phase starting, .* is of an earlier process"
+# With an init process the server has another number than the arguments.
+process 1 init 10
+process 7 chunkdb_server 6000
+phase serving 1 7 6000 boot-a
+started
+# What names no process, or only a part of one, counts for none.
+phase serving 1 ../1 10 boot-a
+pending "the phase names no process"
+printf 'version=1\nphase=serving\nstarted=1\n' > "$data/.chunkdb.lock/server.phase"
+pending "the phase names no process"
+phase serving 1 7 "" boot-a
+pending "phase starting, .* is of an earlier process"
+phase serving 1 7 6000 ""
+pending "phase starting, .* is of another boot or host"
+rm "$data/.chunkdb.lock/server.phase"
+mkdir "$data/.chunkdb.lock/server.phase"
+pending "phase starting, without"
+rmdir "$data/.chunkdb.lock/server.phase"
+# Without the flag it is the server's own default.
+phase serving 1 7 6000 boot-a
+arguments --workers 4
+pending "phase starting, without data/"
+ln -s "$data" "$tmp/data"
+(cd "$tmp" && started)
+# A read-only server has no phase, and serves once it answers.
+arguments --data-dir "$tmp/none" --read-only
+sh "$scripts/healthcheck.sh" started "$proc/1/cmdline" || fail "a read-only server counts as not started"
+[[ "$(cat "$RECORD")" == "nc -w 2 127.0.0.1 4242" ]] || fail "a read-only server was asked with '$(cat "$RECORD")'"
+: > "$REPLY"
+status=0
+sh "$scripts/healthcheck.sh" started "$proc/1/cmdline" || status=$?
+[[ "$status" == 1 ]] || fail "a read-only server without an answer counts as started"
 echo "docker scripts tests passed"

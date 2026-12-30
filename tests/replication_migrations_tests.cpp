@@ -43,6 +43,7 @@
 #include "migrations_records.hpp"
 #include "replication_cluster.hpp"
 #include "replication_election.hpp"
+#include "replication_reads.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "scram.hpp"
@@ -56,6 +57,14 @@
 
 namespace chunkdb {
 struct ReplicationWritesTestAccess {
+    // A statement that waits for a position.
+    static void AwaitRead(const ReplicationWrites& writes) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!writes.reads_->any()) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+    }
     // The statement whose turn it is, and `count` - 1 that wait for theirs.
     static void AwaitStatements(ReplicationWrites& writes, std::size_t count) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
@@ -858,6 +867,71 @@ void NoWriteFollowsAFailedChange() {
     }
 }
 
+std::string After(DirectoryLogPosition entry, const std::string& statement, unsigned int within = 60000U) {
+    return "AFTER POSITION '" + FormatReadPosition({kTestGroupId, entry}) + "' WITHIN " + std::to_string(within) + ' ' +
+        statement;
+}
+
+// C waits for a reader before it can migrate its closed table. Statements that wait
+// for a write behind the migration hold nothing that it needs, and then see both.
+void AReadWaitsForAWriteBehindAMigration() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    Session s(group.catalogs[0]);
+    Expect(group.Write(0U, 1U, s, "MIGRATE 'm' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4; CREATE SLOT 's' ON t"), kApplied);
+    const auto migrated = group.Writes(0U).Reached();
+    assert(migrated == group[0].Status().last);
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t m = 9"));
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN words n = 2"));
+    const auto written = group.Writes(0U).Reached();
+    DeliverCommitted(group, 0U, 2U);
+
+    const auto table = group.catalogs[2]->Require("t");
+    auto lease = table->Acquire();
+    assert(lease);
+    auto applying = std::async(std::launch::async, [&] { group.Drain(2U); });
+    while (table->TryAcquire()) std::this_thread::yield();
+    Session first(group.catalogs[2]);
+    Session second(group.catalogs[2]);
+    auto changed = std::async(std::launch::async, [&] { return first.Run(After(written, "GET BLOCK 0 0 FROM t")); });
+    auto other = std::async(std::launch::async, [&] { return second.Run(After(migrated, "SHOW SLOTS ON t")); });
+    ReplicationWritesTestAccess::AwaitRead(group.Writes(2U));
+    assert(changed.wait_for(0s) == std::future_status::timeout && other.wait_for(0s) == std::future_status::timeout);
+    lease.reset();
+    Expect(changed.get(), "*2\r\n:1\r\n:9\r\n");
+    ExpectPart(other.get(), "$1\r\ns\r\n");
+    applying.get();
+    group.CatchUp(0U, 2U);
+    ExpectSameState(group, {0U, 2U});
+}
+
+// The leader cannot begin a change that the group has. It never gets to a later
+// position, so it says that at once. The others have the change.
+void AFailedChangeEndsTheWaits() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session reader(group.catalogs[0]);
+    const auto last = group[0].Status().last;
+    const DirectoryLogPosition change{last.term, last.index + 1U};
+    const auto read = After(change, "GET BLOCK 0 0 FROM t");
+    auto waiting = std::async(std::launch::async, [&] { return reader.Run(read); });
+    ReplicationWritesTestAccess::AwaitRead(group.Writes(0U));
+    {
+        const txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_REPLICATION_CHANGE_MARKER_FAIL_ONCE", "1");
+        ExpectPart(group.Write(0U, 1U, s, "MIGRATE 'm' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "OUTCOME_UNKNOWN");
+    }
+    assert(group.Writes(0U).Failed() && group.Writes(0U).Applied() == last.index);
+    ExpectPart(waiting.get(), "INVALID_ARGUMENT reason=replication_fenced ");
+    for (const auto& line : {read, std::string("AFTER LATEST WITHIN 60000 PING")})
+        ExpectPart(reader.Run(line), "INVALID_ARGUMENT reason=replication_fenced ");
+    group.Elect(1U, 2U);
+    Session next(group.catalogs[1]);
+    Expect(next.Run(After(change, "GET BLOCK 0 0 FROM t", 0U)), "*2\r\n:1\r\n:4\r\n");
+}
+
 // A migration of many tables goes through the log as long as its entry has at
 // most 20 MiB. A larger one is refused before it is staged.
 void TheLogTakesLargeMigrations() {
@@ -1227,6 +1301,8 @@ int main(int argc, char** argv) {
     AnotherLedgerStopsAMember();
     AFailedMemberFinishesAtItsStart();
     NoWriteFollowsAFailedChange();
+    AReadWaitsForAWriteBehindAMigration();
+    AFailedChangeEndsTheWaits();
     TheLogTakesLargeMigrations();
     CopiesAndBackupsHaveTheLedger();
     MigrationsUnderWrites();
