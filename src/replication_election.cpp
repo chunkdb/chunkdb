@@ -48,6 +48,13 @@ struct Boundary {
     // The feature bits that entries through this one set, applied here or not.
     // The directory manifest has those of every applied entry.
     std::uint32_t features = 0U;
+    // The highest EntryVersionOf through this one, since the start of this member.
+    std::uint64_t entry_version = 1U;
+
+    void Count(const DirectoryLogEntry& entry) {
+        features |= FeaturesOf(entry);
+        entry_version = std::max(entry_version, EntryVersionOf(entry));
+    }
 };
 
 struct Peer {
@@ -262,17 +269,18 @@ struct ReplicationElection::State {
         first.users = UsersAtBase(log).value_or(stored);
         first.members = std::make_shared<const GroupMembers>(
             first.position.index ? Decode(base.entry, first.users).members : FoundingMembers(membership));
+        if (first.position.index != 0U) first.Count(base.entry);
         boundaries.push_back(std::move(first));
         for (const auto& entry : log.entries()) {
             Boundary next = boundaries.back();
             if (IsTableEntry(entry)) {
                 FollowUsers(entry, &next.users);
-                next.features |= FeaturesOf(entry);
             } else {
                 const auto record = Decode(entry, next.users);
                 CheckMembersTransition(record, entry.position, *next.members, next.position);
                 Take(record, &next);
             }
+            next.Count(entry);
             next.position = entry.position;
             next.prefix = ExtendDirectoryLogPrefix(next.prefix, entry);
             boundaries.push_back(std::move(next));
@@ -499,6 +507,88 @@ struct ReplicationElection::State {
     }
     std::uint64_t FailuresTolerated() const {
         return static_cast<std::uint64_t>(std::max<std::int64_t>(Spare(Latest()), 0));
+    }
+    // The configuration before the entry at `index`.
+    std::optional<std::uint64_t> ConfigurationBefore(std::uint64_t index) const {
+        if (index <= boundaries.front().position.index) return std::nullopt;
+        return At(index - 1U).members->index;
+    }
+    void AddChange(std::vector<ElectionChange>* changes, std::string_view kind, std::string_view state,
+        const MemberRecord& member, const MemberRecord* taker, std::uint64_t began) const {
+        auto& change = changes->emplace_back();
+        change.kind = kind;
+        change.state = state;
+        change.member = member.name;
+        change.identity = member.identity;
+        if (taker != nullptr) {
+            change.successor = taker->name;
+            change.successor_identity = taker->identity;
+        }
+        change.from = ConfigurationBefore(began);
+    }
+    // The changes of one record, and those that wait, by member ID like every other list.
+    static void SortFrom(std::vector<ElectionChange>* changes, std::size_t first) {
+        std::ranges::sort(std::span(*changes).subspan(first), [](const auto& one, const auto& other) {
+            return std::tie(one.member, one.identity) < std::tie(other.member, other.identity);
+        });
+    }
+    // What a joint record does. One statement moves one vote at most, and the leader
+    // gives several in one record, where a replacement names the voter that it replaces.
+    void AddJoint(std::vector<ElectionChange>* changes, std::string_view state, const GroupMembers& joint) const {
+        const auto known = changes->size();
+        std::vector<const MemberRecord*> gains;
+        std::vector<const MemberRecord*> loses;
+        for (const auto& member : joint.members)
+            if (member.voter != member.incoming) (member.voter ? loses : gains).push_back(&member);
+        for (const auto* const member : loses) {
+            auto taker = std::ranges::find(gains, member->identity, &MemberRecord::replaces);
+            if (taker == gains.end() && gains.size() == 1U) taker = gains.begin();
+            const bool replaced = taker != gains.end();
+            AddChange(changes, replaced ? "replace" : "remove", state, *member, replaced ? *taker : nullptr, joint.index);
+            if (replaced) gains.erase(taker);
+        }
+        for (const auto* const member : gains) AddChange(changes, "add", state, *member, nullptr, joint.index);
+        SortFrom(changes, known);
+    }
+    // What a record of learners does. A server that takes the place of a learner is one
+    // change.
+    void AddLearners(std::vector<ElectionChange>* changes, const GroupMembers& before, const GroupMembers& after) const {
+        const auto known = changes->size();
+        for (const auto& member : after.members) {
+            if (before.Find(member.identity) != nullptr) continue;
+            const auto* const voter = after.Find(member.replaces);
+            if (voter != nullptr) AddChange(changes, "replace", "proposed", *voter, &member, after.index);
+            else AddChange(changes, "join", "proposed", member, nullptr, after.index);
+        }
+        if (changes->size() != known) return;
+        for (const auto& member : before.members)
+            if (after.Find(member.identity) == nullptr)
+                AddChange(changes, "remove", "proposed", member, nullptr, after.index);
+    }
+    // Every change of the members between its first entry and its end. All of it comes
+    // from the log, so a new leader also names a change that an earlier one began. That
+    // leader can have several, because it learns only later how much was committed.
+    std::vector<ElectionChange> Changes() const {
+        std::vector<ElectionChange> changes;
+        if (Settled().joint()) AddJoint(&changes, "joint", Settled());
+        if (Latest().index > committed) {
+            for (auto i = Offset(committed) + 1U; i < boundaries.size(); ++i) {
+                const auto& before = boundaries[i - 1U].members;
+                const auto& after = boundaries[i].members;
+                // A final record ends the joint change that is in the list already.
+                if (before == after || before->joint()) continue;
+                if (after->joint()) AddJoint(&changes, "proposed", *after);
+                else AddLearners(&changes, *before, *after);
+            }
+        }
+        const auto known = changes.size();
+        for (const auto& member : Latest().members) {
+            if (Votes(&member) || !member.wants_vote || member.admitted > committed) continue;
+            if (const auto* const voter = Latest().Find(member.replaces))
+                AddChange(&changes, "replace", "waiting", *voter, &member, member.admitted);
+        }
+        SortFrom(&changes, known);
+        return changes;
     }
     // Whether another member has this address.
     bool EndpointTaken(const MemberRecord& request) const {
@@ -737,6 +827,7 @@ struct ReplicationElection::State {
         base.prefix = log.snapshot().prefix;
         base.members = std::make_shared<const GroupMembers>(record.members);
         base.users = record.users;
+        base.Count(log.snapshot().entry);
         catalog = record.catalog;
         boundaries.assign(1U, std::move(base));
         committed = log.committed();
@@ -832,6 +923,7 @@ struct ReplicationElection::State {
         record.catalog = catalog;
         record.members = *after.members;
         DirectoryLogEntry entry{after.position, EncodeMembersEntry(record)};
+        after.Count(entry);
         after.prefix = ExtendDirectoryLogPrefix(after.prefix, entry);
         StageEntry(std::move(entry), std::move(after));
     }
@@ -1378,6 +1470,7 @@ ElectionStatus ReplicationElection::Status() const {
     status.deadline = s.deadline;
     status.leader_changes = s.leader_changes;
     status.wants_directory = s.WantsDirectory();
+    status.needed = {s.boundaries.back().entry_version, s.Features()};
     if (!s.enabled) return status;
     status.durable = s.log.durable();
     status.applied_durable = s.log.applied();
@@ -1392,11 +1485,13 @@ ElectionStatus ReplicationElection::Status() const {
         entry.matched = peer->matched;
         entry.applied = peer->applied;
         entry.needs_snapshot = peer->empty || peer->probe < s.boundaries.front().position.index;
+        entry.versions = peer->versions;
     }
     std::ranges::sort(status.peers, [](const auto& first, const auto& second) {
         return std::tie(first.member, first.identity) < std::tie(second.member, second.identity);
     });
     status.failures_tolerated = s.FailuresTolerated();
+    status.changes = s.Changes();
     for (const auto& [identity, entry] : s.joining)
         if (s.now() - entry.asked < kJoinMemory) status.joining.push_back(entry.record);
     return status;
@@ -1707,7 +1802,6 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
             // An entry this version cannot apply must not count as stored.
             CheckTableEntry(entry);
             FollowUsers(entry, &end.users);
-            end.features |= FeaturesOf(entry);
         } else {
             const auto record = s.Decode(entry, end.users);
             CheckMembersTransition(record, entry.position, *end.members, matched);
@@ -1716,6 +1810,7 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
                 return reject();
             State::Take(record, &end);
         }
+        end.Count(entry);
         end.position = entry.position;
         end.prefix = ExtendDirectoryLogPrefix(end.prefix, entry);
         if (matched.index <= s.Last().index) {
@@ -1987,11 +2082,13 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
     DirectoryLogEntry entry{{}, std::move(payload)};
     const auto users = UsersDigestsOf(entry);
     const auto features = FeaturesOf(entry);
+    const auto version = EntryVersionOf(entry);
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     if (const auto reason = s.Fence(session_term); !reason.empty()) return reason;
-    // Under the same lock as every change of the members and of their programs.
-    if (features != 0U && !s.MembersWithout({kReplicationEntryVersion, features}).empty()) return "member_feature";
+    // Under the same lock as every change of the members and of their programs. Every
+    // member of a group can store the first version.
+    if ((version > 1U || features != 0U) && !s.MembersWithout({version, features}).empty()) return "member_feature";
     if (s.Last().index == std::numeric_limits<std::uint64_t>::max()) return "log_exhausted";
     const DirectoryLogPosition next{s.Hard().term, s.Last().index + 1U};
     Boundary after = s.boundaries.back();
@@ -2001,6 +2098,7 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
         after.users = users->after;
     }
     after.features |= features;
+    after.entry_version = std::max(after.entry_version, version);
     after.position = entry.position = next;
     after.prefix = ExtendDirectoryLogPrefix(after.prefix, next, entry.payload.size(), digest);
     s.StageEntry(std::move(entry), std::move(after));
