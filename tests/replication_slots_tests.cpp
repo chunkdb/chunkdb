@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <future>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -27,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "checkpoint.hpp"
 #include "child_process.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/feed_slots.hpp"
@@ -452,7 +455,8 @@ void WithoutAQuorumNothingMoves() {
     ExpectPart(consumer.End(), "SLOT_LOST reason=slot_watch_failed slot_reason=slot_dropped");
 }
 
-// UNWATCH and a takeover end a watch only once the group has its position.
+// UNWATCH ends a watch only once the group has its position. A takeover ends the
+// old watch at once, and the new one begins at the position that the group has then.
 void AWatchEndsAfterItsPosition() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -478,10 +482,11 @@ void AWatchEndsAfterItsPosition() {
     ExpectPart(other.Run("WATCH t SLOT 's'"), "SLOT_BUSY reason=slot_attached");
     auto reply = std::async(std::launch::async, [&] { return other.Run("WATCH t SLOT 's' TAKEOVER"); });
     while (!old.watch().TakingOver()) std::this_thread::yield();
-    assert(!old.watch().WorkStep() && !old.watch().Finished());
-    assert(MoveSlots(group, 0U, 1U));
+    // A server that stops runs the old watch only once more.
     assert(old.watch().WorkStep() && old.watch().Finished());
     old.watch().SocketClosed();
+    assert(Acked(group, 0U) == first && reply.wait_for(0s) != std::future_status::ready);
+    assert(MoveSlots(group, 0U, 1U));
     assert(reply.get().starts_with('%'));
     const Consumer next(std::exchange(other.state.slot_watch, nullptr));
     assert(next.start() == second);
@@ -710,6 +715,134 @@ void ACollectedChunkKeepsItsHistory() {
     assert(consumer.Read(written.back()) == written);
 }
 
+// The syncs of the files of a table.
+class TableSyncs {
+  public:
+    explicit TableSyncs(std::string table) : table_(std::move(table)) {
+        SetFileSyncObserverForTests([this](const std::filesystem::path& path) { Note(path, files_); });
+        SetDirectorySyncObserverForTests([this](const std::filesystem::path& path) { Note(path, directories_); });
+    }
+    ~TableSyncs() {
+        SetFileSyncObserverForTests({});
+        SetDirectorySyncObserverForTests({});
+    }
+    TableSyncs(const TableSyncs&) = delete;
+    TableSyncs& operator=(const TableSyncs&) = delete;
+    [[nodiscard]] std::size_t files() const { return files_.load(); }
+    [[nodiscard]] std::size_t directories() const { return directories_.load(); }
+
+  private:
+    void Note(const std::filesystem::path& path, std::atomic<std::size_t>& count) const {
+        if (path.generic_string().find(table_) != std::string::npos) count.fetch_add(1U);
+    }
+    const std::string table_;
+    std::atomic<std::size_t> files_{0U};
+    std::atomic<std::size_t> directories_{0U};
+};
+
+// The entries behind a collection wait for it, so its chunks share what they can.
+void ACollectionSharesItsSyncs() {
+    constexpr std::size_t kChunks = 48U;
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    const auto at = [](std::size_t i) { return std::to_string(4U * (i % 8U)) + " " + std::to_string(4U * (i / 8U)); };
+    // One half of the chunks has an image from before the slot, which is their base.
+    for (std::size_t i = 0U; i < kChunks / 2U; ++i)
+        (void)Revision(group.Write(0U, 1U, s, "SET BLOCK " + at(i) + " IN t n = 3"));
+    Expect(group.Write(0U, 1U, s, "CREATE SLOT 's' ON t"), "+OK\r\n");
+    const auto created = Acked(group, 0U);
+    Revisions written;
+    for (std::size_t i = 0U; i < kChunks; ++i) {
+        written.push_back(Revision(group.Write(0U, 1U, s, "SET BLOCK " + at(i) + " IN t n = 5")));
+        written.push_back(Revision(group.Write(0U, 1U, s, "DELETE BLOCK " + at(i) + " FROM t")));
+    }
+    group.CatchUp(0U, 1U);
+    for (std::size_t i = 0U; i < 2U; ++i) group.Writes(i).MakeAppliedDurable();
+    const auto last = group[0].Status().last.index;
+    assert(group.Pump(0U, 1U, [&] { return group.Writes(0U).CollectEmptyChunks(); }) == kChunks);
+    assert(group[0].Status().last.index == last + 1U);
+    {
+        const TableSyncs syncs("/b/tables/t/");
+        group.CatchUp(0U, 1U);
+        // A base, a descriptor and a WAL, and a few files of the table.
+        assert(syncs.files() >= kChunks && syncs.files() <= 3U * kChunks + 16U);
+        assert(syncs.directories() != 0U && syncs.directories() < kChunks);
+    }
+    assert(!group.Writes(1U).Failed() && Segments(group.Path(1U)) == kChunks);
+    assert(History(group.catalogs[1], created) == written);
+    group.Crash(1U);
+    assert(History(group.catalogs[1], created) == written);
+    group.ExpectClean(1U);
+}
+
+// Retention lets others at the files while it removes many of them, and stops for
+// a reader.
+void RetentionLetsOthersIn() {
+    constexpr unsigned int kSegments = 80U;
+    // The worker of the table retains too, so both threads can be here.
+    struct Between final : FeedSlotTestHook {
+        FeedSlots* slots = nullptr;
+        std::mutex mutex;
+        bool pin = true;
+        unsigned int calls = 0U;
+        FeedSlots::Capture copy{};
+        void Run(Point point, std::uint64_t) override {
+            if (point != Point::kBetweenRetentionBatches) return;
+            const std::lock_guard lock(mutex);
+            ++calls;
+            // These take the locks of a checkpoint, of the files and of the records.
+            assert(slots->List(true).size() == 1U);
+            if (pin && !copy.archive) copy = slots->CaptureRecords(/*keep_archive=*/true);
+        }
+    } between;
+    Cluster group;
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Expect(group.Write(0U, 1U, s, "CREATE SLOT 's' ON t"), "+OK\r\n");
+    std::uint64_t written = 0U;
+    for (unsigned int i = 0U; i < kSegments; ++i) {
+        written = Write(group, 0U, 1U, s, i + 2U);
+        Seal(group, 0U);
+    }
+    {
+        Consumer consumer(s);
+        (void)consumer.Read(written);
+        consumer.Ack(group, 0U, written);
+        assert(MoveSlots(group, 0U, 1U));
+    }
+    assert(Segments(group.Path(0U)) == kSegments);
+
+    const auto table = group.catalogs[0]->Require("t");
+    {
+        const auto lease = table->Acquire();
+        between.slots = &FeedSlotTestAccess::Slots(lease->store());
+    }
+    FeedSlotTestAccess::SetHook(*table, &between);
+    group.Writes(0U).MakeAppliedDurable();
+    // The copy can still need the files.
+    const auto left = Segments(group.Path(0U));
+    assert(left != 0U && left < kSegments);
+    {
+        const std::lock_guard lock(between.mutex);
+        assert(between.calls != 0U && between.copy.archive);
+        between.pin = false;
+        between.copy.archive.reset();
+    }
+    while (Segments(group.Path(0U)) != 0U) FeedSlotTestAccess::Retain(*table);
+    FeedSlotTestAccess::SetHook(*table, nullptr);
+}
+
+// No term begins once a member stops, because nothing would apply its entries.
+void NoTermBeginsAfterAStop() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    auto& writes = group.Writes(0U);
+    writes.Stop();
+    assert(group[0].Status().role == "leader" && writes.ServingTerm() == 0U);
+    assert(!writes.Step() && writes.ServingTerm() == 0U && !writes.StageSlotProgress(false));
+}
+
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
@@ -779,6 +912,10 @@ constexpr const char* kAfterRecords = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_SLOT_
 constexpr const char* kAfterStage = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_SLOTS_AFTER_STAGE_ONCE";
 constexpr const char* kRedo = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_REDO_AFTER_ENTRY_ONCE";
 constexpr const char* kCollect = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_COLLECT_AFTER_ARCHIVE_BASE_ONCE";
+// The steps of a collection, each at the first chunk that gets there.
+constexpr std::array<const char*, 5U> kCollectPoints{"CHUNKDB_FAILPOINT_CRASH_REPLICATION_COLLECT_AFTER_LINKS_ONCE",
+    "CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_BASE_LINK_ONCE", kCollect, "CHUNKDB_FAILPOINT_CRASH_EMPTY_GC_AFTER_TOMBSTONE_ONCE",
+    "CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_WAL_RENAME_ONCE"};
 constexpr std::array<const char*, 5U> kChangePoints{kBeforeMarker, kAfterMarker, kBeforeFile, kAfterFile, kAfterRecords};
 
 // The parent finds the directory in `out`, because the child cannot clean up.
@@ -827,10 +964,13 @@ int CollectChild(const std::filesystem::path& root, const char* point) {
     const auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
     Serve(catalog);
     Session s(catalog);
-    // The background thread can collect the chunk at any time.
+    // The background thread can collect a chunk at any time.
     const txn_test::ScopedEnv failpoint(point, "1");
-    (void)Revision(s.Run("SET BLOCK 40 0 IN t n = 7"));
-    (void)Revision(s.Run("DELETE BLOCK 40 0 FROM t"));
+    // The first one has an image from before the slot.
+    for (const std::string at : {"0 0", "40 0"}) {
+        (void)Revision(s.Run("SET BLOCK " + at + " IN t n = 7"));
+        (void)Revision(s.Run("DELETE BLOCK " + at + " FROM t"));
+    }
     (void)catalog->replication_group()->writes->CollectEmptyChunks();
     return 3;
 }
@@ -941,17 +1081,23 @@ void PositionCrashBoundaries(const std::string& executable) {
     }
 }
 
-void CollectionCrashBoundary(const std::string& executable) {
+void CollectionCrashBoundaries(const std::string& executable) {
     const Seed seed;
-    const auto root = seed.Fresh();
-    ExpectCrash(executable, {"--collect-child", root.string(), kCollect});
-    (void)Verified(root);
-    auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
-    Serve(catalog);
-    const auto start = Slot(catalog, catalog->Require("t")->store_id()).position.revision;
-    assert(History(catalog, start).size() == 2U && !catalog->replication_group()->writes->Failed());
-    catalog.reset();
-    (void)Verified(root);
+    for (const char* const point : kCollectPoints) {
+        const auto root = seed.Fresh();
+        ExpectCrash(executable, {"--collect-child", root.string(), point});
+        (void)Verified(root);
+        auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
+        Serve(catalog);
+        const auto start = Slot(catalog, catalog->Require("t")->store_id()).position.revision;
+        // The child can stop between its writes, but only after a deletion.
+        const auto history = History(catalog, start);
+        assert(history.size() >= 2U && history.size() <= 4U && !catalog->replication_group()->writes->Failed());
+        (void)catalog->replication_group()->writes->CollectEmptyChunks();
+        assert(History(catalog, start) == history);
+        catalog.reset();
+        (void)Verified(root);
+    }
 }
 
 }  // namespace
@@ -965,7 +1111,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         ChangeCrashBoundaries(argv[0]);
         PositionCrashBoundaries(argv[0]);
-        CollectionCrashBoundary(argv[0]);
+        CollectionCrashBoundaries(argv[0]);
         return 0;
     }
     EveryMemberHasTheSameSlots();
@@ -982,6 +1128,9 @@ int main(int argc, char** argv) {
     AnEarlierLossSparesTheNextSlot();
     ADroppedColumnLosesItsSlots();
     ACollectedChunkKeepsItsHistory();
+    ACollectionSharesItsSyncs();
+    RetentionLetsOthersIn();
+    NoTermBeginsAfterAStop();
     TheThreadsMoveTheSlots();
     return 0;
 }

@@ -968,6 +968,66 @@ void FollowerCrashBoundaries(const std::string& executable) {
     }
 }
 
+// A session of a user who was dropped, and perhaps created again, while its WATCH
+// ran does not become the owner of the slot. The new user of the name can.
+void ADroppedUserBecomesNoOwner() {
+    struct Replace final : CommandEngineTestHook {
+        std::function<void()> call;
+        void Run(Point point, std::string_view) override {
+            if (point == Point::kBeforeSlotOwnerBind && call) std::exchange(call, nullptr)();
+        }
+    };
+    const auto check = [](const Server& server, const std::function<std::string(const std::function<std::string()>&)>& pump) {
+        const auto admin = server.Open("admin");
+        const auto run = [&](const std::string& line) { Expect(pump([&] { return server.Run(*admin, line); }), "+OK\r\n"); };
+        const auto table = server.catalog->Require("words");
+        Replace hook;
+        for (const bool again : {false, true}) {
+            const auto reader = server.Open("reader");
+            hook.call = [&] {
+                // On the thread of the WATCH, which holds nothing yet.
+                Expect(server.Run(*admin, "DROP USER reader"), "+OK\r\n");
+                if (!again) return;
+                Expect(server.Run(*admin, "CREATE USER reader VERIFIER '" + Verifier("secret") + "'"), "+OK\r\n");
+                Expect(server.Run(*admin, "GRANT READ ON words TO reader"), "+OK\r\n");
+            };
+            server.engine->SetHookForTests(&hook);
+            ExpectPart(pump([&] { return server.Run(*reader, "WATCH words SLOT 's'"); }), "AUTH_REQUIRED reason=user_dropped");
+            server.engine->SetHookForTests(nullptr);
+            assert(!hook.call && !table->ListFeedSlots(true).front().owner);
+            if (again) continue;
+            run("CREATE USER reader VERIFIER '" + Verifier("secret") + "'");
+            run("GRANT READ ON words TO reader");
+        }
+        const auto reader = server.Open("reader");
+        const auto reply = pump([&] { return server.Run(*reader, "WATCH words SLOT 's'"); });
+        if (!reply.starts_with('%')) Expect(reply, "an open watch");
+        assert(table->ListFeedSlots(true).front().owner == "reader");
+    };
+    {
+        Cluster group(3U, 0U, {"CREATE SLOT 's' ON words"});
+        group.Elect(0U, 1U);
+        const Server server(group.catalogs[0]);
+        check(server, [&](const auto& call) { return group.Pump(0U, 1U, call); });
+        group.CatchUp(0U, 1U);
+        assert(group.catalogs[1]->Require("words")->ListFeedSlots(true).front().owner == "reader");
+    }
+    const test::ScopedTempDir temp{"chunkdb-standalone-owner"};
+    CatalogConfig config;
+    config.data_dir = temp.path();
+    const auto catalog = std::make_shared<TableCatalog>(config);
+    {
+        Session seed(catalog);
+        Expect(seed.Run("CREATE TABLE words (n u16) CHUNK 4 x 4"), "+OK\r\n");
+        Expect(seed.Run("CREATE SLOT 's' ON words"), "+OK\r\n");
+        const auto verifier = scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations);
+        UserRegistry users(temp.path(), std::make_pair(std::string("admin"), verifier), std::array<std::uint8_t, 32>{});
+        users.Create("reader", verifier, false);
+        users.Grant("reader", "words", Right::kRead);
+    }
+    check(Server(catalog), [](const auto& call) { return call(); });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -994,5 +1054,6 @@ int main(int argc, char** argv) {
     AWaitingWriteLosesItsRight();
     ACompactionLosesItsRight();
     ACopyHasTheUsersOfItsCut();
+    ADroppedUserBecomesNoOwner();
     return 0;
 }

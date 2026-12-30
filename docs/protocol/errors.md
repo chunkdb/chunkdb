@@ -14,7 +14,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | --- | --- | --- |
 | AUTH_FAILED | A login or peer admission failed. | `channel_binding`, `stale_login`, `auth_failure_limit`, `peer_mismatch`, `peer_required`, `member_removed` |
 | AUTH_REQUIRED | The connection has no valid login. | `channel_binding`, `user_dropped`, `auth_failure_limit` |
-| BUSY | A shared resource is full or in use. | `reply_budget`, `closing_reply_budget`, `input_budget`, `request_line_budget`, `handshake_limit`, `index_build_capacity`, `index_changed`, `index_resource`, `large_chunk_cache_full`, `peer_introductions`, `slot_worker_limit` with `table`, `user_admission_memory` |
+| BUSY | A shared resource is full or in use. | `reply_budget`, `closing_reply_budget`, `input_budget`, `request_line_budget`, `handshake_limit`, `index_build_capacity`, `index_changed`, `index_resource`, `large_chunk_cache_full`, `peer_introductions`, `replication_install`, `slot_worker_limit` with `table`, `user_admission_memory` |
 | CANCELLED | The statement was stopped before it applied. | `connection_killed`; always `applied=false` |
 | CHECK_FAILED | A CHECK constraint is false. Nothing changed. | `check` names the constraint. |
 | CONDITION_FAILED | The IF condition refused a block write. | `current` is the chunk version. |
@@ -62,7 +62,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | [Slots](watch-and-durable-slots.md) | `slot_filters`, `slot_generation` |
 | [Followers and APPLY](../reference/feed/apply.md) | `follower`, `not_follower`, `epoch_in_use`, `apply`, `group_required`, `group_incomplete`, `group_position`, `catalog_conflict`, `catalog_seed_required`, `catalog_snapshot_required` |
 | [Restore](../reference/server/backup-and-restore.md) and [backup stream](backup-stream.md) | `backup_invalid`, `split_transactions`, `backup_stream_pipeline` |
-| [Replication group](replication-group.md) | `replication_fenced`, `replication_offset`, `peer_connection`, `duplicate_peer`, `peer_introductions`, `not_leader`, `stale_term`, `no_quorum`, `membership_pending`, `unknown_member`, `invalid_membership`, `learner_behind`, `member_feature`, `log_exhausted`, `entry_too_large`, `index_build_in_progress`, and `index_build_failed` with `member` |
+| [Replication group](replication-group.md) | `replication_fenced`, `replication_offset`, `peer_connection`, `duplicate_peer`, `peer_introductions`, `not_leader`, `stale_term`, `no_quorum`, `membership_pending`, `configuration_changed`, `unknown_member`, `invalid_membership`, `would_lose_quorum`, `leader_removal`, `member_alive`, `no_replacement`, `ambiguous_replacement`, `learner_behind`, `member_feature`, `log_exhausted`, `entry_too_large`, `index_build_in_progress`, and `index_build_failed` with `member` |
 | [Parameters](parameters.md) | `statement_parameter_limit` |
 
 ## Unknown outcomes

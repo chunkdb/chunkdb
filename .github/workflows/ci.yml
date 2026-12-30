@@ -227,6 +227,10 @@ jobs:
             grep -F "$suite passed" build/Testing/Temporary/LastTest.log
           done
 
+      # Tests with servers of their own have none of the three labels, and no other job selects them.
+      - name: Tests without a label
+        run: ctest --test-dir build -LE "smoke|crash|stress" --parallel 2 --no-tests=error --output-on-failure
+
       - name: Share the tested server with client suites
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v6

@@ -76,8 +76,10 @@ struct FeedSlotDecision {
 bool ApplyFeedSlotDecisions(FeedSlotRecords& records, const std::vector<FeedSlotDecision>& decisions);
 
 void RequireValidFeedSlotName(std::string_view name);
-// The name of a slot that a statement creates. Those with the prefix `chunkdb_`
-// are for slots of the server itself.
+// The server names its own slots with this prefix.
+inline constexpr std::string_view kReservedFeedSlotPrefix = "chunkdb_";
+// For a slot that a user creates. A slot that has a reserved name already
+// stays usable, so nothing else calls this.
 void RequireUserFeedSlotName(std::string_view name);
 // Throws std::out_of_range when adding `slot` would exceed 1024 slots or
 // 1 MiB, including space reserved for each ownerless slot's first owner.

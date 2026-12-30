@@ -138,17 +138,10 @@ IndexReport AskForIndex(ChunkConnection& peer, const std::string& instance, cons
     try {
         return ReadIndexReport(QueryPeer(peer, IndexOfferStatement(instance, offer), deadline, std::move(stop)));
     } catch (const ServerReplyError& refused) {
-        const auto reply = refused.reply();
-        // The group took it out.
-        if (reply.starts_with("ERR AUTH_FAILED")) throw;
-        IndexReport report;
-        // It has not heard of this leader yet or needs a restart. In both cases it
-        // does not follow, or will be asked again.
-        if (reply.starts_with("ERR INVALID_ARGUMENT reason=stale_term") ||
-                reply.starts_with("ERR INVALID_ARGUMENT reason=replication_fenced")) return report;
-        report.state = IndexReport::State::kFailed;
-        report.reason = reply;
-        return report;
+        // Otherwise the group took it out, or its server had no room for this
+        // statement. The next connection asks again.
+        if (auto report = ReadIndexRefusal(refused.reply())) return std::move(*report);
+        throw;
     }
 }
 
@@ -159,6 +152,14 @@ void RunPulse(std::stop_token stop, const ReplicationGroup& group, const MemberR
     const ChunkConnectionOptions& options) {
     auto& election = *group.election;
     auto& indexes = group.writes->Indexes();
+    // The member can have left the group. A statement that waited for it looks
+    // again.
+    struct Forgotten {
+        ReplicationIndexes& indexes;
+        const MemberIdentity& member;
+        ~Forgotten() { indexes.Forget(member); }
+    };
+    const Forgotten forgotten{indexes, destination.identity};
     while (!stop.stop_requested() && election.Status().enabled) {
         try {
 #ifdef _WIN32
@@ -458,6 +459,7 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
         } catch (const ReplicationCopyPending&) {
             WaitUntil(stop, Clock::now() + 5 * kReplicationHeartbeat);
         } catch (const std::exception& error) {
+            group.snapshots_failed.fetch_add(1U, std::memory_order_relaxed);
             const bool fenced = group.RecoveryRequired();
             if (fenced || reported != error.what()) {
                 reported = error.what();

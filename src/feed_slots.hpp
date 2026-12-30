@@ -9,7 +9,10 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <string>
 #include <thread>
+#include <unordered_set>
+#include <vector>
 
 #include "feed_slot_records.hpp"
 #include "feed_prefix.hpp"
@@ -21,7 +24,7 @@ struct FeedSlotStatus;
 struct FeedSlotTestHook {
     enum class Point { kBeforeFlush, kBeforeSync, kBeforePersist, kAfterRetention, kFeedDisabled, kAfterAckPersist, kAfterDrain,
         kBeforeOwnerPersist, kBeforeMemberGroupCreate, kAfterMemberClaim, kAfterMemberHolder, kSlotLookup,
-        kBeforeAckWorkerWait };
+        kBeforeAckWorkerWait, kBetweenRetentionBatches };
     virtual ~FeedSlotTestHook() = default;
     virtual void Run(Point point, std::uint64_t captured) = 0;
     // Only the diagnostic timestamps use this clock.
@@ -85,6 +88,21 @@ struct FeedSlotAckState {
 struct FeedSlotStatus {
     FeedPosition position{};
     std::uint64_t durable_watermark = 0U;
+};
+
+// What the checkpoints of many chunks still have to sync, so that they share the
+// syncs of their directories and the others run side by side.
+struct ArchiveSyncs {
+    // Read once for all chunks, because a reader can pin the archive meanwhile.
+    bool archive = false;
+    // PrepareArchive goes over the chunks twice: a descriptor may name a base only
+    // once that is durable. The first time it leaves out the descriptors of the
+    // `linked` chunks. SyncArchive follows each time.
+    enum class Step { kLink, kDescribe, kReady } step = Step::kLink;
+    std::vector<ChunkCoord> linked{};
+    bool archive_directory = false;
+    std::unordered_set<std::string> files{};
+    std::unordered_set<std::string> directories{};
 };
 
 // Store-owned state. The table stops its worker before pausing/replacing the
@@ -179,9 +197,15 @@ class FeedSlots {
     [[nodiscard]] FeedArchiveReader ReaderCompletedPrefix(std::string_view slot_name, FeedPosition after);
     [[nodiscard]] FeedWalPrefixIndex& prefix_index() noexcept { return prefix_index_; }
     // Under the chunk and checkpoint publish locks. Returns the target WAL
-    // path, or empty when this segment has no frames.
-    [[nodiscard]] std::filesystem::path PrepareArchive(ChunkCoord coord);
+    // path, or empty when this segment has no frames. With `shared` it syncs only
+    // the new descriptor and notes the rest there.
+    [[nodiscard]] std::filesystem::path PrepareArchive(ChunkCoord coord, ArchiveSyncs* shared = nullptr);
+    // The archive directory first, so that no crash loses both names of a WAL that
+    // moved there.
+    void SyncArchive(ArchiveSyncs& shared);
     void Sync(std::uint64_t completed);
+    // Removes the archive that no slot needs, a few files at a time, and lets
+    // checkpoints go on in between.
     void Retain();
     // Hard-links each archived segment and its base descriptor not staged
     // yet into `directory` and syncs it; the segments then count as staged.

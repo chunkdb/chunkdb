@@ -105,6 +105,19 @@ IndexReport ReadIndexReport(const ChunkReplyMap& reply) {
     return report;
 }
 
+std::optional<IndexReport> ReadIndexRefusal(std::string_view reply) {
+    const auto begins = [&](std::string_view code) { return reply.starts_with("ERR " + std::string(code) + " "); };
+    IndexReport report;
+    // It has not heard of this leader yet or needs a restart. In both cases it
+    // does not follow, or will be asked again.
+    if (begins("INVALID_ARGUMENT reason=stale_term") || begins("INVALID_ARGUMENT reason=replication_fenced")) return report;
+    // It cannot read the offer or does not know the statement.
+    if (!begins("INVALID_ARGUMENT") && !begins("SYNTAX") && !begins("UNKNOWN_COMMAND")) return std::nullopt;
+    report.state = ReportState::kFailed;
+    report.reason = reply;
+    return report;
+}
+
 IndexBuildFailedError::IndexBuildFailedError(std::string member)
     : std::runtime_error("member '" + member + "' could not build the index, so no member has it; the server log has "
           "the cause"),
@@ -143,6 +156,9 @@ struct ReplicationIndexes::Preparation {
     std::string reason{};
     std::shared_ptr<TableIndexBuild> build{};
     bool unwanted = false;
+    // Nobody asked for the idle time. The build goes once this member has
+    // applied the log through here.
+    std::optional<std::uint64_t> awaits{};
     // The thread is over and touches nothing any more.
     bool ended = false;
 
@@ -324,6 +340,7 @@ IndexReport ReplicationIndexes::Answer(const IndexOffer& offer) {
         if (!preparations_.empty() && !preparations_.back()->unwanted && preparations_.back()->offer == offer) {
             auto& own = *preparations_.back();
             own.asked = Clock::now();
+            own.awaits.reset();
             IndexReport report;
             report.state = own.state;
             report.reason = own.reason;
@@ -336,7 +353,13 @@ IndexReport ReplicationIndexes::Answer(const IndexOffer& offer) {
             return report;
         }
     }
-    const auto next = std::make_shared<Preparation>(offer);
+    std::shared_ptr<Preparation> next;
+    try {
+        next = std::make_shared<Preparation>(offer);
+    } catch (const std::runtime_error& error) {
+        // The same offer cannot be read later either.
+        throw std::invalid_argument(error.what());
+    }
     // Dropped after the lock.
     PreparationList ended;
     PreparationList abandoned;
@@ -362,19 +385,22 @@ IndexReport ReplicationIndexes::Answer(const IndexOffer& offer) {
     return {};
 }
 
-void ReplicationIndexes::Applied(std::uint64_t term) {
+void ReplicationIndexes::Applied(std::uint64_t index, std::uint64_t term) {
     PreparationList abandoned;
     {
         const std::lock_guard lock(mutex_);
         ++applied_;
-        if (preparations_.empty()) return;
-        abandoned = Abandon([&](const Preparation& own) { return own.offer.term < term; });
+        abandoned = Abandon([&](const Preparation& own) {
+            return own.offer.term < term || (own.awaits && *own.awaits <= index);
+        });
     }
+    // Also without a build: the leader's statement waits here, and an entry can
+    // have taken the last member away that it waits for.
     changed_.notify_all();
     End(abandoned);
 }
 
-std::optional<ReplicationIndexes::Clock::time_point> ReplicationIndexes::Expire() {
+std::optional<ReplicationIndexes::Clock::time_point> ReplicationIndexes::Expire(std::uint64_t applied, std::uint64_t last) {
     // Dropped after the lock.
     PreparationList ended;
     PreparationList abandoned;
@@ -383,12 +409,13 @@ std::optional<ReplicationIndexes::Clock::time_point> ReplicationIndexes::Expire(
         const std::lock_guard lock(mutex_);
         const auto now = Clock::now();
         ended = TakeEnded();
-        // A change from the log waits for a build that it took.
-        const auto taken = [](const Preparation& own) { return own.build && own.build->taken.load(); };
-        abandoned = Abandon([&](const Preparation& own) { return !taken(own) && now - own.asked >= idle_; });
+        for (const auto& own : preparations_)
+            if (!own->awaits && now - own->asked >= idle_) own->awaits = last;
+        abandoned = Abandon([&](const Preparation& own) { return own.awaits && *own.awaits <= applied; });
         for (const auto& own : preparations_) {
-            if (own->unwanted) continue;
-            const auto due = std::max(own->asked, taken(*own) ? now : own->asked) + idle_;
+            // Applied ends the ones that wait for the log.
+            if (own->unwanted || own->awaits) continue;
+            const auto due = own->asked + idle_;
             next = next ? std::min(*next, due) : due;
         }
     }
@@ -434,8 +461,10 @@ void ReplicationIndexes::Stop() noexcept {
 void ReplicationIndexes::Conclude(Preparation& own, IndexReport::State state, std::string reason) {
     const std::lock_guard lock(mutex_);
     if (own.unwanted) return;
+    // The heartbeats of a leader pass this lock, and a log that blocks must not
+    // stop them.
     if (state == ReportState::kFailed)
-        LogMessage(LogLevel::kWarn, LogComponent::kStore, "an index for the replication group could not be built here",
+        DeferLogMessage(LogLevel::kWarn, LogComponent::kStore, "an index for the replication group could not be built here",
             {{"index", own.definition.name}, {"error", reason}});
     own.state = state;
     own.reason = std::move(reason);
@@ -534,6 +563,18 @@ bool ReplicationIndexes::Prepare(Preparation& own) {
             const std::lock_guard lock(mutex_);
             own.build = captured.build;
         });
+    } catch (const TableArgumentError& error) {
+        if (error.reason() != "index_build_in_progress") {
+            failure = error.what();
+        } else if (const auto other = TableCatalog::CurrentIndexBuild(place.table)) {
+            // The statement of this member as an earlier leader, which is about
+            // to end, or a change from the log.
+            std::unique_lock lock(other.build->mutex);
+            (void)other.build->completed.wait(lock, own.control.StopToken(), [&] { return other.build->finished; });
+            return true;
+        } else {
+            return true;
+        }
     } catch (const std::exception& error) {
         failure = error.what();
     }

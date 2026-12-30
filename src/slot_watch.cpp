@@ -1358,7 +1358,10 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
     }
     RequireLeadership();
     if (takeover) {
-        if (!FlushAck()) return false;
+        // In a group the new watch waits for the position, with a deadline and a
+        // stop. This one must not: a server that stops runs it once more only.
+        if (leadership_) StageAck(true);
+        else if (!FlushAck()) return false;
         Finish(std::nullopt);
         return true;
     }

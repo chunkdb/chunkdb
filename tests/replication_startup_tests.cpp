@@ -641,7 +641,8 @@ void ARestoredBackupBecomesAnotherGroup() {
     const auto root = temp.path() / "first";
     Populate(root);
     Create(root);
-    const auto backup = temp.path() / "backup";
+    // A backup is not written through a link, and the temporary directory can be one.
+    const auto backup = std::filesystem::canonical(temp.path()) / "backup";
     {
         const auto catalog = std::make_shared<TableCatalog>(MemberConfig(root));
         (void)catalog->BackupTo(backup, {});

@@ -50,12 +50,20 @@
 #include "txn_test_utils.hpp"
 #include "user_registry.hpp"
 #include "verify.hpp"
+#include "wait_test_utils.hpp"
 
 namespace chunkdb {
 struct TableIndexTestAccess {
     static void SetCaptureBudget(ChunkStore& store, std::size_t bytes) {
         std::lock_guard lock(store.secondary_indexes_->staging);
         store.secondary_indexes_->capture_budget = bytes;
+    }
+};
+struct ReplicationWritesTestAccess {
+    // The statement whose turn it is and those that wait for theirs.
+    static std::size_t Statements(ReplicationWrites& writes) {
+        std::lock_guard lock(writes.exclusive_.mutex_);
+        return writes.exclusive_.queue_.size();
     }
 };
 }  // namespace chunkdb
@@ -584,7 +592,7 @@ void AFailedBuildIsRefusedEverywhere() {
     const auto last = group[0].Status().last;
     const auto forgotten = [&] {
         for (const std::size_t i : {1U, 2U}) {
-            (void)group.Writes(i).Indexes().Expire();
+            (void)group.Writes(i).ExpireIndexBuilds();
             AwaitPreparations(group, i, 0U);
         }
         ExpectNoIndex(group, {0U, 1U, 2U});
@@ -788,6 +796,67 @@ void AnInstallationBeginsABuildAgain() {
     ExpectIndex(group, {0U, 1U, 2U});
 }
 
+// A change waits for the DDL mutex while a build starts. Once it has the mutex
+// the build has its owner, so the change is refused and the build goes on.
+void AChangeMeetsABuildThatStarts() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session other(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto table = group.catalogs[0]->Require("t");
+    for (unsigned int i = 0U; i < 8U; ++i) {
+        // The capture waits for this lease, with the DDL mutex.
+        auto lease = table->Acquire();
+        auto reply = Start(s, kCreate);
+        Until([&] { return !table->TryAcquire(); });
+        auto refused = test::RunUntilWaiting(test::WaitPoint::kStatementMutex,
+            [&] { return other.Run("ALTER TABLE t SET checkpoint_updates = 7"); });
+        lease.reset();
+        ExpectPart(refused.get(), "reason=index_build_in_progress");
+        // B and C are not asked, so the statement still waits.
+        AwaitOwnBuild(group, 0U);
+        Expect(group.Write(0U, 1U, other, "DROP INDEX idx ON t"), "+OK\r\n");
+        ExpectPart(reply.get(), "reason=index_build_cancelled");
+    }
+}
+
+// B needs a merge of what its build captured to apply an entry, and that merge
+// fails. The build is over, and B goes on with the log.
+void AFailedMergeEndsOnlyTheBuild() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session writer(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto links = Connect(group, 0U, {1U, 2U});
+    auto reply = Start(s, kCreate);
+    AwaitOffer(group, 0U);
+    links[0]->AwaitState(ReportState::kReady);
+    const auto write = [&](const std::string& line) {
+        (void)Revision(group.Write(0U, 1U, writer, line));
+        group.CatchUp(0U, 1U);
+    };
+    for (std::size_t n = 1U; n < kMaxIndexRuns; ++n) {
+        write("SET BLOCK 0 0 IN t n = " + std::to_string(20U + n));
+        group.catalogs[1]->Require("t")->Acquire()->store().CheckpointForTests(0, 0);
+    }
+    write("DELETE BLOCK 4 0 FROM t");
+    assert(group.Pump(0U, 1U, [&] { return group.Writes(0U).CollectEmptyChunks(); }) == 1U);
+    {
+        const txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_MERGE_FAIL_ONCE", "1");
+        group.CatchUp(0U, 1U);
+    }
+    assert(!group.Writes(1U).Failed() && group.Writes(1U).Applied() == group[0].Status().committed.index);
+    links[0]->AwaitState(ReportState::kFailed);
+    ExpectPart(reply.get(), "INVALID_ARGUMENT reason=index_build_failed member=b");
+    write("SET BLOCK 0 0 IN t n = 7");
+    Expect(Run(group, 0U, links, s, kCreate), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    ExpectIndex(group, {0U, 1U, 2U});
+}
+
 // DROP INDEX and DROP TABLE end a build at every member.
 void ADropEndsABuild() {
     Cluster group(3U, 0U, kSeed);
@@ -810,7 +879,7 @@ void ADropEndsABuild() {
         Expect(group.Write(0U, 1U, other, "DROP INDEX idx ON t"), "+OK\r\n");
         ExpectPart(reply.get(), "INVALID_ARGUMENT reason=index_build_cancelled");
         assert(group[0].Status().last == last);
-        (void)group.Writes(1U).Indexes().Expire();
+        (void)group.Writes(1U).ExpireIndexBuilds();
         AwaitPreparations(group, 1U, 0U);
         ExpectNoIndex(group, {0U, 1U});
     }
@@ -825,7 +894,7 @@ void ADropEndsABuild() {
         // The scan of B has a pin on the table that the log drops.
         group.CatchUp(0U, 1U);
         assert(!group.catalogs[1]->Find("t") && !group.Writes(1U).Failed());
-        (void)group.Writes(1U).Indexes().Expire();
+        (void)group.Writes(1U).ExpireIndexBuilds();
         AwaitPreparations(group, 1U, 0U);
     }
     Expect(group.Write(0U, 1U, other, "CREATE TABLE t (n u16) CHUNK 4 x 4"), "+OK\r\n");
@@ -834,6 +903,196 @@ void ADropEndsABuild() {
     group.CatchUp(0U, 1U);
     group.CatchUp(0U, 2U);
     ExpectIndex(group, {0U, 1U, 2U});
+}
+
+// The leader asks B for its last time. The definition is in the log of B, behind
+// a change of another table that takes long. The build waits for it.
+void ADefinitionInTheLogKeepsItsBuild() {
+    Cluster group(3U, 0U, kSeed);
+    group.options.index_idle = 0ms;
+    for (std::size_t i = 0U; i < 3U; ++i) group.Open(i);
+    group.Elect(0U, 1U);
+    Scans scans;
+    Session s(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto links = Connect(group, 0U, {1U, 2U});
+    links.front()->applies = false;
+    Expect(Run(group, 0U, links, s, "ALTER TABLE other ADD COLUMN m u16 DEFAULT 4"), "+OK\r\n");
+    Expect(Run(group, 0U, links, s, kCreate), "+OK\r\n");
+    while (group[1].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 1U);
+
+    std::promise<void> reached;
+    std::promise<void> released;
+    group.Writes(1U).SetTableChangeHookForTests([&](const std::string& table) {
+        if (table != "other") return;
+        reached.set_value();
+        released.get_future().wait();
+    });
+    (void)group.Writes(1U).ExpireIndexBuilds();
+    auto applying = std::async(std::launch::async, [&] { while (group.Writes(1U).Step()) {} });
+    reached.get_future().wait();
+    for (unsigned int i = 0U; i < 2U; ++i) {
+        (void)group.Writes(1U).ExpireIndexBuilds();
+        assert(group.Writes(1U).Indexes().Preparations() == 1U);
+    }
+    released.set_value();
+    applying.get();
+    group.Drain(1U);
+    group.Writes(1U).SetTableChangeHookForTests({});
+    group.CatchUp(0U, 2U);
+    AwaitPreparations(group, 1U, 0U);
+    assert(scans.count() == 3);
+    ExpectIndex(group, {0U, 1U, 2U});
+}
+
+// The leader waits for its last other member, and that one is taken out of the
+// group. No answer and no build here tells the statement so.
+void ARemovedMemberIsNotWaitedFor() {
+    Cluster group(2U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session other(group.catalogs[0]);
+    Fill(group, s, {1U});
+    auto reply = Start(s, kCreate);
+    AwaitOwnBuild(group, 0U);
+    Expect(group.Write(0U, 1U, other, "ALTER REPLICATION GROUP REMOVE MEMBER 'b'"), "+OK\r\n");
+    Expect(Finish(group, 0U, {}, reply), "+OK\r\n");
+    ExpectIndex(group, {0U});
+}
+
+// A finished build is worth more than the limit for the turn among the changes.
+void AFinishedBuildWaitsForItsTurn() {
+    Cluster group(3U, 0U, kSeed);
+    group.options.quorum_timeout = 1ms;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    Session s(group.catalogs[0]);
+    Session other(group.catalogs[0]);
+    const auto links = Connect(group, 0U, {1U, 2U});
+    auto altered = Start(other, "ALTER TABLE other ADD COLUMN m u16 DEFAULT 4");
+    group.AwaitPending(0U, 1U);
+    auto reply = Start(s, kCreate);
+    Until([&] {
+        for (const auto& link : links) (void)link->Ask();
+        return ReplicationWritesTestAccess::Statements(group.Writes(0U)) == 2U;
+    });
+    // Longer than the limit of every other statement.
+    assert(reply.wait_for(20ms) != std::future_status::ready);
+    Expect(Finish(group, 0U, links, altered), "+OK\r\n");
+    Expect(Finish(group, 0U, links, reply), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    ExpectIndex(group, {0U, 1U, 2U});
+}
+
+// A member without room refuses before it writes anything.
+void AFullMemberRefusesABuild() {
+    Cluster group(3U, 0U, kSeed);
+    group.min_free_disk_bytes = 1U;
+    group.Open(1U);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto links = Connect(group, 0U, {1U, 2U});
+    const auto room = [&](std::uint64_t bytes) {
+        group.catalogs[1]->SetDiskSpaceProbeForTests([bytes](const std::filesystem::path&) { return std::optional(bytes); });
+        group.catalogs[1]->SampleDisk();
+    };
+    room(0U);
+    ExpectPart(Run(group, 0U, links, s, kCreate), "INVALID_ARGUMENT reason=index_build_failed member=b");
+    assert(IndexFiles(group, 1U) == 0U);
+    room(std::uint64_t{1U} << 40U);
+    Expect(Run(group, 0U, links, s, kCreate), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    ExpectIndex(group, {0U, 1U});
+}
+
+// A build that is about to end has the table of B, as that of a statement which
+// B began as an earlier leader. That is no failure of the offered build.
+void ABusyTableHoldsUpABuild() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    const auto links = Connect(group, 0U, {1U, 2U});
+    auto& catalog = *group.catalogs[1];
+    const auto table = catalog.Require("t");
+    const auto column = table->Info().schema.columns.front().id;
+    const auto earlier = catalog.PrepareIndex(table, {.name = "earlier", .id = 1U, .column_id = column});
+    assert(earlier.build->state() == BuildState::kReady);
+    auto reply = Start(s, kCreate);
+    AwaitOffer(group, 0U);
+    for (unsigned int i = 0U; i < 100U; ++i) {
+        const auto report = links.front()->Ask();
+        assert(report && report->state == ReportState::kBuilding);
+        std::this_thread::yield();
+    }
+    catalog.DiscardIndex(earlier);
+    Expect(Finish(group, 0U, links, reply), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    ExpectIndex(group, {0U, 1U, 2U});
+}
+
+// Only the member itself or a program that cannot read the offer says that a
+// build failed. Everything else is the state of one connection or server.
+void ARefusedOfferIsNoFailedBuild() {
+    for (const char* const reply : {"ERR BUSY reason=reply_budget reply admission budget is full",
+             "ERR CANCELLED applied=false reason=connection_killed killed", "ERR TIMEOUT applied=false late",
+             "ERR AUTH_FAILED reason=member_removed gone", "ERR INTERNAL internal error"})
+        assert(!ReadIndexRefusal(reply));
+    for (const char* const reply : {"ERR INVALID_ARGUMENT reason=stale_term early",
+             "ERR INVALID_ARGUMENT reason=replication_fenced failed"})
+        assert(ReadIndexRefusal(reply)->state == ReportState::kBuilding);
+    for (const char* const reply : {"ERR SYNTAX column 13: unexpected word", "ERR UNKNOWN_COMMAND unknown",
+             "ERR INVALID_ARGUMENT the offered change is no index"}) {
+        const auto report = ReadIndexRefusal(reply);
+        assert(report->state == ReportState::kFailed && report->reason == reply);
+    }
+}
+
+// The start of a member scans for an index from its log. A signal ends it there,
+// and the next start does it all.
+void AStopEndsAStart() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Fill(group, s, {1U, 2U});
+    group.Writes(2U).MakeAppliedDurable();
+    group[0].SetPeerInstance(Id("c"), {});
+    Expect(Run(group, 0U, Connect(group, 0U, {1U}), s, kCreate), "+OK\r\n");
+    group[0].SetPeerInstance(Id("c"), group[2].instance, true);
+    while (group[2].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 2U);
+    // This entry tells the log of C that the one before is committed.
+    (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 8 0 IN t n = 7"));
+    while (group[2].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 2U);
+    group.Kill(2U);
+    for (const bool scanning : {false, true}) {
+        Scans scans(/*hold=*/true);
+        std::stop_source stopped;
+        if (!scanning) (void)stopped.request_stop();
+        auto config = group.Config(2U);
+        config.startup_stop = stopped.get_token();
+        auto ended = std::async(std::launch::async, [&] {
+            try {
+                const TableCatalog started(std::move(config));
+            } catch (const StartupStoppedError&) {
+                return true;
+            }
+            return false;
+        });
+        if (scanning) {
+            scans.Await(1);
+            (void)stopped.request_stop();
+        }
+        assert(ended.get());
+    }
+    group.Open(2U);
+    group.CatchUp(0U, 2U);
+    ExpectIndex(group, {0U, 2U});
+    group.ExpectClean(2U);
 }
 
 std::atomic<std::int64_t> clock_ms{0};
@@ -870,7 +1129,7 @@ void AStoppedStatementLeavesNothing() {
             assert(control.RequestStop(reason));
             ExpectPart(reply.get(), reason == StatementStopReason::kTimeout ? "TIMEOUT applied=false" : "CANCELLED applied=false");
             assert(group[0].Status().last == last && !group.Writes(0U).Indexes().Offered());
-            (void)group.Writes(1U).Indexes().Expire();
+            (void)group.Writes(1U).ExpireIndexBuilds();
             AwaitPreparations(group, 1U, 0U);
             ExpectNoIndex(group, {0U, 1U});
         }
@@ -957,8 +1216,10 @@ int LeaderChild(const std::filesystem::path& root, bool drop, const char* point)
 bool InPreparation(std::string_view point) { return point == kAfterCapture || point == kAfterBase; }
 
 // B crashes while it builds the offered index, or while it applies the entry
-// with the build that it has. The parent finds its directory in `out`.
-int FollowerChild(const std::filesystem::path& out, bool drop, const char* point) {
+// with the build that it has. The parent finds its directory in `out`. With
+// `known` the entry reaches B after its commit, and the log of B says so. Else B
+// is a part of the quorum, and nothing on its disk says that the entry committed.
+int FollowerChild(const std::filesystem::path& out, bool drop, bool known, const char* point) {
     Cluster group(3U, 0U, kSeed);
     std::ofstream(out) << group.Path(1U).string();
     group.Elect(0U, 1U);
@@ -972,8 +1233,9 @@ int FollowerChild(const std::filesystem::path& out, bool drop, const char* point
     }
     group.Writes(1U).MakeAppliedDurable();
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 7"));
+    // An offered build begins once a member has applied this write.
     group.CatchUp(0U, 1U);
-    links.front()->applies = false;
+    group.CatchUp(0U, 2U);
     auto reply = Start(s, drop ? "DROP INDEX idx ON t" : kCreate);
     if (InPreparation(point)) {
         // The failpoint belongs to B alone once A has its build.
@@ -983,7 +1245,12 @@ int FollowerChild(const std::filesystem::path& out, bool drop, const char* point
         // The statement would wait for C.
         std::_Exit(3);
     }
-    Expect(Finish(group, 0U, links, reply), "+OK\r\n");
+    Until([&] {
+        for (const auto& link : links) (void)link->Ask();
+        return group.Writes(0U).Pending() == 1U;
+    });
+    group.Commit(0U, known ? 2U : 1U);
+    Expect(reply.get(), "+OK\r\n");
     group.CatchUp(0U, 2U);
     while (group[1].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 1U);
     const txn_test::ScopedEnv failpoint(point, "1");
@@ -1064,25 +1331,32 @@ void FollowerCrashBoundaries(const std::string& executable) {
                  kAfterSync}) {
             const bool begun = !InPreparation(point) && point != kBeforeDecision && point != kBeforeMarker;
             if (drop && (InPreparation(point) || point == kBeforeDecision)) continue;
-            ExpectCrash(executable, {"--follower-child", out.string(), drop ? "drop" : "create", point});
-            std::string line;
-            {
-                std::ifstream input(out);
-                std::getline(input, line);
-            }
-            const std::filesystem::path root(line);
-            if (!drop && point == kAfterMarker) {
-                // The start scans by itself, and it can stop at each step too.
-                const auto again = temp.path() / "again";
-                for (const char* const later : {kAfterCapture, kAfterBase, kBeforeDecision, kBeforeSync, kAfterSync}) {
-                    std::filesystem::remove_all(again);
-                    CopyDirectory(root, again);
-                    ExpectCrash(executable, {"--open-child", again.string(), later});
-                    expect(again, true);
+            for (const bool known : {false, true}) {
+                // After the marker the start finishes the change in any case.
+                if (known && (begun || InPreparation(point))) continue;
+                ExpectCrash(executable, {"--follower-child", out.string(), drop ? "drop" : "create",
+                    known ? "known" : "unknown", point});
+                std::string line;
+                {
+                    std::ifstream input(out);
+                    std::getline(input, line);
                 }
+                const std::filesystem::path root(line);
+                if (!drop && point == kAfterMarker) {
+                    // The start scans by itself, and it can stop at each step too.
+                    const auto again = temp.path() / "again";
+                    for (const char* const later : {kAfterCapture, kAfterBase, kBeforeDecision, kBeforeSync, kAfterSync}) {
+                        std::filesystem::remove_all(again);
+                        CopyDirectory(root, again);
+                        ExpectCrash(executable, {"--open-child", again.string(), later});
+                        expect(again, true);
+                    }
+                }
+                // A start applies what its log knows as committed, also a change
+                // that never began here.
+                expect(root, (begun || known) != drop);
+                std::filesystem::remove_all(root.parent_path());
             }
-            expect(root, begun != drop);
-            std::filesystem::remove_all(root.parent_path());
         }
     }
 }
@@ -1092,8 +1366,8 @@ void FollowerCrashBoundaries(const std::string& executable) {
 int main(int argc, char** argv) {
     if (argc == 5 && std::string_view(argv[1]) == "--leader-child")
         return LeaderChild(argv[2], std::string_view(argv[3]) == "drop", argv[4]);
-    if (argc == 5 && std::string_view(argv[1]) == "--follower-child")
-        return FollowerChild(argv[2], std::string_view(argv[3]) == "drop", argv[4]);
+    if (argc == 6 && std::string_view(argv[1]) == "--follower-child")
+        return FollowerChild(argv[2], std::string_view(argv[3]) == "drop", std::string_view(argv[4]) == "known", argv[5]);
     if (argc == 4 && std::string_view(argv[1]) == "--open-child") return OpenChild(argv[2], argv[3]);
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         LeaderCrashBoundaries(argv[0]);
@@ -1115,6 +1389,15 @@ int main(int argc, char** argv) {
     ARestartForgetsAPreparation();
     AnInstallationBeginsABuildAgain();
     ADropEndsABuild();
+    AChangeMeetsABuildThatStarts();
+    AFailedMergeEndsOnlyTheBuild();
+    ADefinitionInTheLogKeepsItsBuild();
+    ARemovedMemberIsNotWaitedFor();
+    AFinishedBuildWaitsForItsTurn();
+    AFullMemberRefusesABuild();
+    ABusyTableHoldsUpABuild();
+    ARefusedOfferIsNoFailedBuild();
+    AStopEndsAStart();
     AStoppedStatementLeavesNothing();
     ABuildLosesItsRight();
     return 0;

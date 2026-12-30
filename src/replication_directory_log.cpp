@@ -670,6 +670,9 @@ ReplicationDirectoryLog::PendingBatch ReplicationDirectoryLog::EncodePending() c
     RequireUsable();
     const auto offset = static_cast<std::size_t>(durable_ - snapshot_.entry.position.index);
     const auto pending = std::span(entries_).subspan(offset);
+    // The commit index matters for the final entry of a membership change. The other
+    // members take it only from a leader that knows the joint one as committed,
+    // and after a restart this batch is all that says so.
     return {.previous = durable_, .through = last().index,
         .bytes = ReplicationLogSegments::EncodeBatch(durable_, committed_, pending)};
 }

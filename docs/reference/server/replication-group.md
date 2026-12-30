@@ -59,11 +59,41 @@ chunkdb_server --data-dir ./member-b --replication-member b \
 - If the start is interrupted, run the same command again. The server goes on with the same identity, and the group never lists it twice.
 - Leave space for the tables on the new server, and for a second copy of them on the leader.
 
-A new member has no vote. The leader lists it in `learners` and shows in `progress` how far it is. Give it a vote with [`ALTER REPLICATION GROUP ADD MEMBER`](#elect-a-leader-and-change-voters) once it follows. `--replication-join-as learner` records that the member shall stay without one.
+A new member is a learner at first. The leader lists it in `learners` and shows in `progress` how far it is. It [gets a vote](#how-a-member-gets-its-vote) by itself once it has caught up. With `--replication-join-as learner` it stays without one until you give it one.
 
-A server that lost its disk starts again with the same flags and an empty directory. If it was a learner, the new identity takes its place after 2 seconds without contact. If it had a vote, the server waits with the reason `name_in_use`, because only you can know that the old member is lost. Remove the old member then, and the server joins by itself. Do this only while the other voters are a majority, and check that the old server does not run any more.
+A server that lost its disk starts again with the same flags and an empty directory. If it was a learner, the new identity takes its place after 2 seconds without contact. If it had a vote, the server waits with the reason `name_in_use`, because only you can know that the old member is lost. [Replace the lost member](#replace-a-lost-member) then.
 
 The secret alone admits a server to the group and to all its data. Nobody without it can add a member, and a server that does not know it learns nothing about the group.
+
+### How a member gets its vote
+
+The leader gives a vote to each learner that wants one, has followed for 2 seconds without a break, and is at most 1,024 entries behind. Three servers that start together become three voters in one step.
+
+- An even number of voters tolerates no more failures than the odd number below it. So a learner whose vote would make the number even waits up to 30 seconds for a second one. After that it gets its vote alone.
+- While a voter is away or comes and goes, such a learner waits until that voter has followed for 2 seconds too, is removed or is replaced. The log of the leader says so once.
+- The leader never takes a vote away by itself. A voter that is away stays a voter.
+
+`SHOW REPLICATION GROUP` on the leader reports in `failures_tolerated` how many voters can fail now before writes stop. Wait until it is 1 before you rely on a group of three. A group of two needs both servers for every write.
+
+## Replace a lost member
+
+Do this when a voter will not come back with its data. The other voters must still be a majority. The lost member keeps its vote until the new one has a copy of the data, so the group never needs more members for a write than before.
+
+With the same member ID: start a server with an empty directory and the flags of the lost one. It waits with the reason `name_in_use`, and the leader lists it in `joining`. Make sure that the old server does not run any more. Then send this to the leader:
+
+```sql
+ALTER REPLICATION GROUP REPLACE MEMBER 'c'
+```
+
+`OK` means that the new server has its place. It copies the data and then takes over the vote. Until then the leader shows it in `learners` with `replaces`. The leader refuses the statement with `member_alive` while it is in contact with the old member. To stop a replacement that is not complete, run `REMOVE MEMBER 'c'`. This removes the new server, and the old member keeps its vote.
+
+With a new member ID: let a server join with `--replication-join-as learner`. When it has caught up, it takes the vote in one step. The old member can be lost or still run.
+
+```sql
+ALTER REPLICATION GROUP REPLACE MEMBER 'c' WITH 'd'
+```
+
+The old member leaves the group for good. If it comes back, it shows the role `removed`. Stop it. To use the machine again, give it an empty directory.
 
 ## Bootstrap a group
 
@@ -124,14 +154,20 @@ A learner with an older cut gets the leader's users, catalog and tables while el
 
 In a group with synchronous writes a new server can always [join over the network](#join-a-group). In a group without them, to replace a voter whose disk is lost, keep its identity out of service. Provision spare learners at bootstrap, because such a group takes no other server later. Copy the saved genesis seed to a new directory, bootstrap it as an unused learner, and start it with elections on. After `applied_index` reaches the leader's `commit_index`, add the learner and then remove the lost voter.
 
-Use `SHOW REPLICATION GROUP` to locate the leader, then open a fresh session there. Wait for `role=leader` and `writes_fenced=false`. With ADMIN on `*`, add a caught-up bootstrap learner or remove a voter. For example, with learner `d` provisioned and running, issue each change separately and wait for `OK` before the next.
+Use `SHOW REPLICATION GROUP` to locate the leader, then open a fresh session there. Wait for `role=leader` and `writes_fenced=false`. With ADMIN on `*`, give a learner that has caught up a vote at once, or remove a voter or a learner. Issue each change separately and wait for `OK` before the next.
 
 ```sql
 ALTER REPLICATION GROUP ADD MEMBER 'd'
 ALTER REPLICATION GROUP REMOVE MEMBER 'c'
 ```
 
-Keep majorities of the old and the new voters reachable during the transition. Removing a leader causes it to step down and can leave the result unknown to that session. Check the committed members on the new leader. A removed member leaves the list, shows `role` as `removed` once it reaches another member, and cannot return. Stop it, and do not start its directory again. Editing the bootstrap file cannot grant voting rights or introduce a member.
+Keep majorities of the old and the new voters reachable during the transition. The leader refuses a change with `would_lose_quorum` if the voters that are connected and at most 1,024 entries behind would be no majority of the new set. It does not remove itself. Stop it first, so that another member leads, and send the statement there. A removed member leaves the list, shows `role` as `removed` once it reaches another member, and cannot return. Stop it, and do not start its directory again. A server that has not yet heard that the group admitted it asks again after its removal and gets a new place, so stop it before you remove it. Editing the bootstrap file cannot grant voting rights or introduce a member.
+
+A script can decide from a list of members that changes meanwhile. End ADD, REMOVE or REPLACE with the `configuration_index` from SHOW, and the leader refuses the change with `configuration_changed` if the members are others by now. So a repeat after an unknown outcome does nothing twice.
+
+```sql
+ALTER REPLICATION GROUP REMOVE MEMBER 'c' AT CONFIGURATION 1841
+```
 
 ## Change the peer secret
 
@@ -177,4 +213,4 @@ A member whose disk is slower than the writes holds up the group if the majority
 
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`, and one that looks for its group `state=waiting` or `state=joining` with the `reason`. Managed servers report `state=bootstrap_required` or `state=bootstrapped`, the write and election fences and the voters, of which there are none before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. A member with the role `joining` still copies its first directory and serves no data. Compare `last_index`, `commit_index` and `applied_index` for lag. With synchronous writes the leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`, and one that looks for its group `state=waiting` or `state=joining` with the `reason`. Managed servers report `state=bootstrap_required` or `state=bootstrapped`, the write and election fences and the voters, of which there are none before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. A member with the role `joining` still copies its first directory and serves no data. Compare `last_index`, `commit_index` and `applied_index` for lag. With synchronous writes the leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. The [metrics](metrics.md#replication-group) have the same values, with [dashboards, alerts and health checks](../../MONITORING.md). During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)

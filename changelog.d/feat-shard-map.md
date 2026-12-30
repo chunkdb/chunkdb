@@ -1,0 +1,1 @@
+- `CREATE SLOT` refuses new slot names that begin with `chunkdb_`, because the server keeps this prefix for its own slots. A slot that has such a name already can still be watched, listed and dropped. (#490)

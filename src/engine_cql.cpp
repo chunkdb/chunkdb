@@ -3137,7 +3137,6 @@ std::string CommandEngine::ExecuteStatement(
                             [&](const cql::CreateSlot& slot) {
                                 // Migration slot requests have no partition count.
                                 if (slot.partitions) throw std::invalid_argument("MIGRATE does not take PARTITIONS; create a partitioned slot outside a migration");
-                                RequireUserFeedSlotName(slot.name);
                                 step.kind = MigrationRequest::Kind::kCreateSlot; step.table = slot.table; step.slot = slot.name; step.if_not_exists = slot.if_not_exists;
                                 step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks,
                                                      .channels = slot.channels};
@@ -3321,7 +3320,18 @@ std::string CommandEngine::ExecuteStatement(
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotOwnerBind, watch.table);
                         if (session.watch_right) {
-                            ScopedDecisionHook owner_mark(mark_catalog, catalog_refresh.decided);
+                            // The user can have lost the right, or have been dropped
+                            // and created again, while this waited. Such a user must
+                            // not become the owner for good.
+                            const std::function<void()> require = [&] {
+                                if (CurrentUser(session) == nullptr) throw UserDroppedError();
+                                RequireRight(session, table->name(), Right::kRead);
+                            };
+                            const StageCheck at_stage(require);
+                            const ScopedDecisionHook owner_mark([&] {
+                                require();
+                                mark_catalog();
+                            }, catalog_refresh.decided);
                             if (catalog_->BindFeedSlotOwner(*state, table, session.replication_term, authorize_owner) != session.user)
                                 session.watch_right->RequireEveryTableAdmin();
                         }
@@ -3344,7 +3354,6 @@ std::string CommandEngine::ExecuteStatement(
                     const auto table = RequireNamedTable(session, create.table, Right::kAdmin);
                     if (create.if_epoch && table->store_id() != *create.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
-                    RequireUserFeedSlotName(create.name);
                     const auto change = [&] {
                         catalog_->CreateFeedSlot(table, create.name, create.if_not_exists, SlotFilters(table, create),
                             SlotOwner(create, config_.require_auth, session.user), create.owner.has_value(), create.partitions.value_or(1U));
@@ -5236,7 +5245,15 @@ std::string CommandEngine::ExecuteStatement(
                     if (!group || !group->election)
                         return Protocol::Error("INVALID_ARGUMENT", "membership changes require elections",
                             {{"reason", "replication_fenced"}});
-                    const auto proposal = group->election->Propose(session.replication_term, change.add, change.member);
+                    using Change = cql::AlterReplicationGroup::Change;
+                    using Kind = MembershipChange::Kind;
+                    MembershipChange asked;
+                    asked.kind = change.change == Change::kAdd ? Kind::kAdd
+                        : change.change == Change::kRemove ? Kind::kRemove : Kind::kReplace;
+                    asked.member = change.member;
+                    asked.successor = change.successor;
+                    asked.configuration = change.configuration;
+                    const auto proposal = group->election->Propose(session.replication_term, asked);
                     const auto reason = group->election->Result(proposal, true);
                     if (reason == "outcome_unknown")
                         return Protocol::Error("OUTCOME_UNKNOWN", "check the committed group membership",

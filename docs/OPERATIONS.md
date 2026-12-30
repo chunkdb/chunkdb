@@ -81,7 +81,7 @@ skipped
 
 ## Check status and size budgets
 
-Use [SHOW STATUS](reference/tables/show-status.md) for features, table health and WAL archiving, SHOW METRICS for counters and gauges, and SHOW CONNECTIONS for active requests. Its `progress` field reports files and bytes during BACKUP STREAM transfer and from RESTORE TABLE copying through publication. CHECK TABLE reports chunks checked and CREATE INDEX reports chunks processed. For BACKUP TO, `progress` is null. MONITOR can read these listings across the server. If you archive the WAL, watch `archive.error`, `archive.last_seal_ms` and `archive.staged_bytes` in SHOW STATUS. Run [chunkdb_exporter](EXPORTER.md) for an HTTP metrics endpoint.
+Use [SHOW STATUS](reference/tables/show-status.md) for features, table health and WAL archiving, SHOW METRICS for counters and gauges, and SHOW CONNECTIONS for active requests. Its `progress` field reports files and bytes during BACKUP STREAM transfer and from RESTORE TABLE copying through publication. CHECK TABLE reports chunks checked and CREATE INDEX reports chunks processed. For BACKUP TO, `progress` is null. MONITOR can read these listings across the server. If you archive the WAL, watch `archive.error`, `archive.last_seal_ms` and `archive.staged_bytes` in SHOW STATUS. Run [chunkdb_exporter](EXPORTER.md) for an HTTP metrics endpoint. [Monitor a server or a replication group](MONITORING.md) has dashboards, alerts and health checks.
 
 | Resource | Settings and what to watch for |
 | --- | --- |

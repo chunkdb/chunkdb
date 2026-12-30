@@ -463,7 +463,13 @@ bool ChunkStore::CheckpointChunk(
     std::unique_lock<RegularChunkMutex>* release,
     CheckpointFailureLog failure_log,
     IndexCheckpoint flush_indexes,
-    std::optional<std::uint64_t> collect) {
+    std::optional<std::uint64_t> collect,
+    ArchiveSyncs* shared) {
+    const auto archive_required = [&] { return shared ? shared->archive : feed_slots_->ArchiveRequired(); };
+    const auto sync_directory = [&](const std::filesystem::path& path) {
+        if (shared) shared->directories.insert(path.string());
+        else SyncDirectoryPath(path);
+    };
     if (measure_io_phases_ && release != nullptr)
         stats_background_checkpoint_attempts_.fetch_add(1, std::memory_order_relaxed);
     const ScopedIoPhaseTimer timing(measure_io_phases_
@@ -514,10 +520,11 @@ bool ChunkStore::CheckpointChunk(
     chunk->wal_boundary_durable = false;
     if (!ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get())) {
         // The retained producing boundary replaces the image as replay base.
-        // Make the producing WAL durable before publishing that authority.
-        FlushWalBatch(chunk_coord, chunk, true, /*allow_pool=*/true, WalFlushMode::kLive, &wal_name);
+        // Make the producing WAL durable before publishing that authority. With
+        // `shared` that has happened.
+        FlushWalBatch(chunk_coord, chunk, /*force_sync=*/shared == nullptr, /*allow_pool=*/true, WalFlushMode::kLive, &wal_name);
     }
-    if (feed_slots_->ArchiveRequired()) {
+    if (archive_required()) {
         // Nonempty checkpoints must not publish an image ahead of staged
         // history. The archive keeps each individual frame, including relaxed
         // group-commit frames that ordinary checkpoints absorb into the image.
@@ -580,8 +587,8 @@ bool ChunkStore::CheckpointChunk(
     bool shared_wal_removal_pending = false;
 
     try {
-        const bool archive_enabled = feed_slots_->ArchiveRequired();
-        const auto archive_path = archive_enabled ? feed_slots_->PrepareArchive(chunk_coord) : std::filesystem::path{};
+        const bool archive_enabled = archive_required();
+        const auto archive_path = archive_enabled ? feed_slots_->PrepareArchive(chunk_coord, shared) : std::filesystem::path{};
         const bool chunk_populated = ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get());
         // A follower never collects on its own: its empty chunks keep an
         // image until the primary's collection arrives through APPLY. One
@@ -600,7 +607,7 @@ bool ChunkStore::CheckpointChunk(
             barrier_durability_floor_.load(std::memory_order_acquire)));
         if (!chunk_populated && (!RevisionsFromLog() || collect || collected)) {
             if (chunk->version != 0U) {
-                if ((!collected || archive_enabled) && std::filesystem::exists(wal_path)) SyncFilePath(wal_path);
+                if (!shared && (!collected || archive_enabled) && std::filesystem::exists(wal_path)) SyncFilePath(wal_path);
                 PublishCollectionLocked(chunk_coord, *chunk, collect);
                 // The tombstone is durable; the image and WAL still hold the same empty state.
                 CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_EMPTY_GC_AFTER_TOMBSTONE_ONCE");
@@ -626,9 +633,10 @@ bool ChunkStore::CheckpointChunk(
             // In strict modes, make the image removal durable before
             // deleting the WAL that carries the empty state. A crash at
             // any later boundary then sees either the old image plus the
-            // empty WAL, or no image plus the empty WAL.
+            // empty WAL, or no image plus the empty WAL. With `shared` the
+            // tombstone is newer than both, so their order does not matter.
             if (strict) {
-                SyncDirectoryPath(data_path.parent_path());
+                sync_directory(data_path.parent_path());
                 if (ConsumeFailpointEnv(
                         "CHUNKDB_FAILPOINT_EMPTY_GC_AFTER_IMAGE_DIR_SYNC_ONCE")) {
                     throw std::runtime_error(
@@ -749,8 +757,9 @@ bool ChunkStore::CheckpointChunk(
             if (feed_slots_) feed_slots_->prefix_index().Truncate(chunk_coord, 0U);
         }
         if (!archive_path.empty()) {
-            SyncDirectoryPath(archive_path.parent_path());
-            SyncDirectoryPath(wal_path.parent_path());
+            if (shared) shared->archive_directory = true;
+            else SyncDirectoryPath(archive_path.parent_path());
+            sync_directory(wal_path.parent_path());
             CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_FEED_AFTER_WAL_RENAME_ONCE");
         }
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_EMPTY_GC_AFTER_WAL_REMOVE_ONCE")) {
@@ -759,7 +768,7 @@ bool ChunkStore::CheckpointChunk(
         }
         // The image and the WAL share the chunk's large-chunk directory.
         if (strict) {
-            SyncDirectoryPath(data_path.parent_path());
+            sync_directory(data_path.parent_path());
             shared_wal_removal_pending = false;
         } else {
             NoteUnsyncedDir(data_path.parent_path());
@@ -792,7 +801,7 @@ bool ChunkStore::CheckpointChunk(
                     image_dir_cache_.erase(CanonicalPathKey(parent));
                 }
                 if (strict) {
-                    SyncDirectoryPath(data_dir_);
+                    sync_directory(data_dir_);
                 } else {
                     NoteUnsyncedDir(data_dir_);
                 }

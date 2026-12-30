@@ -18,6 +18,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -119,6 +120,8 @@ struct Cluster {
     std::size_t members;
     std::vector<std::string> names{};
     test::ScopedTempDir temp{"chunkdb-writes"};
+    // Of a member that opens after it was set.
+    std::uint64_t min_free_disk_bytes = 0U;
     ElectionClock::time_point now{};
     // How far the clock of each member is behind `now`.
     std::vector<ElectionClock::duration> slow{};
@@ -194,6 +197,7 @@ struct Cluster {
         // Tests start each expiry sweep.
         config.expiry_interval = 0ms;
         config.maintenance_workers = 1U;
+        config.min_free_disk_bytes = min_free_disk_bytes;
         config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(options);
         return config;
     }
@@ -320,6 +324,14 @@ struct Cluster {
         Open(i);
     }
 };
+// Leaves the member as an installation that failed after its first change does.
+inline void NeedRestart(const Cluster& group, std::size_t member) {
+    // The catalog owns the group and only shows it to others as const.
+    auto& state = const_cast<ReplicationGroup&>(group.Group(member));
+    const std::unique_lock exclusive(state.publication);
+    state.recovery_required = true;
+}
+
 // The admitted peer session of one member, C by default, at another one.
 struct PeerSession {
     CommandEngine engine;

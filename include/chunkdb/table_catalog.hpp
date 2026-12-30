@@ -126,6 +126,13 @@ class IndexDdlCommittedError : public std::runtime_error {
         : std::runtime_error("index definition committed; run RECOVER TABLE before using the table") {}
 };
 
+// CatalogConfig::startup_stop ended the start of a catalog. The directory is as
+// after a crash there.
+class StartupStoppedError : public std::runtime_error {
+  public:
+    StartupStoppedError() : std::runtime_error("the start was stopped before the directory was open") {}
+};
+
 // Bits naming TableOptions fields, for CatalogConfig::default_option_fields.
 enum TableOptionField : std::uint32_t {
     kOptionFieldDurabilityMode = 1U << 0U,
@@ -183,6 +190,9 @@ struct CatalogConfig {
     // Switches a managed directory to synchronous writes for good, and holds
     // their limits afterwards. Requires elections.
     std::shared_ptr<const ReplicationWriteOptions> replication_sync_writes{};
+    // Ends the start between two tables, between two entries of the log and
+    // during the scan of a table for an index from the log.
+    std::stop_token startup_stop{};
     bool slot_sync_interval_explicit = false;
     // Creation default for eligible fsync-wal primary tables.
     bool shared_durability_log_for_new_tables = true;
@@ -731,7 +741,7 @@ struct PreparedIndex {
 };
 
 // Runs once the table captures its writes for a build, before the scan and
-// without a lock. `change` is the ALTER that would publish the index. Its
+// before the DDL mutex of the table is free. It takes no lock of the catalog. `change` is the ALTER that would publish the index. Its
 // revision is the first one that the table had not given by then.
 using IndexCaptured = std::function<void(const PreparedIndex& index, const ChangeTable& change)>;
 

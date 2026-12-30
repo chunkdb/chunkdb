@@ -62,6 +62,7 @@ class TxnGroupJournal;
 struct PreparedTableIndexes;
 struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
+struct ArchiveSyncs;
 struct WriteEntry;
 struct MaintenanceEntry;
 struct ManagedCommit;
@@ -2915,6 +2916,8 @@ class ChunkStore {
     // it before returning or propagating a failure.
     // `collect`, on a follower, is the revision of the source's collection of
     // this empty chunk; without it a follower keeps the chunk's empty image.
+    // `shared` takes the syncs of an empty chunk whose tombstone is durable, and
+    // whose archive is prepared where a slot needs one.
     bool CheckpointChunk(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
@@ -2922,7 +2925,8 @@ class ChunkStore {
         std::unique_lock<RegularChunkMutex>* release = nullptr,
         CheckpointFailureLog failure_log = CheckpointFailureLog::kCheckpoint,
         IndexCheckpoint flush_indexes = &ChunkStore::FlushSecondaryIndexes,
-        std::optional<std::uint64_t> collect = std::nullopt);
+        std::optional<std::uint64_t> collect = std::nullopt,
+        ArchiveSyncs* shared = nullptr);
     void PublishCollectionLocked(const ChunkCoord& coord, const RegularChunk& chunk, std::optional<std::uint64_t> collect);
 
     void AcquireProcessLock(bool allow_multiple_processes);

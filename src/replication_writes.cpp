@@ -52,6 +52,9 @@ constexpr std::size_t kMaxUndurableBytes = 128U * 1024U * 1024U;
 // One collection entry, and what the leader remembers before it reads the
 // tables instead.
 constexpr std::size_t kCollectBatch = 256U;
+// In a table with slots the archive base and the WAL of each chunk still need a
+// sync of their own, and the entries behind this one wait for them.
+constexpr std::size_t kCollectBatchWithSlots = 64U;
 constexpr std::size_t kMaxEmptied = 65536U;
 static_assert(kCollectBatch <= kMaxCollectedChunks);
 // A copy that nobody reads for this long goes away.
@@ -246,6 +249,13 @@ void ReplicationWrites::Start() {
 
 void ReplicationWrites::Stop() noexcept {
     if (std::exchange(stopped_, true)) return;
+    {
+        // The applying thread could begin a term after the end of the one below,
+        // and the threads that stage entries would wait for one that nobody
+        // applies any more.
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+    }
     for (auto& thread : threads_) thread.request_stop();
     // The background thread can wait for an entry of its own.
     LoseLeadership("leader_changed");
@@ -343,6 +353,11 @@ void ReplicationWrites::ConfirmLeadership(std::uint64_t session_term) {
 std::size_t ReplicationWrites::Pending() const {
     std::lock_guard lock(mutex_);
     return pending_.size();
+}
+
+std::size_t ReplicationWrites::Undecided(std::uint64_t committed) const {
+    std::lock_guard lock(mutex_);
+    return static_cast<std::size_t>(std::distance(pending_.upper_bound(committed), pending_.end()));
 }
 
 std::uint64_t ReplicationWrites::ServingTerm() const {
@@ -573,8 +588,9 @@ void ReplicationWrites::LoseLeadership(std::string_view reason) noexcept {
     slots_moved_.notify_all();
 }
 
-void ReplicationWrites::OpenSequence(std::uint64_t term) {
+bool ReplicationWrites::OpenSequence(std::uint64_t term) {
     std::scoped_lock lock(order_mutex_, mutex_);
+    if (stopping_) return false;
     // An earlier leader can have left empty chunks behind.
     sweep_ = true;
     // A cut entry's numbers may be used again: no reader, feed or reply ever
@@ -586,6 +602,7 @@ void ReplicationWrites::OpenSequence(std::uint64_t term) {
     std::lock_guard background(background_mutex_);
     collect_ = true;
     background_changed_.notify_all();
+    return true;
 }
 
 void ReplicationWrites::Fail(const std::exception& error) noexcept {
@@ -967,7 +984,8 @@ WriteGate::Hold ReplicationWrites::EnterExclusive(std::stop_token cancelled) {
     std::stop_source either;
     const std::stop_callback statement(StatementStopToken(), [&] { (void)either.request_stop(); });
     const std::stop_callback other(cancelled, [&] { (void)either.request_stop(); });
-    if (!exclusive_.Enter(either.get_token(), Clock::now() + options_.quorum_timeout)) {
+    const auto deadline = cancelled.stop_possible() ? std::nullopt : std::optional(Clock::now() + options_.quorum_timeout);
+    if (!exclusive_.Enter(either.get_token(), deadline)) {
         CheckStatementCancellation();
         if (cancelled.stop_requested()) return {};
         Refuse("no_quorum");
@@ -1018,6 +1036,12 @@ void ReplicationWrites::CreateIndex(std::uint64_t session_term,
     ChangeDefinition(session_term, [&] { catalog_.PublishIndex(index, refresh); }, index.build->stop.get_token());
 }
 
+std::optional<Clock::time_point> ReplicationWrites::ExpireIndexBuilds() {
+    // The position first: an entry that comes meanwhile only keeps a build.
+    const auto applied = Applied();
+    return indexes_->Expire(applied, election_->Status().last.index);
+}
+
 IndexReport ReplicationWrites::AnswerIndexOffer(const IndexOffer& offer) {
     auto report = indexes_->Answer(offer);
     // It ends a build that nobody asks for any more.
@@ -1031,7 +1055,11 @@ void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::
     std::stop_token cancelled) {
     RequireLeader(session_term);
     auto exclusive = EnterExclusive(std::move(cancelled));
-    if (!exclusive) throw TableArgumentError("index_build_cancelled", "another change ended the index build");
+    if (!exclusive) {
+        // The end of the leadership ends the build too.
+        if (ServingTerm() != session_term) Refuse("not_leader");
+        throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
+    }
     Turn turn(*this, session_term);
     {
         const DefinitionScope scope(turn);
@@ -1195,7 +1223,7 @@ void ReplicationWrites::NoteTables() {
         // The change that still runs can wait for a build of an earlier term.
         if (!change_) term = passed_term_;
     }
-    indexes_->Applied(term);
+    indexes_->Applied(Applied(), term);
 }
 
 bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
@@ -1346,8 +1374,7 @@ bool ReplicationWrites::Step() {
     // and claims never start over ones in flight.
     if (progress.leading && serving == 0U && cursor.term == progress.term &&
             cursor == election_->Status().last) {
-        if (AwaitTableChangeOrStop() && !Failed()) OpenSequence(progress.term);
-        worked = true;
+        if (!AwaitTableChangeOrStop() || Failed() || OpenSequence(progress.term)) worked = true;
     }
     return worked;
 }
@@ -1454,11 +1481,13 @@ std::size_t ReplicationWrites::CollectChunks(const std::shared_ptr<Table>& table
     std::uint64_t term) {
     std::sort(chunks.begin(), chunks.end());
     std::size_t collected = 0U;
-    for (std::size_t at = 0U; at < chunks.size(); at += kCollectBatch) {
+    for (std::size_t at = 0U; at < chunks.size();) {
         const auto lease = table->TryAcquire();
         if (!lease) break;
         auto& store = lease->store();
-        const auto batch = std::span(chunks).subspan(at, std::min(kCollectBatch, chunks.size() - at));
+        const auto limit = store.feed_slots_active_.load(std::memory_order_acquire) ? kCollectBatchWithSlots : kCollectBatch;
+        const auto batch = std::span(chunks).subspan(at, std::min(limit, chunks.size() - at));
+        at += batch.size();
         ClaimHold hold{*this, std::make_shared<WriteClaims::Request>()};
         for (const auto& coord : batch) hold.request->chunks[{store.store_id(), coord}] = true;
         Claim(hold, term, Clock::now() + options_.quorum_timeout);
@@ -1799,7 +1828,7 @@ void ReplicationWrites::RunBackground(std::stop_token stop) {
     while (!stop.stop_requested() && !Failed()) {
         index_offered_ = false;
         lock.unlock();
-        const auto unasked = indexes_->Expire();
+        const auto unasked = ExpireIndexBuilds();
         lock.lock();
         auto idle = copy_ ? copy_used_ + kCopyIdle : Clock::now() + kCopyIdle;
         if (unasked) idle = std::min(idle, *unasked);
@@ -1984,7 +2013,7 @@ class ChangesBegun {
 }  // namespace
 
 void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& log,
-    std::span<const RepairedChunk> repaired) {
+    std::span<const RepairedChunk> repaired, std::stop_token stop) {
     const auto entries = log.entries();
     const auto marker = ReadChangeMarker(catalog.data_dir(), catalog.commit_owner_context_->scope().directory_id, log);
     // A member begins a change only once the group has committed it.
@@ -2032,6 +2061,7 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
     auto prefix = log.applied_prefix();
     auto position = log.applied_position();
     for (auto index = log.applied() + 1U; index <= committed; ++index) {
+        if (stop.stop_requested()) throw StartupStoppedError();
         const auto& entry = entries[EntryOffset(log, index)];
         const Mark mark = [&] { MarkChange(catalog, entry.position, crypto::Sha256Of(entry.payload)); };
         if (IsWriteEntry(entry)) {
@@ -2050,7 +2080,8 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
                 for (const auto& slot : definition.slots)
                     if (slot.position != 0U) pass(slot.epoch, slot.position);
             } else {
-                (void)ApplyDefinition(catalog, definition, mark);
+                // It can scan a whole table for an index.
+                if (!ApplyDefinition(catalog, definition, mark, stop)) throw StartupStoppedError();
             }
             const auto scope = ScopeOf(definition);
             tables.insert(scope.tables.begin(), scope.tables.end());

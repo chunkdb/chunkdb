@@ -68,6 +68,7 @@ void TableCatalog::CreateFeedSlot(const std::shared_ptr<Table>& table, std::stri
     const auto wanted = Table::NewFeedSlot(name, filters, std::move(owner), partitions);
     const std::lock_guard ddl(table->ddl_mutex_);
     if (if_not_exists && table->KeepsFeedSlot(wanted, owner_given)) return;
+    RequireUserFeedSlotName(name);
     {
         // What can refuse the slot does so before the table closes, too.
         const auto lease = table->Acquire();

@@ -19,6 +19,9 @@
 namespace chunkdb {
 
 inline constexpr std::size_t kTableIndexStageBytes = 64U * 1024U * 1024U;
+// For the statement whose build did not live until its publication.
+inline constexpr const char* kIndexBuildStopped = "the index build was stopped by another statement, by more than 64 MiB of "
+    "changes to the table since it began, or by a failed write to its files; repeat it when the table has fewer writes";
 [[nodiscard]] std::size_t ReadOnlyIndexHandleLimit() noexcept;
 
 struct StoreManifest;

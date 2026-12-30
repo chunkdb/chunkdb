@@ -639,6 +639,7 @@ FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const 
     RequireLocalDdl("CREATE SLOT");
     if (if_not_exists)
         if (auto existing = KeepsFeedSlot(wanted, owner_given)) return std::move(*existing);
+    RequireUserFeedSlotName(name);
     {
         const auto lease = Acquire();
         if (!lease) throw TableNotFoundError("table was dropped");
@@ -1873,7 +1874,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             throw std::runtime_error("replication with tables requires checked commit_groups catalog ownership");
         DirectoryLogPosition applied{};
         if (log) {
-            ReplicationWrites::Recover(*this, *log, repaired);
+            ReplicationWrites::Recover(*this, *log, repaired, config_.startup_stop);
             applied = log->applied_position();
             log.reset();
             // A DROP in the log can have raised the version floor there.
@@ -1923,6 +1924,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             throw std::runtime_error("managed replication requires the exclusive writer lock");
     }
 
+    // The tables of an installed directory open later, whatever this says then.
+    config_.startup_stop = {};
     LogMessage(
         LogLevel::kInfo,
         LogComponent::kStore,
@@ -2022,6 +2025,7 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     group->election->FinishInstall();
     group->joining.store(false);
     group->recovery_required = false;
+    group->snapshots_installed.fetch_add(1U, std::memory_order_relaxed);
     if (writes) {
         ChangedDefinitions changed;
         changed.all = true;
@@ -2353,6 +2357,7 @@ void TableCatalog::OpenExistingTables() {
 
     for (const auto& table : tables) PublishDroppedPending(table);
     for (auto& table : tables) {
+        if (config_.startup_stop.stop_requested()) throw StartupStoppedError();
         try {
             tables_.emplace(table.name, OpenFoundTable(table));
         } catch (const IndexRecoveryError& error) {
@@ -3558,6 +3563,7 @@ PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, co
     const auto directory = ReadDataDirManifest(config_.data_dir);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
     RequireFeature(directory->features, *FindFeature("secondary_indexes"));
+    RequireDiskRoom(table.get());
     if (!TableIndexSlotAvailable(table->dir_, table->store_id_, definition.id))
         throw std::invalid_argument("the index directory is occupied");
     return BuildIndex(table, definition, metadata, ddl, {}, captured);
@@ -3620,16 +3626,20 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
     }
     discard_uninstalled.Dismiss();
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_AFTER_CAPTURE_ONCE");
-    ddl.unlock();
-    metadata.unlock();
     SecondaryIndex::BuildBase base;
     std::exception_ptr failure;
-    try {
-        if (captured) captured({.table = table, .build = build}, change);
-        base = build->Scan(store, last, destination, generation);
-    }
+    // Whoever gets the DDL mutex next has to find the owner of the build.
+    try { if (captured) captured({.table = table, .build = build}, change); }
     catch (const std::exception&) {
         failure = std::current_exception();
+    }
+    ddl.unlock();
+    metadata.unlock();
+    if (!failure) {
+        try { base = build->Scan(store, last, destination, generation); }
+        catch (const std::exception&) {
+            failure = std::current_exception();
+        }
     }
     // The pin goes before anyone reacquires DDL. Another table operation
     // may already hold DDL while it waits for this pin.
@@ -3779,7 +3789,7 @@ void TableCatalog::EndIndexBuild(const PreparedIndex& index, bool publish, const
     if (!publish) return;
     CheckStatementCancellation();
     if (build->stop.stop_requested())
-        throw TableArgumentError("index_build_cancelled", "secondary index build cancelled");
+        throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
     if (build->failure) std::rethrow_exception(build->failure);
     std::unique_lock operations(operations_mutex_);
     migration_health_->Check();

@@ -40,7 +40,7 @@ An absent slot file starts with no slots. A symlink or reparse point at that nam
 Each area stores the first active signed coordinates followed by the last active coordinates (x, y and, in a three-dimensional table, z); endpoints must be ordered, and a slot's areas are distinct and ordered by their first and then their last coordinates, x before y before z.
 Readers refuse other format tags and any header flags they do not recognize. Writers use tag 4.
 
-Names are unique, 1–63 bytes matching `[a-z_][a-z0-9_]*`. CREATE SLOT refuses the prefix `chunkdb_`, which is reserved for slots of the server. Every written revision is at or below the watermark, and epoch matches the table StoreId.
+Names are unique, 1–63 bytes matching `[a-z_][a-z0-9_]*`; every written revision is at or below the watermark, and epoch matches the table StoreId. Names that begin with `chunkdb_` are valid here, although users can no longer create them.
 Owners are user names with the same rule. A slot without an owner records the user of its first authenticated attachment before the watch starts.
 Live watch attachments and takeover reservations are held in memory.
 Lost records remain visible with their loss flag; advancing/watching a lost slot refuses it, and explicit DROP removes it.
