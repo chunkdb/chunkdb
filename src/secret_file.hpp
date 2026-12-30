@@ -65,7 +65,11 @@ inline std::vector<std::string> ReadSecretLines(const std::string& path, const c
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::invalid_argument("cannot open " + description);
     std::vector<std::string> lines(1U);
-    while (std::getline(input, lines.back()) && lines.size() < count) lines.emplace_back();
+    for (int byte; (byte = input.get()) != std::ifstream::traits_type::eof();) {
+        if (byte != '\n') lines.back().push_back(static_cast<char>(byte));
+        else if (lines.size() == count) break;
+        else lines.emplace_back();
+    }
     if (input.bad()) throw std::invalid_argument("cannot read " + description);
 #else
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (require_private ? O_NONBLOCK : 0));

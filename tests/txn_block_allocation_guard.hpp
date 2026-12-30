@@ -36,6 +36,15 @@ void* operator new[](std::size_t bytes) { return ::operator new(bytes); }
 void operator delete[](void* memory) noexcept { ::operator delete(memory); }
 void operator delete(void* memory, std::size_t) noexcept { ::operator delete(memory); }
 void operator delete[](void* memory, std::size_t) noexcept { ::operator delete(memory); }
+// Buffers of the standard algorithms come from these. Without a replacement they
+// would be allocated elsewhere and freed here.
+void* operator new(std::size_t bytes, const std::nothrow_t&) noexcept {
+    try { return ::operator new(bytes); }
+    catch (const std::bad_alloc&) { return nullptr; }
+}
+void* operator new[](std::size_t bytes, const std::nothrow_t& tag) noexcept { return ::operator new(bytes, tag); }
+void operator delete(void* memory, const std::nothrow_t&) noexcept { ::operator delete(memory); }
+void operator delete[](void* memory, const std::nothrow_t&) noexcept { ::operator delete(memory); }
 
 #include "aligned_allocation_replacement.hpp"
 
