@@ -1636,6 +1636,8 @@ int ShardedChild(const std::filesystem::path& out, const char* point) {
     links.front()->applies = false;
     group.Writes(1U).MakeAppliedDurable();
     Expect(Run(group, 0U, links, s, kCreateSharded), "+OK\r\n");
+    // C changes its tables on a thread of its own, which must not meet the failpoint.
+    group.CatchUp(0U, 2U);
     while (group[1].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 1U);
     const txn_test::ScopedEnv failpoint(point, "1");
     group.Drain(1U);

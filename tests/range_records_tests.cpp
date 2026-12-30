@@ -596,6 +596,8 @@ void Definitions() {
     full.features.incompat |= TableScopedFeatures(kKnownFeatures).incompat | kFeatureRangeParts;
     full.features.incompat &= ~(kFeatureCommitGroups | kFeatureSharedDurabilityLog);
     full.name_floor = std::numeric_limits<std::uint64_t>::max();
+    // Three axes make the longest box.
+    full.geometry.dims = 3U;
     TablePart place;
     place.map.assign(64U, 'm');
     place.dims = 3U;
