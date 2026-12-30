@@ -250,7 +250,7 @@ After an unknown outcome repeat the statement on the current leader. It answers 
 
 With the feature `range_parts` a group keeps [ranges of a cluster](../storage-format/ranges.md) in `chunkdb.ranges`, and one table directory, a part, for each table in each range. After every entry of the log the parts are exactly those that the records ask for.
 
-A change that leaves the parts in place, such as the freeze of a range, is an entry `CKMR`. The leader keeps the records after the last entry of its log and makes the next ones from them under the order mutex, so no write enters the log between the decision and its entry. The applying thread replaces the file and syncs it. It writes no marker and closes no table. The file names its last entry, and that entry is committed. A restart applies only later ones.
+A change that leaves the parts in place, such as the freeze of a range, is an entry `CKMR`. The leader keeps the records after the last entry of its log and makes the next ones from them under the order mutex, so no write enters the log between the decision and its entry. Like a write, it first waits for a handover that is under way and for room in the log. The applying thread replaces the file and syncs it. It writes no marker and closes no table. The file names its last entry, and that entry is committed. A restart applies only later ones.
 
 A change that adds or removes parts is a definition entry with the new records in a section of its own. It runs like a `DROP TABLE`, for all of its parts together:
 
@@ -261,7 +261,7 @@ A change that adds or removes parts is a definition entry with the new records i
 
 A crash between two of these steps leaves the marker, and the restart makes what is missing. After the redo the start compares the parts with the records once more.
 
-Only `NextRevision` gives a table a revision. It refuses a part while this group does not serve its range, so no write, expiry, collection, compaction or change of columns can follow a freeze in the log or run on a part that is still a copy.
+Only `NextRevision` gives a table a revision. It refuses a part while this group does not serve its range, so no write, expiry, collection, compaction or change of columns can follow a freeze in the log or run on a part that is still a copy. The leader reads such a part for empty chunks once its range serves again.
 
 ## The change marker
 

@@ -24,7 +24,7 @@ A range never changes its box or its group. A split or a move ends the range and
 | 4 | Records in ascending order of type and key |
 | 5 | CRC32 of every preceding byte (`u32`) |
 
-The file has at most 64 MiB. Without a cluster it has no records.
+The file has at most 64 MiB, so the records have at most 44 bytes less. Without a cluster it has no records.
 
 A member writes an empty file right before it sets the feature bit of its directory, so a directory with the bit always has the file. Only a joined member that waits for its first copy lacks it. The file is replaced atomically and synced before anything that follows from it. A member whose file is missing, damaged, of another directory or different from its log does not start.
 
@@ -89,7 +89,11 @@ The [table manifest](table-manifest.md) of a part has the feature bit `range_par
 
 The records say which parts a group has: one for each table of the map in every range that is importing, serving or frozen. A retired range keeps the parts of the tables that it ends with until its data is gone. A frozen range names the end of each of its tables. No other table has the name of a sharded one.
 
-So a part comes or goes only with the record that asks for it. A [definition entry](replication-log.md#definition-entries) has both: the complete `CKMR` entry in section 8, and the manifest or the drop of each part. `CKMR` as an entry of its own leaves every part and every table record in place. A member refuses to store an entry that breaks this rule, and it does not start if its directories differ from the records.
+So a part comes or goes only with the record that asks for it. A [definition entry](replication-log.md#definition-entries) has both: the complete `CKMR` entry in section 8, and the manifest or the drop of each part. `CKMR` as an entry of its own leaves every part and every table record in place. Before a member stores an entry it applies the records to those that its log reached, and refuses an entry whose parts are not the ones that the new records ask for. Only the epochs of parts that stay need the directories, so the leader alone compares them, before it stages the entry. A member does not start if its directories differ from the records.
+
+A table goes while no range of its map changes. A retired range then still keeps its part of the table until its data is gone, and a later table of the name gets higher versions than that part has.
+
+The parts of one transaction are in one range, and no table without a map is among them. The entry, the frames, the retained result and the feed name such a table by its own name, not by the name of the part. The name is unique in the transaction, and the epoch beside it names the part, also on a member that later has other ranges of the table.
 
 The leader makes at most 1,024 parts in a group and 64 in one entry.
 

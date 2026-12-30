@@ -49,9 +49,10 @@ struct Boundary {
     // The feature bits that entries through this one set, applied here or not.
     // The directory manifest has those of every applied entry.
     std::uint32_t features = 0U;
-    // SHA-256 of the range records after every entry through this one, applied
-    // here or not. A member without the file has the digest of no records.
-    crypto::Sha256Digest ranges{};
+    // The range records after every entry through this one, applied here or not.
+    // Before the applied position only their digest is known. A member without the
+    // file has no records.
+    FollowedRanges ranges{};
 };
 
 struct Peer {
@@ -267,8 +268,13 @@ struct ReplicationElection::State {
         first.prefix = base.prefix;
         const auto stored = registry ? crypto::Sha256Of(*registry) : crypto::Sha256Digest{};
         first.users = UsersAtBase(log).value_or(stored);
-        const auto ranges = StoredRangesDigest(root, manifest.data_dir_id);
-        first.ranges = RangesAtBase(log).value_or(ranges);
+        const auto ranges = ReadFollowedRanges(root, manifest.data_dir_id);
+        first.ranges.digest = RangesAtBase(log).value_or(ranges.digest);
+        // What follows the applied entries is checked against the records.
+        const auto settle = [&](Boundary& boundary) {
+            if (boundary.position.index == committed) boundary.ranges.records = ranges.records;
+        };
+        settle(first);
         first.members = std::make_shared<const GroupMembers>(
             first.position.index ? Decode(base.entry, first.users).members : FoundingMembers(membership));
         boundaries.push_back(std::move(first));
@@ -283,6 +289,7 @@ struct ReplicationElection::State {
             }
             next.position = entry.position;
             next.prefix = ExtendDirectoryLogPrefix(next.prefix, entry);
+            settle(next);
             boundaries.push_back(std::move(next));
         }
         if (committed != log.applied() || At(committed).prefix != log.applied_prefix() || Last().term > Hard().term)
@@ -290,7 +297,7 @@ struct ReplicationElection::State {
         // The applied entries made this file, so another one was put there.
         if (At(committed).users != stored)
             throw std::invalid_argument("chunkdb.users differs from the users of the replication log");
-        if (At(committed).ranges != ranges)
+        if (At(committed).ranges.digest != ranges.digest)
             throw std::invalid_argument("chunkdb.ranges differs from the ranges of the replication log");
         if ((At(committed).features & ~manifest.features.incompat) != 0U)
             throw std::invalid_argument("chunkdb.manifest lacks a feature that the replication log enabled");
@@ -753,7 +760,7 @@ struct ReplicationElection::State {
         base.prefix = log.snapshot().prefix;
         base.members = std::make_shared<const GroupMembers>(record.members);
         base.users = record.users;
-        base.ranges = StoredRangesDigest(root, manifest.data_dir_id);
+        base.ranges = ReadFollowedRanges(root, manifest.data_dir_id);
         catalog = record.catalog;
         boundaries.assign(1U, std::move(base));
         committed = log.committed();
@@ -1725,6 +1732,7 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
                 if (local.prefix != end.prefix) return reject();
                 // One pointer for one configuration.
                 end.members = local.members;
+                end.ranges = local.ranges;
             } else if (matched.index <= s.committed) return reject();
         }
         added.push_back(end);
@@ -1986,7 +1994,7 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
     const auto digest = crypto::Sha256Of(payload);
     DirectoryLogEntry entry{{}, std::move(payload)};
     const auto users = UsersDigestsOf(entry);
-    const auto ranges = RangesDigestsOf(entry);
+    const bool ranges = RangesDigestsOf(entry).has_value();
     const auto features = FeaturesOf(entry);
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
@@ -2002,11 +2010,7 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
         after.users = users->after;
     }
     after.features |= features;
-    if (ranges) {
-        if (((s.manifest.features.incompat | after.features) & kFeatureRangeParts) == 0U || ranges->before != after.ranges)
-            throw std::runtime_error("replication election: the ranges of this member are not those of its log");
-        after.ranges = ranges->after;
-    }
+    if (ranges) FollowRanges(entry, s.manifest.features.incompat | after.features, &after.ranges);
     after.position = entry.position = next;
     after.prefix = ExtendDirectoryLogPrefix(after.prefix, next, entry.payload.size(), digest);
     s.StageEntry(std::move(entry), std::move(after));

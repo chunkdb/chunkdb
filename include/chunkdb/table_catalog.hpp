@@ -60,6 +60,7 @@ struct Users;
 struct RangeRecords;
 struct TablePart;
 class RangeStore;
+struct HeldTables;
 using RangeId = std::uint64_t;
 
 class ProcessLock;
@@ -829,8 +830,8 @@ class TableCatalog {
     void MakePartsChange(ChangeEntry entry);
     // Throws FeatureAdmissionError unless the directory has range_parts.
     void RequireRangeParts() const;
-    // Of the parts that this member serves, by directory name.
-    [[nodiscard]] std::map<std::string, StoreId> PartEpochs() const;
+    // The tables that this member serves, parts and others.
+    [[nodiscard]] HeldTables HeldNow() const;
     // Throws std::runtime_error unless the tables are those that the ranges name.
     void CheckRanges() const;
     // A table of its own cannot have the name of a sharded one.

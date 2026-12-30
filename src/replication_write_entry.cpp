@@ -698,14 +698,6 @@ std::optional<RangesDigests> RangesDigestsOf(const DirectoryLogEntry& entry) {
     return RangesDigests{.before = change.ranges->before, .after = change.ranges->after};
 }
 
-void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, crypto::Sha256Digest* ranges) {
-    const auto digests = RangesDigestsOf(entry);
-    if (!digests) return;
-    if ((features & kFeatureRangeParts) == 0U) Damaged("a change of ranges comes before the feature range_parts");
-    if (digests->before != *ranges) Damaged("a change of ranges does not follow the ranges before it");
-    *ranges = digests->after;
-}
-
 std::uint32_t FeaturesOf(const DirectoryLogEntry& entry) {
     return IsDefinitionEntry(entry) ? DecodeChangeEntry(entry.payload).features : 0U;
 }

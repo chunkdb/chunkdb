@@ -244,9 +244,6 @@ struct RangesDigests {
     crypto::Sha256Digest after{};
 };
 [[nodiscard]] std::optional<RangesDigests> RangesDigestsOf(const DirectoryLogEntry& entry);
-// The same as FollowUsers for the range records. `features` are the bits of the
-// directory after the entries before this one: without range_parts it throws.
-void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, crypto::Sha256Digest* ranges);
 // The feature bits that an entry sets, 0 for every other entry.
 [[nodiscard]] std::uint32_t FeaturesOf(const DirectoryLogEntry& entry);
 

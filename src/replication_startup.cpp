@@ -592,6 +592,8 @@ void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstA
         standalone.replication.reset();
         // A restored directory can have ranges, which only a group keeps.
         standalone.precedes_group = true;
+        // The new group does not serve them, so their rows must not expire here.
+        standalone.expiry_interval = std::chrono::milliseconds(0);
         // A start finishes what a crash left, and refuses a damaged chunk, because it
         // reads all of them. It changes nothing else before the check, so a refused
         // directory stays a standalone one.

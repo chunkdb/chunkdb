@@ -78,25 +78,17 @@ void TableCatalog::RequireRangeParts() const {
     RequireFeature(held, *FindFeature("range_parts"));
 }
 
-std::map<std::string, StoreId> TableCatalog::PartEpochs() const {
-    std::map<std::string, StoreId> epochs;
+HeldTables TableCatalog::HeldNow() const {
+    HeldTables held;
     const std::shared_lock lock(tables_mutex_);
-    for (const auto& [name, table] : tables_)
-        if (table->part() != nullptr) epochs.emplace(name, table->store_id());
-    return epochs;
+    for (const auto& [name, table] : tables_) {
+        if (const auto* const part = table->part()) held.parts.push_back({name, table->store_id(), *part});
+        else held.names.insert(name);
+    }
+    return held;
 }
 
-void TableCatalog::CheckRanges() const {
-    HeldTables held;
-    {
-        const std::shared_lock lock(tables_mutex_);
-        for (const auto& [name, table] : tables_) {
-            if (const auto* const part = table->part()) held.parts.push_back({name, table->store_id(), *part});
-            else held.names.insert(name);
-        }
-    }
-    CheckHeldTables(*Ranges(), held);
-}
+void TableCatalog::CheckRanges() const { CheckHeldTables(*Ranges(), HeldNow()); }
 
 void TableCatalog::RequireUnshardedName(std::string_view name) const {
     if (Ranges()->tables.contains(std::string(name)))
@@ -158,9 +150,16 @@ bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& defi
     if (entry.tables.size() > kMaxChangeTables)
         throw TableArgumentError("range_limit", "one change makes or drops at most " + std::to_string(kMaxChangeTables) + " parts");
     std::ranges::sort(entry.tables, {}, &ChangeTable::epoch);
+    // A range that ended keeps its part of a table that goes. A later table of the
+    // name must not give the versions of that part again.
+    for (const auto& table : RemovedTables(*entry.ranges))
+        for (const auto& [_, range] : next->ranges)
+            for (const auto& end : range.ends)
+                if (end.table == table) entry.version_floor = std::max(entry.version_floor, end.revision + 1U);
     // No member can refuse the entry later.
+    RequireApplicable(entry);
     RequireDecidedParts(*before, *next, entry.tables);
-    RequireNamedParts(*before, *next, PartEpochs());
+    RequireHeldParts(*before, *next, HeldNow());
     MakePartsChange(std::move(entry));
     return true;
 }
@@ -226,11 +225,9 @@ void TableCatalog::MakePartsChange(ChangeEntry entry) {
             floor = std::max(floor, store.version_clock_ceiling_.load(std::memory_order_acquire));
             member.unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
         }
-        if (!dropped.empty()) {
-            // A later table of the name must not give a version again.
-            RaiseVersionFloor(floor);
-            if (!applying) entry.version_floor = std::max<std::uint64_t>(floor, 1U);
-        }
+        // A later table of the name must not give a version again.
+        if (!applying && !dropped.empty()) entry.version_floor = std::max<std::uint64_t>({entry.version_floor, floor, 1U});
+        RaiseVersionFloor(std::max(entry.version_floor, floor));
         const auto gone = RemovedTables(*entry.ranges);
         if (applying ? entry.users.has_value() : !gone.empty()) {
             users.emplace(config_.data_dir, users_.get());

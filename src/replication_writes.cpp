@@ -384,6 +384,7 @@ void ReplicationWrites::AwaitRequest(const std::pair<std::string, std::string>& 
 std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGroupTable> tables,
     std::chrono::milliseconds remaining, const CommitRequestBinding* request, std::uint64_t session_term) {
     RequireLeader(session_term);
+    NameOneRange(tables);
     const auto deadline = Clock::now() + std::min(remaining, options_.quorum_timeout);
     const auto finish_edits = [&](std::vector<TxnGroupTable>& changed, const CommitGroupDecision& decision) {
         for (auto& table : changed) {
@@ -433,6 +434,25 @@ std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGrou
     Await(*commit.pending);
     finish_edits(commit.tables, commit.decision);
     return std::move(commit.decision);
+}
+
+void ReplicationWrites::NameOneRange(std::vector<TxnGroupTable>& tables) {
+    const TablePart* first = nullptr;
+    bool plain = false;
+    for (auto& table : tables) {
+        const auto* const part = table.store->part();
+        if (part == nullptr) {
+            plain = true;
+        } else {
+            if (first == nullptr) first = part;
+            if (part->range != first->range) plain = true;
+            // The epoch finds the part again, whatever other ranges a member has.
+            table.name = ParsePartName(table.store->data_dir().filename().string()).value().first;
+        }
+        if (first != nullptr && plain)
+            throw TableArgumentError("cross_range",
+                "a transaction uses one range or tables without a map; nothing was changed");
+    }
 }
 
 void ReplicationWrites::ClaimHold::Release() noexcept {
@@ -527,6 +547,15 @@ bool ReplicationWrites::GivesRevisions(const ChunkStore& store) const {
     return part == nullptr || TakesWrites(*catalog_.ranges_->Records(), *part);
 }
 
+void ReplicationWrites::RefuseRange(const TablePart& part) {
+    throw TableArgumentError("range_not_here", "this group takes no writes in range " + std::to_string(part.range) +
+        " now; nothing was changed");
+}
+
+void ReplicationWrites::RequireServingRange(const TablePart& part) const {
+    if (!TakesWrites(*catalog_.ranges_->Records(), part)) RefuseRange(part);
+}
+
 std::shared_ptr<const RangeRecords> ReplicationWrites::StagedRanges() {
     const std::lock_guard order(order_mutex_);
     return ranges_;
@@ -535,21 +564,26 @@ std::shared_ptr<const RangeRecords> ReplicationWrites::StagedRanges() {
 bool ReplicationWrites::ChangeRanges(std::uint64_t session_term, const RangeStep& step) {
     RequireLeader(session_term);
     catalog_.RequireRangeParts();
+    // It has no chunk to claim, but a handover counts it, and the log has limits.
+    ClaimHold hold{*this, std::make_shared<WriteClaims::Request>()};
+    Claim(hold, session_term, Clock::now() + options_.quorum_timeout);
     // Before the order mutex, under which no lock of the catalog is taken.
-    const auto epochs = catalog_.PartEpochs();
+    const auto held = catalog_.HeldNow();
     std::shared_ptr<PendingWrite> pending;
     {
         const std::lock_guard order(order_mutex_);
         if (auto next = step(*ranges_)) {
             RequireSameParts(*ranges_, *next);
-            RequireNamedParts(*ranges_, *next, epochs);
+            RequireHeldParts(*ranges_, *next, held);
             auto payload = EncodeRangeEntry(MakeRangeEntry(*ranges_, *next));
             auto staged = std::make_shared<const RangeRecords>(std::move(*next));
-            pending = StagePayload(std::move(payload), std::make_shared<WriteClaims::Request>(), std::nullopt, session_term);
+            pending = StagePayload(std::move(payload), hold.request, std::nullopt, session_term);
+            hold.Pass();
             ranges_ = std::move(staged);
         }
     }
     if (!pending) {
+        hold.Release();
         ConfirmLeadership(session_term);
         return false;
     }
@@ -558,9 +592,7 @@ bool ReplicationWrites::ChangeRanges(std::uint64_t session_term, const RangeStep
 }
 
 std::uint64_t ReplicationWrites::NextRevision(const ChunkStore& store, std::uint64_t count) {
-    if (const auto* const part = store.part(); part != nullptr && !TakesWrites(*ranges_, *part))
-        throw TableArgumentError("range_not_here", "this group takes no writes in range " + std::to_string(part->range) +
-            " now; nothing was changed");
+    if (const auto* const part = store.part(); part != nullptr && !TakesWrites(*ranges_, *part)) RefuseRange(*part);
     auto& next = next_revision_[store.store_id()];
     next = std::max(next, store.ManagedRevisionFloor());
     if (next >= std::numeric_limits<std::uint64_t>::max() - count) throw std::overflow_error("chunk version clock exhausted");
@@ -672,6 +704,7 @@ void ReplicationWrites::LoseLeadership(std::string_view reason) noexcept {
         room_.notify_all();
         emptied_.clear();
         sweep_ = false;
+        unswept_.clear();
         // Its background thread drops the copy, which can have many files.
         std::lock_guard background(background_mutex_);
         copy_stop_.request_stop();
@@ -1703,7 +1736,8 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         if (!await({})) return false;
         auto decoded = DecodeChangeEntry(entry.payload);
         auto scope = ScopeOf(decoded);
-        const bool ranges = decoded.ranges.has_value();
+        // The feature brings the file, so a change of the records waits for it too.
+        const bool ranges = decoded.ranges.has_value() || (decoded.features & kFeatureRangeParts) != 0U;
         auto name = !decoded.tables.empty() ? decoded.tables.front().name
             : !decoded.names.empty() ? decoded.names.front().old_name : std::string();
         if (!decoded.slots.empty())
@@ -1994,15 +2028,17 @@ std::size_t ReplicationWrites::CollectEmptyChunks() {
     std::uint64_t term = 0U;
     bool sweep = false;
     std::map<StoreId, std::vector<ChunkCoord>> noted;
+    std::set<StoreId> unswept;
     {
         std::lock_guard lock(mutex_);
         term = serving_term_;
         if (term == 0U) return 0U;
         sweep = std::exchange(sweep_, false);
+        unswept.swap(unswept_);
         for (const auto& [epoch, coord] : emptied_) noted[epoch].push_back(coord);
         emptied_.clear();
     }
-    if (!sweep && noted.empty()) return 0U;
+    if (!sweep && noted.empty() && unswept.empty()) return 0U;
     std::vector<std::shared_ptr<Table>> tables;
     {
         std::shared_lock lock(catalog_.tables_mutex_);
@@ -2012,15 +2048,24 @@ std::size_t ReplicationWrites::CollectEmptyChunks() {
     std::size_t collected = 0U;
     try {
         for (const auto& table : tables) {
-            {
-                // A range that is copied or handed over has its revisions already.
-                const auto lease = table->TryAcquire();
-                if (lease && lease->store().part() != nullptr && !GivesRevisions(lease->store())) continue;
+            const auto found = noted.find(table->store_id());
+            const bool whole = sweep || unswept.contains(table->store_id());
+            if (!whole && found == noted.end()) continue;
+            // A range that is copied or handed over has its revisions already.
+            const auto later = [&] {
+                std::lock_guard lock(mutex_);
+                if (serving_term_ == term) unswept_.insert(table->store_id());
+            };
+            if (const auto* const part = table->part(); part != nullptr && !TakesWrites(*catalog_.ranges_->Records(), *part)) {
+                later();
+                continue;
             }
-            if (sweep) {
-                collected += SweepTable(table, term);
-            } else if (const auto found = noted.find(table->store_id()); found != noted.end()) {
-                collected += CollectChunks(table, std::move(found->second), term);
+            try {
+                collected += whole ? SweepTable(table, term) : CollectChunks(table, std::move(found->second), term);
+            } catch (const TableArgumentError& error) {
+                // The range was frozen meanwhile.
+                if (error.reason() != "range_not_here") throw;
+                later();
             }
         }
     } catch (const std::exception&) {

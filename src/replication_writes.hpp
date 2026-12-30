@@ -352,7 +352,7 @@ class ReplicationWrites {
     // the records after the last entry of the log, applied here or not, and
     // returns the next ones, or nothing if there is nothing to do. It runs under
     // the order mutex, so nothing else enters the log meanwhile, and it must not
-    // wait. Returns once this member applied the entry, false without one. Throws
+    // wait. Like a write, the change waits for a handover and for room in the log. Returns once this member applied the entry, false without one. Throws
     // ReplicationWriteRefused, the unknown outcome after a wait, or what `step`
     // throws, and then nothing changed.
     using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
@@ -362,6 +362,9 @@ class ReplicationWrites {
     // Whether this member leads and gives the table new revisions. A part gets
     // them only while this group serves its range.
     [[nodiscard]] bool GivesRevisions(const ChunkStore& store) const;
+    // Throws the refusal of a part whose range takes no writes here. For work that
+    // would find that out only at its end.
+    void RequireServingRange(const TablePart& part) const;
     // Ends a long scan of a statement that would decide a definition: throws the
     // refusal once the term of that statement is over. Does nothing elsewhere.
     static void RequireDecidingLeader();
@@ -520,6 +523,7 @@ class ReplicationWrites {
     // that ends has its last one in the log.
     [[nodiscard]] std::uint64_t NextRevision(const ChunkStore& store, std::uint64_t count = 1U);
     void Stage(ManagedCommit& commit, const WriteEntry& entry);
+    [[noreturn]] static void RefuseRange(const TablePart& part);
     // Whether the group of these records takes writes in the range.
     [[nodiscard]] bool TakesWrites(const RangeRecords& records, const TablePart& part) const;
     // Puts a payload into the log, under the order mutex.
@@ -572,6 +576,10 @@ class ReplicationWrites {
         // The entry has the claims now.
         void Pass() noexcept;
     };
+    // Gives the parts of a commit the name of their table, by which its frames, its
+    // results and its feed know them. All of them have to be in one range, so the
+    // names stay unique, and no table without a map may be among them.
+    static void NameOneRange(std::vector<TxnGroupTable>& tables);
     void Claim(ClaimHold& hold, std::uint64_t session_term, std::chrono::steady_clock::time_point deadline);
     // A request with claims was staged or given up.
     void EndPlanning() noexcept;
@@ -716,6 +724,9 @@ class ReplicationWrites {
     std::set<WriteClaims::Key> emptied_{};
     // More of them than the set holds, or none seen yet: read every table.
     bool sweep_ = false;
+    // Parts whose range took no writes when their empty chunks were due. They are
+    // read as a whole once it does.
+    std::set<StoreId> unswept_{};
 
     // The change that runs beside the applying thread, which has passed its
     // entry, and the last index that it passed.

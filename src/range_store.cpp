@@ -161,17 +161,50 @@ void RequireDecidedParts(const RangeRecords& before, const RangeRecords& after, 
     if (!new_parts.empty()) throw std::invalid_argument("the part '" + new_parts.begin()->first + "' is not made");
 }
 
-void RequireNamedParts(const RangeRecords& before, const RangeRecords& after, const std::map<std::string, StoreId>& epochs) {
-    for (const auto& [id, range] : after.ranges) {
-        const auto held = before.ranges.find(id);
-        if (held != before.ranges.end() && held->second.ends == range.ends) continue;
-        for (const auto& end : range.ends) {
-            const auto part = epochs.find(PartName(end.table, id));
-            if (part == epochs.end() || part->second != end.epoch)
-                throw RangeStepRefusedError("range_differs", "range " + std::to_string(id) + " does not end with the part of table '" +
-                    end.table + "' that this member has");
-        }
+void RequireHeldParts(const RangeRecords& before, const RangeRecords& after, const HeldTables& held) {
+    std::map<std::string_view, const HeldTables::Part*> parts;
+    for (const auto& part : held.parts) parts.emplace(part.name, &part);
+    const auto old_parts = PartsOf(before);
+    for (const auto& [name, wanted] : PartsOf(after)) {
+        // The entry itself has the manifest of a new part.
+        if (!old_parts.contains(name) || before.ranges.at(wanted.range) == after.ranges.at(wanted.range)) continue;
+        const auto part = parts.find(name);
+        if (part == parts.end())
+            throw RangeStepRefusedError("range_busy", "part '" + name + "' is not here yet; nothing was changed, so try again");
+        if (!wanted.Fits(part->second->part, part->second->epoch))
+            throw RangeStepRefusedError("range_differs", "range " + std::to_string(wanted.range) + " names another part than '" +
+                name + "' of this member");
     }
+}
+
+void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, FollowedRanges* ranges) {
+    const auto refuse = [](const std::string& detail) {
+        throw std::runtime_error("replicated write entry: a change of ranges " + detail);
+    };
+    std::optional<ChangeEntry> definition;
+    RangeEntry change;
+    if (IsRangeEntry(entry)) {
+        change = DecodeRangeEntry(entry.payload);
+    } else if (IsDefinitionEntry(entry)) {
+        definition = DecodeChangeEntry(entry.payload);
+        if (!definition->ranges) return;
+        change = *definition->ranges;
+    } else {
+        return;
+    }
+    if ((features & kFeatureRangeParts) == 0U) refuse("comes before the feature range_parts");
+    if (change.before != ranges->digest) refuse("does not follow the ranges before it");
+    if (ranges->records) {
+        auto next = std::make_shared<const RangeRecords>(ApplyRangeEntry(*ranges->records, change));
+        try {
+            if (definition) RequireDecidedParts(*ranges->records, *next, definition->tables);
+            else RequireSameParts(*ranges->records, *next);
+        } catch (const std::invalid_argument& error) {
+            refuse(std::string("does not fit the parts: ") + error.what());
+        }
+        ranges->records = std::move(next);
+    }
+    ranges->digest = change.after;
 }
 
 RangeRecords AddShardedTable(const RangeRecords& records, const std::string& table, const std::string& map) {
@@ -189,12 +222,10 @@ RangeRecords RemoveShardedTable(const RangeRecords& records, const std::string& 
     RequireQuiet(records, found->second.map);
     auto next = records;
     next.tables.erase(table);
-    // Its parts in ranges that ended go too. A later table of the name must not
-    // follow what this one left.
+    // A later table of the name does not follow what this one left.
     for (auto& [_, range] : next.ranges) {
-        if (range.map != found->second.map) continue;
+        if (range.map != found->second.map || range.state == RangeState::kRetired) continue;
         std::erase_if(range.begins, [&](const RangeEnd& begin) { return begin.table == table; });
-        std::erase_if(range.ends, [&](const RangeEnd& end) { return end.table == table; });
     }
     CheckRangeRecords(next);
     return next;
@@ -213,9 +244,12 @@ std::optional<RangeFile> ReadRangeFile(const std::filesystem::path& root, const 
     }
 }
 
-crypto::Sha256Digest StoredRangesDigest(const std::filesystem::path& root, const StoreId& directory) {
-    const auto file = ReadRangeFile(root, directory);
-    return RangeRecordsDigest(file ? file->records : RangeRecords{});
+FollowedRanges ReadFollowedRanges(const std::filesystem::path& root, const StoreId& directory) {
+    auto file = ReadRangeFile(root, directory);
+    FollowedRanges ranges;
+    ranges.records = std::make_shared<const RangeRecords>(file ? std::move(file->records) : RangeRecords{});
+    ranges.digest = RangeRecordsDigest(*ranges.records);
+    return ranges;
 }
 
 void CheckRangeDirectory(const std::filesystem::path& root, const DataDirManifest& manifest) {
@@ -273,8 +307,9 @@ DirectoryLogPosition RangeStore::applied() const {
 }
 
 void RangeStore::Create() {
+    const std::lock_guard writer(writer_);
     if (!exists()) {
-        Write({}, {});
+        WriteFile({}, {});
         return;
     }
     SyncFilePath(root_ / kRangesFileName);
@@ -282,6 +317,11 @@ void RangeStore::Create() {
 }
 
 void RangeStore::Write(const RangeRecords& records, DirectoryLogPosition position) {
+    const std::lock_guard writer(writer_);
+    WriteFile(records, position);
+}
+
+void RangeStore::WriteFile(const RangeRecords& records, DirectoryLogPosition position) {
     RangeFile file;
     file.directory = directory_;
     file.applied = position;
@@ -305,6 +345,7 @@ void RangeStore::Publish() {
 }
 
 void RangeStore::Reload(bool required) {
+    const std::lock_guard writer(writer_);
     auto file = ReadRangeFile(root_, directory_);
     if (!file && required)
         throw std::runtime_error(std::string(kRangesFileName) + " is missing in " + root_.string() +

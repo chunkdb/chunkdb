@@ -44,6 +44,7 @@
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "store_manifest.hpp"
+#include "table_expiry.hpp"
 #include "table_part.hpp"
 #include "test_utils.hpp"
 #include "txn_group.hpp"
@@ -51,6 +52,19 @@
 #include "user_registry.hpp"
 #include "users.hpp"
 #include "verify.hpp"
+#include "wait_test_utils.hpp"
+
+namespace chunkdb {
+struct ReplicationWritesTestAccess {
+    // As a handover does while it waits for the writes on their way.
+    static void Pause(ReplicationWrites& writes, bool paused) {
+        const std::lock_guard lock(writes.mutex_);
+        writes.paused_ = paused;
+        writes.pausing_.store(paused);
+        writes.room_.notify_all();
+    }
+};
+}  // namespace chunkdb
 
 namespace {
 using namespace chunkdb;
@@ -97,11 +111,17 @@ struct Leader {
     }
     // Gives the first block of a chunk a new value, and returns the revision.
     std::uint64_t Write(const std::string& part, const ChunkCoord& coord) const {
+        return Edit(part, coord, [&](ChunkStore& store, ChunkState& state) {
+            const std::uint64_t value = store.CompletedRevision().value() % 60000U + 1U;
+            store.SetBlockInState(state, coord.x * 4, coord.y * 4, {{"n", value}});
+        });
+    }
+    std::uint64_t Edit(const std::string& part, const ChunkCoord& coord,
+        const std::function<void(ChunkStore&, ChunkState&)>& change) const {
         const auto lease = catalog->Require(part)->Acquire();
         auto& store = lease->store();
-        const std::uint64_t value = store.CompletedRevision().value() % 60000U + 1U;
         TxnGroupEdit edit{.coord = coord, .apply = [&](ChunkState& state, std::uint64_t) {
-            store.SetBlockInState(state, coord.x * 4, coord.y * 4, {{"n", value}});
+            change(store, state);
             return true;
         }};
         pump([&] {
@@ -130,9 +150,9 @@ Leader Of(const Cluster& group, std::size_t leader, std::size_t voter) {
     }};
 }
 
-// The columns and the options of table t, for a table without content.
-StoreManifest Definition(const Path& root) {
-    auto manifest = ReadStoreManifest(root / "tables" / "t").value();
+// The columns and the options of a table of the seed, for one without content.
+StoreManifest Definition(const Path& root, const std::string& like) {
+    auto manifest = ReadStoreManifest(root / "tables" / like).value();
     manifest.store_id = StoreId{};
     return manifest;
 }
@@ -173,9 +193,9 @@ void MakeCluster(const Leader& leader) {
     assert(made);
 }
 
-bool AddTable(const Leader& leader, const std::string& table) {
+bool AddTable(const Leader& leader, const std::string& table, const std::string& like = "t") {
     return leader.Parts([&](const RangeRecords& records) { return AddShardedTable(records, table, "terrain"); },
-        [&](const std::string&, RangeId) { return Definition(leader.Root()); });
+        [&](const std::string&, RangeId) { return Definition(leader.Root(), like); });
 }
 
 bool RemoveTable(const Leader& leader, const std::string& table) {
@@ -250,14 +270,17 @@ void HandOverAll(const Leader& leader) {
     }
 }
 
-void DropTheOldRange(const Leader& leader) {
+void PublishTheSplit(const Leader& leader) {
     bool changed = leader.Records([](const RangeRecords& records) {
         return CloseChange(records, kSplit, AnswerAbout(records, kFirst, kSplit));
     });
     assert(changed);
     changed = leader.Records([](const RangeRecords& records) { return MarkPublished(records, kFirst, records); });
     assert(changed);
-    changed = leader.Parts([](const RangeRecords& records) {
+}
+
+void DropTheOldRange(const Leader& leader) {
+    const bool changed = leader.Parts([](const RangeRecords& records) {
         const std::vector<RangeReport> reports{ReportOf(records, kLower).value(), ReportOf(records, kUpper).value()};
         return DropRange(records, kFirst, reports);
     });
@@ -354,6 +377,15 @@ void EveryMemberKeepsTheRanges() {
     (void)leader.Write(lower, {kBorder - 1, 0, 0});
     (void)leader.Write(upper, {kBorder, 0, 0});
     assert(leader.Refusal(lower, {kBorder, 0, 0}) == "cross_range");
+    PublishTheSplit(leader);
+    // The range that ended keeps its part of a table that goes, until its data goes.
+    assert(RemoveTable(leader, "world"));
+    same();
+    assert(PartNames(*group.catalogs[0]) == std::vector<std::string>{old_part});
+    assert(AddTable(leader, "world"));
+    // No version of the part that stays comes again.
+    assert(leader.Write(lower, {0, 0, 0}) > group.Position(0U, old_part));
+    (void)leader.Write(upper, {kBorder, 0, 0});
     DropTheOldRange(leader);
     same();
     assert((PartNames(*group.catalogs[0]) == std::vector<std::string>{lower, upper}));
@@ -442,12 +474,37 @@ void WhatDoesNotFitIsRefused() {
         (void)leader.Records([&](const RangeRecords& records) { return FreezeRange(records, kFirst, kSplit, ends); });
     };
     ends.front().epoch = Number(9U);
-    Refused<RangeStepRefusedError>("does not end with the part", freeze);
+    Refused<RangeStepRefusedError>("names another part", freeze);
     ends.clear();
     Refused<std::invalid_argument>("does not name the end", freeze);
     // No table comes while a range changes.
     Refused<RangeStepRefusedError>("being split or moved", [&] { (void)AddTable(leader, "late"); });
     unchanged();
+    // A copy names the parts of its source by their epochs too.
+    BeginImports(leader);
+    ends = Ends(leader, kFirst);
+    freeze();
+    last = group[0].Status().last;
+    Refused<RangeStepRefusedError>("names another part", [&] {
+        (void)leader.Records([](const RangeRecords& records) {
+            const auto answer = AnswerAbout(records, kFirst, kSplit);
+            auto next = CompleteImport(records, kLower, answer, answer.ends);
+            next->ranges.at(kLower).begins.front().epoch = Number(9U);
+            return next;
+        });
+    });
+    unchanged();
+    for (const auto range : {kLower, kUpper}) {
+        const bool removed = leader.Parts([&](const RangeRecords& records) {
+            auto next = records;
+            next.ranges.erase(range);
+            return next;
+        });
+        assert(removed);
+    }
+    const bool thawed = leader.Records([](const RangeRecords& records) { return ThawRange(records, kFirst, 1U); });
+    assert(thawed);
+    last = group[0].Status().last;
 
     // The records change while a statement prepares its parts.
     Refused<TableArgumentError>("changed meanwhile", [&] {
@@ -482,11 +539,19 @@ void WrongEntriesAreNotStored() {
 
     const auto records = stored(EncodeRangeEntry(MakeRangeEntry({}, before)));
     CheckTableEntry(records);
-    auto digest = RangeRecordsDigest({});
-    Refused<std::runtime_error>("before the feature", [&] { FollowRanges(records, 0U, &digest); });
-    FollowRanges(records, kFeatureRangeParts, &digest);
-    assert(digest == RangeRecordsDigest(before));
-    Refused<std::runtime_error>("does not follow", [&] { FollowRanges(records, kFeatureRangeParts, &digest); });
+    const auto known = [](const RangeRecords& held) {
+        return FollowedRanges{RangeRecordsDigest(held), std::make_shared<const RangeRecords>(held)};
+    };
+    auto at = known({});
+    Refused<std::runtime_error>("before the feature", [&] { FollowRanges(records, 0U, &at); });
+    FollowRanges(records, kFeatureRangeParts, &at);
+    assert(at.digest == RangeRecordsDigest(before) && *at.records == before);
+    Refused<std::runtime_error>("does not follow", [&] { FollowRanges(records, kFeatureRangeParts, &at); });
+    // Without the records the digest is all that a member can compare.
+    at = known({});
+    at.records.reset();
+    FollowRanges(records, kFeatureRangeParts, &at);
+    assert(at.digest == RangeRecordsDigest(before) && !at.records);
 
     // A table without its parts, and parts without their range.
     Refused<std::runtime_error>("together with its parts",
@@ -499,9 +564,21 @@ void WrongEntriesAreNotStored() {
     const auto dropping = stored(EncodeChangeEntry(change));
     CheckTableEntry(dropping);
     assert(DecodeChangeEntry(dropping.payload) == change);
-    digest = RangeRecordsDigest(after);
-    FollowRanges(dropping, kFeatureRangeParts, &digest);
-    assert(digest == RangeRecordsDigest(before));
+    at = known(after);
+    FollowRanges(dropping, kFeatureRangeParts, &at);
+    assert(*at.records == before);
+    // Records that ask for other parts than the entry has.
+    auto dropped = change;
+    dropped.tables.clear();
+    at = known(after);
+    Refused<std::runtime_error>("would stay without its range",
+        [&] { FollowRanges(stored(EncodeChangeEntry(dropped)), kFeatureRangeParts, &at); });
+    auto without = after;
+    without.ranges.clear();
+    Refused<std::runtime_error>("only together with its table directory", [&] {
+        FollowRanges(stored(EncodeRangeEntry(MakeRangeEntry(after, without))), kFeatureRangeParts, &at);
+    });
+    assert(*at.records == after);
     change.tables.front().name = "world";
     Refused<std::runtime_error>("only with new and dropped parts", [&] { CheckTableEntry(stored(EncodeChangeEntry(change))); });
 
@@ -555,6 +632,261 @@ void OneEntryHasSixtyFourParts() {
         assert(RemoveTable(leader, "world"));
         assert(PartNames(*group.catalogs[0]).empty());
     }
+}
+
+// The parts that a table has in ranges that ended do not count for its drop.
+void ATableWithManyRangesGoes() {
+    auto records = AddShardedTable(FirstRecords(Number(1U)), "world", "terrain");
+    std::vector<RangePart> parts{{kFirst, Number(1U), RangeBox{}}};
+    records.ranges.clear();
+    for (RangeId id = 2U; id <= kMaxGroupMapRanges; ++id) {
+        const auto [below, rest] = SplitBox(parts.back().box, 0U, static_cast<std::int64_t>(id));
+        parts.back().box = below;
+        parts.push_back({id, Number(1U), rest});
+    }
+    for (const auto& part : parts) {
+        LocalRange range;
+        range.map = "terrain";
+        range.box = part.box;
+        records.ranges.emplace(part.range, range);
+    }
+    records.maps.at("terrain").map = RangeMap::FromParts(2U, parts);
+    records.cluster->last_range = 200U;
+    LocalRange ended;
+    ended.map = "terrain";
+    ended.state = RangeState::kRetired;
+    ended.change = ended.freeze = 1U;
+    ended.successors.push_back({kFirst, Number(2U), RangeBox{}});
+    RangeEnd end;
+    end.table = "world";
+    end.epoch = Number(7U);
+    end.revision = 5U;
+    ended.ends.push_back(end);
+    records.ranges.emplace(200U, ended);
+    CheckRangeRecords(records);
+    assert(PartsOf(records).size() == kMaxGroupMapRanges + 1U);
+    const auto left = PartsOf(RemoveShardedTable(records, "world"));
+    assert(left.size() == 1U && left.contains(PartName("world", 200U)));
+}
+
+// Everything that has a digest fits the file.
+void TheFileHoldsAllRecords() {
+    auto records = FirstRecords(Number(1U));
+    for (std::uint8_t key = 1U; key <= 4U; ++key) records.unknown[{std::uint16_t{99U}, {key}}].resize(15U * 1024U * 1024U);
+    RangeFile file;
+    file.directory = Number(3U);
+    file.records = records;
+    auto& last = file.records.unknown.at({std::uint16_t{99U}, {std::uint8_t{4U}}});
+    last.resize(last.size() + kMaxRangeFileBytes - EncodeRangeFile(file).size());
+    assert(EncodeRangeFile(file).size() == kMaxRangeFileBytes);
+    (void)RangeRecordsDigest(file.records);
+    last.push_back(0U);
+    Refused<std::invalid_argument>("too large", [&] { (void)RangeRecordsDigest(file.records); });
+}
+
+// The first records follow the feature in one batch, and the member still makes its
+// file. They wait for that.
+void TheFirstRecordsWaitForTheirFile() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    const auto leader = Of(group, 0U, 1U);
+    MakeCluster(leader);
+    const auto last = group[0].Status().last.index;
+    while (group[1].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 1U);
+    std::promise<void> held;
+    std::promise<void> release;
+    std::promise<void> reached;
+    group.Writes(1U).SetTableChangeHookForTests([&, go = release.get_future().share()](const std::string&) {
+        held.set_value();
+        go.wait();
+    });
+    group.Writes(1U).SetEntryHookForTests([&](DirectoryLogPosition position) {
+        if (position.index == last) reached.set_value();
+    });
+    auto step = std::async(std::launch::async, [&] { return group.Writes(1U).Step(); });
+    held.get_future().wait();
+    reached.get_future().wait();
+    // The entry cannot pass the change. A member that lets it pass ends the step here.
+    assert(step.wait_for(300ms) == std::future_status::timeout);
+    assert(!std::filesystem::exists(group.Path(1U) / kRangesFileName) && *group.catalogs[1]->Ranges() == RangeRecords{});
+    release.set_value();
+    assert(step.get());
+    group.Writes(1U).SetTableChangeHookForTests({});
+    group.Writes(1U).SetEntryHookForTests({});
+    group.CatchUp(0U, 1U);
+    ExpectSameRanges(group, {0U, 1U});
+    // The file is never replaced by an empty one.
+    const auto directory = ReadDataDirManifest(group.Path(1U)).value().data_dir_id;
+    const auto copy = group.temp.path() / "file";
+    std::filesystem::create_directory(copy);
+    std::filesystem::copy_file(group.Path(1U) / kRangesFileName, copy / kRangesFileName);
+    RangeStore(copy, directory, true).Create();
+    assert(ReadRangeFile(copy, directory)->records == *group.catalogs[0]->Ranges());
+}
+
+// Changes of the ranges wait for a handover, as writes do.
+void AHandoverHoldsBackTheRanges() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    MakeCluster(Of(group, 0U, 1U));
+    auto& writes = group.Writes(0U);
+    const auto own = group.Group(0U).membership.group;
+    const auto last = group[0].Status().last;
+    ReplicationWritesTestAccess::Pause(writes, true);
+    auto change = test::RunUntilWaiting(test::WaitPoint::kWritePause, [&] {
+        return writes.ChangeRanges(writes.ServingTerm(),
+            [&](const RangeRecords& records) { return PlanSplit(records, kFirst, 0U, kBorder, own); });
+    });
+    assert(group[0].Status().last == last && group.catalogs[0]->Ranges()->changes.empty());
+    ReplicationWritesTestAccess::Pause(writes, false);
+    group.Pump(0U, 1U, [&] {
+        change.wait();
+        return true;
+    });
+    assert(change.get() && group[0].Status().last.index == last.index + 1U);
+}
+
+// A part gets no revision while its range does not serve, whatever asks for one.
+// What was due is done once it serves again.
+void ARangeThatDoesNotServeStaysAsItIs() {
+    Cluster group(3U, 0U, {"ENABLE FEATURE 'secondary_indexes'"});
+    group.Elect(0U, 1U);
+    const auto leader = Of(group, 0U, 1U);
+    MakeCluster(leader);
+    assert(AddTable(leader, "jobs", "mortal"));
+    const auto name = PartName("jobs", kFirst);
+    auto& writes = group.Writes(0U);
+    const auto collect = [&] { return group.Pump(0U, 1U, [&] { return writes.CollectEmptyChunks(); }); };
+    const auto sweep = [&] {
+        leader.pump([&] { ExpiryTestAccess::RunSweep(*group.catalogs[0], name); });
+    };
+    // Reads every table once, so that later rounds know only what they noted.
+    (void)collect();
+    (void)leader.Edit(name, {0, 0, 0}, [](ChunkStore& store, ChunkState& state) {
+        store.SetBlockInState(state, 0, 0, {{"n", std::uint64_t{1U}}, {"until", std::uint64_t{1U}}});
+    });
+    (void)leader.Write(name, {1, 0, 0});
+    (void)leader.Edit(name, {1, 0, 0}, [](ChunkStore& store, ChunkState& state) { store.UnsetBlockInState(state, 4, 0); });
+    PlanTheSplit(leader);
+    assert(Freeze(leader));
+
+    const auto last = group[0].Status().last;
+    const auto unchanged = [&] {
+        assert(group[0].Status().last == last && !writes.Failed());
+        assert(group.catalogs[0]->Require(name)->TryAcquire().has_value());
+    };
+    sweep();
+    unchanged();
+    assert(collect() == 0U);
+    unchanged();
+    const auto refused = [&](CatalogChange kind, const std::function<void()>& change) {
+        std::string reason;
+        try {
+            leader.pump([&] {
+                if (kind == CatalogChange::kIndex) change();
+                else group.catalogs[0]->ChangeDirectory(kind, writes.ServingTerm(), change);
+            });
+        } catch (const TableArgumentError& error) {
+            reason = error.reason();
+        }
+        Expect(reason, "range_not_here");
+        unchanged();
+    };
+    refused(CatalogChange::kTable, [&] {
+        TableOptionsUpdate update;
+        update.checkpoint_update_interval = 77U;
+        group.catalogs[0]->SetOptions(name, update);
+    });
+    refused(CatalogChange::kSlot, [&] {
+        const auto table = group.catalogs[0]->Require(name);
+        group.catalogs[0]->CreateFeedSlot(table, "s", false, {}, std::nullopt, false, 1U);
+    });
+    // These take the gate of a change by themselves.
+    refused(CatalogChange::kIndex, [&] {
+        (void)group.catalogs[0]->CompactTombstones(name, 2U, writes.ServingTerm());
+    });
+    refused(CatalogChange::kIndex, [&] {
+        group.catalogs[0]->CreateIndex(name, "by_n", "n", false, {}, 0U, writes.ServingTerm());
+    });
+
+    const bool thawed = leader.Records([](const RangeRecords& records) { return CancelChange(records, kFirst, kSplit); });
+    assert(thawed);
+    assert(collect() == 1U && collect() == 0U);
+    const auto before = group[0].Status().last.index;
+    sweep();
+    assert(group[0].Status().last.index == before + 1U);
+    group.CatchUp(0U, 1U);
+    ExpectSameRanges(group, {0U, 1U});
+}
+
+// One commit over the tables of a map names them as its users do, and stays in one
+// range.
+void ATransactionStaysInOneRange() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    const auto leader = Of(group, 0U, 1U);
+    MakeCluster(leader);
+    assert(AddTable(leader, "world"));
+    assert(AddTable(leader, "extra"));
+    group.CatchUp(0U, 1U);
+    group.Writes(1U).MakeAppliedDurable();
+    const auto commit = [&](const std::vector<std::string>& names, const CommitRequestBinding* request) {
+        std::vector<Table::Lease> leases;
+        std::vector<TxnGroupEdit> edits(names.size());
+        std::vector<TxnGroupTable> tables;
+        for (std::size_t i = 0U; i < names.size(); ++i) {
+            leases.push_back(group.catalogs[0]->Require(names[i])->Acquire().value());
+            auto& store = leases.back().store();
+            const std::uint64_t value = store.CompletedRevision().value() % 60000U + 1U;
+            edits[i].apply = [&store, value](ChunkState& state, std::uint64_t) {
+                store.SetBlockInState(state, 0, 0, {{"n", value}});
+                return true;
+            };
+            tables.push_back(TxnGroupTable{.store = &store, .snapshot = nullptr, .name = names[i], .reads = {}, .writer = true,
+                .edit = &edits[i]});
+        }
+        std::ranges::sort(tables, {}, [](const TxnGroupTable& table) { return table.store->store_id(); });
+        const auto term = group.Writes(0U).ServingTerm();
+        return group.Pump(0U, 1U, [&] { return group.Writes(0U).Commit(std::move(tables), 60s, request, term); });
+    };
+    const std::vector<std::string> both{PartName("world", kFirst), PartName("extra", kFirst)};
+    CommitRequestBinding request;
+    request.user = "admin";
+    request.id = {1U};
+    request.fingerprint = crypto::Sha256Of(request.id);
+    const auto decision = commit(both, &request).value();
+    const auto entry = DecodeWriteEntry(group[0].ReadyEntry(group[0].Status().last.index).payload);
+    assert(entry.tables.size() == 2U && decision.versions.size() == 2U);
+    for (std::size_t i = 0U; i < 2U; ++i) {
+        assert(entry.tables[i].name == "world" || entry.tables[i].name == "extra");
+        assert(decision.versions[i].table_name == entry.tables[i].name);
+        assert(group.catalogs[0]->FindByEpoch(entry.tables[i].epoch)->name() == PartName(entry.tables[i].name, kFirst));
+    }
+    const auto last = group[0].Status().last;
+    Refused<TableArgumentError>("uses one range", [&] { (void)commit({both[0], "t"}, nullptr); });
+    assert(group[0].Status().last == last);
+    // B applies it once more after a crash, and the result stays known by its ID.
+    group.CatchUp(0U, 1U);
+    group.Crash(1U);
+    ExpectSameRanges(group, {0U, 1U});
+    assert(commit(both, &request)->versions == decision.versions && group[0].Status().last == last);
+    group.ExpectClean(1U);
+
+    group.CatchUp(0U, 1U);
+    PlanTheSplit(leader);
+    BeginImports(leader);
+    assert(Freeze(leader));
+    HandOverAll(leader);
+    const auto after = group[0].Status().last;
+    Refused<TableArgumentError>("uses one range",
+        [&] { (void)commit({PartName("world", kLower), PartName("extra", kUpper)}, nullptr); });
+    assert(group[0].Status().last == after);
+    // Both ranges have the table, and the epochs tell them apart.
+    (void)commit({PartName("world", kLower), PartName("extra", kLower)}, nullptr);
+    group.CatchUp(0U, 1U);
+    group.Crash(1U);
+    ExpectSameRanges(group, {0U, 1U});
 }
 
 // The leadership ends while a change of parts waits for its quorum. The next
@@ -683,6 +1015,19 @@ void CopiesAndBackupsHaveTheRanges() {
             config.access_mode = mode;
             const TableCatalog refused(std::move(config));
         });
+    // Without its ranges a part would be an ordinary table, whose rows expire.
+    for (const bool empty : {false, true}) {
+        const auto broken = root / "broken";
+        std::filesystem::remove_all(broken);
+        CopyDirectory(root / "restored", broken);
+        std::filesystem::remove(broken / kRangesFileName);
+        if (empty) RangeStore(broken, ReadDataDirManifest(broken).value().data_dir_id, false).Create();
+        for (const auto mode : {AccessMode::kReadWrite, AccessMode::kReadOnly}) {
+            auto config = Standalone(broken);
+            config.access_mode = mode;
+            assert(Throws([&] { const TableCatalog refused(std::move(config)); }));
+        }
+    }
     ReplicationStartupRequest request;
     request.member = "a";
     request.endpoint = "chunks://a.example:4242/";
@@ -711,6 +1056,7 @@ void CopiesAndBackupsHaveTheRanges() {
     group.Elect(2U, 1U);
     const auto next = Of(group, 2U, 1U);
     HandOverAll(next);
+    PublishTheSplit(next);
     DropTheOldRange(next);
     group.CatchUp(2U, 0U);
     group.CatchUp(2U, 1U);
@@ -1029,6 +1375,12 @@ int main(int argc, char** argv) {
     EveryMemberKeepsTheRanges();
     WhatDoesNotFitIsRefused();
     OneEntryHasSixtyFourParts();
+    ATableWithManyRangesGoes();
+    TheFileHoldsAllRecords();
+    TheFirstRecordsWaitForTheirFile();
+    AHandoverHoldsBackTheRanges();
+    ARangeThatDoesNotServeStaysAsItIs();
+    ATransactionStaysInOneRange();
     ANewLeaderDecidesAChange();
     AFailedWriteStopsTheMember();
     CopiesAndBackupsHaveTheRanges();

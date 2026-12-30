@@ -23,6 +23,7 @@ namespace chunkdb {
 
 struct ChangeTable;
 struct DataDirManifest;
+struct DirectoryLogEntry;
 class ReplicationDirectoryLog;
 
 // The ranges that a member keeps in chunkdb.ranges, and the table directories
@@ -76,23 +77,37 @@ void CheckHeldTables(const RangeRecords& records, const HeldTables& held);
 void RequireSameParts(const RangeRecords& before, const RangeRecords& after);
 void RequireDecidedParts(const RangeRecords& before, const RangeRecords& after, std::span<const ChangeTable> tables);
 
-// Throws RangeStepRefusedError unless every range that changes names the parts
-// that it ends with by their epochs. `epochs` has those that this member serves,
-// by directory name. No member can start again with another epoch.
-void RequireNamedParts(const RangeRecords& before, const RangeRecords& after, const std::map<std::string, StoreId>& epochs);
+// Throws RangeStepRefusedError unless the parts that stay fit every range that
+// changes: a range names its parts and their parents by epoch, and no member could
+// start again with another one. `held` has the parts that this member serves.
+void RequireHeldParts(const RangeRecords& before, const RangeRecords& after, const HeldTables& held);
+
+// The range records after an entry of the log, applied here or not.
+struct FollowedRanges {
+    crypto::Sha256Digest digest{};
+    // Null where only the digest is known: before the last applied entry.
+    std::shared_ptr<const RangeRecords> records{};
+};
+// Moves them behind an entry. A member calls this before it stores the entry, so it
+// throws std::runtime_error for one that it could not apply: a change without the
+// feature range_parts in `features`, the bits of the directory by then, one that
+// does not follow the records, and one whose parts are not those that its records
+// ask for.
+void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, FollowedRanges* ranges);
 
 // The records with a new table in a map, and those without a table. A table
 // comes and goes only while no range of its map changes: this throws
 // RangeStepRefusedError with range_busy, and std::invalid_argument for a table
-// that exists or does not exist.
+// that exists or does not exist. A range that ended keeps its part of a table that
+// goes until its own data goes, so one entry has room for the drop of any table.
 [[nodiscard]] RangeRecords AddShardedTable(const RangeRecords& records, const std::string& table, const std::string& map);
 [[nodiscard]] RangeRecords RemoveShardedTable(const RangeRecords& records, const std::string& table);
 
 // Nothing without the file. Throws std::runtime_error for a damaged file and for
 // one of another directory.
 [[nodiscard]] std::optional<RangeFile> ReadRangeFile(const std::filesystem::path& root, const StoreId& directory);
-// Of the records in the file, or of no records without one.
-[[nodiscard]] crypto::Sha256Digest StoredRangesDigest(const std::filesystem::path& root, const StoreId& directory);
+// The records in the file, or no records without one.
+[[nodiscard]] FollowedRanges ReadFollowedRanges(const std::filesystem::path& root, const StoreId& directory);
 // Checks the file of a directory that no server uses against its manifest and
 // its tables. Throws std::runtime_error.
 void CheckRangeDirectory(const std::filesystem::path& root, const DataDirManifest& manifest);
@@ -100,8 +115,8 @@ void CheckRangeDirectory(const std::filesystem::path& root, const DataDirManifes
 // `finished` are applied, and later ones can be. Throws std::runtime_error.
 void CheckRangesOfLog(const std::optional<RangeFile>& file, const ReplicationDirectoryLog& log, std::uint64_t finished);
 
-// The file of a running member. One thread at a time writes it, in the order of
-// the log. Any thread reads the records.
+// The file of a running member. The entries of the log write it in their order.
+// Any thread reads the records.
 class RangeStore {
   public:
     // `required` says that the directory has range_parts, and then the file must
@@ -115,7 +130,8 @@ class RangeStore {
     // The last log entry that changed the records.
     [[nodiscard]] DirectoryLogPosition applied() const;
 
-    // Makes a file without records unless there is one. Durable afterwards.
+    // Makes a file without records unless there is one, and never replaces one.
+    // Durable afterwards.
     void Create();
     // Replaces the file, durably. Readers keep the earlier records until Publish.
     // After an exception the file can be either one, and only a restart may go on.
@@ -125,8 +141,13 @@ class RangeStore {
     void Reload(bool required);
 
   private:
+    // Under writer_.
+    void WriteFile(const RangeRecords& records, DirectoryLogPosition position);
+
     const std::filesystem::path root_;
     const StoreId directory_;
+    // Held from the look at the file to its replacement. Before mutex_.
+    std::mutex writer_;
     mutable std::mutex mutex_;
     bool exists_ = false;
     DirectoryLogPosition applied_{};

@@ -31,6 +31,8 @@ inline constexpr std::size_t kMaxLocalRanges = 16384U;
 inline constexpr std::size_t kMaxRangeChanges = 512U;
 inline constexpr std::size_t kMaxUnknownRangeRecords = 65536U;
 inline constexpr std::size_t kMaxRangeFileBytes = 64U * 1024U * 1024U;
+// Without the header and the checksum. Records that have a digest fit the file.
+inline constexpr std::size_t kMaxRangeRecordsBytes = kMaxRangeFileBytes - 44U;
 
 // An optional field of a later version. A member that does not know the type
 // keeps the bytes, because it writes the whole record again.

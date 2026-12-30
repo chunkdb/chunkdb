@@ -1811,9 +1811,10 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get(), config_.shared_durability_segment_bytes);
     if (activation) directory = read_directory();
     managed_writes_ = directory.replication_membership.has_value();
-    if (!grouped && !config_.precedes_group && (directory.features.incompat & kFeatureRangeParts) != 0U) {
+    if (!grouped && (directory.features.incompat & kFeatureRangeParts) != 0U) {
+        CheckRangeDirectory(config_.data_dir, directory);
         const auto ranges = ReadRangeFile(config_.data_dir, directory.data_dir_id);
-        if (ranges && ranges->records.cluster)
+        if (!config_.precedes_group && ranges && ranges->records.cluster)
             throw std::invalid_argument("this directory has ranges of sharded tables, which only a replication group can "
                 "keep; start chunkdb_server with --replication-create to make a new group of it");
     }
@@ -2312,6 +2313,9 @@ void TableCatalog::OpenExistingTables() {
     std::string mismatches;
     for (const auto& [name, dir] : found) {
         auto table = ReadTableToOpen(name, dir);
+        // Without its range nothing says what may be done with it.
+        if (table.manifest.part && !managed_writes_ && !config_.precedes_group)
+            throw std::runtime_error("'" + name + "' is a part of a sharded table, which only a replication group can keep");
         const auto& epoch = table.manifest.store_id;
         if (!epochs.insert(epoch).second)
             throw std::runtime_error("duplicate table epoch " + StoreIdHex(epoch) + " in tables/ (table '" + name + "')");
@@ -3480,6 +3484,9 @@ void TableCatalog::CreateIndex(std::string_view table_name, std::string name, st
         return PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix, captured);
     };
     if (managed_writes_ && leader_term != 0U) {
+        // Before every member scans the part.
+        if (const auto table = Find(table_name); table && table->part() != nullptr)
+            replication_group_->writes->RequireServingRange(*table->part());
         replication_group_->writes->CreateIndex(leader_term, prepare, refresh);
         return;
     }

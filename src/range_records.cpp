@@ -640,7 +640,7 @@ std::vector<RangeRecordImage> TakeImages(Reader& input) {
 Bytes EncodeImages(const std::vector<RangeRecordImage>& images) {
     Bytes out;
     for (const auto& image : images) PutImage(out, image);
-    if (out.size() > kMaxRangeFileBytes) Refuse("the records are too large");
+    if (out.size() > kMaxRangeRecordsBytes) Refuse("the records are too large");
     return out;
 }
 
@@ -763,7 +763,6 @@ std::vector<std::uint8_t> EncodeRangeFile(const RangeFile& file) {
     const auto records = EncodeImages(Images(file.records));
     out.insert(out.end(), records.begin(), records.end());
     WriteLe32(out, Crc32(out));
-    if (out.size() > kMaxRangeFileBytes) Refuse("the file is too large");
     return out;
 }
 
