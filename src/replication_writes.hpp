@@ -384,9 +384,10 @@ class ReplicationWrites {
     // first. Whether it did.
     bool YieldLeadership(std::stop_token stop = {});
     // Returns once `reached` is true after an entry with slot positions. `reached`
-    // can lease a table. Throws the refusal when this term is over or the wait
-    // limit has passed.
-    void AwaitSlotProgress(std::uint64_t term, const std::function<bool()>& reached);
+    // can lease a table. Throws the refusal when this term is over, the wait limit
+    // has passed or the server stops. A takeover has ended the old watch by then, so
+    // the stop of its statement alone would come too late.
+    void AwaitSlotProgress(std::uint64_t term, const std::function<bool()>& reached, std::stop_token server_stop = {});
     // Waits until no change of a whole table runs beside the applying thread.
     // False if `stop` ended the wait.
     bool AwaitTableChange(std::stop_token stop = {});
