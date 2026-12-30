@@ -116,7 +116,7 @@ void EndWithParent() {
 }
 
 // What a test with several servers does now, so that a timeout says where it was.
-void Step(const std::string& text) {
+[[maybe_unused]] void Step(const std::string& text) {
     std::fprintf(stderr, "step: %s\n", text.c_str());
     std::fflush(stderr);
 }
