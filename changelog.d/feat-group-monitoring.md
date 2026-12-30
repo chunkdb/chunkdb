@@ -1,0 +1,4 @@
+- Report the state of a replication group member in SHOW METRICS and `chunkdb_exporter`: role, term, leader changes, fences, voters, failures tolerated, log positions, the lag of each member, copies of the directory and undecided writes. (#487)
+- Check whether a server serves reads or takes writes with `chunkdb_exporter --check read` and `--check write`, and in the image with `chunkdb-healthcheck read` and `write`. The check needs a user without rights, and it reads the password from a file. (#487)
+- Answer `HELLO 3` without a user at once while a group member waits to install a copy of the leader's directory, so that a health check does not take it for dead. (#487)
+- Add Grafana dashboards and Prometheus alerts for a server and for a replication group under `monitoring/`. (#487)

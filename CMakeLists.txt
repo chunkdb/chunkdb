@@ -143,6 +143,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/feature_flags.cpp
     src/feature_activation_records.cpp
     src/replication_group.cpp
+    src/replication_metrics.cpp
     src/replication_election.cpp
     src/file_layout.cpp
     src/geometry.cpp
@@ -957,6 +958,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME replication_backup COMMAND chunkdb_replication_backup_test)
     set_tests_properties(replication_backup PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_group_monitoring_test tests/group_monitoring_tests.cpp
+        src/exporter_client.cpp src/chunk_connection.cpp src/replication_receiver.cpp src/server_socket.cpp)
+    target_link_libraries(chunkdb_group_monitoring_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_group_monitoring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME group_monitoring COMMAND chunkdb_group_monitoring_test ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(group_monitoring PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_replication_copy_test tests/replication_copy_tests.cpp)
     target_link_libraries(chunkdb_replication_copy_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1721,6 +1729,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
         chunkdb_replication_copy_test
+        chunkdb_group_monitoring_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1886,6 +1895,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_changes
         replication_backup
         replication_copy
+        group_monitoring
         migrations_engine
         feed_slot_records
         feed_archive_reader

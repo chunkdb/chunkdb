@@ -121,6 +121,9 @@ struct ReplicationElection::State {
     Role role = Role::kFollower;
     // Zero while unknown.
     MemberIdentity leader{};
+    // The term of the last known leader, and how often it changed.
+    std::uint64_t led_term = 0;
+    std::uint64_t leader_changes = 0;
     // Another member said that the group took this one out.
     bool removed = false;
     bool enabled;
@@ -333,9 +336,16 @@ struct ReplicationElection::State {
         if (synchronous && role == Role::kLeader && enabled) DropUnwritten();
         role = Role::kFollower;
         leader = identity;
+        NoteLeader();
         Unmark(&Peer::voted);
         Unmark(&Peer::contact);
         NotifyAll();
+    }
+    // One term has one leader at most.
+    void NoteLeader() {
+        if (leader == MemberIdentity{} || led_term == Hard().term) return;
+        if (led_term != 0U) ++leader_changes;
+        led_term = Hard().term;
     }
     void NotifyAll() {
         changed.notify_all();
@@ -682,6 +692,7 @@ struct ReplicationElection::State {
         Stage(Kind::kTermStart, boundaries.back().members);
         role = Role::kLeader;
         leader = local;
+        NoteLeader();
         Unmark(&Peer::contact);
         round_start = now();
         ResetDeadline();
@@ -707,6 +718,11 @@ struct ReplicationElection::State {
         Unmark(&Peer::voted);
         ResetDeadline();
         Elect();
+    }
+
+    bool WantsDirectory() const {
+        return enabled && wanted && wanted->leader == leader && wanted->term == Hard().term &&
+            wanted->position.index > committed;
     }
 
     std::string_view Fence(std::uint64_t session_term) const {
@@ -860,9 +876,7 @@ std::optional<crypto::Sha256Digest> ReplicationElection::AppliedCut(DirectoryLog
 std::optional<ElectionDirectory> ReplicationElection::WantedDirectory() const {
     const auto& s = *state_;
     std::lock_guard lock(s.mutex);
-    if (!s.enabled || !s.wanted || s.wanted->leader != s.leader || s.wanted->term != s.Hard().term ||
-            s.wanted->position.index <= s.committed) return std::nullopt;
-    return s.wanted;
+    return s.WantsDirectory() ? s.wanted : std::nullopt;
 }
 
 std::shared_ptr<const ReplicationGenesis> ReplicationElection::InstallDirectory(const ElectionDirectory& source,
@@ -952,6 +966,8 @@ ElectionStatus ReplicationElection::Status() const {
     status.serving = s.Fence(s.Hard().term).empty();
     status.deadline = s.deadline;
     status.synchronous = s.synchronous;
+    status.leader_changes = s.leader_changes;
+    status.wants_directory = s.WantsDirectory();
     if (!s.enabled) return status;
     status.durable = s.Durable();
     status.applied_durable = s.log.applied();

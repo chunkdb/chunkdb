@@ -25,6 +25,10 @@ printf 'openssl %s\n' "$*" > "$RECORD"
 cat > "$INPUT"
 cat "$REPLY"
 STUB
+stub chunkdb_exporter <<'STUB'
+printf 'chunkdb_exporter %s\n' "$*" > "$RECORD"
+exit "$STATUS"
+STUB
 # Absent on macOS.
 stub timeout <<'STUB'
 shift
@@ -44,11 +48,12 @@ CHUNKDB_DURABILITY="" entry "--auth none" --auth none
 CHUNKDB_DURABILITY=fsync-wal entry "--auth none --durability fsync-wal" --auth none
 CHUNKDB_DURABILITY=fsync-wal entry "--auth none --durability relaxed" --auth none --durability relaxed
 
+check=() # arguments of the health check before its file
 health() { # expected exit status, expected command, then the server's arguments
     local expected=$1 command=$2 status=0
     shift 2
     printf '%s\0' chunkdb_server "$@" > "$tmp/cmdline"
-    sh "$scripts/healthcheck.sh" "$tmp/cmdline" || status=$?
+    sh "$scripts/healthcheck.sh" ${check[@]+"${check[@]}"} "$tmp/cmdline" || status=$?
     [[ "$status" == "$expected" ]] || fail "exit $status instead of $expected for: $*"
     [[ "$(cat "$RECORD")" == "$command" ]] || fail "expected '$command', got '$(cat "$RECORD")'"
 }
@@ -80,4 +85,28 @@ health 1 "nc -w 2 127.0.0.1 4242" --listen-uri chunk://0.0.0.0:4242/
 health 1 "openssl s_client -quiet -connect 127.0.0.1:4242" --listen-uri chunks://0.0.0.0:4242/
 STATUS=1
 health 1 "nc -w 1 127.0.0.1 4242" --listen-uri chunks://0.0.0.0:4242/ --proxy-protocol v2
+
+# The checks that log in. The password never is an argument.
+unset CHUNKDB_HEALTH_URI CHUNKDB_HEALTH_USER CHUNKDB_HEALTH_PASSWORD_FILE CHUNKDB_HEALTH_CA_FILE
+STATUS=0
+check=(live)
+printf '%%18\r\n' > "$REPLY"
+health 0 "nc -w 2 127.0.0.1 4242"
+check=(read)
+health 0 "chunkdb_exporter --check read --uri chunk://127.0.0.1:4242/ --timeout-ms 2000" --auth none
+export CHUNKDB_HEALTH_USER=probe CHUNKDB_HEALTH_PASSWORD_FILE=/run/probe
+health 0 "chunkdb_exporter --check read --uri chunk://probe@[::1]:5000/ --timeout-ms 2000 --password-file /run/probe" \
+    --listen-uri "chunk://[::]:5000/"
+check=(write)
+export CHUNKDB_HEALTH_CA_FILE=/run/ca.pem
+health 0 "chunkdb_exporter --check write --uri chunks://probe@127.0.0.1:4242/ --timeout-ms 2000 --password-file /run/probe --tls-ca-file /run/ca.pem" \
+    --listen-uri chunks://0.0.0.0:4242/
+: > "$RECORD"
+health 1 "" --listen-uri chunk://0.0.0.0:4242/ --proxy-protocol v2
+export CHUNKDB_HEALTH_URI=chunks://probe@a.example:4242/
+health 0 "chunkdb_exporter --check write --uri chunks://probe@a.example:4242/ --timeout-ms 2000 --password-file /run/probe --tls-ca-file /run/ca.pem" \
+    --listen-uri chunks://0.0.0.0:4242/ --proxy-protocol v2
+# Docker reserves every status above 1.
+STATUS=2
+health 1 "chunkdb_exporter --check write --uri chunks://probe@a.example:4242/ --timeout-ms 2000 --password-file /run/probe --tls-ca-file /run/ca.pem"
 echo "docker scripts tests passed"

@@ -1888,6 +1888,7 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     tables_lock.unlock();
     group->election->FinishInstall();
     group->recovery_required = false;
+    group->snapshots_installed.fetch_add(1U, std::memory_order_relaxed);
     if (writes) {
         writes->NotifyDefinitions({}, true);
         writes->NotifyDefinitions({}, false);

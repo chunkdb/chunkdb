@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -88,6 +89,10 @@ struct ElectionPeerStatus {
     bool needs_snapshot = false;
 };
 
+// Every value of ElectionStatus::role. The metrics have a sample for each.
+inline constexpr std::array<std::string_view, 6U> kElectionRoles{
+    "follower", "candidate", "leader", "learner", "removed", "fenced"};
+
 struct ElectionStatus {
     ReplicationTermVote state{};
     // Name of the member that got the vote, or its identity in hex if it left.
@@ -111,6 +116,11 @@ struct ElectionStatus {
     // How many more voters can fail now without a stop of the writes. On the
     // leader only.
     std::optional<std::uint64_t> failures_tolerated{};
+    // How often this member learned of a leader in another term than that of
+    // the leader before, since its start.
+    std::uint64_t leader_changes = 0;
+    // This member needs a copy of the leader's directory.
+    bool wants_directory = false;
 };
 
 struct ElectionPeer {

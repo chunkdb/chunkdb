@@ -35,6 +35,7 @@
 #include "table_indexes.hpp"
 #include "returning.hpp"
 #include "replication_group.hpp"
+#include "replication_metrics.hpp"
 #include "replication_peer_secret.hpp"
 #include "replication_writes.hpp"
 #include "txn_requests.hpp"
@@ -440,6 +441,13 @@ bool PeerContact(const SessionState& session, std::string_view line) {
     const auto request = TakeRequestWord(line);
     return Protocol::CommandEquals(request, "APPEND") || Protocol::CommandEquals(request, "VOTE");
 }
+
+// HELLO 3 alone, as a health check sends it. Where logins need a user, its
+// answer needs nothing of the directory.
+bool BareGreeting(std::string_view line) {
+    return Protocol::CommandEquals(TakeRequestWord(line), "HELLO") && TakeRequestWord(line) == "3" &&
+        TakeRequestWord(line).empty();
+}
 }  // namespace
 
 bool CommandEngine::PeerConnection(const SessionState& session) noexcept {
@@ -458,8 +466,10 @@ std::string CommandEngine::ExecutePlanned(
     std::shared_lock<BackupMaintenanceGate> publication;
     // An install that waits for a long statement holds new ones back. Behind
     // it, this member would hear no heartbeat and depose a healthy leader.
+    // A health check would take it for dead.
     if (const auto* group = catalog_->replication_group();
-            group && !(group->election && PeerContact(session, line))) {
+            group && !(group->election && PeerContact(session, line)) &&
+            !(config_.require_auth && !session.greeted && BareGreeting(line))) {
         publication = std::shared_lock(group->publication);
         if (group->recovery_required)
             return Protocol::Error("INVALID_ARGUMENT", "restart required after incomplete replication publication",
@@ -1563,9 +1573,10 @@ std::string CommandEngine::RenderMetrics() const {
         if (at != states.end() && at->table == fence.table) at->fenced = true;
         else states.insert(at, MetricsRegistry::TableState{.table = fence.table, .fenced = true, .slot_frontier_frozen = std::nullopt});
     }
+    const auto* const group = catalog_->replication_group();
     return metrics_->RenderPrometheus(tables, static_cast<std::size_t>(catalog_->resources()->LoadedChunkCount()),
                catalog_->resources().get(), expiry) +
-        MetricsRegistry::RenderTableStates(states);
+        MetricsRegistry::RenderTableStates(states) + (group ? RenderReplicationMetrics(*group) : std::string());
 }
 
 

@@ -1,0 +1,165 @@
+#include "replication_metrics.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <string_view>
+#include <utility>
+
+#include "chunkdb/chunk_store.hpp"
+#include "chunkdb/metrics.hpp"
+#include "replication_writes.hpp"
+#include "store_manifest.hpp"
+
+namespace chunkdb {
+namespace {
+
+class MetricsText {
+  public:
+    void Family(std::string_view name, std::string_view help, std::string_view type = "gauge") {
+        name_ = name;
+        text_ += "# HELP ";
+        text_ += name_;
+        text_ += ' ';
+        text_ += help;
+        text_ += "\n# TYPE ";
+        text_ += name_;
+        text_ += ' ';
+        text_ += type;
+        text_ += '\n';
+    }
+    // Of the last family.
+    void Sample(std::uint64_t value, std::string_view labels = {}) {
+        text_ += name_;
+        if (!labels.empty()) {
+            text_ += '{';
+            text_ += labels;
+            text_ += '}';
+        }
+        text_ += ' ';
+        text_ += std::to_string(value);
+        text_ += '\n';
+    }
+    void Gauge(std::string_view name, std::string_view help, std::uint64_t value) {
+        Family(name, help);
+        Sample(value);
+    }
+    [[nodiscard]] std::string Take() { return std::move(text_); }
+
+  private:
+    std::string name_{};
+    std::string text_{};
+};
+
+std::string Label(std::string_view name, std::string_view value) {
+    return std::string(name) + "=\"" + MetricsRegistry::EscapeLabelValue(value) + '"';
+}
+
+// A voter and the member that replaces it have one name, so the identity
+// keeps their samples apart.
+std::string MemberLabels(std::string_view name, const MemberIdentity& identity) {
+    return Label("member_id", name) + ',' + Label("identity", StoreIdHex(identity));
+}
+
+void AppendMembers(MetricsText& text, const GroupMembers& members) {
+    const auto count = [&](const auto& selects) {
+        return static_cast<std::uint64_t>(std::ranges::count_if(members.members, selects));
+    };
+    text.Family("chunkdb_group_members", "Members of the committed configuration, by kind.");
+    text.Sample(count([](const MemberRecord& member) { return member.voter; }), "kind=\"voter\"");
+    text.Sample(count([](const MemberRecord& member) { return member.incoming; }), "kind=\"incoming_voter\"");
+    text.Sample(count([](const MemberRecord& member) { return !member.voter && !member.incoming; }), "kind=\"learner\"");
+}
+
+// What the leader knows of the others.
+void AppendPeers(MetricsText& text, const ElectionStatus& status) {
+    const auto family = [&](std::string_view name, std::string_view help, const auto& value) {
+        text.Family(name, help);
+        for (const auto& peer : status.peers)
+            if (const std::optional<std::uint64_t> sample = value(peer))
+                text.Sample(*sample, MemberLabels(peer.member, peer.identity));
+    };
+    using Peer = ElectionPeerStatus;
+    family("chunkdb_group_member_connected", "Whether the leader has a session at the endpoint of the member.",
+        [](const Peer& peer) { return peer.connected ? 1U : 0U; });
+    family("chunkdb_group_member_matched_index", "Last log entry that the member confirmed to this leader.",
+        [](const Peer& peer) { return peer.matched; });
+    family("chunkdb_group_member_applied_index", "Last log entry that the tables of the member had in its last answer.",
+        [](const Peer& peer) { return peer.applied; });
+    // Zero means that this leader has no answer yet, not a member that lacks
+    // the whole log.
+    family("chunkdb_group_member_lag_entries", "Committed entries that the tables of the member lacked in its last answer.",
+        [&](const Peer& peer) -> std::optional<std::uint64_t> {
+            if (peer.applied == 0U) return std::nullopt;
+            return status.committed.index - std::min(peer.applied, status.committed.index);
+        });
+    family("chunkdb_group_member_needs_snapshot", "Whether the member needs a copy of the leader's directory.",
+        [](const Peer& peer) { return peer.needs_snapshot ? 1U : 0U; });
+}
+
+}  // namespace
+
+ReplicationGroupView ViewReplicationGroup(const ReplicationGroup& group) {
+    ReplicationGroupView view;
+    // Before the election's position, which can only be ahead of it then.
+    if (group.writes) view.applied = group.writes->Applied();
+    if (group.election) {
+        view.status = group.election->Status();
+        view.term = view.status->state.term;
+        view.committed = view.status->committed;
+        view.members = *view.status->members;
+    } else {
+        view.term = group.term;
+        view.committed = group.committed;
+        if (group.membership) view.members = FoundingMembers(*group.membership);
+    }
+    if (!group.writes && view.committed) view.applied = view.committed->index;
+    return view;
+}
+
+std::string RenderReplicationMetrics(const ReplicationGroup& group) {
+    const auto view = ViewReplicationGroup(group);
+    const auto& status = view.status;
+    MetricsText text;
+    if (const auto& membership = group.membership) {
+        text.Family("chunkdb_group_info", "The replication group and this member. Always 1.");
+        text.Sample(1U, Label("group_id", StoreIdHex(membership->group)) + ',' +
+            MemberLabels(membership->local_member, membership->identity));
+    }
+    text.Gauge("chunkdb_group_writes_fenced", "Whether this member refuses writes. 0 only on a leader with a quorum.",
+        !status || !status->serving ? 1U : 0U);
+    text.Gauge("chunkdb_group_elections_fenced", "Whether this member takes no part in elections, by its flags or after a failure.",
+        !status || !status->enabled ? 1U : 0U);
+    if (view.term) text.Gauge("chunkdb_group_term", "Persisted term of this member.", *view.term);
+    if (group.membership) AppendMembers(text, view.members);
+    if (view.committed) {
+        text.Gauge("chunkdb_group_commit_index", "Last log entry that this member knows as committed.", view.committed->index);
+        text.Gauge("chunkdb_group_applied_index", "Last log entry that the tables of this member have.", view.applied);
+    }
+    if (!status) return text.Take();
+
+    text.Family("chunkdb_group_role", "1 for the role of this member and 0 for the others.");
+    for (const auto role : kElectionRoles) text.Sample(role == status->role ? 1U : 0U, Label("role", role));
+    text.Family("chunkdb_group_leader_changes_total", "Leaders in a new term that this member followed or became after its first one.",
+        "counter");
+    text.Sample(status->leader_changes);
+    text.Gauge("chunkdb_group_last_index", "End of the log of this member, with entries that are not committed.", status->last.index);
+    text.Gauge("chunkdb_group_snapshot_needed", "Whether this member needs a copy of the leader's directory.",
+        status->wants_directory ? 1U : 0U);
+    text.Family("chunkdb_group_snapshot_transfers_total", "Copies of a leader's directory for this member, by outcome.", "counter");
+    text.Sample(group.snapshots_installed.load(std::memory_order_relaxed), "outcome=\"installed\"");
+    text.Sample(group.snapshots_failed.load(std::memory_order_relaxed), "outcome=\"failed\"");
+    if (!status->synchronous) return text.Take();
+
+    text.Gauge("chunkdb_group_durable_index", "Last log entry that this member has synced.", status->durable);
+    text.Gauge("chunkdb_group_applied_durable_index", "Last log entry that the tables of this member hold durably.",
+        status->applied_durable);
+    if (group.writes)
+        text.Gauge("chunkdb_group_undecided_writes", "Entries of this leader that no quorum has decided yet.",
+            static_cast<std::uint64_t>(group.writes->Pending()));
+    if (status->failures_tolerated)
+        text.Gauge("chunkdb_group_failures_tolerated", "Voters that can fail now before writes stop.", *status->failures_tolerated);
+    AppendPeers(text, *status);
+    return text.Take();
+}
+
+}  // namespace chunkdb
