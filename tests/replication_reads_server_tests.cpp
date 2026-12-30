@@ -48,6 +48,8 @@ std::shared_ptr<IdleIo> FeedDeliveryTestAccess::Transport(ChunkServer& server) {
 std::shared_ptr<ServerByteBudget> FeedDeliveryTestAccess::BlockSyntaxBudget(ChunkServer& server) {
     return Transport(server)->block_syntax_budget_;
 }
+// A server listens before it has its transport. So a test connects first: a
+// login that ended shows that the transport runs.
 struct IdleTransportTestAccess {
     using Pool = std::shared_ptr<server_detail::ConnectionByteBudget>;
     static constexpr std::size_t kWaits = IdleIo::kReadWaitBytes;
@@ -396,9 +398,9 @@ void FramesQueueForTheirCredit() {
     group.Elect(0U, 1U);
     group.CatchUp(0U, 2U);
     const Server server(group, 2U);
-    const auto input = Access::Input(*server);
     const auto first = server.Connect();
     const auto second = server.Connect();
+    const auto input = Access::Input(*server);
     constexpr std::size_t kFrame = 2097152U;
     auto taken = input->TryAcquire(kDataBytes - kFrame / 2U);
     assert(taken);
@@ -641,17 +643,23 @@ void WhoeverGetsTheAnswerConfirms() {
 }  // namespace
 
 int main() {
-    EveryReplyFormHasItsPosition();
-    AWaitKeepsTheOrderOfAPipeline();
-    AWaitEndsWithItsClient();
-    AStopEndsEveryWait();
-    WaitsAreBoundedApartFromOthers();
-    FramesAreChargedByTheirLength();
-    ACopyIsPlannedByItsSource();
-    FramesQueueForTheirCredit();
-    AWaitLeavesTheSyntaxCache();
-    ThePipelineWaitsForLineCredit();
-    APlainClientLeaves();
-    WhoeverGetsTheAnswerConfirms();
+    // A crash leaves no other trace of the place.
+    const auto run = [](const char* name, void (*test)()) {
+        std::fprintf(stderr, "RUN %s\n", name);
+        std::fflush(stderr);
+        test();
+    };
+    run("EveryReplyFormHasItsPosition", EveryReplyFormHasItsPosition);
+    run("AWaitKeepsTheOrderOfAPipeline", AWaitKeepsTheOrderOfAPipeline);
+    run("AWaitEndsWithItsClient", AWaitEndsWithItsClient);
+    run("AStopEndsEveryWait", AStopEndsEveryWait);
+    run("WaitsAreBoundedApartFromOthers", WaitsAreBoundedApartFromOthers);
+    run("FramesAreChargedByTheirLength", FramesAreChargedByTheirLength);
+    run("ACopyIsPlannedByItsSource", ACopyIsPlannedByItsSource);
+    run("FramesQueueForTheirCredit", FramesQueueForTheirCredit);
+    run("AWaitLeavesTheSyntaxCache", AWaitLeavesTheSyntaxCache);
+    run("ThePipelineWaitsForLineCredit", ThePipelineWaitsForLineCredit);
+    run("APlainClientLeaves", APlainClientLeaves);
+    run("WhoeverGetsTheAnswerConfirms", WhoeverGetsTheAnswerConfirms);
     return 0;
 }
