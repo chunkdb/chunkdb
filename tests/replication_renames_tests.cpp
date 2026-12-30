@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "backup.hpp"
+#include "backup_metadata_test_access.hpp"
 #include "catalog_feed.hpp"
 #include "checkpoint.hpp"
 #include "child_process.hpp"
@@ -663,12 +664,10 @@ void AMemberThatCannotMoveStops() {
 // Stops a backup after its cut, until the test lets it go.
 class HeldBackup final : public BackupTestHook {
   public:
-    explicit HeldBackup(TableCatalog& catalog, std::string table = "t") : catalog_(catalog), table_(std::move(table)) {
-        catalog_.SetBackupHookForTests(this);
-    }
+    explicit HeldBackup(TableCatalog& catalog) : catalog_(catalog) { catalog_.SetBackupHookForTests(this); }
     ~HeldBackup() override { catalog_.SetBackupHookForTests(nullptr); }
     void Run(Point point, std::string_view table, std::uint64_t) override {
-        if (point != Point::kAfterCut || table != table_) return;
+        if (point != Point::kAfterCut || table != "t") return;
         std::unique_lock lock(mutex_);
         reached_ = true;
         changed_.notify_all();
@@ -686,7 +685,6 @@ class HeldBackup final : public BackupTestHook {
 
   private:
     TableCatalog& catalog_;
-    const std::string table_;
     std::mutex mutex_;
     std::condition_variable changed_;
     bool reached_ = false;
@@ -801,10 +799,26 @@ void EveryMoveRaisesTheVersions() {
     ExpectSameNames(group, {0U, 1U, 2U});
 }
 
-// A swap waits for a backup or a statement on its second table. An entry for
-// the first one, whose statement gave up, is applied meanwhile.
+// Neither table is closed, also not by a statement that still waits.
+void ExpectOpen(const Cluster& group, std::size_t member, const std::array<std::string, 2U>& tables) {
+    for (const auto& table : tables) assert(group.catalogs[member]->Require(table)->TryAcquire().has_value());
+}
+
+// A swap waits for the pin of one table or for a statement on it. An entry for
+// the other one, whose statement gave up, is applied meanwhile. A backup keeps
+// the swap out before that, so the pin here is like that of an index scan.
 void AWaitingSwapHoldsUpNoEntry() {
+    struct Case {
+        std::string held;
+        std::string other;
+        bool pinned;
+    };
+    std::vector<Case> cases;
     for (const bool pinned : {true, false}) {
+        cases.push_back({"words", "t", pinned});
+        cases.push_back({"t", "words", pinned});
+    }
+    for (const auto& item : cases) {
         Cluster group;
         group.options.quorum_timeout = 1ms;
         group.Open(0U);
@@ -812,43 +826,37 @@ void AWaitingSwapHoldsUpNoEntry() {
         group.CatchUp(0U, 1U);
         Session s(group.catalogs[0]);
         Session writer(group.catalogs[0]);
-        const auto epoch = EpochOf(group, 0U, "t");
-        const auto backup = std::filesystem::canonical(group.temp.path()) / "backup";
-        ReachedPoint waits(*group.catalogs[0], MigrationTestHook::Point::kBeforeTableExclusive, "words");
-        HeldBackup held(*group.catalogs[0], "words");
-        std::future<void> copying;
+        const auto epoch = EpochOf(group, 0U, item.other);
+        const auto table = group.catalogs[0]->Require(item.held);
+        std::optional<decltype(BackupTestAccess::Pin(*table))> pin;
         std::optional<Table::Lease> lease;
-        if (pinned) {
-            copying = std::async(std::launch::async, [&] { (void)group.catalogs[0]->BackupTo(backup, {}); });
-            held.Wait();
+        if (item.pinned) {
+            pin.emplace(BackupTestAccess::Pin(*table));
         } else {
-            auto acquired = group.catalogs[0]->Require("words")->Acquire();
+            auto acquired = table->Acquire();
             lease.emplace(std::move(acquired.value()));
         }
-        ExpectPart(writer.Run("SET BLOCK 0 0 IN t n = 5"), "OUTCOME_UNKNOWN");
+        ExpectPart(writer.Run("SET BLOCK 0 0 IN " + item.other + " n = 5"), "OUTCOME_UNKNOWN");
         assert(group.Writes(0U).Pending() == 1U);
-        const auto swap = [&] { return s.Run("SWAP TABLES t, words"); };
-        std::future<std::string> reply;
-        if (pinned) {
-            reply = std::async(std::launch::async, swap);
-            waits.Wait();
-        } else {
-            reply = test::RunUntilWaiting(test::WaitPoint::kLeases, swap);
-        }
+        auto reply = test::RunUntilWaiting(item.pinned ? test::WaitPoint::kTablePins : test::WaitPoint::kLeases,
+            [&] { return s.Run("SWAP TABLES t, words"); });
+        // No table is closed while the other one still has a pin.
+        if (item.pinned) ExpectOpen(group, 0U, {"t", "words"});
         ExpectInTime([&] { group.Commit(0U, 1U); });
         assert(group.Writes(0U).Pending() == 0U && reply.wait_for(0s) == std::future_status::timeout);
-        // The backup of the other table keeps nobody from this one.
-        if (pinned) Expect(writer.Run("GET BLOCK 0 0 FROM t"), Row(5U));
+        if (item.pinned) {
+            ExpectOpen(group, 0U, {"t", "words"});
+            ExpectPart(writer.Run("GET BLOCK 0 0 FROM " + item.other), "\r\n:5\r\n");
+        }
         lease.reset();
-        held.Release();
+        pin.reset();
         group.Pump(0U, 1U, [&] {
             reply.wait();
             return true;
         });
         Expect(reply.get(), "+OK\r\n");
-        if (pinned) copying.get();
-        Expect(s.Run("GET BLOCK 0 0 FROM words"), Row(5U));
-        assert(EpochOf(group, 0U, "words") == epoch);
+        ExpectPart(s.Run("GET BLOCK 0 0 FROM " + item.held), "\r\n:5\r\n");
+        assert(EpochOf(group, 0U, item.held) == epoch);
         group.CatchUp(0U, 1U);
         ExpectSameNames(group, {0U, 1U});
     }
@@ -861,23 +869,20 @@ void AWaitingSwapDoesNotStopAnOldLeader() {
     group.Elect(0U, 1U);
     group.CatchUp(0U, 1U);
     Session s(group.catalogs[0]);
-    const auto backup = std::filesystem::canonical(group.temp.path()) / "backup";
-    ReachedPoint waits(*group.catalogs[0], MigrationTestHook::Point::kBeforeTableExclusive, "words");
-    HeldBackup held(*group.catalogs[0], "words");
-    auto copying = std::async(std::launch::async, [&] { (void)group.catalogs[0]->BackupTo(backup, {}); });
-    held.Wait();
-    auto reply = std::async(std::launch::async, [&] { return s.Run("SWAP TABLES t, words"); });
-    waits.Wait();
+    const auto table = group.catalogs[0]->Require("words");
+    std::optional<decltype(BackupTestAccess::Pin(*table))> pin;
+    pin.emplace(BackupTestAccess::Pin(*table));
+    auto reply = test::RunUntilWaiting(test::WaitPoint::kTablePins, [&] { return s.Run("SWAP TABLES t, words"); });
     group.Elect(1U, 2U);
     Session next(group.catalogs[1]);
     (void)Revision(group.Write(1U, 2U, next, "SET BLOCK 0 0 IN t n = 6"));
     ExpectInTime([&] { group.CatchUp(1U, 0U); });
     assert(reply.wait_for(0s) == std::future_status::timeout);
+    ExpectOpen(group, 0U, {"t", "words"});
     Session member(group.catalogs[0]);
     Expect(member.Run("GET BLOCK 0 0 FROM t"), Row(6U));
-    held.Release();
+    pin.reset();
     ExpectPart(reply.get(), "INVALID_ARGUMENT reason=not_leader leader_id=b");
-    copying.get();
     // Both tables take entries again.
     (void)Revision(group.Write(1U, 2U, next, "SET BLOCK 0 0 IN words n = 7"));
     Expect(group.Write(1U, 2U, next, "SWAP TABLES t, words"), "+OK\r\n");
@@ -911,6 +916,9 @@ void CopiesAndMovesBesideAChange() {
         Session s(group.catalogs[0]);
         Session writer(group.catalogs[0]);
         (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN other n = 8"));
+        // A chunk that a move empties has no version to compare.
+        for (const char* const table : {"t", "other"})
+            (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 3 3 IN " + std::string(table) + " n = 5"));
         // A copy waits for the table with the lower epoch if both are closed.
         const bool source = !item.swap || EpochOf(group, 0U, "t") < EpochOf(group, 0U, "other");
         ReachedPoint waits(*group.catalogs[0], MigrationTestHook::Point::kBeforeTxnLeaseWait, source ? "t" : "other");
@@ -972,6 +980,8 @@ void MovesUnderConstantSwaps() {
     Session names(group.catalogs[0]);
     Session writer(group.catalogs[0]);
     (void)Revision(group.Write(0U, 1U, names, "SET BLOCK 0 0 IN other n = 1"));
+    for (const char* const table : {"t", "other"})
+        (void)Revision(group.Write(0U, 1U, names, "SET BLOCK 3 3 IN " + std::string(table) + " n = 5"));
     group.Pump(0U, 1U, [&] {
         const auto changes = std::async(std::launch::async, [&] {
             for (unsigned int i = 0U; i < 8U; ++i)

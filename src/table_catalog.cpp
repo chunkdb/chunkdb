@@ -1410,6 +1410,9 @@ std::array<std::shared_ptr<ChunkStore>, 2U> Table::BeginExclusivePair(Table& fir
     for (;;) {
         for (auto* const table : tables) {
             std::unique_lock lock(table->mutex_);
+#ifdef CHUNKDB_FAILPOINTS
+            if (!unpinned(*table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
+#endif
             if (!table->cv_.wait(lock, cancelled, [&] {
                     return unpinned(*table) || table->feed_cleanup_failed_.load(std::memory_order_acquire);
                 }) || cancelled.stop_requested()) {
