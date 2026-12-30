@@ -1,0 +1,2 @@
+- Put EXPLAIN in front of GET BLOCKS, GET AREA, SCAN CHUNKS or AGGREGATE to see whether the read uses an index, its bounds and residual condition, or why it is a scan and whether it needs ALLOW SCAN. The read does not run. (#493)
+- Advertise `explain` in HELLO. (#493)
