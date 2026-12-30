@@ -198,6 +198,10 @@ class ReplicationGroup {
     std::shared_ptr<const ReplicationGenesis> inventory{};
     // Set for a directory with synchronous writes.
     std::shared_ptr<ReplicationWrites> writes{};
+    // Copies of a leader's directory that this member installed since its
+    // start, and tries that failed.
+    std::atomic<std::uint64_t> snapshots_installed{0U};
+    mutable std::atomic<std::uint64_t> snapshots_failed{0U};
 
     // For a session that proved the peer secret on a bound connection. It holds
     // the ticket for the lifetime of the connection. `member` is the encoded

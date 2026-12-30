@@ -11,7 +11,7 @@ shift
 targets=("$@")
 if [ "${#targets[@]}" -eq 0 ]; then
   targets=(cql request chunk_form wal image manifest slots migrations backup
-    users index_manifest txn_intent wal_archive coordinate_index commit_group commit_owner replication)
+    users index_manifest txn_intent wal_archive coordinate_index commit_group commit_owner replication ranges)
 fi
 
 cmake -S . -B build/fuzz -DCMAKE_CXX_COMPILER="${CXX:-clang++}" \

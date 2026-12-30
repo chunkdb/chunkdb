@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -90,6 +91,10 @@ struct ElectionPeerStatus {
     bool needs_snapshot = false;
 };
 
+// Every value of ElectionStatus::role. The metrics have a sample for each.
+inline constexpr std::array<std::string_view, 7U> kElectionRoles{
+    "follower", "candidate", "leader", "learner", "joining", "removed", "fenced"};
+
 struct ElectionStatus {
     ReplicationTermVote state{};
     // Name of the member that got the vote, or its identity in hex if it left.
@@ -102,9 +107,14 @@ struct ElectionStatus {
     // The members at the committed position.
     std::shared_ptr<const GroupMembers> members{};
     bool enabled = false;
+    // This member takes changes of the members now, as WriteFence says.
     bool serving = false;
+    // The group takes writes to tables here now, as ApplicationFence says.
+    // Without synchronous writes it takes none, and this is `serving`.
+    bool writable = false;
     ElectionClock::time_point deadline{};
     bool synchronous = false;
+    // Both are 0 while `enabled` is false: the log can have failed.
     std::uint64_t durable = 0;
     // The end of the log that a restart need not apply again.
     std::uint64_t applied_durable = 0;
@@ -116,6 +126,11 @@ struct ElectionStatus {
     // How many more voters can fail now without a stop of the writes. On the
     // leader only.
     std::optional<std::uint64_t> failures_tolerated{};
+    // How often this member learned of a leader in another term than that of
+    // the leader before, since its start.
+    std::uint64_t leader_changes = 0;
+    // This member needs a copy of the leader's directory.
+    bool wants_directory = false;
 };
 
 struct ElectionPeer {

@@ -429,6 +429,7 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
         } catch (const ReplicationCopyPending&) {
             WaitUntil(stop, Clock::now() + 5 * kReplicationHeartbeat);
         } catch (const std::exception& error) {
+            group.snapshots_failed.fetch_add(1U, std::memory_order_relaxed);
             const bool fenced = group.RecoveryRequired();
             if (fenced || reported != error.what()) {
                 reported = error.what();

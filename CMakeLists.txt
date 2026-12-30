@@ -145,6 +145,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/feature_flags.cpp
     src/feature_activation_records.cpp
     src/replication_group.cpp
+    src/replication_metrics.cpp
     src/replication_election.cpp
     src/file_layout.cpp
     src/geometry.cpp
@@ -219,6 +220,9 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
     src/replication_members.cpp
+    src/range_map.cpp
+    src/range_records.cpp
+    src/range_change.cpp
     src/replication_peer_secret.cpp
     src/replication_snapshot.cpp
     src/replication_startup.cpp
@@ -930,6 +934,27 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_replication_members_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_members COMMAND chunkdb_replication_members_test)
 
+    add_executable(chunkdb_range_map_test tests/range_map_tests.cpp)
+    target_link_libraries(chunkdb_range_map_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_range_map_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME range_map COMMAND chunkdb_range_map_test)
+
+    add_executable(chunkdb_range_records_test tests/range_records_tests.cpp)
+    target_link_libraries(chunkdb_range_records_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_range_records_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME range_records COMMAND chunkdb_range_records_test)
+
+    add_executable(chunkdb_range_change_test tests/range_change_tests.cpp)
+    target_link_libraries(chunkdb_range_change_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_range_change_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME range_change COMMAND chunkdb_range_change_test)
+
+    add_executable(chunkdb_range_change_model_test tests/range_change_model_tests.cpp)
+    target_link_libraries(chunkdb_range_change_model_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_range_change_model_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME range_change_model COMMAND chunkdb_range_change_model_test)
+    set_tests_properties(range_change_model PROPERTIES TIMEOUT 120)
+
     add_executable(chunkdb_replication_member_list_test tests/replication_member_list_tests.cpp
         src/chunk_connection.cpp src/replication_receiver.cpp src/server_socket.cpp)
     target_link_libraries(chunkdb_replication_member_list_test PRIVATE chunkdb_core)
@@ -984,6 +1009,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_dependencies(chunkdb_replication_restore_test chunkdb_restore)
     add_test(NAME replication_restore COMMAND chunkdb_replication_restore_test $<TARGET_FILE:chunkdb_restore>)
     set_tests_properties(replication_restore PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_group_monitoring_test tests/group_monitoring_tests.cpp
+        src/exporter_client.cpp src/chunk_connection.cpp src/replication_receiver.cpp src/server_socket.cpp)
+    target_link_libraries(chunkdb_group_monitoring_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_group_monitoring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME group_monitoring COMMAND chunkdb_group_monitoring_test ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(group_monitoring PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_replication_copy_test tests/replication_copy_tests.cpp)
     target_link_libraries(chunkdb_replication_copy_test PRIVATE chunkdb_core)
@@ -1359,6 +1391,22 @@ if(CHUNKDB_BUILD_TESTS)
         target_compile_definitions(chunkdb_server_channel_binding_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
         add_test(NAME server_channel_binding COMMAND chunkdb_server_channel_binding_test)
         set_tests_properties(server_channel_binding PROPERTIES TIMEOUT 120 LABELS "smoke")
+
+        add_executable(chunkdb_group_server_test
+            tests/group_server_tests.cpp
+            src/server.cpp src/server_socket.cpp src/server_tls.cpp
+            src/server_poller.cpp
+            src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
+        )
+        target_link_libraries(chunkdb_group_server_test PRIVATE chunkdb_core)
+        target_include_directories(chunkdb_group_server_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(WIN32)
+            target_link_libraries(chunkdb_group_server_test PRIVATE ws2_32)
+        endif()
+        target_link_libraries(chunkdb_group_server_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_compile_definitions(chunkdb_group_server_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
+        add_test(NAME group_server COMMAND chunkdb_group_server_test)
+        set_tests_properties(group_server PROPERTIES TIMEOUT 120 LABELS "smoke")
     endif()
 
     add_executable(chunkdb_server_migrations_protocol_test
@@ -1769,6 +1817,10 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_group_test
         chunkdb_replication_election_test
         chunkdb_replication_members_test
+        chunkdb_range_map_test
+        chunkdb_range_records_test
+        chunkdb_range_change_test
+        chunkdb_range_change_model_test
         chunkdb_replication_member_list_test
         chunkdb_replication_peers_test
         chunkdb_replication_startup_test
@@ -1778,6 +1830,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_backup_test
         chunkdb_replication_restore_test
         chunkdb_replication_copy_test
+        chunkdb_group_monitoring_test
         chunkdb_replication_users_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
@@ -1894,7 +1947,8 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_large_world_bench_test
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
-        list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test chunkdb_server_channel_binding_test)
+        list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test chunkdb_server_channel_binding_test
+            chunkdb_group_server_test)
     endif()
     list(SORT CHUNKDB_TEST_TARGETS)
     if(MSVC)
@@ -1938,6 +1992,10 @@ if(CHUNKDB_BUILD_TESTS)
         replication_group
         replication_election
         replication_members
+        range_map
+        range_records
+        range_change
+        range_change_model
         replication_member_list
         replication_peers
         replication_startup
@@ -1947,6 +2005,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_backup
         replication_restore
         replication_copy
+        group_monitoring
         replication_users
         migrations_engine
         feed_slot_records
