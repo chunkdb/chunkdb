@@ -59,7 +59,7 @@ To rename a table without replacing another one, run `ALTER TABLE world RENAME T
 
 ## Apply schema and grant migrations
 
-Use MIGRATE outside a transaction for a named change. Save the exact statement text with its name. The first success returns `applied`, and the same name and text return `skipped` on repeat. Reusing the name with other text returns MIGRATION_MISMATCH. Each step needs its underlying rights. If the outcome is unknown, restart the writer to finish recovery and retry the same name and text. See [Migration statements](reference/migrations/migrate.md).
+Use MIGRATE outside a transaction for a named change. Save the exact statement text with its name. The first success returns `applied`, and the same name and text return `skipped` on repeat. Reusing the name with other text returns MIGRATION_MISMATCH. Each step needs its underlying rights. If the outcome is unknown, restart the writer to finish recovery and retry the same name and text. In a replication group retry them on the current leader without a restart. See [Migration statements](reference/migrations/migrate.md).
 
 ```cql docs-check
 MIGRATE 'world_add_label' ALTER TABLE world ADD COLUMN label text(16) NULL
@@ -94,6 +94,8 @@ Use [SHOW STATUS](reference/tables/show-status.md) for features, table health an
 For follower setup, lag checks, promotion and rebuild, see [Operate a follower table](REPLICATION.md).
 
 ## Recover a fenced table
+
+A member of a [replication group](REPLICATION_GROUP.md) refuses RECOVER TABLE. Address the reported cause and restart the member instead. The rest of this section is about standalone servers.
 
 Run SHOW STATUS and `DESCRIBE world` to find the affected table and reason. Monitor `chunkdb_table_fenced` and `chunkdb_slot_frontier_frozen`. A frozen frontier means a durability fence has stopped slot advancement. Some fences leave coherent reads available. Check the server log and address the reported cause before running `RECOVER TABLE world` with table ADMIN on the writer. A failed recovery leaves the table fenced. Reconnect affected watches from their saved positions.
 

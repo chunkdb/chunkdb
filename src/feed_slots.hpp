@@ -236,6 +236,8 @@ class FeedSlots {
     // lock.
     [[nodiscard]] std::vector<std::string> SlotsOverLimit(const FeedSlotRecords& records) const;
     void AdvanceFrontier(std::uint64_t applied);
+    // The same for a store that can have failed.
+    void RaiseFrontier(std::uint64_t applied);
     void Run();
     void Sync(std::uint64_t completed, bool periodic);
     bool SyncImpl(std::uint64_t completed, SyncTiming& timing, bool periodic);

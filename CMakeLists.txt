@@ -1124,6 +1124,19 @@ if(CHUNKDB_BUILD_TESTS)
     # About 30 children on the leader. On the follower about 50, 26 of them with a group of three.
     set_tests_properties(replication_migrations_crash replication_migrations_follower_crash PROPERTIES TIMEOUT 600)
 
+    add_executable(chunkdb_replication_failure_matrix_test tests/replication_failure_matrix_tests.cpp)
+    target_link_libraries(chunkdb_replication_failure_matrix_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_failure_matrix_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_failure_matrix COMMAND chunkdb_replication_failure_matrix_test)
+    set_tests_properties(replication_failure_matrix PROPERTIES TIMEOUT 300)
+    # Every change of a definition once for each step or each sync that can fail, and a
+    # restart of one member or of all after each.
+    chunkdb_add_crash_test(replication_failure_matrix_all_servers chunkdb_replication_failure_matrix_test --all-servers)
+    chunkdb_add_crash_test(replication_failure_matrix_leader_syncs chunkdb_replication_failure_matrix_test --leader-syncs)
+    chunkdb_add_crash_test(replication_failure_matrix_follower_syncs chunkdb_replication_failure_matrix_test --follower-syncs)
+    set_tests_properties(replication_failure_matrix_all_servers replication_failure_matrix_leader_syncs
+        replication_failure_matrix_follower_syncs PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -1244,6 +1257,9 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_handover_process COMMAND chunkdb_server_process_test --replication-handover
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_handover_process PROPERTIES TIMEOUT 420)
+            add_test(NAME replication_history_process COMMAND chunkdb_server_process_test --replication-history
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_history_process PROPERTIES TIMEOUT 600)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1967,6 +1983,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_slots_test
         chunkdb_replication_indexes_test
         chunkdb_replication_migrations_test
+        chunkdb_replication_failure_matrix_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -2152,6 +2169,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_slots
         replication_indexes
         replication_migrations
+        replication_failure_matrix
         migrations_engine
         feed_slot_records
         feed_archive_reader
