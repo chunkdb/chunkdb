@@ -4,6 +4,7 @@
 #include "chunkdb/logging.hpp"
 #include "cql_lexer.hpp"
 #include "proxy_protocol.hpp"
+#include "replication_reads.hpp"
 #include "server_deadlines.hpp"
 #include "server_feed.hpp"
 #include "server_request_timing.hpp"
@@ -171,6 +172,8 @@ template bool IdleIo::Add<true>(std::shared_ptr<ServerConnection>);
 
 void IdleIo::Reply(ServerConnection& connection, std::string response, bool listing) {
     connection.payload.parsed_block.reset();
+    connection.read_ticket.reset();
+    connection.read_waiting = false;
     connection.response = std::move(response);
     // A listing reserves its encoded size once it is built; one the listing
     // reserve cannot hold is refused from the control reserve instead.
@@ -526,6 +529,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         if (connection.session.greeted) RestartPieceDeadline(connection, now());
         connection.payload = server_.engine_->PlanPayloadWithSyntaxCache(
             connection.session, connection.request_line, block_syntax_budget_);
+        connection.request_line.erase(0U, connection.payload.after_bytes);
         connection.control_request = !connection.session.greeted ||
             ControlRequest(connection.request_line, connection.index_build_request);
         if (!connection.control_request && !data_line_credit_->Owns(connection.line_credit)) {
@@ -687,7 +691,9 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
                 ReplyStopped(connection, *control->TakeQueuedStop());
                 return true;
             }
-            if (control->deadline()) {
+            // The tracker also finds a stop of a statement that gives its
+            // worker back to wait.
+            if (control->deadline() || connection.payload.after) {
                 {
                     std::lock_guard lock(mutex_);
                     if (!server_.running_.load()) {
@@ -1406,6 +1412,19 @@ bool IdleIo::Progress(ServerConnection& connection) {
     return alive && Parse<Measure>(connection);
 }
 
+bool IdleIo::StillWaits(ServerConnection& connection) {
+    // Queued again, so that CheckStatements answers a cancellation, a timeout
+    // and a KILL as for any statement that waits for a worker.
+    if (connection.record->statement->Requeue()) Wake();
+    {
+        std::lock_guard lock(connection.record->mutex);
+        connection.record->state = "queued";
+    }
+    const auto& ticket = *connection.read_ticket;
+    connection.read_waiting = !ticket.done() && std::chrono::steady_clock::now() < ticket.deadline();
+    return connection.read_waiting;
+}
+
 template <bool Measure>
 void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_service) {
     using Phase = ServerConnection::Phase;
@@ -1417,6 +1436,7 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
         }
         return;
     }
+    if (connection->read_waiting && StillWaits(*connection)) return;
     bool alive = true;
     if (connection->record->killed.load()) {
         // The control request can arrive after this pass scanned queued
@@ -1548,6 +1568,7 @@ std::chrono::steady_clock::time_point IdleIo::NextDeadline(const ServerConnectio
     if (!connection.session.greeted && !DelayedLoginReply(connection)) until(connection.handshake_deadline);
     if (connection.input_deadline) until(*connection.input_deadline);
     if (connection.output_deadline) until(*connection.output_deadline);
+    if (connection.read_waiting) until(connection.read_ticket->deadline());
     if (connection.waiting_credit && connection.credit_deadline) until(*connection.credit_deadline);
     else if (connection.phase == ServerConnection::Phase::kInput && !connection.input_deadline) until(connection.idle_deadline);
     return due;
@@ -1718,7 +1739,8 @@ void IdleIo::Run() {
             if (timing && (events & POLLIN) != 0) timing->InputArmed();
         } else poller_.Set(token, connection.socket, events);
         deadlines.Set(owned.deadline, NextDeadline(connection, delayed));
-        if (parked) waiting.push_back(token);
+        // The end of its wait serves it.
+        if (parked && !connection.read_waiting) waiting.push_back(token);
         if (connection.read_ready && !connection.waiting_credit && connection.phase == Phase::kInput) {
             immediate.push_back(token);
         } else if (connection.phase == Phase::kInput && connection.input_deadline && (events & POLLIN) != 0) {

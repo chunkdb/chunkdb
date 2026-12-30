@@ -136,6 +136,29 @@ bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connecti
                 connection->record->state = "running";
             }
             connection->worker_queued = false;
+            std::optional<std::string> refused_read;
+            if (connection->payload.after && connection->payload_rejection.empty()) {
+                ScopedStatementControl context(control.get());
+                refused_read = engine_->AdmitRead(connection->read_ticket, *connection->payload.after,
+                    [weak_io = std::weak_ptr<IdleIo>(io), weak = std::weak_ptr<ServerConnection>(connection)] {
+                        const auto owner = weak_io.lock();
+                        const auto waiting = weak.lock();
+                        if (owner && waiting) owner->Touch(waiting);
+                    });
+                if (!refused_read && connection->read_ticket) {
+                    // It can wait for long, so it keeps neither this worker nor
+                    // more credit than its parameters take.
+                    std::size_t kept = 0U;
+                    for (const auto& parameter : connection->parameters)
+                        if (parameter) kept += parameter->size();
+                    if (io->data_credit_->TryResize(connection->payload_credit, kept))
+                        connection->payload_credit_bytes = kept;
+                    connection->reply_credit.reset();
+                    connection->reply_credit_bytes = 0U;
+                    connection->read_waiting = true;
+                    return park();
+                }
+            }
             if (!io->ReserveReply(*connection, 65536U, false)) {
                 if (record_lock.owns_lock()) record_lock.unlock();
                 const auto stopped = control->Complete();
@@ -182,7 +205,8 @@ bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connecti
                         std::chrono::steady_clock::now() >= prefix->deadline)) return false;
                 }
                 const auto execute = [&] {
-                    connection->response = plan.plan == CommandEngine::PayloadPlan::kDiscard ?
+                    connection->response = refused_read ? std::move(*refused_read) :
+                        plan.plan == CommandEngine::PayloadPlan::kDiscard ?
                         engine_->RejectPayload(session, connection->request_line, plan.reject_response) :
                         !connection->payload_rejection.empty() ? engine_->RejectPayload(session, connection->request_line,
                             std::move(connection->payload_rejection)) :

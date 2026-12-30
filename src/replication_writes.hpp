@@ -27,6 +27,7 @@
 #include "crypto.hpp"
 #include "replication_election.hpp"
 #include "replication_log_entry.hpp"
+#include "replication_reads.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_tree.hpp"
 #include "replication_write_entry.hpp"
@@ -305,6 +306,17 @@ class ReplicationWrites {
     void MakeAppliedDurable();
     // The tables have every entry through this one.
     [[nodiscard]] std::uint64_t Applied() const noexcept { return applied_.load(std::memory_order_acquire); }
+    // The last committed entry whose effect a statement that ended here can
+    // have shown or made. Beside a change of a table that is after Applied().
+    [[nodiscard]] DirectoryLogPosition Reached() const;
+    // Begins the wait of a statement behind AFTER. `notify` runs at most once,
+    // after the ticket is done. Throws ReadRefused if this member cannot meet
+    // the requirement. The caller has checked the group of a position.
+    [[nodiscard]] std::shared_ptr<ReadTicket> StartRead(const ReadRequirement& requirement,
+        std::function<void()> notify);
+    // Of a ticket that is done or past its deadline. Throws ReadRefused unless
+    // the tables have what it requires.
+    void FinishRead(const ReadTicket& ticket) const;
     // This member could not apply or store an entry and needs a restart.
     [[nodiscard]] bool Failed() const noexcept { return failed_.load(std::memory_order_acquire); }
     // The entries that are staged and not decided yet.
@@ -385,6 +397,12 @@ class ReplicationWrites {
     [[nodiscard]] std::size_t SweepTable(const std::shared_ptr<Table>& table, std::uint64_t term);
 
     [[noreturn]] void Refuse(std::string_view reason) const;
+    [[noreturn]] void RefuseRead(std::string_view reason) const;
+    // Lets reads of the latest state go on whose round a quorum has answered.
+    void ConfirmReads();
+    // Whether the group committed this position, of an index that the tables
+    // have, as far as this process still knows.
+    [[nodiscard]] bool InHistory(DirectoryLogPosition position) const;
     // The exclusive gate for a statement, or a refusal after the wait limit.
     [[nodiscard]] WriteGate::Hold EnterExclusive();
     // The applying thread's part of one entry. False, and nothing is applied,
@@ -485,6 +503,11 @@ class ReplicationWrites {
     // Ends the wait of a copy for the apply gate when a change begins.
     std::stop_source cut_abort_{std::nostopstate};
     std::uint64_t passed_ = 0U;
+    // The last entry that began to change tables here.
+    DirectoryLogPosition reached_{};
+    // The applied position at the start or an installation, then the first
+    // passed entry of each later term.
+    std::vector<DirectoryLogPosition> terms_{};
     std::function<void(const std::string&)> change_hook_{};
     std::function<void(DirectoryLogPosition)> entry_hook_{};
     // The work of an entry that no statement here waits for.
@@ -517,6 +540,9 @@ class ReplicationWrites {
     std::stop_source copy_stop_{};
     // The log keeps what follows a copy for a while.
     std::atomic<std::uint64_t> hold_{std::numeric_limits<std::uint64_t>::max()};
+
+    // Waits enter it under mutex_, which orders them with the applied position.
+    const std::shared_ptr<ReadWaits> reads_ = std::make_shared<ReadWaits>();
 
     std::mutex observers_mutex_;
     std::map<const void*, DefinitionObserver> observers_{};

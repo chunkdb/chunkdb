@@ -75,6 +75,10 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     bool killed_statement_reply = false;
     // A statement its worker parsed, started and published; it runs next.
     std::shared_ptr<StatementControl> started_statement;
+    // A statement behind AFTER that has to wait, and whether the I/O thread
+    // keeps it from the workers meanwhile.
+    std::shared_ptr<ReadTicket> read_ticket{};
+    bool read_waiting = false;
     // Only the POSIX worker receive uses blocking mode. Its timeout is set once.
     bool worker_blocking = false, worker_recv_timeout = false;
     // The worker polling this socket, protected by pending_clients_mutex_.

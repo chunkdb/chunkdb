@@ -15,6 +15,7 @@ All RESP3 line prefixes end with CRLF; aggregates are followed by their encoded 
 | Array | `*count` | Rows, areas, lists. |
 | Map | `%pair_count` | HELLO, DESCRIBE, scans, metadata records. |
 | Push | `>count` | Change, schema and resync events. |
+| Attribute | `\|pair_count` | Precedes the reply that it describes. Sent only with the HELLO option [`positions`](read-positions.md). |
 
 Unsigned values may exceed signed int64 and use big numbers; decode values and metadata without signed truncation or floating-point rounding.
 

@@ -105,7 +105,7 @@ A configuration change can overlap writes. A proposal needs no earlier configura
 
 ## Reads
 
-A read on the leader sees every write acknowledged before it. A leader cut off from its group can serve older reads until its election timeout makes it step down. For that long it can also answer a write that changes nothing from the same older state, since such a write stages no entry. A read on a follower sees a committed prefix. No read contacts a peer.
+A read on the leader sees every write acknowledged before it. A leader cut off from its group can serve older reads until its election timeout makes it step down. For that long it can also answer a write that changes nothing from the same older state, since such a write stages no entry. A read on a follower sees a committed prefix. Such reads contact no peer. A statement behind `AFTER` can require a position on any member, or on the leader the latest state that a quorum confirms. [Read positions](READ_POSITIONS.md)
 
 ## Costs
 

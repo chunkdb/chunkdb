@@ -53,6 +53,8 @@ static_assert(kCollectBatch <= kMaxCollectedChunks);
 // A copy that nobody reads for this long goes away.
 constexpr std::chrono::minutes kCopyIdle{10};
 constexpr std::string_view kCopiesName = "replication.copies";
+// Leaderships that a member remembers to check a position.
+constexpr std::size_t kMaxTerms = 4096U;
 
 // Set while background work writes. It holds a table lease without the shared
 // publication gate that a statement has, and an install that waits for the
@@ -208,8 +210,8 @@ void WriteClaims::Discard() noexcept {
 
 ReplicationWrites::ReplicationWrites(TableCatalog& catalog, std::shared_ptr<ReplicationElection> election,
     ReplicationWriteOptions options, DirectoryLogPosition applied)
-    : catalog_(catalog), election_(std::move(election)), options_(options), passed_(applied.index), cursor_(applied),
-      applied_(applied.index) {}
+    : catalog_(catalog), election_(std::move(election)), options_(options), passed_(applied.index), reached_(applied),
+      terms_{applied}, cursor_(applied), applied_(applied.index) {}
 
 ReplicationWrites::~ReplicationWrites() { Stop(); }
 
@@ -228,6 +230,7 @@ void ReplicationWrites::Start() {
 void ReplicationWrites::Stop() noexcept {
     if (std::exchange(stopped_, true)) return;
     for (auto& thread : threads_) thread.request_stop();
+    ReadWaits::Notify(reads_->Close("replication_fenced"));
     // The background thread can wait for an entry of its own.
     LoseLeadership("leader_changed");
     StopTableChange();
@@ -286,6 +289,74 @@ void ReplicationWrites::RequireLeader(std::uint64_t session_term) const {
     if (serving_term_ == session_term && session_term != 0U) return;
     lock.unlock();
     Refuse("no_quorum");
+}
+
+void ReplicationWrites::RefuseRead(std::string_view reason) const {
+    auto status = election_->Status();
+    throw ReadRefused(reason, std::move(status.leader), std::move(status.leader_endpoint), Applied());
+}
+
+DirectoryLogPosition ReplicationWrites::Reached() const {
+    std::lock_guard lock(mutex_);
+    return reached_;
+}
+
+bool ReplicationWrites::InHistory(DirectoryLogPosition position) const {
+    std::lock_guard lock(mutex_);
+    const auto after = std::ranges::upper_bound(terms_, position.index, {}, &DirectoryLogPosition::index);
+    // Terms never fall from one entry to the next.
+    if (after == terms_.begin()) return position.term <= terms_.front().term;
+    return std::prev(after)->term == position.term;
+}
+
+std::shared_ptr<ReadTicket> ReplicationWrites::StartRead(const ReadRequirement& requirement,
+    std::function<void()> notify) {
+    auto wait = std::make_shared<ReadWaits::Wait>();
+    wait->notify = std::move(notify);
+    if (requirement.position) {
+        wait->key.first = requirement.position->entry.index;
+    } else {
+        const auto read = election_->RequestRead();
+        if (!read.refusal.empty()) RefuseRead(read.refusal);
+        wait->term = read.term;
+        wait->confirmed = false;
+        wait->key.first = read.round;
+    }
+    auto ticket = std::make_shared<ReadTicket>(reads_, wait, requirement);
+    {
+        std::lock_guard lock(mutex_);
+        reads_->Enter(wait, Applied());
+    }
+    // The quorum can have answered, or this member have left, before the wait
+    // was entered. What follows this look wakes the applying thread.
+    if (!ticket->done()) {
+        if (election_->Progress().removed) ReadWaits::Notify(reads_->Close("replication_fenced"));
+        ConfirmReads();
+    }
+    return ticket;
+}
+
+void ReplicationWrites::ConfirmReads() {
+    const auto mark = reads_->Unconfirmed();
+    if (mark == 0U) return;
+    const auto progress = election_->Progress();
+    // Read after the confirmation, so it covers every write that was
+    // acknowledged before the round began.
+    const auto committed = progress.leading ? election_->ReadIndex(progress.term) : std::nullopt;
+    ReadWaits::Queue ended;
+    {
+        std::lock_guard lock(mutex_);
+        ended = reads_->Confirm(mark, progress.leading ? progress.term : 0U, progress.reads, committed, Applied());
+    }
+    ReadWaits::Notify(ended);
+}
+
+void ReplicationWrites::FinishRead(const ReadTicket& ticket) const {
+    if (!ticket.done()) RefuseRead(ticket.Confirmed() ? "position_timeout" : "no_quorum");
+    if (!ticket.refusal().empty()) RefuseRead(ticket.refusal());
+    // The index alone says nothing about an entry that a later leader cut and
+    // whose index it used again.
+    if (ticket.position() && !InHistory(ticket.position()->entry)) RefuseRead("position_unknown");
 }
 
 std::size_t ReplicationWrites::Pending() const {
@@ -529,6 +600,7 @@ void ReplicationWrites::Fail(const std::exception& error) noexcept {
         std::lock_guard lock(dirty_mutex_);
         durable_changed_.notify_all();
     }
+    ReadWaits::Notify(reads_->Close("replication_fenced"));
     try {
         LogMessage(LogLevel::kError, LogComponent::kRecovery,
             "a replicated write could not be stored or applied; this member is fenced until a restart",
@@ -866,6 +938,7 @@ void ReplicationWrites::EndTableChange(std::exception_ptr failure) noexcept {
     } catch (const std::exception& error) {
         Fail(error);
     }
+    bool awaited = false;
     {
         std::lock_guard lock(mutex_);
         if (!Failed()) {
@@ -875,7 +948,9 @@ void ReplicationWrites::EndTableChange(std::exception_ptr failure) noexcept {
         }
         change_.reset();
         change_done_.notify_all();
+        awaited = reads_->any();
     }
+    if (awaited) ReadWaits::Notify(reads_->Settle(Applied()));
     dirty_changed_.notify_all();
 }
 
@@ -887,6 +962,8 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         bool running = false;
         {
             std::lock_guard lock(mutex_);
+            // Before the first effect, because readers do not wait for the end.
+            reached_ = entry.position;
             running = change_.has_value();
             if (running && !tables.empty() && std::ranges::none_of(tables,
                     [&](const StoreId& epoch) { return change_->scope.Contains(epoch); })) return true;
@@ -962,14 +1039,21 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
     }
     cursor_ = entry.position;
     election_->NoteApplied(entry.position.index);
+    bool awaited = false;
     {
         std::lock_guard lock(mutex_);
         passed_ = entry.position.index;
+        if (terms_.back().term != entry.position.term) {
+            if (terms_.size() == kMaxTerms) terms_.erase(terms_.begin());
+            terms_.push_back(entry.position);
+        }
         // A change that still runs holds the position at its own entry, also
         // when it is this one.
         if (!change_) applied_.store(entry.position.index, std::memory_order_release);
         if (!change_ || change_->position != entry.position) CompleteLocked(entry.position);
+        awaited = reads_->any();
     }
+    if (awaited) ReadWaits::Notify(reads_->Settle(Applied()));
     if (changes) dirty_changed_.notify_all();
     return true;
 }
@@ -991,6 +1075,10 @@ bool ReplicationWrites::Step() {
         LoseLeadership("leader_changed");
         serving = 0U;
         worked = true;
+    }
+    if (reads_->any()) {
+        if (progress.removed) ReadWaits::Notify(reads_->Close("replication_fenced"));
+        ConfirmReads();
     }
     DirectoryLogPosition cursor{};
     // An installed directory can replace the log between two entries.
@@ -1109,8 +1197,11 @@ void ReplicationWrites::Resume(const Pause& pause, DirectoryLogPosition applied)
         // The directory has the effect of a change that stopped.
         DropStoppedChangeLocked();
         passed_ = applied.index;
+        reached_ = applied;
+        terms_.assign(1U, applied);
         applied_.store(applied.index, std::memory_order_release);
     }
+    ReadWaits::Notify(reads_->Settle(applied.index));
     std::lock_guard lock(dirty_mutex_);
     dirty_.clear();
     dirty_bytes_ = dirty_entries_ = undurable_bytes_ = 0U;

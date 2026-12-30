@@ -180,6 +180,8 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     // One connection's step on this thread; its failure closes only it.
     template <bool Measure = false>
     void Serve(std::shared_ptr<ServerConnection>& connection, bool first_service);
+    // Whether a statement behind AFTER still waits. If not, a worker goes on.
+    bool StillWaits(ServerConnection& connection);
     void Abandon(std::shared_ptr<ServerConnection>& connection, const std::exception& error);
     template <bool Measure> void PumpCredits();
     // Charges a request before login for the kept frame lengths its headers

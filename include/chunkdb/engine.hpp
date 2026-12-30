@@ -67,6 +67,8 @@ struct User;
 class ReadRightCheck;
 struct PendingLogin;
 class PeerSecret;
+class ReadTicket;
+struct ReadRequirement;
 struct MemberRecord;
 struct ReplicationSnapshotStream;
 struct ReplicationPushValue;
@@ -286,6 +288,8 @@ struct SessionHelloOptions {
     std::optional<std::string> default_tag;
     std::vector<std::string> unknown_options;
     std::optional<bool> block_value_lookup{};
+    // Each reply begins with the position it covers.
+    std::optional<bool> positions{};
 };
 
 // A connection id unique within the process, from one counter for the server
@@ -452,11 +456,25 @@ class CommandEngine {
         // With kDiscard inside BEGIN ID: hashes the frames while they drain.
         // The session's transaction owns it.
         CommitRequestFingerprint* transcript = nullptr;
+        // The line began with AFTER, whose first `after_bytes` the caller cuts
+        // off. The rest of the plan is that of the statement behind it, which
+        // runs once AdmitRead lets it.
+        std::shared_ptr<const ReadRequirement> after{};
+        std::size_t after_bytes = 0U;
     };
     [[nodiscard]] PayloadRequest PlanPayload(SessionState& session, std::string_view line) const;
 
+    // Whether a statement behind AFTER can run. Begins its wait if `ticket` is
+    // empty, and otherwise looks at that one, which is done, past its deadline
+    // or stopped. Nothing with an empty ticket: it can run now. Nothing with a
+    // ticket: it waits, and `notify` runs from any thread once that ends. Else
+    // the reply that refuses it. The caller holds nothing meanwhile that the
+    // applying thread or the installation of a directory needs.
+    [[nodiscard]] std::optional<std::string> AdmitRead(std::shared_ptr<ReadTicket>& ticket,
+        const ReadRequirement& requirement, std::function<void()> notify);
+
     // `parameters` are the frames kParameters asked for, std::nullopt for
-    // `$-1`.
+    // `$-1`. A line that begins with AFTER waits here, on the caller's thread.
     [[nodiscard]] std::string Execute(
         SessionState& session,
         std::string_view line,
@@ -579,6 +597,19 @@ class CommandEngine {
                     bool succeeded, const std::string& response) const;
     [[nodiscard]] PayloadRequest PlanParameters(SessionState& session, std::string_view line,
         const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
+    // The same for a line that begins with AFTER.
+    [[nodiscard]] PayloadRequest PlanAfter(SessionState& session, std::string_view line,
+        const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
+    // Execute for such a line.
+    [[nodiscard]] std::string ExecuteAfter(
+        SessionState& session,
+        std::string_view line,
+        std::span<const std::optional<std::string>> parameters,
+        std::unique_ptr<ReplyContinuation>* continuation,
+        const std::function<void(std::size_t)>* reserve_reply,
+        BackupStreamTransport* backup_stream);
+    // Puts the position that this member has reached before a reply.
+    void AddPosition(const SessionState& session, std::string& response) const;
     // AUTH_REQUIRED for a session whose user was dropped, closing it after
     // the reply; empty while the user exists.
     [[nodiscard]] std::string LostUserReply(SessionState& session) const;

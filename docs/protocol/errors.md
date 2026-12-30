@@ -36,7 +36,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | SLOT_LOST | The slot's history is unavailable. | `retention_limit`, `schema_filter`, `slot_dropped`, `slot_watch_failed` |
 | SYNTAX | The statement does not parse. | |
 | TABLE_EXISTS | The table name is taken. | |
-| TIMEOUT | A statement or slot ACK reached its deadline. | `ack_timeout`; a statement timeout has `applied=false` |
+| TIMEOUT | A statement or slot ACK reached its deadline. | `ack_timeout`; `position_timeout` with `applied_index`; a statement timeout has `applied=false` |
 | UNKNOWN_COMMAND | The server has no such statement. | |
 | VERSION_MISMATCH | The IF VERSION or IF ABSENT condition refused the write. | `current`; [SET CHUNKS](area-writes.md) adds `chunk` and `if_version` or `if_absent` |
 
@@ -49,6 +49,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | CONFLICT | Run the whole transaction again. |
 | OUTCOME_UNKNOWN | Inspect the state after recovery; never retry automatically. A request with an [ID](request-ids.md) can be repeated once the writer has recovered, or at once on the leader of a [replication group](replication-group.md#synchronous-writes). |
 | INVALID_ARGUMENT with `not_leader`, `stale_term` or `no_quorum` | The write was not applied. [Find the leader or wait](replication-group.md#synchronous-writes), then send it again. |
+| TIMEOUT with `position_timeout` | [Ask another member](read-positions.md#require-a-position), or wait longer. |
 | All other and unknown codes | Correct the request or resolve the reported condition. |
 
 ## INVALID_ARGUMENT reasons
@@ -63,6 +64,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | [Followers and APPLY](../reference/feed/apply.md) | `follower`, `not_follower`, `epoch_in_use`, `apply`, `group_required`, `group_incomplete`, `group_position`, `catalog_conflict`, `catalog_seed_required`, `catalog_snapshot_required` |
 | [Restore](../reference/server/backup-and-restore.md) and [backup stream](backup-stream.md) | `backup_invalid`, `split_transactions`, `backup_stream_pipeline` |
 | [Replication group](replication-group.md) | `replication_fenced`, `replication_offset`, `peer_connection`, `duplicate_peer`, `peer_introductions`, `not_leader`, `stale_term`, `no_quorum`, `membership_pending`, `unknown_member`, `invalid_membership`, `learner_behind`, `log_exhausted`, `entry_too_large`, `table_grants` |
+| [Read positions](read-positions.md) | `position_group`, `position_version`, `position_unknown`, `position_invalid`, `position_in_transaction` |
 | [Parameters](parameters.md) | `statement_parameter_limit` |
 
 ## Unknown outcomes

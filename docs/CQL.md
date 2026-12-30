@@ -7,7 +7,7 @@ Within a [MIGRATE unit](reference/migrations/migrate.md), separate its steps wit
 
 - <a name="try-the-statement-families"></a>[Try the statement families](cql/statement-families.md) · <a name="create-write-and-read-a-grid"></a>[Create, write, and read a grid](cql/statement-families.md#create-write-and-read-a-grid) · <a name="use-a-snapshot-update-the-table-and-inspect-the-server"></a>[Use a snapshot, update the table, and inspect the server](cql/statement-families.md#use-a-snapshot-update-the-table-and-inspect-the-server)
 - <a name="names-values-and-options"></a>[Names, values, and options](cql/names-values-and-options.md)
-- [Versions and positions](cql/versions-and-positions.md)
+- [Versions and positions](cql/versions-and-positions.md) · [AFTER before a statement](protocol/read-positions.md#require-a-position)
 - [Area writes and SET CHUNKS](reference/chunks/area-writes.md)
 - [Slot member statements](cql/slot-members.md)
 - <a name="conditions"></a>[Conditions](cql/conditions.md)

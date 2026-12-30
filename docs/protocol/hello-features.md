@@ -20,6 +20,7 @@ The `features` array of the HELLO reply lists these names. Look a name up by val
 | `protocol_foundation` | [HELLO options and structured errors](transport-and-greeting.md) |
 | `read_metadata` | [WITH VERSION and WITH SCHEMA](read-metadata.md) |
 | `read_only_transactions` | [BEGIN READ ONLY](transactions.md) |
+| `read_positions` | [AFTER and the option `positions`](read-positions.md) |
 | `replication_apply` | [Follower tables and APPLY](watch-replication.md) |
 | `replication_apply_group`, `replication_apply_tables` | [APPLY GROUP](../reference/feed/apply.md#apply-group) |
 | `replication_apply_maintenance` | [`schema`, `collect` and `compact` pushes in APPLY](../reference/feed/apply.md#schema-collection-and-compaction) |

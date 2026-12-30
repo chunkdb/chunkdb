@@ -84,6 +84,8 @@ Before authentication HELLO takes at most 12 parameters; a HELLO with more recei
 
 Use `block_value_lookup=true` to opt into index-or-ALLOW-SCAN admission for larger rectangular GET BLOCKS filters on this connection. It takes a Boolean literal or a one-byte Boolean frame. When supplied, its applied Boolean value appears in `options`. When the option is omitted or false, a rectangle uses the coordinate scan path unless the request includes ALLOW SCAN. See [Rectangular block selections](../reference/chunks/chunk-statements.md#arguments).
 
+Use `positions=true` to get a [position](read-positions.md) with each reply. It takes the same values as `block_value_lookup` and appears in `options` when supplied.
+
 The effective statement timeout appears in `options`, including the server default when HELLO omits it.
 Options become visible only after authentication succeeds.
 

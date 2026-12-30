@@ -1526,6 +1526,35 @@ void TestSynchronousWrites(const std::string& binary) {
     write(300U);
     for (std::size_t i = 0; i < names.size(); ++i) check(i, 300U);
 
+    // The leadership can change on a busy machine, so ask again then.
+    while (connect(leader())->Command("AFTER LATEST GET BLOCK 0 0 FROM t").type != '*') {}
+    // More reads wait for a position than the server has workers.
+    {
+        const auto line = "AFTER POSITION '1:a0123456789abcdef0123456789abcde:1:1000000000' WITHIN 120000 "
+            "GET BLOCK 0 0 FROM t";
+        std::vector<std::unique_ptr<Client>> waiting;
+        for (unsigned int i = 0U; i < 4U; ++i) {
+            waiting.push_back(connect(first));
+            waiting.back()->Line(line);
+        }
+        const auto other = connect(first);
+        const auto queued = [&] {
+            std::vector<std::string> ids;
+            for (const auto& entry : other->Command("SHOW CONNECTIONS").items)
+                if (Field(entry, "state").value == "queued") ids.push_back(Field(entry, "id").value);
+            return ids;
+        };
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (queued().size() != waiting.size()) assert(std::chrono::steady_clock::now() < until);
+        assert(other->Command("GET BLOCK 0 0 FROM t").type == '*');
+        for (const auto& id : queued()) assert(Boolean(Field(other->Command("CANCEL " + id), "cancelled")));
+        for (auto& client : waiting) {
+            const auto reply = client->Read();
+            assert(reply.type == '-' && reply.value.find("CANCELLED applied=false") != std::string::npos);
+            assert(client->Command("AFTER POSITION '1:a0123456789abcdef0123456789abcde:0:0' GET BLOCK 0 0 FROM t").type == '*');
+        }
+    }
+
     for (std::size_t i = 0; i < names.size(); ++i) {
         relays[i].clear();
         servers[i]->Kill();
