@@ -1255,7 +1255,8 @@ if(CHUNKDB_BUILD_TESTS)
     # instrumentation can make the progressing full suite exceed 180 seconds.
     set_tests_properties(feed_watch PROPERTIES TIMEOUT 300 LABELS "smoke")
     # A listen that unexpectedly succeeds would otherwise wait forever.
-    set_tests_properties(server_integration PROPERTIES TIMEOUT 300)
+    # These two count on short server deadlines, so no other test runs beside them.
+    set_tests_properties(server_integration PROPERTIES TIMEOUT 300 RUN_SERIAL ON)
 
     add_executable(chunkdb_feed_completed_prefix_reader_test tests/feed_completed_prefix_reader_tests.cpp)
     target_link_libraries(chunkdb_feed_completed_prefix_reader_test PRIVATE chunkdb_core)
@@ -1279,7 +1280,7 @@ if(CHUNKDB_BUILD_TESTS)
         target_compile_definitions(chunkdb_server_slots_protocol_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
     endif()
     add_test(NAME feed_slots_protocol COMMAND chunkdb_server_slots_protocol_test)
-    set_tests_properties(feed_slots_protocol PROPERTIES TIMEOUT 180 LABELS "smoke")
+    set_tests_properties(feed_slots_protocol PROPERTIES TIMEOUT 180 LABELS "smoke" RUN_SERIAL ON)
     add_test(NAME feed_migrations_fence COMMAND chunkdb_server_slots_protocol_test --migration-fence-only)
     set_tests_properties(feed_migrations_fence PROPERTIES TIMEOUT 90)
     add_test(NAME feed_slots_shares COMMAND chunkdb_server_slots_protocol_test --shares-only)
