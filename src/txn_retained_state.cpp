@@ -14,14 +14,16 @@ ChunkState TxnRetainedStateView::CopyState(const detail::ChunkStoragePolicyPtr& 
     return {.version = version, .payload = std::vector<std::uint8_t>(payload.begin(), payload.end()),
         .presence_bitmap = std::vector<std::uint8_t>(presence_bitmap.begin(), presence_bitmap.end()),
         .vars = policy.get() ? detail::ChunkVarsStorageAccess::Clone(vars, policy) : vars,
-        .written = written, .commit_time_ms = commit_time_ms, .chunk_columns = CopyMetadata()};
+        .written = written, .commit_time_ms = commit_time_ms, .chunk_columns = CopyMetadata(),
+        .unset_times = std::vector<std::uint8_t>(unset_times.begin(), unset_times.end())};
 }
 TxnRetainedStateView ViewTxnState(const ChunkState& state) noexcept {
     return {.version = state.version, .commit_time_ms = state.commit_time_ms, .written = state.written,
         .payload = state.payload, .presence_bitmap = state.presence_bitmap, .vars = state.vars,
         .legacy_metadata = state.chunk_columns, .metadata_present = state.chunk_columns != nullptr,
         .metadata_bytes = state.chunk_columns ? std::span<const std::uint8_t>(state.chunk_columns->bytes) : std::span<const std::uint8_t>{},
-        .metadata_variable_bytes = state.chunk_columns ? state.chunk_columns->variable_bytes : 0U};
+        .metadata_variable_bytes = state.chunk_columns ? state.chunk_columns->variable_bytes : 0U,
+        .unset_times = state.unset_times};
 }
 
 TxnRetainedState::TxnRetainedState(const detail::ChunkStoragePolicyPtr& allocation_policy,

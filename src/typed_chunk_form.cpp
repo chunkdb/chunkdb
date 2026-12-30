@@ -7,6 +7,7 @@
 #include <optional>
 #include <stdexcept>
 
+#include "chunk_store_internal.hpp"
 #include "chunkdb/chunk_columns.hpp"
 #include "sectioned_chunk_form.hpp"
 
@@ -345,6 +346,16 @@ ChunkState MergeProjectedChunkState(
                     SetBit(next.payload, at, column.has_default);
                 }
             }
+        }
+    }
+    for (std::size_t place = 0U; place < layout.commit_time_columns().size(); ++place) {
+        // The patch gives the times of a selected column.
+        if (selected[layout.fixed_columns()[layout.commit_time_columns()[place]].column]) continue;
+        for (std::size_t block = 0U; block < blocks; ++block) {
+            if (!Bit(next.presence_bitmap, block)) continue;
+            const bool kept = Bit(before.presence_bitmap, block);
+            if (!kept || (!before.unset_times.empty() && Bit(before.unset_times, layout.UnsetTimeBit(place, block))))
+                SetTimeUnset(layout, &next, place, block, true);
         }
     }
     std::vector<std::size_t> variable_indexes;

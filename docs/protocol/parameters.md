@@ -24,7 +24,7 @@ A parameter in a WHERE condition is encoded as the type of the column it is comp
 | ID $n | The request ID as 1–64 binary bytes. |
 | APPLY, APPLY GROUP, APPLY CATALOG | One RESP3 push per parameter, up to `--feed-buffer-bytes` for all parameters together. See [APPLY](../reference/feed/apply.md). |
 
-The combined payload limit is 67,117,056 bytes for WHERE parameters on reads, SET BLOCK, DELETE BLOCK, [area writes and SET CHUNKS](area-writes.md), and SET CHUNK with META or BLOCKS. Add 256 bytes for an explicit TAG, even when empty, 64 bytes for an ID, and `limits.max_message_bytes` for a PUBLISH parameter. SET CHUNK with a form has a separate form bound.
+The combined payload limit is 67,117,056 bytes for WHERE parameters on reads, SET BLOCK, DELETE BLOCK, [area writes, COPY, MOVE and SET CHUNKS](area-writes.md), and SET CHUNK with META or BLOCKS. Add 256 bytes for an explicit TAG, even when empty, 64 bytes for an ID, and `limits.max_message_bytes` for a PUBLISH parameter. SET CHUNK with a form has a separate form bound.
 
 The server checks each declared length before reading the body. NULL contributes zero bytes. The total uses actual lengths, so several small values can fit even if their column maxima add up to more.
 
