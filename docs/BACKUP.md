@@ -62,7 +62,7 @@ Restored tables receive new epochs, meaning new identities for feed consumers. E
 
 Saved slot names start at their restored table cuts, without previous history, so a slot's next watch without AFTER starts with resync. A consumer exactly at the parent cut can continue when the server can prove no changes are missing. Any other position, or a later crash or restart that removes that proof, gives a resync that carries the lineage. See [Restore and resume](compatibility/restore-and-resume.md).
 
-For a backup of a [replication group](backup/replication-group.md) `chunkdb_restore` prints the group and the last log entry that the backup holds, as `replication origin: group=<id> term=<term> index=<index>`. The restored directory is a standalone one and keeps this origin.
+If the data was copied from a member of a [replication group](backup/replication-group.md), `chunkdb_restore` prints `replication origin: copied from group=<id> term=<term> index=<index>` with the last log entry of that copy. The restored directory is a standalone one and keeps this origin, and so do its own later backups. The line then does not say how new their data is.
 
 Every restore requires `table_lineage` on the backed-up table. Fresh directories enable it by default. If it is missing, enable it on the source and take another backup.
 

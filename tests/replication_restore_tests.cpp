@@ -159,7 +159,7 @@ struct LostGroup {
 
     // The line that chunkdb_restore prints.
     [[nodiscard]] std::string OriginLine() const {
-        return "replication origin: group=" + StoreIdHex(cut.group) + " term=" + std::to_string(cut.term) +
+        return "replication origin: copied from group=" + StoreIdHex(cut.group) + " term=" + std::to_string(cut.term) +
             " index=" + std::to_string(cut.index);
     }
     void ExpectState(const Path& data, Session& s) const {

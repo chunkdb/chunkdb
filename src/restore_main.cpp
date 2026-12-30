@@ -41,7 +41,7 @@ constexpr const char* kUsage =
     "  --area restores only the chunks in that range; --allow-split restores an area that splits commits\n"
     "  which also changed chunks outside it, or a table whose transactions also changed other backed-up tables.\n"
     "  With --archive, --allow-split restores tables whose transactions also changed tables that the restore leaves out.\n"
-    "  For a backup of a replication group, restore prints the group and the last log entry that the backup holds.\n";
+    "  For data copied from a replication group, restore prints that group and the last log entry of the copy.\n";
 
 std::optional<std::int64_t> Coordinate(const std::string& text) {
     std::int64_t value = 0;
@@ -141,10 +141,12 @@ std::optional<chunkdb::ReplicationOrigin> OriginOf(const std::filesystem::path& 
     return chunkdb::DataDirReplicationOrigin(*manifest);
 }
 
-// One stable line, so that a script can compare the backups of several members.
+// One stable line, so that a script can compare the backups of the members of one
+// group. A standalone server restored from such a backup keeps it, whatever it
+// writes later.
 void PrintOrigin(const std::optional<chunkdb::ReplicationOrigin>& origin) {
     if (!origin) return;
-    std::cout << "replication origin: group=" << chunkdb::StoreIdHex(origin->group) << " term=" << origin->position.term
+    std::cout << "replication origin: copied from group=" << chunkdb::StoreIdHex(origin->group) << " term=" << origin->position.term
               << " index=" << origin->position.index << "\n";
 }
 

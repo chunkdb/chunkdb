@@ -15,10 +15,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <source_location>
@@ -1659,8 +1661,12 @@ class CreatedServers {
     }
     // Without a clean stop, and nobody answers at its endpoint any more.
     void Kill(std::size_t i) {
-        relays_.at(i).clear();
         servers_.at(i)->Kill();
+        Discard(i);
+    }
+    // The server has ended already.
+    void Discard(std::size_t i) {
+        relays_.at(i).clear();
         servers_.at(i).reset();
     }
     void Stop(std::size_t i) {
@@ -2889,11 +2895,11 @@ class RestorableGroup {
     // What a client reads of a group, apart from its epochs. A row of a scan has
     // the version of a chunk, and its form also the commit time.
     struct Contents {
-        Reply t{};
-        Reply other{};
-        Reply users{};
-        Reply versions{};
-        bool operator==(const Contents&) const = default;
+        // t, other, the users and one retained result, which no session of a load
+        // changes.
+        std::vector<Reply> settled{};
+        // The tables of the load.
+        std::vector<Reply> load{};
     };
 
     RestorableGroup(const std::string& binary, std::string restore) : servers(binary), restore_(std::move(restore)) {
@@ -2902,7 +2908,7 @@ class RestorableGroup {
         CommandEngine engine(EngineConfig{.require_auth = false}, tables);
         SessionState session;
         assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
-        for (const std::string table : {"t", "other"})
+        for (const std::string table : {"t", "other", "left", "right"})
             assert(engine.Execute(session, "CREATE TABLE " + table + " (n u32) CHUNK 4 x 4\r\n") == "+OK\r\n");
         (void)test::MakeUsers(servers.Path(0U), "admin", "secret");
     }
@@ -2924,16 +2930,20 @@ class RestorableGroup {
         return client;
     }
     [[nodiscard]] Reply Show(std::size_t i) { return Login(i)->Command("SHOW REPLICATION GROUP"); }
+    // One look at each member. Throws if one does not answer.
+    [[nodiscard]] std::optional<std::size_t> FindLeader(const Members& members) {
+        for (const auto i : members) {
+            const auto status = Show(i);
+            if (Field(status, "role").value == "leader" && Field(status, "writes_fenced").value == "f") return i;
+        }
+        return std::nullopt;
+    }
     [[nodiscard]] std::size_t Leader(const Members& members) {
         std::size_t leader = 0U;
         Eventually("no leader", [&] {
-            for (const auto i : members) {
-                const auto status = Show(i);
-                if (Field(status, "role").value != "leader" || Field(status, "writes_fenced").value != "f") continue;
-                leader = i;
-                return true;
-            }
-            return false;
+            const auto found = FindLeader(members);
+            leader = found.value_or(0U);
+            return found.has_value();
         });
         return leader;
     }
@@ -2997,10 +3007,10 @@ class RestorableGroup {
             return Field(page, "chunks");
         };
         Contents contents;
-        contents.t = scan("t");
-        contents.other = scan("other");
-        contents.users = client->Command("SHOW USERS");
-        contents.versions = Field(Lookup(i, "kept"), "versions");
+        for (const std::string table : {"t", "other"}) contents.settled.push_back(scan(table));
+        contents.settled.push_back(client->Command("SHOW USERS"));
+        contents.settled.push_back(Field(Lookup(i, "kept"), "versions"));
+        for (const std::string table : {"left", "right"}) contents.load.push_back(scan(table));
         return contents;
     }
     // A copy takes longer than other replies, above all under a sanitizer.
@@ -3038,12 +3048,13 @@ class RestorableGroup {
 };
 
 // Sessions that change both tables in each transaction. Every session has its own
-// blocks and counts up.
+// blocks and counts up, one transaction after the other.
 class CrossTableLoad {
   public:
     static constexpr std::size_t kSessions = 3U;
-    static constexpr std::uint64_t kBlocks = 64U;
-    using Counts = std::array<std::uint64_t, kSessions>;
+    static constexpr std::uint64_t kBlocks = 512U;
+    // Every transaction that a session knows to be committed, in order.
+    using History = std::array<std::vector<std::uint64_t>, kSessions>;
 
     CrossTableLoad(RestorableGroup& group, const RestorableGroup::Members& members) {
         for (std::size_t i = 0U; i < kSessions; ++i)
@@ -3052,81 +3063,115 @@ class CrossTableLoad {
     [[nodiscard]] static std::string Block(std::size_t session, std::uint64_t count) {
         return std::to_string(4U * session) + " " + std::to_string(count % kBlocks);
     }
-    // The last transaction that each session knows to be committed.
-    [[nodiscard]] Counts Acknowledged() const {
-        Counts counts{};
-        for (std::size_t i = 0U; i < kSessions; ++i) counts.at(i) = acknowledged_.at(i).load();
-        return counts;
+    [[nodiscard]] History Acknowledged() const {
+        const std::lock_guard lock(mutex_);
+        return acknowledged_;
     }
     // Waits until every session has committed `more` further transactions.
-    void Await(std::uint64_t more) const {
+    void Await(std::size_t more) const {
         const auto start = Acknowledged();
         Eventually("the load stands still", [&] {
             const auto now = Acknowledged();
             for (std::size_t i = 0U; i < kSessions; ++i)
-                if (now.at(i) < start.at(i) + more) return false;
+                if (now.at(i).size() < start.at(i).size() + more) return false;
             return true;
         });
+    }
+    [[nodiscard]] History End() {
+        for (auto& session : sessions_) session.request_stop();
+        for (auto& session : sessions_) session.join();
+        return Acknowledged();
     }
 
   private:
     void Run(const std::stop_token& stop, RestorableGroup& group, const RestorableGroup::Members& members, std::size_t i) {
         std::unique_ptr<Client> client;
-        // A transaction with an unknown outcome is not repeated: the next one has
-        // another value.
-        for (std::uint64_t n = 1U; !stop.stop_requested(); ++n) {
+        std::uint64_t n = 0U;
+        while (!stop.stop_requested()) {
             try {
-                if (!client) client = group.Login(group.Leader(members));
-                bool done = client->Command("BEGIN").value == "OK";
-                for (const std::string table : {"t", "other"})
-                    done = done && client->Command("SET BLOCK " + Block(i, n) + " IN " + table + " n = " +
-                        std::to_string(n)).type == '_';
-                done = done && client->Command("COMMIT").type == '%';
-                if (done) acknowledged_.at(i).store(n);
-                else client.reset();
+                if (!client) {
+                    if (const auto leader = group.FindLeader(members)) client = group.Login(*leader);
+                }
+                if (client) {
+                    // One with an unknown outcome is not repeated: the next one has
+                    // another value.
+                    ++n;
+                    bool done = client->Command("BEGIN").value == "OK";
+                    for (const std::string table : {"left", "right"})
+                        done = done && client->Command("SET BLOCK " + Block(i, n) + " IN " + table + " n = " +
+                            std::to_string(n)).type == '_';
+                    done = done && client->Command("COMMIT").type == '%';
+                    if (done) {
+                        const std::lock_guard lock(mutex_);
+                        acknowledged_.at(i).push_back(n);
+                        continue;
+                    }
+                }
             } catch (const std::runtime_error&) {
-                client.reset();
+                // The servers can be gone for good. The next look says so again.
             }
+            client.reset();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     }
 
-    std::array<std::atomic<std::uint64_t>, kSessions> acknowledged_{};
+    mutable std::mutex mutex_;
+    History acknowledged_{};
     // Declared last, so that they end first.
     std::array<std::jthread, kSessions> sessions_{};
 };
 
-// Opens a restored directory as a standalone one. Every transaction is in both
-// tables or in neither, and none is missing that was acknowledged before.
-void ExpectWholeTransactions(const std::filesystem::path& root, const CrossTableLoad::Counts& acknowledged) {
+// Checks what a backup has of the load. `before` was acknowledged before the backup
+// and `written` until the group was gone. `value` reads one block, 0 if absent.
+void ExpectTransactions(const std::function<std::uint64_t(const std::string& block, const std::string& table)>& value,
+    const CrossTableLoad::History& before, const CrossTableLoad::History& written) {
+    for (std::size_t i = 0U; i < CrossTableLoad::kSessions; ++i) {
+        std::vector<std::uint64_t> found;
+        std::uint64_t last = 0U;
+        for (std::uint64_t n = 0U; n < CrossTableLoad::kBlocks; ++n) {
+            const auto block = CrossTableLoad::Block(i, n);
+            const auto count = value(block, "left");
+            // Each transaction is in both tables or in neither.
+            assert(value(block, "right") == count);
+            assert(count == 0U || count % CrossTableLoad::kBlocks == n);
+            found.push_back(count);
+            last = std::max(last, count);
+        }
+        // Everything from before the backup is there, and nothing is missing below
+        // the last one that is there. A later one can have the block by now.
+        assert(!before.at(i).empty());
+        const auto through = std::max(last, before.at(i).back());
+        for (const auto n : written.at(i)) {
+            if (n > through) break;
+            assert(found.at(n % CrossTableLoad::kBlocks) >= n);
+        }
+        // The sessions went on after the backup.
+        assert(last < written.at(i).back());
+    }
+}
+
+// The same for a restored directory, which opens as a standalone one.
+void ExpectTransactions(const std::filesystem::path& root, const CrossTableLoad::History& before,
+    const CrossTableLoad::History& written) {
     using namespace chunkdb;
     const auto tables = std::make_shared<TableCatalog>(MemberConfig(root));
     assert(!tables->replication_group());
     CommandEngine engine(EngineConfig{.require_auth = false}, tables);
     SessionState session;
     assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
-    const auto value = [&](const std::string& block, const std::string& table) -> std::uint64_t {
+    ExpectTransactions([&](const std::string& block, const std::string& table) -> std::uint64_t {
         constexpr std::string_view kRow = "*1\r\n:";
         const auto row = engine.Execute(session, "GET BLOCK " + block + " FROM " + table + "\r\n");
         if (row == "_\r\n") return 0U;
         assert(row.starts_with(kRow));
         return std::stoull(row.substr(kRow.size()));
-    };
-    for (std::size_t i = 0U; i < CrossTableLoad::kSessions; ++i) {
-        std::uint64_t last = 0U;
-        for (std::uint64_t n = 0U; n < CrossTableLoad::kBlocks; ++n) {
-            const auto block = CrossTableLoad::Block(i, n);
-            const auto count = value(block, "t");
-            assert(value(block, "other") == count);
-            last = std::max(last, count);
-        }
-        assert(last >= acknowledged.at(i));
-    }
+    }, before, written);
 }
 
 // The line of chunkdb_restore for a backup with this reply.
 std::string OriginLine(const Reply& backup) {
     const auto& cut = Field(backup, "replication");
-    return "replication origin: group=" + Field(cut, "group_id").value + " term=" + Field(cut, "term").value +
+    return "replication origin: copied from group=" + Field(cut, "group_id").value + " term=" + Field(cut, "term").value +
         " index=" + Field(cut, "index").value + "\n";
 }
 
@@ -3136,8 +3181,8 @@ std::pair<std::string, std::uint64_t> CutOf(const Reply& backup, std::string_vie
     throw std::runtime_error("the backup has no cut of " + std::string(table));
 }
 
-// Backups under load on a leader and on a follower. Then all servers and their
-// directories are gone, and the last backup makes a new group on empty ones.
+// Backups under load on a leader and on a follower. All servers die in the middle of
+// the load, their directories are gone, and the last backup makes a new group.
 void TestAllMembersAreLost(const std::string& binary, const std::string& restore) {
     using namespace chunkdb;
     const RestorableGroup::Members all{0U, 1U, 2U};
@@ -3148,51 +3193,80 @@ void TestAllMembersAreLost(const std::string& binary, const std::string& restore
         test::PrepareLoginVerifier("of-the-app", crypto::RandomBytes(16U), scram::kMinIterations));
     group.Run(all, "CREATE USER IF NOT EXISTS app VERIFIER '" + verifier + "'");
     group.Run(all, "GRANT READ ON t TO app");
+    for (const std::string table : {"t", "other"}) {
+        Eventually("no rows in " + table, [&] {
+            return group.Login(group.Leader(all))->Command("SET BLOCKS 0 0 TO 15 15 IN " + table +
+                " n = pos_x + pos_y WHERE NOT EXISTS OR n >= 0").type == '%';
+        });
+    }
 
-    CrossTableLoad::Counts before{};
+    CrossTableLoad::History before_copies{};
+    CrossTableLoad::History before_last{};
+    CrossTableLoad::History written{};
     std::filesystem::path stream;
+    std::vector<Reply> expected;
+    Reply kept;
+    Reply last;
     {
-        const CrossTableLoad load(group, all);
+        CrossTableLoad load(group, all);
         load.Await(5U);
         const auto leader = group.Leader(all);
         const std::size_t follower = leader == 0U ? 1U : 0U;
-        before = load.Acknowledged();
+        before_copies = load.Acknowledged();
         const auto index = group.Committed(all);
         for (const auto i : {leader, follower}) group.AwaitApplied(i, index);
         stream = group.Stream(follower, "follower.ckst");
         const auto directory = group.BackUp(leader, "leader");
         assert(Field(Field(directory, "replication"), "group_id").value == old);
         load.Await(5U);
+
+        kept = group.Commit(all, "kept", 1U);
+        // Any member can make the last backup once it has everything so far.
+        before_last = load.Acknowledged();
+        group.AwaitApplied(1U, group.Committed(all));
+        expected = group.Read(1U).settled;
+        last = group.BackUp(1U, "last");
+        (void)group.Commit(all, "late", 2U);
+        load.Await(5U);
+        // All servers die while the sessions write.
+        for (const auto i : all) group.servers.Server(i).Kill();
+        written = load.End();
     }
-    const auto kept = group.Commit(all, "kept", 1U);
-    // Any member can make the last backup once it has everything.
-    group.AwaitApplied(1U, group.Committed(all));
-    const auto expected = group.Read(1U);
-    const auto last = group.BackUp(1U, "last");
-    (void)group.Commit(all, "late", 2U);
     for (const auto i : all) {
-        group.servers.Kill(i);
+        group.servers.Discard(i);
         std::filesystem::remove_all(group.servers.Path(i));
     }
 
     for (const auto& source : {group.Backups() / "leader", stream}) {
         const auto target = group.Root() / ("restored-" + source.filename().string());
         const auto printed = group.Restore(source, target);
-        assert(printed.find("replication origin: group=" + old) != std::string::npos);
-        ExpectWholeTransactions(target, before);
+        assert(printed.find("replication origin: copied from group=" + old) != std::string::npos);
+        ExpectTransactions(target, before_copies, written);
     }
     const auto founder = group.servers.Path(0U);
     const auto printed = group.Restore(group.Backups() / "last", founder);
     assert(printed.find(OriginLine(last)) != std::string::npos);
-    ExpectWholeTransactions(founder, before);
+    ExpectTransactions(founder, before_last, written);
 
     group.Form(all);
+    const auto load = group.Read(0U).load;
     for (const auto i : all) {
-        Eventually("a member differs from the backup", [&] { return group.Read(i) == expected; });
+        Eventually("a member differs from the backup", [&] {
+            const auto contents = group.Read(i);
+            return contents.settled == expected && contents.load == load;
+        });
         assert(Field(group.Show(i), "group_id").value != old);
         // Also a member that joined over the network says where its data is from.
         const auto manifest = ReadDataDirManifest(group.servers.Path(i)).value();
         assert(StoreIdHex(DataDirReplicationOrigin(manifest).value().group) == old);
+    }
+    {
+        // A member that joined has the transactions from the leader.
+        const auto member = group.Login(2U);
+        ExpectTransactions([&](const std::string& block, const std::string& table) -> std::uint64_t {
+            const auto row = member->Command("GET BLOCK " + block + " FROM " + table);
+            return row.type == '_' ? 0U : Number(row.items.at(0U));
+        }, before_last, written);
     }
     // The retained result answers a repeat. The commit after the backup is lost
     // with its ID, so the same transaction runs as a new one.
