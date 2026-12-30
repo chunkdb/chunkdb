@@ -185,16 +185,32 @@ struct Server {
     }
 };
 
-// Lets one sync fail in the next change of a definition on this member. The thread of the
-// change counts its syncs of files and directories. That of a leader begins with the
-// marker, and that of a follower with what it does before.
+// Every change writes this record before its first effect.
+bool IsMarker(const std::filesystem::path& path) {
+    return path.filename().string().starts_with(kReplicationApplyName);
+}
+
+// Which sync of files and directories fails. The thread of the change counts them from
+// the marker on, or up to it. A follower makes its tables durable before the marker, and
+// threads that share this work make that count another one each time.
+struct Fault {
+    unsigned int which = 0U;
+    bool before = false;
+    // As in Pair.
+    bool exchange = true;
+};
+
+// Lets one sync fail in the next change of a definition on this member.
 class FailedSync {
   public:
-    FailedSync(const Cluster& group, std::size_t member, unsigned int which) : group_(group), member_(member) {
-        state_->left = which;
+    FailedSync(const Cluster& group, std::size_t member, const Fault& fault) : group_(group), member_(member) {
+        state_->left = fault.which;
+        state_->before = fault.before;
         group.Writes(member).SetTableChangeHookForTests([state = state_](const std::string&) {
             SetSyncFailureHookForTests([state](const std::filesystem::path& path) {
                 const std::lock_guard lock(state->mutex);
+                state->marked = state->marked || IsMarker(path);
+                if (state->marked == state->before) return false;
                 if (state->left == 0U || --state->left != 0U) return false;
                 state->path = path;
                 return true;
@@ -215,6 +231,8 @@ class FailedSync {
     struct State {
         std::mutex mutex{};
         unsigned int left = 0U;
+        bool before = false;
+        bool marked = false;
         std::optional<std::filesystem::path> path{};
     };
     const Cluster& group_;
@@ -656,15 +674,15 @@ void ExpectStopped(const std::string& line, const std::optional<std::filesystem:
 // A sync of the leader fails after the group has decided the change. The leader stops
 // and cannot say that the change is made, although it is, and its start finishes it.
 // The others get the change later. Returns what was not synced.
-std::optional<std::filesystem::path> FailOnLeader(Trio& group, const std::string& line, unsigned int which, bool exchange) {
+std::optional<std::filesystem::path> FailOnLeader(Trio& group, const std::string& line, const Fault& fault) {
     group.Write();
     const auto failing = group.leader();
     const auto before = group.State(failing);
     std::optional<std::filesystem::path> path;
     {
-        const FailedSync failure(group.cluster(), failing, which);
+        const FailedSync failure(group.cluster(), failing, fault);
         std::optional<txn_test::ScopedEnv> missing;
-        if (!exchange) missing.emplace(kNoExchange, "1");
+        if (!fault.exchange) missing.emplace(kNoExchange, "1");
         const std::vector<std::size_t> others{group.voter(), group.third()};
         std::string reply;
         {
@@ -688,13 +706,13 @@ std::optional<std::filesystem::path> FailOnLeader(Trio& group, const std::string
 }
 
 // The same on a member that follows. The others go on without it.
-std::optional<std::filesystem::path> FailOnFollower(Trio& group, const std::string& line, unsigned int which, bool exchange) {
+std::optional<std::filesystem::path> FailOnFollower(Trio& group, const std::string& line, const Fault& fault) {
     group.Write();
     const auto failing = group.third();
     const auto before = group.State(group.leader());
     std::optional<std::filesystem::path> path;
     {
-        const FailedSync failure(group.cluster(), failing, which);
+        const FailedSync failure(group.cluster(), failing, fault);
         const std::vector<std::size_t> others{group.voter(), failing};
         {
             const auto statement = group.Begin(line);
@@ -703,7 +721,7 @@ std::optional<std::filesystem::path> FailOnFollower(Trio& group, const std::stri
         }
         // The next swap of any member takes it.
         std::optional<txn_test::ScopedEnv> missing;
-        if (!exchange) missing.emplace(kNoExchange, "1");
+        if (!fault.exchange) missing.emplace(kNoExchange, "1");
         group.Commit(failing);
         group.cluster().Drain(failing);
         path = failure.path();
@@ -716,7 +734,7 @@ std::optional<std::filesystem::path> FailOnFollower(Trio& group, const std::stri
     return path;
 }
 
-using FailOnce = std::optional<std::filesystem::path> (*)(Trio& group, const std::string& line, unsigned int which, bool exchange);
+using FailOnce = std::optional<std::filesystem::path> (*)(Trio& group, const std::string& line, const Fault& fault);
 
 // More syncs than any change has.
 constexpr unsigned int kManySyncs = 400U;
@@ -726,34 +744,32 @@ void EveryFailedSync(Cells& cells, FailOnce fail) {
     unsigned int round = 0U;
     // `once` is for changes that nothing takes back.
     const auto every = [&](const Pair& pair, const std::function<std::unique_ptr<Trio>()>& found, bool once) {
-        std::size_t markers = 0U;
-        std::size_t lines = 0U;
-        unsigned int which = 0U;
-        for (bool more = true; more && !cells.Enough();) {
-            more = false;
-            ++which;
-            const auto statements = pair.statements(++round);
-            lines = statements.size();
-            for (const auto& line : statements) {
-                if (!group) group = found();
-                const bool made = cells.Make(line + (pair.exchange ? "" : ", no exchange") + ", sync " + std::to_string(which), [&] {
-                    Need(which < kManySyncs, "the change has no end of syncs");
-                    const auto path = fail(*group, line, which, pair.exchange);
-                    if (!path) return;
-                    more = true;
-                    std::fprintf(stderr, "  failed for %s\n", path->string().c_str());
-                    if (path->filename().string().starts_with(kReplicationApplyName)) ++markers;
-                });
-                if (!made || once) group.reset();
-                if (made) continue;
-                more = which < kManySyncs;
-                break;
+        for (const bool before : {false, true}) {
+            // The turn of a leader begins with the marker.
+            if (before && fail == FailOnLeader) continue;
+            unsigned int which = 0U;
+            for (bool more = true; more && !cells.Enough();) {
+                more = false;
+                ++which;
+                for (const auto& line : pair.statements(++round)) {
+                    if (!group) group = found();
+                    const auto name = line + (pair.exchange ? "" : ", no exchange") + ", sync " + std::to_string(which) +
+                        (before ? " before the marker" : "");
+                    const bool made = cells.Make(name, [&] {
+                        Need(which < kManySyncs, "the change has no end of syncs");
+                        const auto path = fail(*group, line, {.which = which, .before = before, .exchange = pair.exchange});
+                        if (!before && which == 1U) Need(path && IsMarker(*path), "the first sync is not that of the marker");
+                        if (!path) return;
+                        more = true;
+                        std::fprintf(stderr, "  failed for %s\n", path->string().c_str());
+                    });
+                    if (!made || once) group.reset();
+                    if (made) continue;
+                    more = which < kManySyncs;
+                    break;
+                }
             }
         }
-        // It is the first record that every change needs.
-        if (!cells.Enough())
-            (void)cells.Make("the marker of " + pair.statements(++round).front(),
-                [&] { Need(markers >= lines, "the sync of the marker never failed"); });
     };
     const auto usual = [] { return std::make_unique<Trio>(kSeed); };
     for (const auto& pair : Pairs()) every(pair, usual, false);
