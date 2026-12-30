@@ -261,7 +261,7 @@ void ChangeSections() {
     // A newer writer decides whether an older member may ignore a section.
     const auto newer = [&](std::uint16_t flags) {
         auto extended = good;
-        AddSection(extended, 8U, {1U, 2U}, flags);
+        AddSection(extended, 9U, {1U, 2U}, flags);
         return extended;
     };
     assert(DecodeChangeEntry(newer(0U)) == decoded);
@@ -270,7 +270,13 @@ void ChangeSections() {
     // An entry of optional sections alone would seem to change nothing.
     assert(Damaged(entry([&](Bytes& out) {
         AddSection(out, 1U, header);
-        AddSection(out, 8U, {1U}, 0U);
+        AddSection(out, 9U, {1U}, 0U);
+    })));
+    // The ranges are a known section since the feature range_parts.
+    assert(Damaged(entry([&](Bytes& out) {
+        AddSection(out, 1U, header);
+        AddSection(out, 7U, features);
+        AddSection(out, 8U, {1U, 2U}, 0U);
     })));
 
     // Sections of two parts in the wrong order.
@@ -404,7 +410,7 @@ void ChangeLimits() {
     large.tables[0].manifest.assign(kMaxWriteEntryBytes - around, 7U);
     auto bytes = EncodeChangeEntry(large);
     assert(bytes.size() == kMaxWriteEntryBytes && DecodeChangeEntry(bytes) == large);
-    AddSection(bytes, 8U, {}, 0U);
+    AddSection(bytes, 9U, {}, 0U);
     assert(Damaged(bytes));
     large.tables[0].manifest.push_back(7U);
     assert(Refuses<std::invalid_argument>([&] { (void)EncodeChangeEntry(large); }));

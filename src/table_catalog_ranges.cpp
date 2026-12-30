@@ -99,9 +99,10 @@ bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& defi
     if (!managed_writes_ || !ReplicationWrites::DecidingChange())
         throw std::logic_error("only a statement on the leader of a replication group changes parts");
     RequireRangeParts();
-    const auto before = replication_group_->writes->StagedRanges();
-    const auto next = step(*before);
-    if (!next) return false;
+    const auto [digest, before] = replication_group_->writes->StagedRanges();
+    auto made = step(*before);
+    if (!made) return false;
+    const auto next = std::make_shared<const RangeRecords>(std::move(*made));
     const auto old_parts = PartsOf(*before);
     const auto new_parts = PartsOf(*next);
     if (new_parts.size() > kMaxGroupParts && new_parts.size() > old_parts.size())
@@ -114,7 +115,7 @@ bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& defi
     }
 
     ChangeEntry entry;
-    entry.ranges = MakeRangeEntry(*before, *next);
+    entry.ranges = MakeRangeEntry(*before, *next, &digest);
     const auto root = ReadDataDirManifest(config_.data_dir);
     if (!root) throw std::runtime_error("data directory manifest disappeared");
     for (const auto& [name, wanted] : new_parts) {
@@ -160,11 +161,11 @@ bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& defi
     RequireApplicable(entry);
     RequireDecidedParts(*before, *next, entry.tables);
     RequireHeldParts(*before, *next, HeldNow());
-    MakePartsChange(std::move(entry));
+    MakePartsChange(std::move(entry), next);
     return true;
 }
 
-void TableCatalog::MakePartsChange(ChangeEntry entry) {
+void TableCatalog::MakePartsChange(ChangeEntry entry, std::shared_ptr<const RangeRecords> made) {
     const bool applying = ReplicationWrites::ApplyingDefinition();
     // A restart can find the records changed, and everything before them made.
     const bool recorded = applying && ranges_->applied().index >= ReplicationWrites::DecidedPosition().index;
@@ -205,13 +206,18 @@ void TableCatalog::MakePartsChange(ChangeEntry entry) {
     std::optional<DecidedUsersChange> users;
     const std::lock_guard operations(operations_mutex_);
     bool decided = false;
-    std::optional<RangeRecords> next;
+    FollowedRanges next;
     // The records that this entry follows are in the file once everything before
     // it is applied. An applying thread has that from the start.
     const auto plan = [&] {
-        const auto before = ranges_->Records();
-        next = ApplyRangeEntry(*before, entry.ranges.value());
-        RequireDecidedParts(*before, *next, entry.tables);
+        const auto before = ranges_->Followed();
+        const auto& change = entry.ranges.value();
+        if (!made)
+            made = std::make_shared<const RangeRecords>(ApplyRangeEntry(*before.records, change, &before.digest));
+        else if (before.digest != change.before)
+            throw std::runtime_error("chunkdb.ranges differs from the ranges of the replication log");
+        next = {change.after, made};
+        RequireDecidedParts(*before.records, *made, entry.tables);
     };
     try {
         migration_health_->Check();
@@ -262,7 +268,7 @@ void TableCatalog::MakePartsChange(ChangeEntry entry) {
         if (!created.empty()) SyncDirectoryPath(StagingDir());
 
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_PARTS_BEFORE_DECISION_ONCE");
-        entry = ReplicationWrites::DecideDefinition({}, std::move(entry));
+        entry = ReplicationWrites::DecideDefinition({}, std::move(entry), made);
         decided = true;
         if (!applying) plan();
         CrashBeforeStep(1);
@@ -278,7 +284,7 @@ void TableCatalog::MakePartsChange(ChangeEntry entry) {
         // The new parts before the records that ask for them, and the old ones
         // after the records that no longer do.
         CrashBeforeStep(2);
-        if (!recorded) ranges_->Write(next.value(), ReplicationWrites::DecidedPosition());
+        if (!recorded) ranges_->Write(std::move(next), ReplicationWrites::DecidedPosition());
         CrashBeforeStep(3);
         std::vector<std::filesystem::path> trees;
         if (!dropped.empty()) EnsureDirectoryPathExists(DroppedDir(), /*durable_sync=*/true);

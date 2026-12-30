@@ -177,6 +177,11 @@ void RequireHeldParts(const RangeRecords& before, const RangeRecords& after, con
     }
 }
 
+FollowedRanges WithDigest(RangeRecords records) {
+    const auto digest = RangeRecordsDigest(records);
+    return {digest, std::make_shared<const RangeRecords>(std::move(records))};
+}
+
 void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, FollowedRanges* ranges) {
     const auto refuse = [](const std::string& detail) {
         throw std::runtime_error("replicated write entry: a change of ranges " + detail);
@@ -195,7 +200,7 @@ void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, Follow
     if ((features & kFeatureRangeParts) == 0U) refuse("comes before the feature range_parts");
     if (change.before != ranges->digest) refuse("does not follow the ranges before it");
     if (ranges->records) {
-        auto next = std::make_shared<const RangeRecords>(ApplyRangeEntry(*ranges->records, change));
+        auto next = std::make_shared<const RangeRecords>(ApplyRangeEntry(*ranges->records, change, &ranges->digest));
         try {
             if (definition) RequireDecidedParts(*ranges->records, *next, definition->tables);
             else RequireSameParts(*ranges->records, *next);
@@ -246,10 +251,7 @@ std::optional<RangeFile> ReadRangeFile(const std::filesystem::path& root, const 
 
 FollowedRanges ReadFollowedRanges(const std::filesystem::path& root, const StoreId& directory) {
     auto file = ReadRangeFile(root, directory);
-    FollowedRanges ranges;
-    ranges.records = std::make_shared<const RangeRecords>(file ? std::move(file->records) : RangeRecords{});
-    ranges.digest = RangeRecordsDigest(*ranges.records);
-    return ranges;
+    return WithDigest(file ? std::move(file->records) : RangeRecords{});
 }
 
 void CheckRangeDirectory(const std::filesystem::path& root, const DataDirManifest& manifest) {
@@ -298,7 +300,12 @@ bool RangeStore::exists() const {
 
 std::shared_ptr<const RangeRecords> RangeStore::Records() const {
     const std::lock_guard lock(mutex_);
-    return records_;
+    return published_.records;
+}
+
+FollowedRanges RangeStore::Followed() const {
+    const std::lock_guard lock(mutex_);
+    return published_;
 }
 
 DirectoryLogPosition RangeStore::applied() const {
@@ -309,39 +316,38 @@ DirectoryLogPosition RangeStore::applied() const {
 void RangeStore::Create() {
     const std::lock_guard writer(writer_);
     if (!exists()) {
-        WriteFile({}, {});
+        WriteFile(WithDigest({}), {});
         return;
     }
     SyncFilePath(root_ / kRangesFileName);
     SyncDirectoryPath(root_);
 }
 
-void RangeStore::Write(const RangeRecords& records, DirectoryLogPosition position) {
+void RangeStore::Write(FollowedRanges ranges, DirectoryLogPosition position) {
     const std::lock_guard writer(writer_);
-    WriteFile(records, position);
+    WriteFile(std::move(ranges), position);
 }
 
-void RangeStore::WriteFile(const RangeRecords& records, DirectoryLogPosition position) {
+void RangeStore::WriteFile(FollowedRanges ranges, DirectoryLogPosition position) {
     RangeFile file;
     file.directory = directory_;
     file.applied = position;
-    file.records = records;
+    file.records = *ranges.records;
     const auto bytes = EncodeRangeFile(file);
     if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_RANGES_WRITE_FAIL_ONCE"))
         throw std::runtime_error("injected failure writing the ranges");
     AtomicWrite(root_ / kRangesFileName, bytes, true, true, nullptr, nullptr, false,
         [] { CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RANGES_BEFORE_REPLACE_ONCE"); },
         "CHUNKDB_FAILPOINT_CRASH_RANGES_AFTER_REPLACE_ONCE");
-    auto written = std::make_shared<const RangeRecords>(std::move(file.records));
     const std::lock_guard lock(mutex_);
     exists_ = true;
     applied_ = position;
-    written_ = std::move(written);
+    written_ = std::move(ranges);
 }
 
 void RangeStore::Publish() {
     const std::lock_guard lock(mutex_);
-    records_ = written_;
+    published_ = written_;
 }
 
 void RangeStore::Reload(bool required) {
@@ -356,12 +362,12 @@ void RangeStore::Reload(bool required) {
         SyncFilePath(root_ / kRangesFileName);
         SyncDirectoryPath(root_);
     }
-    auto records = std::make_shared<const RangeRecords>(file ? std::move(file->records) : RangeRecords{});
+    auto ranges = WithDigest(file ? std::move(file->records) : RangeRecords{});
     const std::lock_guard lock(mutex_);
     exists_ = file.has_value();
     applied_ = file ? file->applied : DirectoryLogPosition{};
-    written_ = records;
-    records_ = std::move(records);
+    written_ = ranges;
+    published_ = std::move(ranges);
 }
 
 }  // namespace chunkdb

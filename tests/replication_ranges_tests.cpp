@@ -552,6 +552,10 @@ void WrongEntriesAreNotStored() {
     at.records.reset();
     FollowRanges(records, kFeatureRangeParts, &at);
     assert(at.digest == RangeRecordsDigest(before) && !at.records);
+    // A digest that the caller has replaces the one of the records.
+    const auto digest = RangeRecordsDigest(before);
+    assert(MakeRangeEntry(before, after, &digest) == MakeRangeEntry(before, after));
+    assert(ApplyRangeEntry(before, MakeRangeEntry(before, after), &digest) == after);
 
     // A table without its parts, and parts without their range.
     Refused<std::runtime_error>("together with its parts",
@@ -667,6 +671,27 @@ void ATableWithManyRangesGoes() {
     assert(PartsOf(records).size() == kMaxGroupMapRanges + 1U);
     const auto left = PartsOf(RemoveShardedTable(records, "world"));
     assert(left.size() == 1U && left.contains(PartName("world", 200U)));
+}
+
+// The log keeps the records only where an entry can still follow.
+void OldRecordsGo() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    const auto leader = Of(group, 0U, 1U);
+    MakeCluster(leader);
+    const std::weak_ptr<const RangeRecords> first = leader.Writes().StagedRanges().records;
+    assert(AddTable(leader, "world"));
+    const std::weak_ptr<const RangeRecords> second = leader.Writes().StagedRanges().records;
+    assert(first.expired() && !second.expired() && second.lock() == leader.catalog->Ranges());
+    PlanTheSplit(leader);
+    assert(second.expired());
+    group.CatchUp(0U, 1U);
+    ExpectSameRanges(group, {0U, 1U});
+    // A member reads all of it again.
+    group.Crash(1U);
+    BeginImports(leader);
+    group.CatchUp(0U, 1U);
+    ExpectSameRanges(group, {0U, 1U});
 }
 
 // Everything that has a digest fits the file.
@@ -1376,6 +1401,7 @@ int main(int argc, char** argv) {
     WhatDoesNotFitIsRefused();
     OneEntryHasSixtyFourParts();
     ATableWithManyRangesGoes();
+    OldRecordsGo();
     TheFileHoldsAllRecords();
     TheFirstRecordsWaitForTheirFile();
     AHandoverHoldsBackTheRanges();

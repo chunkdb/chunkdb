@@ -69,7 +69,7 @@ A body ends with optional extensions in ascending type order: type (`u16`), flag
 | 4 | Last change that the range took part in (`u64`), or 0 |
 | 5 | Number of the last freeze (`u64`), or 0 |
 | 6 | Range and group that it came from (`u64`, 16 bytes), or zeros |
-| 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order, at most 64 |
+| 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order, at most 64. None once the data is gone |
 | 8 | Where this range ends, in the same form. Only while it is frozen or retired |
 | 9 | Successors: count (`u8`, 0 to 2) and parts |
 

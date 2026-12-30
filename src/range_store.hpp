@@ -85,9 +85,10 @@ void RequireHeldParts(const RangeRecords& before, const RangeRecords& after, con
 // The range records after an entry of the log, applied here or not.
 struct FollowedRanges {
     crypto::Sha256Digest digest{};
-    // Null where only the digest is known: before the last applied entry.
+    // Null where only the digest is known.
     std::shared_ptr<const RangeRecords> records{};
 };
+[[nodiscard]] FollowedRanges WithDigest(RangeRecords records);
 // Moves them behind an entry. A member calls this before it stores the entry, so it
 // throws std::runtime_error for one that it could not apply: a change without the
 // feature range_parts in `features`, the bits of the directory by then, one that
@@ -127,6 +128,8 @@ class RangeStore {
     [[nodiscard]] bool exists() const;
     // Never null.
     [[nodiscard]] std::shared_ptr<const RangeRecords> Records() const;
+    // The same with their digest.
+    [[nodiscard]] FollowedRanges Followed() const;
     // The last log entry that changed the records.
     [[nodiscard]] DirectoryLogPosition applied() const;
 
@@ -135,14 +138,14 @@ class RangeStore {
     void Create();
     // Replaces the file, durably. Readers keep the earlier records until Publish.
     // After an exception the file can be either one, and only a restart may go on.
-    void Write(const RangeRecords& records, DirectoryLogPosition position);
+    void Write(FollowedRanges ranges, DirectoryLogPosition position);
     void Publish();
     // Reads the file again after an installed directory replaced it.
     void Reload(bool required);
 
   private:
     // Under writer_.
-    void WriteFile(const RangeRecords& records, DirectoryLogPosition position);
+    void WriteFile(FollowedRanges ranges, DirectoryLogPosition position);
 
     const std::filesystem::path root_;
     const StoreId directory_;
@@ -151,8 +154,8 @@ class RangeStore {
     mutable std::mutex mutex_;
     bool exists_ = false;
     DirectoryLogPosition applied_{};
-    std::shared_ptr<const RangeRecords> written_;
-    std::shared_ptr<const RangeRecords> records_;
+    FollowedRanges written_;
+    FollowedRanges published_;
 };
 
 }  // namespace chunkdb

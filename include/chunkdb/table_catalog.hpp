@@ -827,7 +827,7 @@ class TableCatalog {
     // The parts of an entry that come and go, with the records of their ranges
     // and the rights on a table that goes (table_catalog_ranges.cpp). On the
     // leader the entry is a plan. Then the version floor and the users join it.
-    void MakePartsChange(ChangeEntry entry);
+    void MakePartsChange(ChangeEntry entry, std::shared_ptr<const RangeRecords> made = {});
     // Throws FeatureAdmissionError unless the directory has range_parts.
     void RequireRangeParts() const;
     // The tables that this member serves, parts and others.

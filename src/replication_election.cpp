@@ -50,8 +50,8 @@ struct Boundary {
     // The directory manifest has those of every applied entry.
     std::uint32_t features = 0U;
     // The range records after every entry through this one, applied here or not.
-    // Before the applied position only their digest is known. A member without the
-    // file has no records.
+    // Before the commit index only their digest is known, because the log is never
+    // cut there. A member without the file has no records.
     FollowedRanges ranges{};
 };
 
@@ -629,6 +629,13 @@ struct ReplicationElection::State {
     std::size_t Offset(std::uint64_t index) const {
         return static_cast<std::size_t>(index - boundaries.front().position.index);
     }
+    // Everything through `index` is committed. The records are large, so only the
+    // boundaries where an entry can still follow keep them.
+    void Settle(std::uint64_t index) {
+        for (auto at = std::max(committed, boundaries.front().position.index); at < index; ++at)
+            boundaries[Offset(at)].ranges.records.reset();
+        committed = index;
+    }
     void Cut(std::uint64_t index) {
         boundaries.erase(boundaries.begin() + static_cast<std::ptrdiff_t>(Offset(index) + 1U), boundaries.end());
     }
@@ -728,7 +735,7 @@ struct ReplicationElection::State {
                 }
                 boundaries.push_back(std::move(boundary));
             }
-            committed = log.committed();
+            Settle(log.committed());
         });
         SyncPeers();
         if (committed != before) apply_work.notify_all();
@@ -1011,7 +1018,7 @@ struct ReplicationElection::State {
             const auto index = QuorumIndex();
             if (index == 0U) return;
             log.Commit(index);
-            committed = index;
+            Settle(index);
             apply_work.notify_all();
             peer_work.notify_all();
             changed.notify_all();
@@ -1732,6 +1739,18 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
         if (matched.index == std::numeric_limits<std::uint64_t>::max() ||
                 entry.position.index != matched.index + 1U || entry.position.term < matched.term ||
                 !entry.position.term || entry.position.term > request.term) return reject();
+        const auto prefix = ExtendDirectoryLogPrefix(end.prefix, entry);
+        if (entry.position.index <= s.Last().index) {
+            const auto& local = s.At(entry.position.index);
+            if (local.position == entry.position) {
+                // The digest proves that this is the entry that was checked before.
+                if (local.prefix != prefix) return reject();
+                end = local;
+                added.push_back(end);
+                continue;
+            }
+            if (entry.position.index <= s.committed) return reject();
+        }
         if (IsTableEntry(entry)) {
             // An entry this version cannot apply must not count as stored.
             CheckTableEntry(entry);
@@ -1745,16 +1764,7 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
             State::Take(record, &end);
         }
         end.position = entry.position;
-        end.prefix = ExtendDirectoryLogPrefix(end.prefix, entry);
-        if (matched.index <= s.Last().index) {
-            const auto& local = s.At(matched.index);
-            if (local.position == matched) {
-                if (local.prefix != end.prefix) return reject();
-                // One pointer for one configuration.
-                end.members = local.members;
-                end.ranges = local.ranges;
-            } else if (matched.index <= s.committed) return reject();
-        }
+        end.prefix = prefix;
         added.push_back(end);
     }
     s.Append(previous, entries, std::move(added), request.commit);
@@ -2011,11 +2021,11 @@ std::string_view ReplicationElection::Result(const MembershipProposal& proposal,
 }
 
 std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std::vector<std::uint8_t> payload,
-    DirectoryLogPosition& position) {
+    DirectoryLogPosition& position, std::shared_ptr<const RangeRecords> ranges) {
     const auto digest = crypto::Sha256Of(payload);
     DirectoryLogEntry entry{{}, std::move(payload)};
     const auto users = UsersDigestsOf(entry);
-    const bool ranges = RangesDigestsOf(entry).has_value();
+    const auto digests = RangesDigestsOf(entry);
     const auto features = FeaturesOf(entry);
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
@@ -2031,7 +2041,13 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
         after.users = users->after;
     }
     after.features |= features;
-    if (ranges) FollowRanges(entry, s.manifest.features.incompat | after.features, &after.ranges);
+    if (digests && ranges) {
+        if (digests->before != after.ranges.digest)
+            throw std::runtime_error("replication election: the ranges of this member are not those of its log");
+        after.ranges = {digests->after, std::move(ranges)};
+    } else if (digests) {
+        FollowRanges(entry, s.manifest.features.incompat | after.features, &after.ranges);
+    }
     after.position = entry.position = next;
     after.prefix = ExtendDirectoryLogPrefix(after.prefix, next, entry.payload.size(), digest);
     s.StageEntry(std::move(entry), std::move(after));

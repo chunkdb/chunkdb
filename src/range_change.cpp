@@ -307,6 +307,8 @@ std::optional<RangeRecords> DropRange(const RangeRecords& records, RangeId range
     auto local = *found;
     if (!AllReport(local, reports, [](const RangeReport& report) { return report.active; })) return std::nullopt;
     local.dropped = true;
+    // Only its parts needed them.
+    local.begins.clear();
     local.ends.clear();
     auto next = With(records, range, std::move(local));
     std::size_t dropped = 0U;
