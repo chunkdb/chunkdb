@@ -147,15 +147,32 @@ Entries find their tables by epoch. The name in an entry is the one that the tab
 
 The entry of a `DROP TABLE` also takes away the grants on exactly this name, so a later table of the name inherits none. Grants on a prefix and on `*` stay. The table goes first and the grants second, and a restart between them finds the table gone and finishes the grants.
 
+A rename [moves the grants](#renames-and-swaps) on exactly the old name in the same way.
+
 An election record repeats the digest of the users file. It is the digest that the log reached before the record, not that of the local file, because a new leader writes its record while changes of users can still wait for their application. Each member follows the digest through its log, also within one append that has a change of users and the next record. A change that does not start from the digest reached is refused before it is stored. After the redo of a start the file must have the digest of the applied position, or the member does not start. A file that was edited or restored by hand is found this way.
 
 A right that was revoked on the leader still works on another member until that member applies the entry, and a new password can fail there for the same time.
 
 The users of a copy and of a backup are those of its cut. A member that installs a copy cannot tell a user with a new password from another user of the same name, so it ends the open sessions of a user that has no verifier in common with the one before.
 
+## Renames and swaps
+
+`ALTER TABLE ... RENAME TO` is one entry with the epoch, the old name and the new name, a version floor and the records of the users whose grants move. `SWAP TABLES` is one entry with both tables and a version floor. Grants stay with the names there, so it changes no user.
+
+1. The leader closes the tables, makes their writes and their last revision durable, checks the new name and stages the entry. A refusal up to this point is definite, also one for a directory that already has the new name.
+2. In its turn it writes the marker, records the version floor in the manifest of each table, moves the directories and syncs `tables/`. For a rename it then replaces the users file. It serves the tables under their new names, and the other members do the same.
+
+The ceilings of two version clocks differ, so every member records the floor of the entry and not its own. All members then report the same chunk versions, and any of them can lead with a new table of the old name. A swap marks the slots of both tables for a resync on every member, and a rename keeps them.
+
+A rename takes no revision of its own. Feeds keep their positions, and a watch of the table ends on every member. A consumer goes on in the same epoch under the new name.
+
+Writes from before the change name the table as it was called then. They follow its epoch, so a member that is behind, a redo after a restart and the repair of a WAL after a power loss find the table under either name.
+
+A restart looks for each epoch. Under the old name the redo makes the whole change. Under the new name it finishes the users. Two directories that cannot be exchanged in one step move under the [swap guard](SWAP_GUARD.md), which the start settles before it reads the log. No member can refuse a swap that the group has decided, so members use the guard on every platform where the file system has no exchange.
+
 ## The change marker
 
-A compaction, a change of a definition or a change of users is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then and their writes are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
+A compaction, a change of a definition, a rename, a swap or a change of users is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then and their writes are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
 
 The marker stays until the next change. It says that its entry is committed, that every change before it is finished, and that the earlier writes of its tables are durable. A member that failed therefore begins no other change before its restart. A marker at or below the applied position says nothing more. A restart follows four rules:
 

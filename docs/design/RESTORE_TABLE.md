@@ -65,6 +65,7 @@ CANCEL, KILL CONNECTION or a statement timeout can stop the swap before it close
 On Linux and macOS an atomic directory exchange swaps `tables/t` and `tables/t_restored` (`renameat2(RENAME_EXCHANGE)` or `renamex_np(RENAME_SWAP)`).
 On Linux and macOS, a file system without an atomic exchange refuses the swap and both tables reopen under their original names with their recorded name floors.
 Windows uses three renames under one [swap guard](SWAP_GUARD.md).
+In a replication group with synchronous writes, [a log entry decides swaps and renames](SYNCHRONOUS_WRITES.md#renames-and-swaps). A member then uses the guard where the exchange is missing, and a rename needs no grant journal.
 After the exchange the parent directory is synced and each store is reopened under its new name as a new table object.
 After writer recovery, both directories are under their old names or both are exchanged. Each directory is a complete table.
 A name-floor replacement with an unconfirmed directory sync and a failure after the exchange that leaves a name unserved both fence the affected name until RECOVER TABLE or a restart.

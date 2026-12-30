@@ -1929,7 +1929,8 @@ void TableCatalog::ChangeDirectory(CatalogChange kind, std::uint64_t session_ter
     writes.RequireLeader(session_term);
     // Every kind that no log entry carries yet is refused here and nowhere
     // else.
-    if (kind != CatalogChange::kTable && kind != CatalogChange::kUsers)
+    if (kind != CatalogChange::kTable && kind != CatalogChange::kUsers && kind != CatalogChange::kRename &&
+            kind != CatalogChange::kSwap)
         throw TableArgumentError("replication_fenced", "this statement has no replicated form yet");
     writes.ChangeDefinition(session_term, change);
 }
@@ -2090,6 +2091,12 @@ void TableCatalog::RecordNameFloor(const std::filesystem::path& dir, std::uint64
     if (manifest.follower) return;
     ChunkStore::RequireWritableNameFloor(std::max(floor, manifest.name_floor));
     if (floor <= manifest.name_floor) {
+        if (managed_writes_) {
+            // A restart that repeats a change can find a replacement that
+            // nothing synced.
+            SyncFilePath(StoreManifestPath(dir));
+            SyncDirectoryPath(dir);
+        }
         return;
     }
     manifest.name_floor = floor;

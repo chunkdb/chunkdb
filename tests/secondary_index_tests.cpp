@@ -2969,13 +2969,53 @@ void AChangeStopsAPreparationOfItsTable() {
     group.Elect(0U, 1U);
     Session s(group.catalogs[0]);
     (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 7"));
+    (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN other n = 7"));
     group.CatchUp(0U, 1U);
     for (const std::string statement : {"ALTER TABLE t ADD COLUMN m u16 DEFAULT 4",
-             "COMPACT TOMBSTONES t BEFORE 18446744073709551615", "DROP TABLE t"}) {
+             "COMPACT TOMBSTONES t BEFORE 18446744073709551615", "SWAP TABLES t, other", "ALTER TABLE t RENAME TO moved",
+             "DROP TABLE t"}) {
+        if (statement.starts_with("DROP")) {
+            replication_test::Expect(group.Write(0U, 1U, s, "ALTER TABLE moved RENAME TO t"), "+OK\r\n");
+            group.CatchUp(0U, 1U);
+        }
         assert(!group.Write(0U, 1U, s, statement).starts_with('-'));
         ExpectStoppedScan(group, 1U, [&] { group.CatchUp(0U, 1U); });
     }
     assert(!group.catalogs[1]->Find("t"));
+}
+
+// An index moves with its table. A restart finds it under the new name.
+void AnIndexKeepsItsTableUnderANewName() {
+    Cluster group(3U, 0U, kIndexedSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    const auto run = [&](const std::string& line) {
+        const auto reply = group.Write(0U, 1U, s, line);
+        if (reply.starts_with('-')) replication_test::Expect(reply, "a success");
+    };
+    run("SET BLOCK 0 0 IN t n = 7");
+    ChangeIndexes(group, CreateMemberIndex);
+    group.CatchUp(0U, 1U);
+    const auto definitions = group.catalogs[0]->Require("t")->Info().indexes;
+    assert(definitions.size() == 1U);
+    run("ALTER TABLE t RENAME TO moved");
+    run("SET BLOCK 4 0 IN moved n = 7");
+    group.CatchUp(0U, 1U);
+    run("SWAP TABLES moved, other");
+    run("SET BLOCK 8 0 IN other n = 7");
+    run("ALTER TABLE other RENAME TO t");
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    const auto rows = LookupSeven(group.catalogs[0]);
+    assert(rows.starts_with("%3\r\n$4\r\nrows\r\n*3\r\n"));
+    group.Crash(1U);
+    for (std::size_t i = 1U; i < 3U; ++i) {
+        assert(group.catalogs[i]->Require("t")->Info().indexes == definitions);
+        assert(LookupSeven(group.catalogs[i]) == rows);
+        assert(group.catalogs[i]->Require("moved")->Info().indexes.empty());
+    }
+    group.ExpectClean(1U);
+    group.ExpectClean(2U);
 }
 
 void AnInstallationStopsAPreparation() {
@@ -4221,6 +4261,7 @@ int main(int argc, char** argv) {
         run("MembersPublishAnIndexFromTheLog", MembersPublishAnIndexFromTheLog);
         run("AMemberReplacesAnUnusablePreparation", AMemberReplacesAnUnusablePreparation);
         run("AChangeStopsAPreparationOfItsTable", AChangeStopsAPreparationOfItsTable);
+        run("AnIndexKeepsItsTableUnderANewName", AnIndexKeepsItsTableUnderANewName);
         run("AnInstallationStopsAPreparation", AnInstallationStopsAPreparation);
         run("AnInstallationStopsAnIndexFromTheLog", AnInstallationStopsAnIndexFromTheLog);
         run("AChangeStoppedInVainIsMadeAgain", AChangeStoppedInVainIsMadeAgain);

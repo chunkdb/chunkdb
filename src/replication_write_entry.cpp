@@ -652,12 +652,14 @@ void FollowUsers(const DirectoryLogEntry& entry, crypto::Sha256Digest* users) {
 }
 
 void RequireApplicable(const ChangeEntry& entry) {
-    if (entry.tables.size() > 1U || !entry.names.empty() || !entry.slots.empty() || entry.migration || entry.features != 0U)
-        Damaged("this version applies only the change of one table and of users");
+    if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) > 1U || !entry.slots.empty() || entry.migration ||
+            entry.features != 0U)
+        Damaged("this version applies only the change of one table, of names and of users");
     if (entry.users) {
-        // A DROP takes the grants on its table away.
-        if (!entry.tables.empty() && entry.tables.front().action != ChangeTable::Action::kDrop)
-            Damaged("this version changes users only alone or with a DROP");
+        // A DROP takes the grants on its table away, and a rename moves them.
+        // A swap leaves them with the names.
+        if ((!entry.tables.empty() && entry.tables.front().action != ChangeTable::Action::kDrop) || entry.names.size() > 1U)
+            Damaged("this version changes users only alone, with a DROP or with a rename");
         // A later version can give a user more than this one knows. A member
         // that stored such a record could not apply it.
         try {

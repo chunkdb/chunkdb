@@ -998,7 +998,6 @@ void TableDefinitionsReachEveryMember() {
     const auto change = [&](const std::string& line) { Expect(run(line), "+OK\r\n"); };
 
     ExpectPart(follower.Run("CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "reason=not_leader leader_id=a");
-    ExpectPart(s.Run("ALTER TABLE t RENAME TO u"), "reason=replication_fenced");
     change("CREATE TABLE fresh (n u16) CHUNK 4 x 4");
     ExpectPart(run("CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "TABLE_EXISTS");
     const auto last = group[0].Status().last;

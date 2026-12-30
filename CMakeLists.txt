@@ -970,6 +970,15 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_users_crash chunkdb_replication_users_test --crash)
     set_tests_properties(replication_users replication_users_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_renames_test tests/replication_renames_tests.cpp)
+    target_link_libraries(chunkdb_replication_renames_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_renames_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_renames COMMAND chunkdb_replication_renames_test)
+    chunkdb_add_crash_test(replication_renames_crash chunkdb_replication_renames_test --crash)
+    set_tests_properties(replication_renames PROPERTIES TIMEOUT 300)
+    # About 60 children, 21 of them with a group of three.
+    set_tests_properties(replication_renames_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -1729,6 +1738,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_backup_test
         chunkdb_replication_copy_test
         chunkdb_replication_users_test
+        chunkdb_replication_renames_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1895,6 +1905,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_backup
         replication_copy
         replication_users
+        replication_renames
         migrations_engine
         feed_slot_records
         feed_archive_reader
