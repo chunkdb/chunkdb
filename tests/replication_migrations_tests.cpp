@@ -958,9 +958,11 @@ void CopiesAndBackupsHaveTheLedger() {
     ExpectSameState(group, {0U, 2U});
     group.CatchUp(0U, 1U);
     group.Elect(2U, 1U);
-    Session next(group.catalogs[2]);
-    Expect(group.Write(2U, 1U, next, first), kSkipped);
-    Expect(group.Write(2U, 1U, next, "MIGRATE 'third' ALTER TABLE made ADD COLUMN x u8 NULL; DROP SLOT 's' ON t"), kApplied);
+    const Server c(group.catalogs[2]);
+    const auto next = c.Open("admin");
+    const auto lead = [&](const std::string& line) { return group.Pump(2U, 1U, [&] { return c.Run(*next, line); }); };
+    Expect(lead(first), kSkipped);
+    Expect(lead("MIGRATE 'third' ALTER TABLE made ADD COLUMN x u8 NULL; DROP SLOT 's' ON t"), kApplied);
     group.CatchUp(2U, 0U);
     ExpectSameState(group, {0U, 2U});
 }
