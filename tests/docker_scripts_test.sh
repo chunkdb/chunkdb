@@ -156,7 +156,7 @@ pending() { refuse "the server has not started: $1" started "$proc/1/cmdline"; }
 arguments --data-dir "$data" --listen-uri chunks://0.0.0.0:4242/ --proxy-protocol v2
 echo boot-a > "$proc/sys/kernel/random/boot_id"
 process 1 chunkdb_server 5000
-pending "no phase in"
+pending "phase starting, without"
 phase serving 1 1 5000 boot-a
 started
 phase caught_up 1 1 5000 boot-a
@@ -164,22 +164,22 @@ started
 # A name with spaces, parentheses and numbers moves no field.
 process 1 "x) S 5 (5000 y" 5000
 started
-for step in starting waiting converting joining copying serving; do
+for step in waiting converting joining copying serving; do
     phase "$step" 0 1 5000 boot-a
     pending "phase $step"
 done
 # The first process of the next container, of another host, and a number in use again.
 phase serving 1 1 5000 boot-a
 process 1 chunkdb_server 5001
-pending "the phase is of an earlier process"
+pending "phase starting, .* is of an earlier process"
 process 1 chunkdb_server 5000
 echo boot-b > "$proc/sys/kernel/random/boot_id"
-pending "the phase is of another boot or host"
+pending "phase starting, .* is of another boot or host"
 rm "$proc/sys/kernel/random/boot_id"
-pending "the phase is of another boot or host"
+pending "phase starting, .* is of another boot or host"
 echo boot-a > "$proc/sys/kernel/random/boot_id"
 rm "$proc/1/stat"
-pending "the phase is of an earlier process"
+pending "phase starting, .* is of an earlier process"
 # With an init process the server has another number than the arguments.
 process 1 init 10
 process 7 chunkdb_server 6000
@@ -191,17 +191,17 @@ pending "the phase names no process"
 printf 'version=1\nphase=serving\nstarted=1\n' > "$data/.chunkdb.lock/server.phase"
 pending "the phase names no process"
 phase serving 1 7 "" boot-a
-pending "the phase is of an earlier process"
+pending "phase starting, .* is of an earlier process"
 phase serving 1 7 6000 ""
-pending "the phase is of another boot or host"
+pending "phase starting, .* is of another boot or host"
 rm "$data/.chunkdb.lock/server.phase"
 mkdir "$data/.chunkdb.lock/server.phase"
-pending "no phase in"
+pending "phase starting, without"
 rmdir "$data/.chunkdb.lock/server.phase"
 # Without the flag it is the server's own default.
 phase serving 1 7 6000 boot-a
 arguments --workers 4
-pending "no phase in data/"
+pending "phase starting, without data/"
 ln -s "$data" "$tmp/data"
 (cd "$tmp" && started)
 # A read-only server has no phase, and serves once it answers.

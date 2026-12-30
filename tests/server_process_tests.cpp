@@ -708,7 +708,10 @@ void AwaitPhase(const std::string& check, ServerProcess& server, const std::file
     std::string seen;
     for (;;) {
         if (std::filesystem::exists(PhaseFile(directory))) seen = ReadFile(PhaseFile(directory));
-        if (seen.find(wanted) != std::string::npos) break;
+        // A restarted server writes its first phase when it serves. Until then the file
+        // is that of the process before.
+        const bool own = !kCheckRuns || seen.find("\npid=" + std::to_string(server.pid()) + "\n") != std::string::npos;
+        if (own && seen.find(wanted) != std::string::npos) break;
         if (!server.Alive() || std::chrono::steady_clock::now() >= until)
             throw std::runtime_error("no phase " + phase + " in " + directory.string() + ": " + seen);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1872,6 +1875,8 @@ void TestCreateAmongPeers(const std::string& binary) {
     assert(refused.find("this directory has tables") != std::string::npos);
     const auto joining = servers.Refusal(3U, servers.Options(3U, false, {0U, 3U}));
     assert(joining.find("this directory has tables") != std::string::npos);
+    // The first one was refused after a wait, and neither left a phase.
+    assert(!std::filesystem::exists(PhaseFile(servers.Path(3U))));
     assert((ReadDataDirManifest(servers.Path(3U))->features.incompat & kFeatureQuorumFailover) == 0U);
 }
 

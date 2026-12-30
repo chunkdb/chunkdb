@@ -1,5 +1,5 @@
 // What `chunkdb-healthcheck started` reads: the phase file of a server, when a member
-// of a group has caught up, and that startup writes only under the writer lock.
+// of a group has caught up, and that a refused directory gets no phase.
 
 #include <algorithm>
 #include <cassert>
@@ -20,6 +20,7 @@
 #include <unistd.h>
 #endif
 
+#include "checkpoint.hpp"
 #include "chunk_store_internal.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
@@ -67,9 +68,15 @@ void TheFileNamesPhaseAndProcess() {
 #endif
     assert(file.Set(ServerPhase::kServing) && Text(path).starts_with("version=1\nphase=serving\nstarted=0\n"));
     assert(file.Set(ServerPhase::kServing, true) && Text(path).starts_with("version=1\nphase=serving\nstarted=1\n"));
-    // Nothing new, so nothing is written.
+    // Nothing new, so nothing is written. Only what this process wrote is removed.
     std::filesystem::remove(path);
     assert(file.Set(ServerPhase::kServing, true) && !std::filesystem::exists(path));
+    std::ofstream(path) << "version=1\n";
+    ServerPhaseFile next(temp.path());
+    next.Discard();
+    assert(std::filesystem::exists(path) && next.Set(ServerPhase::kWaiting));
+    next.Discard();
+    assert(!std::filesystem::exists(path) && next.Set(ServerPhase::kWaiting) && std::filesystem::exists(path));
 }
 
 void AFailedWriteIsTriedAgain() {
@@ -95,46 +102,37 @@ void AFailedWriteIsTriedAgain() {
     assert(errors == 1U);
 }
 
-// The hook of the server runs before anything else changes, and nobody else can hold
-// the directory then.
-void StartupWritesUnderTheWriterLock() {
+// The phase of a conversion begins under the writer lock, and only where nothing can
+// refuse the directory any more.
+void AConversionStartsWithAnAcceptedDirectory() {
     const test::ScopedTempDir temp{"chunkdb-phase"};
     const auto root = temp.path() / "data";
-    std::size_t calls = 0U;
     CatalogConfig config;
     config.data_dir = root;
-    config.writer_locked = [&] {
+    { Session session(std::make_shared<TableCatalog>(config)); Expect(session.Run("CREATE TABLE t (n u16) CHUNK 4 x 4"), "+OK\r\n"); }
+    std::size_t calls = 0U;
+    const auto converting = [&] {
         ++calls;
         assert(Throws([&] { const ProcessLock other(root); }));
     };
-    {
-        auto first = config;
-        first.writer_locked = [&, locked = config.writer_locked] {
-            locked();
-            assert(!std::filesystem::exists(DataDirManifestPath(root)));
-        };
-        const TableCatalog catalog(std::move(first));
-        assert(calls == 1U);
-        // A second server leaves the file of the first one alone.
-        assert(Throws([&] { const TableCatalog other(config); }) && calls == 1U);
-    }
-    {
-        auto reader = config;
-        reader.access_mode = AccessMode::kReadOnly;
-        const TableCatalog catalog(std::move(reader));
-        assert(calls == 1U);
-    }
     ReplicationStartupRequest request;
     request.member = "a";
     request.endpoint = "chunks://a.example:4242/";
     request.create = true;
     const FirstAdministrator administrator{"admin",
         scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations)};
-    CreateReplicationGroup(config, administrator, request);
-    assert(calls > 1U);
-    // Also where a start finds the conversion done and only goes on.
-    calls = 0U;
-    CreateReplicationGroup(config, administrator, request);
+    // A table of a newer program.
+    const auto path = StoreManifestPath(root / "tables" / "t");
+    const auto good = LoadFile(path);
+    auto manifest = ParseStoreManifest(good);
+    manifest.features.incompat |= 1U << 30U;
+    AtomicWrite(path, SerializeStoreManifest(manifest), false, false);
+    assert(Throws([&] { CreateReplicationGroup(config, administrator, request, converting); }) && calls == 0U);
+    AtomicWrite(path, good, false, false);
+    CreateReplicationGroup(config, administrator, request, converting);
+    assert(calls == 1U);
+    // A member has nothing to convert.
+    CreateReplicationGroup(config, administrator, request, converting);
     assert(calls == 1U);
 }
 
@@ -205,7 +203,7 @@ void ANewLeaderHasToCommitFirst() {
 int main() {
     TheFileNamesPhaseAndProcess();
     AFailedWriteIsTriedAgain();
-    StartupWritesUnderTheWriterLock();
+    AConversionStartsWithAnAcceptedDirectory();
     AMemberCatchesUpWithItsLeader();
     ANewLeaderHasToCommitFirst();
     std::puts("server phase tests passed");

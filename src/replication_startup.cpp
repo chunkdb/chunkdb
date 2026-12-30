@@ -583,14 +583,12 @@ ReplicationWaitingRoom::~ReplicationWaitingRoom() {
 }
 
 void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstAdministrator>& administrator,
-    const ReplicationStartupRequest& request) {
+    const ReplicationStartupRequest& request, const std::function<void()>& converting) {
     const auto root = standalone.data_dir;
     if (std::filesystem::is_directory(root)) {
         RequireNotBackupDirectory(root, AccessMode::kReadWrite);
         const ProcessLock writer(root);
         RemoveUnpublishedDecision(root);
-        // A start that only goes on after a crash opens no catalog here.
-        if (standalone.writer_locked) standalone.writer_locked();
     }
     if (!Activated(root)) {
         standalone.replication_bootstrap.clear();
@@ -612,7 +610,7 @@ void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstA
         for (const auto* feature : {"feature_activation", "commit_groups", "catalog_revision", "table_lineage"})
             (void)catalog.EnableFeature(feature);
     }
-    SealReplicationGroup(root, request.member, request.endpoint);
+    SealReplicationGroup(root, request.member, request.endpoint, converting);
 }
 
 }  // namespace chunkdb

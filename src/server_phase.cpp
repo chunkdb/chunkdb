@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <system_error>
 #include <vector>
 
 #ifdef __linux__
@@ -52,7 +53,6 @@ std::string ProcessLines() {
 
 std::string_view ServerPhaseName(ServerPhase phase) noexcept {
     switch (phase) {
-        case ServerPhase::kStarting: return "starting";
         case ServerPhase::kWaiting: return "waiting";
         case ServerPhase::kConverting: return "converting";
         case ServerPhase::kJoining: return "joining";
@@ -108,6 +108,16 @@ bool ServerPhaseFile::Set(ServerPhase phase, bool started) {
     failing_ = false;
     written_ = next;
     return true;
+}
+
+void ServerPhaseFile::Discard() {
+    if (!written_) return;
+    written_.reset();
+    std::error_code error;
+    std::filesystem::remove(path_, error);
+    if (error)
+        LogMessage(LogLevel::kWarn, LogComponent::kServer, "the phase file of this start cannot be removed",
+            {{"path", path_.string()}, {"error", error.message()}});
 }
 
 }  // namespace chunkdb

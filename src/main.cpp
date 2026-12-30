@@ -191,7 +191,11 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
         });
     }
     if (g_shutdown_requested.load()) return false;
-    if (failure) std::rethrow_exception(failure);
+    if (failure) {
+        // The directory is refused, so it stays as it was.
+        phase.Discard();
+        std::rethrow_exception(failure);
+    }
     config.port = server.port();
     return create;
 }
@@ -894,7 +898,6 @@ int main(int argc, char** argv) {
         if (sync_writes)
             catalog_config.replication_sync_writes = std::make_shared<const chunkdb::ReplicationWriteOptions>(write_options);
         chunkdb::ServerPhaseFile phase(store_config.data_dir);
-        catalog_config.writer_locked = [&phase] { (void)phase.Set(chunkdb::ServerPhase::kStarting); };
         std::shared_ptr<ssl_ctx_st> prepared_tls;
         std::string prepared_files;
         catalog_config.replication_transport_check = [&] {
@@ -932,9 +935,8 @@ int main(int argc, char** argv) {
             if (group_directory.join) {
                 chunkdb::FinishReplicationJoin(store_config.data_dir);
             } else {
-                auto conversion = catalog_config;
-                conversion.writer_locked = [&phase] { (void)phase.Set(chunkdb::ServerPhase::kConverting); };
-                chunkdb::CreateReplicationGroup(std::move(conversion), first_admin, replication);
+                chunkdb::CreateReplicationGroup(catalog_config, first_admin, replication,
+                    [&phase] { (void)phase.Set(chunkdb::ServerPhase::kConverting); });
             }
             if (g_shutdown_requested.load()) return 0;
         }

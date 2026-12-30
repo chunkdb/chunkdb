@@ -109,9 +109,9 @@ the server has not started: phase copying
 
 | Phase | The server | `started` |
 |---|---|---|
-| `starting` | Opens its directory and finishes what a crash left. | no |
+| `starting` | Checks and opens its directory and finishes what a crash left. The file has no phase of this start yet. | no |
 | `waiting` | Looks for its group. | no |
-| `converting` | Turns its directory into a group. The port is closed. | no |
+| `converting` | Has checked all tables and turns its directory into a group. The port is closed. | no |
 | `joining` | Has asked a group for a place, or has the place and looks for the leader. | no |
 | `copying` | Copies the directory of the leader. | no |
 | `serving` | Serves. A standalone server has started now. A member has not caught up yet. | standalone: yes, member: no |

@@ -68,8 +68,10 @@ if [ "$check" = started ]; then
         echo "the server has not started: $1" >&2
         exit 1
     }
+    # The server writes a phase once it has accepted its directory, which can take long
+    # after a crash. Until then there is no file, or one of an earlier process.
     phase_file=$data_dir/.chunkdb.lock/server.phase
-    if [ ! -f "$phase_file" ] || [ ! -r "$phase_file" ]; then not_started "no phase in $phase_file"; fi
+    if [ ! -f "$phase_file" ] || [ ! -r "$phase_file" ]; then not_started "phase starting, without $phase_file"; fi
     phase=
     started=
     pid=
@@ -93,13 +95,13 @@ if [ "$check" = started ]; then
     case "$pid" in ""|*[!0-9]*) not_started "the phase names no process" ;; esac
     now=
     if [ -r "$proc/sys/kernel/random/boot_id" ]; then read -r now < "$proc/sys/kernel/random/boot_id" || now=; fi
-    if [ -z "$boot_id" ] || [ "$now" != "$boot_id" ]; then not_started "the phase is of another boot or host"; fi
+    if [ -z "$boot_id" ] || [ "$now" != "$boot_id" ]; then not_started "phase starting, $phase_file is of another boot or host"; fi
     now=
     if [ -r "$proc/$pid/stat" ]; then { read -r now < "$proc/$pid/stat"; } 2> /dev/null || now=; fi
     # Field 22, counted after the program name, which is the second one in parentheses.
     # shellcheck disable=SC2086
     set -- ${now##*)}
-    if [ -z "$start_ticks" ] || [ "${20:-}" != "$start_ticks" ]; then not_started "the phase is of an earlier process"; fi
+    if [ -z "$start_ticks" ] || [ "${20:-}" != "$start_ticks" ]; then not_started "phase starting, $phase_file is of an earlier process"; fi
     if [ "$started" != 1 ]; then not_started "phase ${phase:-unknown}"; fi
     exit 0
 fi

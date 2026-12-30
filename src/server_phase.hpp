@@ -11,8 +11,9 @@ namespace chunkdb {
 
 class ReplicationGroup;
 
-// How far a server is since its start.
-enum class ServerPhase { kStarting, kWaiting, kConverting, kJoining, kCopying, kServing, kCaughtUp };
+// How far a server is since its start. It has none before it knows that it takes the
+// directory: a refused one stays as it was. The check then says `starting`.
+enum class ServerPhase { kWaiting, kConverting, kJoining, kCopying, kServing, kCaughtUp };
 [[nodiscard]] std::string_view ServerPhaseName(ServerPhase phase) noexcept;
 
 // The phase of a member whose port is open. kCaughtUp once its tables have what a
@@ -36,6 +37,8 @@ class ServerPhaseFile {
     // file cannot be written. The log then has the cause, and a call from a second
     // later tries again.
     bool Set(ServerPhase phase, bool started = false);
+    // Removes what this process wrote.
+    void Discard();
 
   private:
     const std::filesystem::path path_;

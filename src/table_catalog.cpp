@@ -1550,8 +1550,6 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     if (!shared_writer) process_lock_ = AcquireWriterLock(
         config_.data_dir, config_.access_mode, config_.allow_multiple_processes);
     if (process_lock_) RequireNotBackupDirectory(config_.data_dir, config_.access_mode);
-    if (process_lock_ && config_.writer_locked) config_.writer_locked();
-    config_.writer_locked = {};
     if (!writable && !read_only_backup) {
         if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir))) OpenDataDirManifest();
         replication_serving_lease_ = std::make_unique<ProcessLock>(
