@@ -1,6 +1,7 @@
 // chunkdb_restore: restores a completed backup offline.
 //
 //   chunkdb_restore <backup> <data-dir>
+//   chunkdb_restore --check <backup>
 //   chunkdb_restore --table <table> [--as <name>] [--area <cx0> <cy0> [<cz0>] TO <cx1> <cy1> [<cz1>]]
 //                   [--allow-split] <backup> <data-dir>
 //   chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms> [--allow-split]
@@ -25,6 +26,7 @@ namespace {
 
 constexpr const char* kUsage =
     "Usage: chunkdb_restore <backup-directory-or-stream> <data-dir>\n"
+    "       chunkdb_restore --check <backup-directory-or-stream>\n"
     "       chunkdb_restore --table <table> [--as <name>] [--area <cx0> <cy0> [<cz0>] TO <cx1> <cy1> [<cz1>]]\n"
     "                       [--allow-split] <backup> <data-dir>\n"
     "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --seal-ms <capture-ms> [--allow-split]\n"
@@ -32,6 +34,8 @@ constexpr const char* kUsage =
     "                       [--allow-split]\n"
     "       chunkdb_restore <backup-directory> <data-dir> --archive <path> --until-time <unix-ms> [--table <table>]\n"
     "                       [--allow-split]\n"
+    "  --check runs the checks of a restore, prints the backup's tables and size, and restores nothing.\n"
+    "  It unpacks a stream into the temporary directory (TMPDIR) and removes that copy.\n"
     "  --until-revision restores one table into a new data directory through the given revision (inclusive).\n"
     "  --until-time restores the catalog as of that time and each table through its inclusive WAL commit-time prefix.\n"
     "  Without --archive or --table, restores the whole backup into an absent or empty <data-dir>.\n"
@@ -53,6 +57,7 @@ struct Arguments {
     std::string name;
     std::optional<chunkdb::ChunkAreaSelector> area;
     bool allow_split = false;
+    bool check = false;
     std::string archive;
     std::optional<std::uint64_t> captured_ms;
     std::optional<std::uint64_t> revision{};
@@ -91,6 +96,8 @@ Arguments Parse(const std::vector<std::string>& args) {
             parsed.area = area;
         } else if (arg == "--allow-split") {
             parsed.allow_split = true;
+        } else if (arg == "--check") {
+            parsed.check = true;
         } else if (arg == "--archive" && parsed.archive.empty() && i + 1 < args.size()) {
             parsed.archive = args[++i];
             if (parsed.archive.empty()) throw std::invalid_argument("--archive needs a path");
@@ -111,6 +118,11 @@ Arguments Parse(const std::vector<std::string>& args) {
             parsed.positional.push_back(arg);
         }
     }
+    if (parsed.check) {
+        if (parsed.positional.size() != 1U || args.size() != 2U)
+            throw std::invalid_argument("--check takes one backup and no other option");
+        return parsed;
+    }
     if (parsed.positional.size() != 2U) throw std::invalid_argument("give a backup and a data directory");
     const bool has_archive = !parsed.archive.empty();
     if (has_archive != (parsed.captured_ms.has_value() || parsed.revision.has_value() || parsed.until_ms.has_value()))
@@ -129,6 +141,15 @@ void PrintSplitTransactions(const Transactions& transactions) {
     std::cout << "split transactions:";
     for (const auto txn : transactions) std::cout << ' ' << txn;
     std::cout << "\n";
+}
+
+// One stable line, so that a script can compare the backups of the members of one
+// group. A standalone server restored from such a backup keeps it, whatever it
+// writes later.
+void PrintOrigin(const std::optional<chunkdb::ReplicationOrigin>& origin) {
+    if (!origin) return;
+    std::cout << "replication origin: copied from group=" << chunkdb::StoreIdHex(origin->group) << " term=" << origin->position.term
+              << " index=" << origin->position.index << "\n";
 }
 
 int RestoreTable(const Arguments& arguments) {
@@ -161,6 +182,20 @@ int RestoreTable(const Arguments& arguments) {
     return 0;
 }
 
+int Check(const std::string& backup) {
+    std::optional<chunkdb::ReplicationOrigin> origin;
+    const auto record = chunkdb::CheckBackup(backup, &origin);
+    PrintOrigin(origin);
+    for (const auto& table : record.tables)
+        std::cout << "table " << table.name << ": epoch " << chunkdb::StoreIdHex(table.epoch) << " at revision "
+                  << table.revision << "\n";
+    std::uint64_t bytes = 0U;
+    for (const auto& file : record.files) bytes += file.size;
+    std::cout << "backup checked: tables=" << record.tables.size() << " files=" << record.files.size() << " bytes=" << bytes
+              << " skipped_chunks=" << record.skipped.size() << " created_at_ms=" << record.created_at_ms << "\n";
+    return 0;
+}
+
 void PrintArchiveTransactions(const chunkdb::ArchiveTxnReport& report) {
     for (const auto& move : report.moved)
         std::cout << "table " << move.table << " ends at revision " << move.to << " instead of " << move.from
@@ -185,6 +220,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        if (arguments.check) return Check(arguments.positional[0]);
         chunkdb::ArchiveTxnReport report;
         if (arguments.until_ms) {
             const auto tables = chunkdb::RestoreArchiveTime(arguments.positional[0], arguments.positional[1],

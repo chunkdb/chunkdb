@@ -5825,11 +5825,15 @@ void AckDeadlineWireMode(bool tls, bool chunks) {
     auto watch = harness.Connect();
     const auto initial = Start(watch->Command("WATCH t SLOT 'consumer' AREA 0 0 TO 0 0 ACK TIMEOUT 50"));
     const auto outside = Set(*writer, 1, 4);
-    for (int i = 0; i < 3; ++i) {
+    // Several can be from before the change on a slow machine.
+    bool reached = false;
+    for (int i = 0; i < 3 || !reached; ++i) {
         const auto event = watch->Read();
         ExpectType(event, '>');
         assert(event.items.size() == 3U && event.items[0].value == "progress");
-        if (Number(event.items[2]) >= outside) watch->Line("ACK " + event.items[2].value);
+        if (Number(event.items[2]) < outside) continue;
+        reached = true;
+        watch->Line("ACK " + event.items[2].value);
     }
     Unwatch(*watch); // Progress alone cannot start the 50 ms mutation clock.
     const auto resumed = Start(watch->Command("WATCH t SLOT 'consumer' ACK TIMEOUT 300"));

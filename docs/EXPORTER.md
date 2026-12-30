@@ -97,7 +97,7 @@ On Linux and macOS the exporter refuses a password file that its group or others
 
 ## Docker
 
-The container runs as the image's `chunkdb` user, which must own the password file with mode 0600; find its IDs with `docker run --rm --entrypoint id ghcr.io/chunkdb/chunkdb:2`.
+The container runs as user 999 and group 999. This user must own the password file with mode 0600: `sudo chown 999:999 monitor.password`.
 
 ```sh
 docker run -d --name chunkdb-exporter --network host \

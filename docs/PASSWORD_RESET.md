@@ -48,4 +48,22 @@ The tool must have permission to write the data directory.
 It refuses a backup directory; restore the backup with `chunkdb_restore` first.
 The reset keeps the user's [channel binding](USERS.md#channel-binding) requirement, so such a user still needs a `chunks://` connection.
 Delete your password file after use.
+## Set an administrator
+
+If no administrator of a data directory can log in, for example after you restore a backup from elsewhere, use `set-administrator`:
+
+```sh
+(umask 077; printf 'choose-a-new-private-password\n' > ./new.password)
+./chunkdb_admin --data-dir ./data set-administrator operator --password-file ./new.password
+```
+
+```output
+administrator operator set
+```
+
+The user gets this password, MANAGES USERS and ADMIN on `*`. A missing user is created, also in a directory that has no users yet. An existing user keeps its other rights, its limits and its channel binding requirement. Other users stay as they are.
+Stop the server first. The tool refuses a directory that is in use, read-only, a backup or managed by a replication group. Run it as the user that runs the server, so that the server can read the new file.
+
+For Docker, take the command from [above](#docker) and write `set-administrator` in place of `reset-password`.
+
 See [Users and rights](USERS.md) for changing a known password without stopping the server.
