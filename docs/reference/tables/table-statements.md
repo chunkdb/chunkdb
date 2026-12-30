@@ -23,7 +23,7 @@ DROP TABLE [IF EXISTS] table
 CREATE INDEX [IF NOT EXISTS] name ON table (column [PREFIX n])
 DROP INDEX [IF EXISTS] name ON table
 RECOVER TABLE table
-CHECK TABLE table [CHUNK cx cy [cz] | AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1] | AREA AROUND cx cy [cz] RADIUS r]
+CHECK TABLE table [CHUNK cx cy [cz] | AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1] | AREA AROUND cx cy [cz] RADIUS r [WITHIN cx0 cy0 [cz0] TO cx1 cy1 [cz1]]]
 SWAP TABLES table, table
 SHOW TABLES
 DESCRIBE table
