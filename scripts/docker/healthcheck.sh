@@ -14,11 +14,17 @@ set -eu
 check=live
 case "${1:-}" in
     live|read|write) check=$1; shift ;;
+    ""|*/*) ;;
+    *) echo "unknown check $1: use live, read or write" >&2; exit 1 ;;
 esac
 
 # How to connect comes from the running server's own arguments. The optional
 # argument names another file to read them from.
 cmdline=${1:-/proc/1/cmdline}
+if [ ! -f "$cmdline" ] || [ ! -r "$cmdline" ]; then
+    echo "cannot read the arguments of the server from $cmdline" >&2
+    exit 1
+fi
 host=127.0.0.1
 port=4242
 tls=

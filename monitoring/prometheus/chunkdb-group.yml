@@ -4,15 +4,22 @@ groups:
   - name: chunkdb-group
     rules:
       - alert: ChunkdbGroupTakesNoWrites
+        # Only if every voter is scraped, or the missing one could be the leader.
+        # ChunkdbDown fires for a member that is not.
         expr: >-
           sum by (group_id) ((1 - chunkdb_group_writes_fenced)
           * on (job, instance) group_left (group_id) chunkdb_group_info) == 0
+          and on (group_id)
+          count by (group_id) (chunkdb_group_info
+          unless on (job, instance) (chunkdb_group_role{role=~"learner|removed"} == 1))
+          >= on (group_id) max by (group_id) (chunkdb_group_members{kind="voter"}
+          * on (job, instance) group_left (group_id) chunkdb_group_info)
         for: 30s
         labels:
           severity: critical
         annotations:
           summary: "Group {{ $labels.group_id }} has no leader that takes writes"
-          description: "Start the missing voters. The group needs a majority of them."
+          description: "All voters answer, so look for what keeps them apart: the network, the certificates, the peer secret or a fenced member. With a voter that is not scraped, ChunkdbDown fires instead."
 
       - alert: ChunkdbGroupMemberFenced
         expr: chunkdb_group_elections_fenced == 1

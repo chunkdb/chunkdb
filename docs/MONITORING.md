@@ -39,14 +39,14 @@ The limits are examples. Set them to what your application needs.
 
 | Alert | What to do |
 |---|---|
-| `ChunkdbDown` | Start the server or the exporter, or repair its login. The log of the exporter has the reason. |
+| `ChunkdbDown` | Start the server or the exporter, or repair its login. The log of the exporter has the reason. With a majority of the voters down, the group takes no writes. |
 | `ChunkdbTableFenced`, `ChunkdbSlotFrontierFrozen` | [Recover the table](OPERATIONS.md#recover-a-fenced-table). |
 | `ChunkdbInternalErrors` | Read the log of the server. |
 | `ChunkdbCheckpointsFail` | Check the free disk space and the log. |
 | `ChunkdbExpiryFails` | Read the log of the server. |
 | `ChunkdbSlowPointCommands` | Check the disk, the cache size and the free workers. |
 | `ChunkdbLoginsFail` | Find the client with an old password. The audit log names the users. |
-| `ChunkdbGroupTakesNoWrites` | Start the missing voters. A majority must run. |
+| `ChunkdbGroupTakesNoWrites` | Check the network between the voters, their certificates and the peer secret. It fires only while the metrics of all voters arrive, because a missing member could be the leader. `ChunkdbDown` covers the other case. |
 | `ChunkdbGroupMemberFenced` | Read the log of the member and restart it. |
 | `ChunkdbGroupWritesStuck` | Check the connections and the disks of the other voters. |
 | `ChunkdbGroupToleratesNoFailure` | Bring the missing voter back before you restart another one. |
@@ -72,8 +72,10 @@ There are three questions, and each has its own check.
 | Leader with a quorum, with synchronous writes | yes | yes | yes |
 | Leader without a quorum, or one that still applies older entries | yes | yes | no |
 | Follower, candidate or learner | yes | yes | no |
+| Leader while fewer than a majority of the voters run with synchronous writes | yes | yes | no |
 | Member that failed, was removed, or runs without elections | yes | no | no |
 | Member while it switches to a copy of the leader's directory | yes | no | no |
+| Member whose switch failed, so that it needs a restart | no | no | no |
 
 A member that loses its leadership stays live and ready for reads, so nothing restarts it. A state that the check does not know is not ready. A follower can be behind and still pass `read`. Watch its lag with the metrics, because the check does not measure it. `read` stays green on every member while a group has no leader, so readers go on.
 
@@ -97,9 +99,11 @@ The rules for the [password file](EXPORTER.md#flags) and the TLS flags are those
 
 ### Docker
 
-The image runs `chunkdb-healthcheck live` as its health check. Give another check with its variables:
+The image runs `chunkdb-healthcheck live` as its health check. Give another check with its variables. It runs as the image's user, so give that user the password file with mode 0600:
 
 ```sh
+sudo chown "$(docker run --rm --entrypoint id ghcr.io/chunkdb/chunkdb:2 -u)" probe.password
+sudo chmod 600 probe.password
 docker run -d --name chunkdb -p 127.0.0.1:4242:4242 -v chunkdb-data:/var/lib/chunkdb \
   --mount type=bind,src="$(pwd)/probe.password",dst=/run/probe.password,readonly \
   -e CHUNKDB_HEALTH_USER=probe -e CHUNKDB_HEALTH_PASSWORD_FILE=/run/probe.password \
@@ -117,32 +121,48 @@ Set `CHUNKDB_HEALTH_URI` for a `chunks://` server, because the certificate has t
 
 ### Kubernetes
 
-Use `live` for the startup and liveness probes, and `read` for the readiness probe:
+Use `live` for the startup and liveness probes, and `read` for the readiness probe. This part of a pod template has only what the probes need:
 
 ```yaml
-env:
-  - name: POD_NAME
-    valueFrom: { fieldRef: { fieldPath: metadata.name } }
-  - name: CHUNKDB_HEALTH_URI
-    value: chunks://probe@$(POD_NAME).chunkdb:4242/
-  - name: CHUNKDB_HEALTH_PASSWORD_FILE
-    value: /run/probe/password
-  - name: CHUNKDB_HEALTH_CA_FILE
-    value: /run/tls/ca.crt
-startupProbe:
-  exec: { command: [chunkdb-healthcheck, live] }
-  periodSeconds: 5
-  timeoutSeconds: 3
-  failureThreshold: 60
-livenessProbe:
-  exec: { command: [chunkdb-healthcheck, live] }
-  periodSeconds: 10
-  timeoutSeconds: 3
-  failureThreshold: 6
-readinessProbe:
-  exec: { command: [chunkdb-healthcheck, read] }
-  periodSeconds: 5
-  timeoutSeconds: 3
+spec:
+  securityContext:
+    fsGroup: 4242
+  containers:
+    - name: chunkdb
+      image: ghcr.io/chunkdb/chunkdb:2
+      env:
+        - name: POD_NAME
+          valueFrom: { fieldRef: { fieldPath: metadata.name } }
+        - name: CHUNKDB_HEALTH_URI
+          value: chunks://probe@$(POD_NAME).chunkdb:4242/
+        - name: CHUNKDB_HEALTH_PASSWORD_FILE
+          value: /run/probe/password
+        - name: CHUNKDB_HEALTH_CA_FILE
+          value: /run/tls/ca.crt
+      volumeMounts:
+        - { name: probe, mountPath: /run/probe, readOnly: true }
+        - { name: tls, mountPath: /run/tls, readOnly: true }
+      startupProbe:
+        exec: { command: [chunkdb-healthcheck, live] }
+        periodSeconds: 5
+        timeoutSeconds: 3
+        failureThreshold: 60
+      livenessProbe:
+        exec: { command: [chunkdb-healthcheck, live] }
+        periodSeconds: 10
+        timeoutSeconds: 3
+        failureThreshold: 6
+      readinessProbe:
+        exec: { command: [chunkdb-healthcheck, read] }
+        periodSeconds: 5
+        timeoutSeconds: 3
+  volumes:
+    - name: probe
+      secret: { secretName: chunkdb-probe, defaultMode: 0440 }
+    - name: tls
+      secret: { secretName: chunkdb-tls, defaultMode: 0440 }
 ```
+
+The files of a secret belong to root. With `fsGroup` the server's user can read them through the group, and `defaultMode: 0440` keeps others out. The check refuses the default mode 0644.
 
 Never use `read` or `write` as a liveness probe. A restart does not make a leader, and it can cost the group its quorum. Do not use `write` as the readiness probe of a group either, because a rolling update then waits for followers that never become ready. Run `chunkdb-healthcheck write` from whatever routes the writers, or let the client find the leader. Set `publishNotReadyAddresses: true` on the headless service, because the members must reach each other before they are ready.

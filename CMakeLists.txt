@@ -1315,6 +1315,22 @@ if(CHUNKDB_BUILD_TESTS)
         target_compile_definitions(chunkdb_server_channel_binding_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
         add_test(NAME server_channel_binding COMMAND chunkdb_server_channel_binding_test)
         set_tests_properties(server_channel_binding PROPERTIES TIMEOUT 120 LABELS "smoke")
+
+        add_executable(chunkdb_group_server_test
+            tests/group_server_tests.cpp
+            src/server.cpp src/server_socket.cpp src/server_tls.cpp
+            src/server_poller.cpp
+            src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
+        )
+        target_link_libraries(chunkdb_group_server_test PRIVATE chunkdb_core)
+        target_include_directories(chunkdb_group_server_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(WIN32)
+            target_link_libraries(chunkdb_group_server_test PRIVATE ws2_32)
+        endif()
+        target_link_libraries(chunkdb_group_server_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_compile_definitions(chunkdb_group_server_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
+        add_test(NAME group_server COMMAND chunkdb_group_server_test)
+        set_tests_properties(group_server PROPERTIES TIMEOUT 120 LABELS "smoke")
     endif()
 
     add_executable(chunkdb_server_migrations_protocol_test
@@ -1845,7 +1861,8 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_large_world_bench_test
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
-        list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test chunkdb_server_channel_binding_test)
+        list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test chunkdb_server_channel_binding_test
+            chunkdb_group_server_test)
     endif()
     list(SORT CHUNKDB_TEST_TARGETS)
     if(MSVC)

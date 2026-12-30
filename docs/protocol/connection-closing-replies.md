@@ -21,6 +21,7 @@ An ordinary error can use the same code and leave the connection usable, includi
 | `parameter_frame_limit` | PROTOCOL | A declared parameter body length exceeds the bound for that frame. |
 | `parameter_framing` | PROTOCOL | Parameter framing is invalid, or parameter bytes that would be discarded exceed the configured limit. |
 | `parameter_timeout` | PROTOCOL | A parameter frame misses its input deadline after login. |
+| `replication_install` | BUSY | A member of a replication group replaces its tables with a copy of the leader's directory, or waits to do so, and holds a request with parameters back past the wait deadline. It is not applied. |
 | `request_line_budget` | BUSY | The shared data request-line pool cannot admit the line. |
 | `request_line_limit` | PROTOCOL | A request line exceeds its byte limit. |
 | `self_kill` | Successful KILL CONNECTION map | The session successfully killed itself. |

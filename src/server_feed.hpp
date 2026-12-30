@@ -64,6 +64,9 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::size_t reply_credit_bytes = 0U;
     bool waiting_credit = false, waiting_line_credit = false, control_request = false, framing_started = false;
     bool index_build_request = false;
+    // An installation of a directory holds the planning of the line back. The
+    // connection then waits as for credit, with `waiting_credit` set too.
+    bool waiting_plan = false;
     std::size_t payload_credit_bytes = 0U;
     std::shared_ptr<ConnectionRecord> record = std::make_shared<ConnectionRecord>();
     // The I/O thread's poller token while it owns the connection; that thread alone uses it.

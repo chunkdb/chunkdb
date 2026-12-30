@@ -148,7 +148,8 @@ Metrics Compare(const Cluster& group, std::size_t member) {
         assert(metrics.Has(lag) == (applied != 0U));
         if (applied != 0U) metrics.Expect(lag, Number(show, "commit_index") - applied);
     }
-    metrics.Expect("chunkdb_group_undecided_writes", group.Writes(member).Pending());
+    // A log can end with entries of others, which are no writes of this member.
+    assert(metrics.Value("chunkdb_group_undecided_writes") <= Number(show, "last_index") - Number(show, "commit_index"));
     return metrics;
 }
 
@@ -196,6 +197,11 @@ void TheMetricsFollowAFailover() {
     auto reply = std::async(std::launch::async, [&] { return s.Run("SET BLOCK 0 0 IN t n = 5"); });
     group.AwaitPending(0U, 1U);
     Compare(group, 0U).Expect("chunkdb_group_undecided_writes", 1U);
+    // Decided now, although no table has it yet.
+    (void)group[0].SyncLog();
+    (void)group.Deliver(0U, 1U);
+    assert(group.Writes(0U).Pending() == 1U && group[0].Status().committed == group[0].Status().last);
+    Compare(group, 0U).Expect("chunkdb_group_undecided_writes", 0U);
     group.Commit(0U, 1U);
     (void)Revision(reply.get());
     Compare(group, 0U).Expect("chunkdb_group_undecided_writes", 0U);
@@ -251,7 +257,45 @@ void TheMetricsFollowAFailover() {
     const auto metrics = Metrics::Of(fenced);
     metrics.Expect("chunkdb_group_elections_fenced", 1U);
     metrics.Expect("chunkdb_group_role{role=\"fenced\"}", 1U);
+    assert(!metrics.Has("chunkdb_group_durable_index") && !metrics.Has("chunkdb_group_applied_durable_index"));
     ExpectReady(group, 2U, false, false);
+}
+
+// What a member said to an earlier leadership is no news in the next one.
+void TheLagStartsAnewWithEachTerm() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    (void)group.Deliver(0U, 2U);
+    const auto lag = "chunkdb_group_member_lag_entries{member_id=\"c\",identity=\"" + StoreIdHex(Id("c")) + "\"}";
+    Compare(group, 0U).Expect(lag, 0U);
+    group.now = group[0].Status().deadline;
+    group[0].Tick();
+    while (group.Writes(0U).Step()) {}
+    group.Elect(0U, 1U);
+    assert(!Compare(group, 0U).Has(lag));
+    group.CatchUp(0U, 2U);
+    (void)group.Deliver(0U, 2U);
+    Compare(group, 0U).Expect(lag, 0U);
+}
+
+// A majority hears this leader and cannot store its writes.
+void ALeaderNeedsVotersWithSynchronousWrites() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    ExpectReady(group, 0U, true, true);
+    group[0].SetPeerInstance(Id("b"), group[1].instance, false);
+    group[0].SetPeerInstance(Id("c"), group[2].instance, false);
+    const auto term = group[0].Status().state.term;
+    // It still takes changes of the members.
+    assert(group[0].WriteFence(term).empty() && group[0].Status().serving);
+    Session s(group.catalogs[0]);
+    ExpectPart(s.Run("SET BLOCK 0 0 IN t n = 5"), "-ERR INVALID_ARGUMENT reason=no_quorum ");
+    Compare(group, 0U).Expect("chunkdb_group_writes_fenced", 1U);
+    ExpectReady(group, 0U, true, false);
+    group[0].SetPeerInstance(Id("b"), group[1].instance, true);
+    Compare(group, 0U).Expect("chunkdb_group_writes_fenced", 0U);
+    ExpectReady(group, 0U, true, true);
 }
 
 // C misses entries that the log of A no longer has.
@@ -318,6 +362,11 @@ void AWaitingInstallDoesNotLookDead() {
     install.unlock();
     const auto text = reply.get();
     assert(answered && text.starts_with("-ERR AUTH_REQUIRED"));
+
+    // An installation that failed needs a restart, which the check asks for.
+    NeedRestart(group, 0U);
+    SessionState later;
+    ExpectPart(engine.Execute(later, "HELLO 3\r\n"), "-ERR INVALID_ARGUMENT reason=replication_fenced ");
 }
 
 void OnlyAKnownStateIsReady() {
@@ -459,6 +508,8 @@ void TheFilesUseExistingMetrics(const std::filesystem::path& source) {
 int main(int argc, char** argv) {
     assert(argc == 2);
     TheMetricsFollowAFailover();
+    TheLagStartsAnewWithEachTerm();
+    ALeaderNeedsVotersWithSynchronousWrites();
     TheMetricsCountDirectoryCopies();
     AWaitingInstallDoesNotLookDead();
     OnlyAKnownStateIsReady();

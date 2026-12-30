@@ -40,9 +40,9 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(chunkdb_up, instance)",
+        "definition": "label_values(up{job=\"chunkdb\"}, instance)",
         "query": {
-          "query": "label_values(chunkdb_up, instance)",
+          "query": "label_values(up{job=\"chunkdb\"}, instance)",
           "refId": "instance"
         },
         "refresh": 2,
@@ -73,8 +73,8 @@
     {
       "type": "stat",
       "id": 2,
-      "title": "Servers up",
-      "description": "Servers whose metrics the last scrape read.",
+      "title": "Servers down",
+      "description": "Servers whose metrics the last scrape could not read.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -97,11 +97,11 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "red",
+                "color": "green",
                 "value": null
               },
               {
-                "color": "green",
+                "color": "red",
                 "value": 1
               }
             ]
@@ -130,7 +130,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(up{job=\"chunkdb\",instance=~\"$instance\"})",
+          "expr": "sum(1 - up{job=\"chunkdb\",instance=~\"$instance\"})",
           "legendFormat": ""
         }
       ]

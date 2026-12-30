@@ -102,11 +102,14 @@ ReplicationGroupView ViewReplicationGroup(const ReplicationGroup& group) {
     ReplicationGroupView view;
     // Before the election's position, which can only be ahead of it then.
     if (group.writes) view.applied = group.writes->Applied();
+    // A new leader first applies what its log inherited. Zero until then.
+    const auto serving_term = group.writes ? group.writes->ServingTerm() : 0U;
     if (group.election) {
         view.status = group.election->Status();
         view.term = view.status->state.term;
         view.committed = view.status->committed;
         view.members = *view.status->members;
+        view.writable = view.status->writable && (!group.writes || serving_term == view.status->state.term);
     } else {
         view.term = group.term;
         view.committed = group.committed;
@@ -126,7 +129,7 @@ std::string RenderReplicationMetrics(const ReplicationGroup& group) {
             MemberLabels(membership->local_member, membership->identity));
     }
     text.Gauge("chunkdb_group_writes_fenced", "Whether this member refuses writes. 0 only on a leader with a quorum.",
-        !status || !status->serving ? 1U : 0U);
+        view.writable ? 0U : 1U);
     text.Gauge("chunkdb_group_elections_fenced", "Whether this member takes no part in elections, by its flags or after a failure.",
         !status || !status->enabled ? 1U : 0U);
     if (view.term) text.Gauge("chunkdb_group_term", "Persisted term of this member.", *view.term);
@@ -150,12 +153,15 @@ std::string RenderReplicationMetrics(const ReplicationGroup& group) {
     text.Sample(group.snapshots_failed.load(std::memory_order_relaxed), "outcome=\"failed\"");
     if (!status->synchronous) return text.Take();
 
-    text.Gauge("chunkdb_group_durable_index", "Last log entry that this member has synced.", status->durable);
-    text.Gauge("chunkdb_group_applied_durable_index", "Last log entry that the tables of this member hold durably.",
-        status->applied_durable);
+    // A failed log write leaves the end of the file unknown until a restart.
+    if (status->enabled) {
+        text.Gauge("chunkdb_group_durable_index", "Last log entry that this member has synced.", status->durable);
+        text.Gauge("chunkdb_group_applied_durable_index", "Last log entry that the tables of this member hold durably.",
+            status->applied_durable);
+    }
     if (group.writes)
-        text.Gauge("chunkdb_group_undecided_writes", "Entries of this leader that no quorum has decided yet.",
-            static_cast<std::uint64_t>(group.writes->Pending()));
+        text.Gauge("chunkdb_group_undecided_writes", "Writes of this leader that no quorum has decided yet.",
+            static_cast<std::uint64_t>(group.writes->Undecided(status->committed.index)));
     if (status->failures_tolerated)
         text.Gauge("chunkdb_group_failures_tolerated", "Voters that can fail now before writes stop.", *status->failures_tolerated);
     AppendPeers(text, *status);

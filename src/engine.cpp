@@ -430,6 +430,14 @@ std::string CommandEngine::Execute(
     return ExecutePlanned(session, line, parameters, continuation, reserve_reply, backup_stream, nullptr);
 }
 
+std::optional<std::string> CommandEngine::TryExecute(SessionState& session, std::string_view line,
+    std::span<const std::optional<std::string>> parameters) {
+    bool held_back = false;
+    auto response = ExecutePlanned(session, line, parameters, nullptr, nullptr, nullptr, nullptr, &held_back);
+    if (held_back) return std::nullopt;
+    return response;
+}
+
 namespace {
 // What keeps a leader and its members in contact. It uses only the election,
 // which has its own lock.
@@ -442,11 +450,31 @@ bool PeerContact(const SessionState& session, std::string_view line) {
     return Protocol::CommandEquals(request, "APPEND") || Protocol::CommandEquals(request, "VOTE");
 }
 
-// HELLO 3 alone, as a health check sends it. Where logins need a user, its
-// answer needs nothing of the directory.
-bool BareGreeting(std::string_view line) {
-    return Protocol::CommandEquals(TakeRequestWord(line), "HELLO") && TakeRequestWord(line) == "3" &&
-        TakeRequestWord(line).empty();
+// What needs nothing of the directory: before a login that needs a user, HELLO
+// 3 alone, as a health check sends it, and after the login the control of
+// connections. Someone has to be able to stop the statement that an
+// installation waits for.
+bool NeedsNoDirectory(const SessionState& session, bool require_auth, std::string_view line) {
+    const auto verb = TakeRequestWord(line);
+    if (!session.greeted)
+        return require_auth && Protocol::CommandEquals(verb, "HELLO") && TakeRequestWord(line) == "3" &&
+            TakeRequestWord(line).empty();
+    if (session.transaction) return false;
+    return Protocol::CommandEquals(verb, "CANCEL") || Protocol::CommandEquals(verb, "KILL") ||
+        (Protocol::CommandEquals(verb, "SHOW") && Protocol::CommandEquals(TakeRequestWord(line), "CONNECTIONS"));
+}
+
+// Waits as long as its statement and its server run.
+std::shared_lock<BackupMaintenanceGate> WaitForPublication(BackupMaintenanceGate& gate, const SessionState& session) {
+    std::stop_source ended;
+    const auto end = [&] { ended.request_stop(); };
+    const std::stop_callback shutdown(session.backup_cancelled, end);
+    const std::stop_callback statement(StatementStopToken(), end);
+    if (!gate.lock_shared(ended.get_token())) {
+        CheckStatementCancellation();
+        throw StatementStoppedError(StatementStopReason::kKilled);
+    }
+    return std::shared_lock(gate, std::adopt_lock);
 }
 }  // namespace
 
@@ -461,17 +489,28 @@ std::string CommandEngine::ExecutePlanned(
     std::unique_ptr<ReplyContinuation>* continuation,
     const std::function<void(std::size_t)>* reserve_reply,
     BackupStreamTransport* backup_stream,
-    const cql::Parsed* planned) {
+    const cql::Parsed* planned,
+    bool* held_back) {
     if (continuation) continuation->reset();
     std::shared_lock<BackupMaintenanceGate> publication;
     // An install that waits for a long statement holds new ones back. Behind
     // it, this member would hear no heartbeat and depose a healthy leader.
     // A health check would take it for dead.
-    if (const auto* group = catalog_->replication_group();
-            group && !(group->election && PeerContact(session, line)) &&
-            !(config_.require_auth && !session.greeted && BareGreeting(line))) {
-        publication = std::shared_lock(group->publication);
-        if (group->recovery_required)
+    if (const auto* group = catalog_->replication_group(); group && !(group->election && PeerContact(session, line))) {
+        publication = std::shared_lock(group->publication, std::try_to_lock);
+        if (!publication && !NeedsNoDirectory(session, config_.require_auth, line)) {
+            if (held_back) {
+                *held_back = true;
+                return {};
+            }
+            try {
+                publication = WaitForPublication(group->publication, session);
+            } catch (const std::exception& error) {
+                return ErrorReply(error);
+            }
+        }
+        // Without the gate an installation runs, and only it knows its state.
+        if (publication && group->recovery_required)
             return Protocol::Error("INVALID_ARGUMENT", "restart required after incomplete replication publication",
                 {{"reason", "replication_fenced"}});
     }
@@ -1024,6 +1063,19 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
         }
     }
     return request;
+}
+
+std::optional<CommandEngine::PayloadRequest> CommandEngine::TryPlanPayload(SessionState& session, std::string_view line,
+    const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const {
+    // An installation holds the list of the tables while it replaces them. A
+    // member of the group sends nothing that names a table.
+    std::shared_lock<BackupMaintenanceGate> publication;
+    if (const auto* group = catalog_->replication_group();
+            group && session.greeted && !PeerConnection(session) && cql::MayHaveParameters(line)) {
+        publication = std::shared_lock(group->publication, std::try_to_lock);
+        if (!publication) return std::nullopt;
+    }
+    return PlanPayloadWithSyntaxCache(session, line, block_syntax_budget);
 }
 
 std::string CommandEngine::ErrorReply(const std::exception& error) {

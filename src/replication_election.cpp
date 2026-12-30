@@ -684,7 +684,7 @@ struct ReplicationElection::State {
         if (!Marked(&Peer::voted)) return;
         for (const auto& [identity, peer] : peers) {
             peer->probe = Last().index;
-            peer->matched = peer->confirmed = peer->announced = 0;
+            peer->matched = peer->confirmed = peer->announced = peer->applied = 0;
             peer->stalled = peer->in_flight = false;
             // One that is away can return with another program.
             if (peer->instance.empty()) peer->versions = {};
@@ -964,6 +964,7 @@ ElectionStatus ReplicationElection::Status() const {
     status.members = s.At(s.committed).members;
     status.enabled = s.enabled;
     status.serving = s.Fence(s.Hard().term).empty();
+    status.writable = s.synchronous ? s.ApplicationFence(s.Hard().term).empty() : status.serving;
     status.deadline = s.deadline;
     status.synchronous = s.synchronous;
     status.leader_changes = s.leader_changes;

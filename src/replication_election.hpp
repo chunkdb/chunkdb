@@ -105,9 +105,14 @@ struct ElectionStatus {
     // The members at the committed position.
     std::shared_ptr<const GroupMembers> members{};
     bool enabled = false;
+    // This member takes changes of the members now, as WriteFence says.
     bool serving = false;
+    // The group takes writes to tables here now, as ApplicationFence says.
+    // Without synchronous writes it takes none, and this is `serving`.
+    bool writable = false;
     ElectionClock::time_point deadline{};
     bool synchronous = false;
+    // Both are 0 while `enabled` is false: the log can have failed.
     std::uint64_t durable = 0;
     // The end of the log that a restart need not apply again.
     std::uint64_t applied_durable = 0;

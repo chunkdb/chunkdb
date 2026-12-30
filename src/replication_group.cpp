@@ -887,7 +887,7 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
     const auto term = view.term.value_or(0U);
     const auto& members = view.members;
     map.Text("state", membership ? "bootstrapped" : "bootstrap_required");
-    map.Flag("writes_fenced", !status || !status->serving);
+    map.Flag("writes_fenced", !view.writable);
     map.Flag("elections_fenced", !status || !status->enabled);
     if (membership) {
         map.Text("group_id", StoreIdHex(membership->group));

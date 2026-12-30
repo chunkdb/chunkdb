@@ -109,4 +109,21 @@ health 0 "chunkdb_exporter --check write --uri chunks://probe@a.example:4242/ --
 # Docker reserves every status above 1.
 STATUS=2
 health 1 "chunkdb_exporter --check write --uri chunks://probe@a.example:4242/ --timeout-ms 2000 --password-file /run/probe --tls-ca-file /run/ca.pem"
+STATUS=0
+# A name that is no check must not pass as the live one.
+unset CHUNKDB_HEALTH_URI
+printf '%%18\r\n' > "$REPLY"
+refuse() { # expected message, then the arguments of the health check
+    local message=$1 status=0
+    shift
+    : > "$RECORD"
+    sh "$scripts/healthcheck.sh" "$@" 2> "$tmp/error" || status=$?
+    [[ "$status" == 1 && ! -s "$RECORD" ]] || fail "exit $status instead of 1 for: $*"
+    grep -q "$message" "$tmp/error" || fail "expected '$message', got '$(cat "$tmp/error")'"
+}
+refuse "unknown check readiness" readiness
+refuse "unknown check readiness" readiness "$tmp/cmdline"
+refuse "cannot read the arguments" "$tmp/missing"
+refuse "cannot read the arguments" live "$tmp/missing"
+refuse "cannot read the arguments" live "$tmp/bin"
 echo "docker scripts tests passed"

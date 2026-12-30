@@ -20,6 +20,9 @@ struct ReplicationGroupView {
     std::optional<DirectoryLogPosition> committed{};
     // The last entry that the tables have. Never above `committed`.
     std::uint64_t applied = 0U;
+    // Whether a write gets no refusal here now: one to a table with synchronous
+    // writes, and a change of the members without them.
+    bool writable = false;
     // The members at the committed position.
     GroupMembers members{};
 };

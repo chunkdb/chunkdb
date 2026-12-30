@@ -48,6 +48,7 @@ The reservation is the smaller of the sum of checked frame maxima and the statem
 Admission refuses an individual request exceeding its pool instead of waiting for credit it can never obtain.
 Ready requests wait in FIFO order for credit and reconsider admission on returned credit, a queue-head change or an absolute transport deadline.
 The wait suspends the request's frame deadline, which restarts when its credit is granted; after `--client-io-timeout-ms` of waiting it receives `BUSY reason=input_budget` and closes, because its unread frames follow the line.
+The I/O thread never waits for the installation of a directory in a replication group. It tries the publication gate, and tries again every 20 ms a login or the plan of a request that the gate holds back. A worker waits for the gate until its statement is cancelled, killed or out of time, or the server stops.
 Removing a cancelled or closed waiter immediately pumps its successor even when the removed waiter held no credit.
 Reserving a complete request prevents multiple incomplete bodies from exhausting all credit while each waits for another frame.
 Credits remain charged while a worker owns the parameters and are released once on completion, refusal or final close.
