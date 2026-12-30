@@ -1837,6 +1837,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_backup_test
         chunkdb_replication_copy_test
         chunkdb_group_monitoring_test
+        chunkdb_server_phase_test
         chunkdb_replication_users_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
