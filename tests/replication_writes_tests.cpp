@@ -459,6 +459,41 @@ void AreaAndBatchWritesAreOneEntry() {
     group.ExpectClean(1U);
 }
 
+// A copy reads one table under the locks of the other, and a move writes what
+// it reads. Each is one entry that names only the written table.
+void CopiesAndMovesAreOneEntry() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session follower(group.catalogs[1]);
+    const auto run = [&](const std::string& line) { return group.Write(0U, 1U, s, line); };
+    const auto last = [&] { return group[0].Status().last.index; };
+    ExpectPart(run("SET BLOCKS 0 0 TO 5 1 IN t n = pos_x + 10 WHERE EXISTS OR NOT EXISTS"), "$6\r\nblocks\r\n:12\r\n");
+    // Either epoch order of the two tables, one of which has the lower epoch.
+    for (const auto* tables : {"FROM t INTO other AT -3 2", "FROM other INTO t AT 20 20"}) {
+        const auto before = last();
+        ExpectPart(run("COPY BLOCKS " + std::string(tables[5] == 't' ? "0 0 TO 5 1 " : "-3 2 TO 2 3 ") + tables),
+            "$6\r\nblocks\r\n:12\r\n");
+        assert(last() == before + 1U);
+    }
+    const auto before = last();
+    ExpectPart(run("MOVE BLOCKS 0 0 TO 5 1 IN t AT 1 0 RETURNING NEW n"), "$6\r\nblocks\r\n:14\r\n");
+    assert(last() == before + 1U);
+    ExpectPart(run("COPY BLOCKS 0 0 TO 5 1 FROM t INTO t AT 0 0"), "$6\r\nchunks\r\n:0\r\n");
+    assert(last() == before + 1U);
+    ExpectPart(follower.Run("COPY AREA 0 0 TO 0 0 FROM t INTO other AT 0 0"), "reason=not_leader");
+    group.CatchUp(0U, 1U);
+    for (auto* session : {&s, &follower}) {
+        Expect(session->Run("GET BLOCK 0 0 FROM t"), "_\r\n");
+        Expect(session->Run("GET BLOCK 6 1 FROM t"), Row(15U));
+        Expect(session->Run("GET BLOCK -3 2 FROM other"), Row(10U));
+        Expect(session->Run("GET BLOCK 25 21 FROM t"), Row(15U));
+    }
+    follower.Close();
+    group.ExpectClean(1U);
+}
+
 // A deleted chunk keeps its files until the leader collects it. The
 // tombstones and their compaction then are the same on every member, also
 // after a restart that applies the log again.
@@ -2201,6 +2236,7 @@ int main(int argc, char** argv) {
     EveryKindOfWrite();
     WriteTagsReachEveryMember();
     AreaAndBatchWritesAreOneEntry();
+    CopiesAndMovesAreOneEntry();
     DeletedChunksAreCollectedThroughTheLog();
     ACompactionProvesItsOwnCommit();
     EveryMemberReportsTheSamePosition();

@@ -421,13 +421,14 @@ std::uint64_t ChunkStore::CommitTransactionImpl(
     }, !writes.empty() || sparse_writes);
 }
 
-void ChunkStore::CommitStatementGroup(std::vector<TxnChunkWrite> writes, const StatementGroup& group) {
+void ChunkStore::CommitStatementGroup(std::vector<TxnChunkWrite> writes, const StatementGroup& group,
+    const std::vector<ChunkCoord>& reads, std::vector<TxnTableReads> other_reads) {
     if (writes.empty()) throw std::logic_error("a statement group needs a target");
     if (allow_multiple_processes_)
         throw std::invalid_argument("grouped writes require an exclusive writer process");
     (void)WithSecondaryIndexMutation([&]<bool Indexed>() {
-        return CommitTransactionAdmitted<Indexed>(nullptr, {}, std::move(writes), nullptr, {}, nullptr, nullptr,
-            false, &group);
+        return CommitTransactionAdmitted<Indexed>(nullptr, reads, std::move(writes), nullptr, std::move(other_reads),
+            nullptr, nullptr, false, &group);
     });
 }
 
@@ -465,7 +466,7 @@ void ChunkStore::TxnStage::Lock(std::pmr::vector<Target>& targets, HeldLocks& lo
         for (const auto& target : targets) {
             const bool exclusive = target.write != kNoWrite || target.sparse_write;
             auto& mutex = target.chunk->mutex;
-            const bool locked = !deadline ? mutex.lock(stop)
+            const bool locked = !deadline ? (exclusive ? mutex.lock(stop) : mutex.lock_shared(stop))
                 : exclusive ? mutex.lock_until(*deadline, stop) : mutex.lock_shared_until(*deadline, stop);
             if (!locked) {
                 CheckStatementCancellation();
@@ -574,7 +575,8 @@ void ChunkStore::PlanTxnStage(TxnStage& plan, std::vector<TxnChunkWrite>& writes
             auto& state = writes[target.write].state;
             const auto& chunk = *target.chunk;
             geometry_.layout().StampCommitTime(chunk.payload, chunk.presence_bitmap, state.presence_bitmap,
-                VarChangedBlocks(chunk.vars, state.vars, geometry_.layout().block_count()), commit_time_ms, &state.payload);
+                VarChangedBlocks(chunk.vars, state.vars, geometry_.layout().block_count()), commit_time_ms, &state.payload,
+                state.unset_times);
         }
     }
 
@@ -599,9 +601,10 @@ void ChunkStore::PlanTxnStage(TxnStage& plan, std::vector<TxnChunkWrite>& writes
                 for (std::size_t i = 0U; i < row.after.cells.size(); ++i) {
                     auto& cell = row.after.cells[i];
                     if (!layout.schema().columns[i].default_commit_time) continue;
-                    if (before.present ? (cell != before.cells[i]) :
-                        std::any_of(cell.bytes.begin(), cell.bytes.end(), [](std::uint8_t byte) { return byte != 0U; }))
+                    if (!cell.unset && (before.present ? (cell != before.cells[i]) :
+                        std::any_of(cell.bytes.begin(), cell.bytes.end(), [](std::uint8_t byte) { return byte != 0U; })))
                         continue;
+                    cell.unset = false;
                     for (std::size_t byte = 0U; byte < cell.bytes.size(); ++byte)
                         cell.bytes[byte] = static_cast<std::uint8_t>(commit_time_ms >> (8U * byte));
                 }
@@ -872,9 +875,12 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     };
     if (reads.size() > query_limits_.txn_max_read_chunks) throw too_many_reads();
     for (const auto& participant : other_reads) {
-        if (!participant.store || !participant.snapshot || participant.store->store_id() == store_id())
+        // Only a statement, which has no snapshot itself, reads another table
+        // without one.
+        if (!participant.store || (participant.snapshot == nullptr) != (group != nullptr) ||
+            participant.store->store_id() == store_id())
             throw std::invalid_argument("invalid cross-table transaction read participant");
-        participant.store->RequireOwnTxnSnapshot(*participant.snapshot);
+        if (participant.snapshot) participant.store->RequireOwnTxnSnapshot(*participant.snapshot);
     }
     std::sort(other_reads.begin(), other_reads.end(), [](const auto& lhs, const auto& rhs) {
         return lhs.store->store_id() < rhs.store->store_id();
@@ -976,9 +982,13 @@ std::uint64_t ChunkStore::CommitTransactionAdmitted(
     for (const auto& participant : other_reads) participant.store->ThrowIfDurabilityPoisoned();
     if (group) {
         // NOW() and DEFAULT COMMIT_TIME see one time across all members.
-        for (const auto& target : targets) plan.commit_time_ms = NextCommitTimeMs(*target.chunk);
+        for (const auto& target : targets)
+            if (target.write != kNoWrite) plan.commit_time_ms = NextCommitTimeMs(*target.chunk);
+        if (group->locked)
+            for (const auto& target : targets) group->locked(*target.store, target.coord, *target.chunk);
         for (auto& target : targets)
-            if (!PrepareStatementWrite(*group, *target.chunk, plan.commit_time_ms, writes[target.write])) target.write = kNoWrite;
+            if (target.write != kNoWrite &&
+                !PrepareStatementWrite(*group, *target.chunk, plan.commit_time_ms, writes[target.write])) target.write = kNoWrite;
     } else {
         try {
             plan.ValidateLocked(*this, writes);
@@ -1348,10 +1358,13 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
     constexpr auto kNoWrite = TxnStage::kNoWrite;
     for (const auto& table : tables)
         if (table.snapshot) deadline = std::min(deadline, table.snapshot->deadline_);
+    // A table that a statement only reads has no snapshot either.
+    const bool statement_group = managed && std::any_of(tables.begin(), tables.end(),
+        [](const TxnGroupTable& table) { return table.statement != nullptr; });
     for (auto& table : tables) {
         auto& store = *table.store;
         if (table.snapshot) store.RequireOwnTxnSnapshot(*table.snapshot);
-        else if ((!table.edit && !(table.statement && managed)) || !table.writer)
+        else if (table.writer ? !table.edit && !(table.statement && managed) : !statement_group)
             throw std::logic_error("a transaction table has no snapshot");
         store.ThrowIfDurabilityPoisoned();
         if (!table.writer) continue;
@@ -1401,6 +1414,10 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
         throw std::invalid_argument("cross-table transaction exceeds the written chunk limit");
 
     TxnStage::Lock(targets, group.locks, deadline);
+    for (const auto& table : tables) {
+        if (!table.statement || !table.statement->locked) continue;
+        for (const auto& target : targets) table.statement->locked(*target.store, target.coord, *target.chunk);
+    }
     // One time for the whole commit, so that a restore to a time never falls
     // between two of its tables. Taken with every chunk locked, it is at or
     // above the clock of each written table. A follower keeps the times of the
@@ -1442,9 +1459,11 @@ bool ChunkStore::PlanTransactionGroup(TxnGroupPlan& group, std::vector<TxnGroupT
         }
         if (const auto* statement = table.statement) {
             if (shared_time_ms == 0U)
-                for (const auto& target : plan.targets) plan.commit_time_ms = store.NextCommitTimeMs(*target.chunk);
+                for (const auto& target : plan.targets)
+                    if (target.write != kNoWrite) plan.commit_time_ms = store.NextCommitTimeMs(*target.chunk);
             for (auto& target : std::span(targets).subspan(begin, offset - begin))
-                if (!store.PrepareStatementWrite(*statement, *target.chunk, plan.commit_time_ms, table.writes[target.write]))
+                if (target.write != kNoWrite &&
+                    !store.PrepareStatementWrite(*statement, *target.chunk, plan.commit_time_ms, table.writes[target.write]))
                     target.write = kNoWrite;
         } else {
             plan.ValidateLocked(store, table.writes);

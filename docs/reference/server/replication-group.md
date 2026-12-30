@@ -94,7 +94,7 @@ chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-c
 
 The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. The way back to standalone tables is a [backup of a member](backup-and-restore.md#back-up-a-replication-group) and its restore. Take a backup of the seed first, and keep enough members to lose one. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
 
-Send writes, including area writes and `SET CHUNKS`, to the leader, and `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES` and [user statements](../users/user-statements.md) too. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
+Send writes, including area writes, `COPY`, `MOVE` and `SET CHUNKS`, to the leader, and `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES` and [user statements](../users/user-statements.md) too. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
 
 A [rename or a swap](../tables/table-names.md) takes effect on another member when that member applies it. Until then the member serves the tables under their old names. A watch of such a table ends there at the same change.
 

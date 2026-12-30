@@ -41,6 +41,7 @@ void CellValue(const Column& column, const TxnBlockCell& cell) {
     }
 }
 void SetCell(const Column& column, const ColumnValue& value, TxnBlockCell& cell) {
+    cell.unset = false;
     cell.null = std::holds_alternative<std::monostate>(value);
     if (cell.null) {
         if (!column.nullable) throw std::invalid_argument("column " + column.name + " cannot be NULL");
@@ -71,7 +72,7 @@ TxnBlockCell& TxnBlockCell::operator=(TxnBlockCell&& other) {
     if (bytes.get_allocator().resource() != other.bytes.get_allocator().resource())
         throw std::invalid_argument("transaction cells cannot move between memory resources");
     bytes = std::move(other.bytes);
-    column_id = other.column_id; null = other.null;
+    column_id = other.column_id; null = other.null; unset = other.unset;
     return *this;
 }
 TxnBlockRow& TxnBlockRow::operator=(TxnBlockRow&& other) {
@@ -126,7 +127,7 @@ TxnBlockRow CloneTxnBlockRow(const TxnBlockRow& row, std::pmr::memory_resource* 
     result.cells.reserve(row.cells.size());
     for (const auto& cell : row.cells) {
         result.cells.emplace_back(resource);
-        auto& copy = result.cells.back(); copy.column_id = cell.column_id; copy.null = cell.null;
+        auto& copy = result.cells.back(); copy.column_id = cell.column_id; copy.null = cell.null; copy.unset = cell.unset;
         copy.bytes.assign(cell.bytes.begin(), cell.bytes.end());
     }
     return result;
@@ -153,6 +154,7 @@ TxnBlockRow AssignTxnBlockRow(const ChunkLayout& layout, const TxnBlockRow& curr
             next.cells.emplace_back(resource);
             auto& cell = next.cells.back(); cell.column_id = column.id;
             cell.null = column.nullable && !column.has_default;
+            cell.unset = column.default_commit_time;
             if (column.has_default) cell.bytes.assign(column.default_value.begin(), column.default_value.end());
             else if (!cell.null && IsFixedWidth(column.type.kind)) cell.bytes.resize((FixedWidthBits(column.type) + 7U) / 8U);
         }
@@ -218,10 +220,12 @@ void OverlayTxnBlockRow(const ChunkLayout& layout, ChunkState& state, std::size_
     static constexpr std::array<std::uint8_t, (kMaxFixedBitsPerBlock + 7U) / 8U> zero{};
     SetBlockPresent(&state.presence_bitmap, index, row.present);
     state.written = state.written || row.present;
+    std::size_t times = 0U;
     for (std::size_t i = 0U; i < layout.schema().columns.size(); ++i) {
         const auto& column = layout.schema().columns[i];
         const auto* cell = row.present ? &row.cells[i] : nullptr;
         const bool valid = cell != nullptr && !cell->null;
+        if (column.default_commit_time) SetTimeUnset(layout, &state, times++, index, cell != nullptr && cell->unset);
         if (const auto* fixed = layout.FixedColumnAt(i)) {
             WriteValueBits(state.payload.data(), fixed->values * 8U + index * fixed->width,
                 valid ? cell->bytes.data() : zero.data(), fixed->width);
@@ -246,6 +250,7 @@ bool MatchesTxnBlockRow(const ChunkLayout& layout, std::span<const std::uint8_t>
     if (!expected.present) return true;
     for (std::size_t i = 0U; i < expected.cells.size(); ++i) {
         const auto& cell = expected.cells[i]; const auto& column = layout.schema().columns[i];
+        if (cell.unset) continue;
         if (const auto* fixed = layout.FixedColumnAt(i)) {
             const bool null = fixed->validity != ChunkLayout::kNoValidity && !Bit(payload, fixed->validity * 8U + block_index);
             if (null != cell.null) return false;

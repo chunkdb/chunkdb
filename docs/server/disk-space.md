@@ -11,7 +11,7 @@ A refused statement changes nothing. See [Disk-full replies](../protocol/disk-fu
 
 ## Refused statements
 
-Both limits refuse SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, area writes, COMMIT with writes, CREATE INDEX, PROMOTE TABLE, and APPLY or APPLY GROUP that advances a follower.
+Both limits refuse SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, area writes, COPY, MOVE, COMMIT with writes, CREATE INDEX, PROMOTE TABLE, and APPLY or APPLY GROUP that advances a follower.
 `--min-free-disk-bytes` also refuses CREATE TABLE, RESTORE TABLE, MIGRATE, and APPLY CATALOG that creates followers.
 Reads, DROP TABLE, ALTER TABLE, FLUSH WAL and the statements of an open transaction before its COMMIT still run.
 [Expiry sweeps](../reference/tables/expiry.md#expiry) still delete expired blocks.
