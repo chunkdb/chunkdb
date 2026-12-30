@@ -1435,6 +1435,9 @@ void ChunkServer::CloseClient(ServerConnection& connection) {
         std::lock_guard lock(connections_mutex_);
         connections_.erase(connection.session.connection_id);
     }
+    connection.read_ticket.reset();
+    connection.read_waiting = false;
+    connection.read_credit.reset();
     connection.parameters.clear();
     connection.frames.reset();
     connection.reply_continuation.reset();

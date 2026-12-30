@@ -163,10 +163,13 @@ struct ElectionProgress {
     // A quorum answered requests of this leader that it sent after this round
     // of reads began (RequestRead).
     std::uint64_t reads = 0;
+    // The group took this member out.
+    bool removed = false;
     friend bool operator==(const ElectionProgress&, const ElectionProgress&) = default;
 };
 
-// A leader that has to know that it still leads.
+// A leader that has to know that it still leads, for a read of the latest state
+// (docs/design/READ_POSITIONS.md) or for a statement that found nothing to do.
 struct ElectionRead {
     std::uint64_t term = 0;
     std::uint64_t round = 0;
@@ -387,6 +390,10 @@ class ReplicationElection {
     void ObservePulse(const MemberIdentity& peer, const ElectionRequest& request, const ElectionReply& reply);
 
     [[nodiscard]] std::optional<ElectionDirectory> WantedDirectory() const;
+    // The first commit index of a leader through which this member knew the whole log
+    // since its start, or nothing. That leader had committed an entry of its own term,
+    // so nothing that a group acknowledged before is above it.
+    [[nodiscard]] std::optional<std::uint64_t> CatchUpTarget();
     // The members and the prefix digest at an entry of its term that the tables of
     // this leader have. Nothing if it does not lead any more.
     [[nodiscard]] std::optional<DirectoryLogSnapshot> CutAt(DirectoryLogPosition position) const;
@@ -445,6 +452,9 @@ class ReplicationElection {
     // Begins a round that a quorum has to answer in this term, or answers why
     // this member does not lead. Progress reports the answer.
     [[nodiscard]] ElectionRead RequestRead();
+    // The commit index of the serving leader in this term. It covers everything
+    // that any leader acknowledged before a round that Progress now reports.
+    [[nodiscard]] std::optional<std::uint64_t> ReadIndex(std::uint64_t term) const;
     // The tables are durable through `index`. Drops the oldest entries it
     // covers once the log holds more than `retain_bytes` of payload.
     void RecordApplied(std::uint64_t index, std::uint64_t retain_bytes,

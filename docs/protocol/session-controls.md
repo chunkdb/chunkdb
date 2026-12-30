@@ -3,6 +3,7 @@
 `SHOW CONNECTIONS` returns an array of maps containing `id`, `user`, `peer`, `state`, `statement`, and `progress`.
 An unauthenticated user or an idle statement is represented by NULL in its field.
 The `state` values are `handshake`, `idle`, `queued`, `running`, `writing`, `watch`, and `closing`.
+A statement that waits behind [AFTER](read-positions.md) is `queued`.
 `progress` is NULL unless the active statement reports progress. RESTORE TABLE, BACKUP STREAM and CHECK TABLE report integers `files_done`, `files_total`, `bytes_done`, and `bytes_total`, in that order.
 RESTORE TABLE reports files and bytes copied while the statement runs. BACKUP STREAM reports file contents sent to the transport, including while its state is `writing` and excluding headers, checksums and framing.
 CHECK TABLE uses the file fields for chunk counts and reports zero for both byte fields.

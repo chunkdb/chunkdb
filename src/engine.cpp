@@ -38,6 +38,7 @@
 #include "replication_indexes.hpp"
 #include "replication_metrics.hpp"
 #include "replication_peer_secret.hpp"
+#include "replication_reads.hpp"
 #include "replication_startup.hpp"
 #include "replication_writes.hpp"
 #include "txn_requests.hpp"
@@ -186,7 +187,7 @@ SessionHelloOptions ParseHelloOptions(
             throw HelloOptionError(option.name, "option_value");
         };
         if (option.name != "client_name" && option.name != "statement_timeout_ms" && option.name != "default_tag" &&
-            option.name != "block_value_lookup") {
+            option.name != "block_value_lookup" && option.name != "positions") {
             result.unknown_options.push_back(option.name);
             continue;
         }
@@ -197,14 +198,15 @@ SessionHelloOptions ParseHelloOptions(
             frame = &parameters[parameter->index - 1U];
             if (!frame->has_value()) invalid();
         }
-        if (option.name == "block_value_lookup") {
+        if (option.name == "block_value_lookup" || option.name == "positions") {
+            auto& flag = option.name == "positions" ? result.positions : result.block_value_lookup;
             if (frame != nullptr) {
                 if ((*frame)->size() != 1U || static_cast<unsigned char>((**frame)[0]) > 1U) invalid();
-                result.block_value_lookup = (**frame)[0] != 0;
+                flag = (**frame)[0] != 0;
             } else {
                 const auto* enabled = std::get_if<bool>(&option.value);
                 if (enabled == nullptr) invalid();
-                result.block_value_lookup = *enabled;
+                flag = *enabled;
             }
             continue;
         }
@@ -476,6 +478,141 @@ std::shared_lock<BackupMaintenanceGate> WaitForPublication(BackupMaintenanceGate
 }
 }  // namespace
 
+namespace {
+bool BeginsWithAfter(std::string_view line) noexcept {
+    // Nearly every line ends at its first letter.
+    if (line.empty() || (line.front() != 'A' && line.front() != 'a' && line.front() != ' ' && line.front() != '\t'))
+        return false;
+    return Protocol::CommandEquals(TakeRequestWord(line), "AFTER");
+}
+
+// Reads AFTER and checks what follows it. The reply that refuses the line, or
+// nothing.
+std::string RefuseAfter(const SessionState& session, std::string_view line, ReadPrefix& prefix) {
+    try {
+        prefix = TakeReadPrefix(line);
+    } catch (const cql::ParseError& error) {
+        return Protocol::Error("SYNTAX", error.what());
+    } catch (const TableArgumentError& error) {
+        return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", error.reason()}});
+    }
+    auto words = line.substr(prefix.bytes);
+    const auto verb = TakeRequestWord(words);
+    if (verb.empty()) return Protocol::Error("SYNTAX", "a statement follows AFTER on the same line");
+    const bool control = Protocol::CommandEquals(verb, "SHOW") &&
+        Protocol::CommandEquals(TakeRequestWord(words), "CONNECTIONS");
+    if (control || Protocol::CommandEquals(verb, "HELLO") || Protocol::CommandEquals(verb, "AUTH") ||
+        Protocol::CommandEquals(verb, "CANCEL") || Protocol::CommandEquals(verb, "KILL") ||
+        Protocol::CommandEquals(verb, "AFTER"))
+        return Protocol::Error("SYNTAX", "AFTER does not go before HELLO, AUTH, SHOW CONNECTIONS, CANCEL, KILL or AFTER");
+    if (session.transaction != nullptr)
+        return Protocol::Error("INVALID_ARGUMENT", "a transaction reads its own snapshot; put AFTER before BEGIN",
+            {{"reason", "position_in_transaction"}});
+    return {};
+}
+}  // namespace
+
+std::optional<std::string> CommandEngine::AdmitRead(std::shared_ptr<ReadTicket>& ticket,
+    const ReadRequirement& requirement, std::function<void()> notify) {
+    const auto started = std::chrono::steady_clock::now();
+    const auto refuse = [&](const std::exception& error) {
+        ticket.reset();
+        auto reply = ErrorReply(error);
+        ObserveReply(MetricsRegistry::CommandClass::kOther, started, reply);
+        return reply;
+    };
+    try {
+        CheckStatementCancellation();
+        const auto* group = catalog_->replication_group();
+        // The first copy can take far longer than any wait. PING gets this too:
+        // there is nothing here that a position could speak of.
+        if (config_.waiting || (group != nullptr && group->joining.load(std::memory_order_relaxed)))
+            throw TableArgumentError("replication_fenced",
+                "this server has no copy of the directory of its replication group yet; use another member");
+        if (requirement.position && (group == nullptr || group->membership.group != requirement.position->group))
+            throw TableArgumentError("position_group", "the position belongs to another replication group than this server");
+        if (group == nullptr) {
+            // The only copy of its tables, unless another process writes them.
+            if (catalog_->access_mode() == AccessMode::kReadOnly)
+                throw std::invalid_argument("AFTER LATEST is not available: the server opened its data directory read-only");
+            return std::nullopt;
+        }
+        if (!ticket) ticket = group->writes->StartRead(requirement, std::move(notify));
+        if (!ticket->done() && std::chrono::steady_clock::now() < ticket->deadline()) return std::nullopt;
+        group->writes->FinishRead(*ticket);
+        ticket.reset();
+        return std::nullopt;
+    } catch (const StatementStoppedError& error) {
+        return refuse(error);
+    } catch (const ReadRefused& error) {
+        return refuse(error);
+    } catch (const std::invalid_argument& error) {
+        return refuse(error);
+    }
+}
+
+std::string CommandEngine::ExecuteAfter(
+    SessionState& session,
+    std::string_view line,
+    std::span<const std::optional<std::string>> parameters,
+    std::unique_ptr<ReplyContinuation>* continuation,
+    const std::function<void(std::size_t)>* reserve_reply,
+    BackupStreamTransport* backup_stream) {
+    ReadPrefix prefix;
+    if (auto refused = RefuseAfter(session, line, prefix); !refused.empty())
+        return RejectPayload(session, line, std::move(refused));
+    const auto statement = line.substr(prefix.bytes);
+    if (!std::exchange(session.request_admitted, false))
+        if (auto refused = AdmitUserStatement(session, statement)) return std::move(*refused);
+    std::shared_ptr<ReadTicket> ticket;
+    auto refused = AdmitRead(ticket, prefix.requirement, {});
+    while (!refused && ticket) {
+        ticket->Await(StatementStopToken());
+        refused = AdmitRead(ticket, prefix.requirement, {});
+    }
+    if (refused) return std::move(*refused);
+    session.request_admitted = true;
+    return ExecutePlanned(session, statement, parameters, continuation, reserve_reply, backup_stream, nullptr);
+}
+
+namespace {
+// A prepared text and then another reply.
+class PrefixedReply final : public ReplyContinuation {
+  public:
+    PrefixedReply(std::string prefix, std::unique_ptr<ReplyContinuation> reply)
+        : prefix_(std::move(prefix)), reply_(std::move(reply)) {}
+    std::string Next(std::size_t max_bytes) override {
+        auto out = prefix_.substr(sent_, max_bytes);
+        sent_ += out.size();
+        if (out.size() < max_bytes) out += reply_->Next(max_bytes - out.size());
+        return out;
+    }
+    [[nodiscard]] bool done() const noexcept override { return sent_ == prefix_.size() && reply_->done(); }
+    [[nodiscard]] std::size_t encoded_size() const noexcept override { return prefix_.size() + reply_->encoded_size(); }
+
+  private:
+    const std::string prefix_;
+    std::size_t sent_ = 0U;
+    const std::unique_ptr<ReplyContinuation> reply_;
+};
+}  // namespace
+
+void CommandEngine::AddPosition(const SessionState& session, std::string& response,
+    std::unique_ptr<ReplyContinuation>* continuation) const {
+    const auto* group = catalog_->replication_group();
+    const bool continued = continuation != nullptr && *continuation != nullptr;
+    // The pushes of a watch have positions of their own.
+    if ((response.empty() && !continued) || session.Watching() || group == nullptr) return;
+    const auto reached = group->writes->Reached();
+    std::string attribute = "|2\r\n";
+    Protocol::AppendBulk(attribute, "position");
+    Protocol::AppendBulk(attribute, FormatReadPosition({group->membership.group, reached}));
+    Protocol::AppendBulk(attribute, "position_index");
+    Protocol::AppendInteger(attribute, reached.index);
+    if (response.empty()) *continuation = std::make_unique<PrefixedReply>(std::move(attribute), std::move(*continuation));
+    else response.insert(0U, attribute);
+}
+
 bool CommandEngine::PeerConnection(const SessionState& session) noexcept {
     return session.peer_login || session.replication_peer != nullptr;
 }
@@ -490,6 +627,10 @@ std::string CommandEngine::ExecutePlanned(
     const cql::Parsed* planned,
     bool* held_back) {
     if (continuation) continuation->reset();
+    // Before the gate below: an installation can bring what the statement
+    // waits for, and it waits for every holder.
+    if (BeginsWithAfter(line) && session.greeted && !PeerConnection(session)) [[unlikely]]
+        return ExecuteAfter(session, line, parameters, continuation, reserve_reply, backup_stream);
     std::shared_lock<BackupMaintenanceGate> publication;
     // An install that waits for a long statement holds new ones back. Behind
     // it, this member would hear no heartbeat and depose a healthy leader.
@@ -598,6 +739,8 @@ std::string CommandEngine::ExecutePlanned(
     if (logged && info.verb != nullptr) {
         LogStatement(session, info, started, response);
     }
+    if (session.hello_options.positions.value_or(false)) [[unlikely]]
+        AddPosition(session, response, continuation);
     return response;
 }
 
@@ -1018,7 +1161,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
                 if (option.name == "client_name") limit = std::min(config_.max_line_bytes, kMaxLoginLineBytes);
                 else if (option.name == "default_tag") limit = kMaxWriteTagBytes;
                 else if (option.name == "statement_timeout_ms") limit = 8U;
-                else if (option.name == "block_value_lookup") limit = 1U;
+                else if (option.name == "block_value_lookup" || option.name == "positions") limit = 1U;
                 else continue;
                 request.parameter_limits[parameter->index - 1U] = limit;
                 request.parameter_rejections[parameter->index - 1U] =
@@ -1045,7 +1188,9 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
                 .reject_response = ExpectedHelloReply(), .frame_count = 0U};
         return PayloadRequest{};
     }
-    auto request = PlanParameters(session, line, block_syntax_budget);
+    const bool after = Protocol::CommandEquals(name, "AFTER") && !PeerConnection(session);
+    auto request = after ? PlanAfter(session, line, block_syntax_budget)
+                         : PlanParameters(session, line, block_syntax_budget);
     if (session.transaction != nullptr && session.transaction->request) [[unlikely]] {
         const bool discard = request.plan == PayloadPlan::kDiscard;
         session.transaction->request->Announce(!discard && !Protocol::CommandEquals(name, "COMMIT") &&
@@ -1061,6 +1206,68 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
         }
     }
     return request;
+}
+
+CommandEngine::PayloadRequest CommandEngine::PlanAfter(SessionState& session, std::string_view line,
+    const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const {
+    ReadPrefix prefix;
+    if (auto refused = RefuseAfter(session, line, prefix); !refused.empty())
+        return PayloadRequest{.plan = PayloadPlan::kDiscard, .reject_response = std::move(refused),
+            .frame_count = cql::CountParameterTokens(line)};
+    const auto statement = line.substr(prefix.bytes);
+    auto request = PlanParameters(session, statement, block_syntax_budget);
+    const auto admit = [&] {
+        request.after = std::make_shared<const ReadRequirement>(prefix.requirement);
+        request.after_bytes = prefix.bytes;
+    };
+    const bool refused = request.plan == PayloadPlan::kDiscard;
+    StatementLogInfo named;
+    if (request.plan != PayloadPlan::kNone && MayBeBehind(prefix.requirement)) DescribeLine(statement, named);
+    if (named.table.empty()) {
+        if (!refused) admit();
+        return request;
+    }
+    auto text = statement;
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.remove_suffix(1U);
+    const auto parsed = cql::Parse(text);
+    // The log names both tables of a copy. Its parameters belong to the source.
+    if (const auto* copy = std::get_if<cql::CopyArea>(&parsed.statement)) named.table = copy->source;
+    // The table here can be older than the one the statement is meant for, or
+    // not exist yet. So its definition neither refuses the statement nor
+    // bounds the frames that hold its values. Missing rights still do.
+    if (refused) {
+        const auto code = ErrorCodeOf(request.reject_response);
+        if ((code != "NO_TABLE" && code != "INVALID_ARGUMENT" && code != "OUT_OF_RANGE") ||
+            !RightOnTable(session, named.table)) return request;
+    }
+    constexpr std::size_t kBytes = kVarMaxChunkBytesLimit + static_cast<std::size_t>(kMaxColumnsPerTable) * 8U;
+    request.parameter_limits.resize(parsed.parameters, 0U);
+    std::size_t total = 0U;
+    for (const auto limit : request.parameter_limits)
+        total += std::min(limit, request.parameter_bytes_limit - total);
+    request.parameter_bytes_limit = std::max(total, kBytes);
+    for (auto& limit : request.parameter_limits) limit = std::max(limit, kBytes);
+    const auto fixed = [&](cql::Parameter parameter, std::size_t limit) {
+        if (parameter.index != 0U) request.parameter_limits.at(parameter.index - 1U) = limit;
+    };
+    std::visit([&](const auto& form) {
+        if constexpr (requires { form.tag.index; }) fixed(form.tag, kMaxWriteTagBytes);
+        if constexpr (requires { form.id.index; }) fixed(form.id, kMaxRequestIdBytes);
+        if constexpr (requires { form.publish->payload; }) {
+            const auto* payload = form.publish ? std::get_if<cql::Parameter>(&form.publish->payload) : nullptr;
+            if (payload != nullptr) fixed(*payload, kMaxFeedMessageBytes);
+        }
+    }, parsed.statement);
+    request.plan = PayloadPlan::kParameters;
+    request.reject_response.clear();
+    admit();
+    return request;
+}
+
+bool CommandEngine::MayBeBehind(const ReadRequirement& requirement) const {
+    const auto* group = catalog_->replication_group();
+    if (group == nullptr) return false;
+    return !requirement.position || requirement.position->entry.index > group->writes->Applied();
 }
 
 std::optional<CommandEngine::PayloadRequest> CommandEngine::TryPlanPayload(SessionState& session, std::string_view line,
@@ -1201,6 +1408,15 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
     if (dynamic_cast<const UsersOutcomeUnknownError*>(&error))
         return Protocol::Error("OUTCOME_UNKNOWN", error.what(), {{"stage", "users_record"}});
     if (const auto* refused = dynamic_cast<const ReplicationWriteRefused*>(&error)) {
+        if (refused->reason() == "not_leader")
+            return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", refused->reason()},
+                {"leader_id", refused->leader()}, {"leader_endpoint", refused->endpoint()}});
+        return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", refused->reason()}});
+    }
+    if (const auto* refused = dynamic_cast<const ReadRefused*>(&error)) {
+        if (refused->reason() == "position_timeout")
+            return Protocol::Error("TIMEOUT", error.what(), {{"reason", refused->reason()}, {"applied", "false"},
+                {"applied_index", std::to_string(refused->applied())}});
         if (refused->reason() == "not_leader")
             return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", refused->reason()},
                 {"leader_id", refused->leader()}, {"leader_endpoint", refused->endpoint()}});
@@ -1480,6 +1696,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         {"replication_apply_maintenance"},
         {"replication_apply_tables"},
         {"replication_watch", 22},
+        {"read_positions"},
         {"request_ids"},
         {"returning", 13},
         {"scan_area", 16},
@@ -1517,7 +1734,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, 1U + (session.hello_options.client_name ? 1U : 0U) +
         (session.hello_options.default_tag && !defer_tag ? 1U : 0U) +
-        (session.hello_options.block_value_lookup ? 1U : 0U));
+        (session.hello_options.block_value_lookup ? 1U : 0U) + (session.hello_options.positions ? 1U : 0U));
     entry("statement_timeout_ms", session.hello_options.statement_timeout_ms.value_or(session.default_statement_timeout_ms));
     if (session.hello_options.client_name) {
         Protocol::AppendBulk(reply, "client_name");
@@ -1530,6 +1747,10 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     if (session.hello_options.block_value_lookup) {
         Protocol::AppendBulk(reply, "block_value_lookup");
         Protocol::AppendBoolean(reply, *session.hello_options.block_value_lookup);
+    }
+    if (session.hello_options.positions) {
+        Protocol::AppendBulk(reply, "positions");
+        Protocol::AppendBoolean(reply, *session.hello_options.positions);
     }
     Protocol::AppendBulk(reply, "not_applied");
     Protocol::AppendMapHeader(reply, session.hello_options.unknown_options.size() + (defer_tag ? 1U : 0U));
