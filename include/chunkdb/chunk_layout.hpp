@@ -68,10 +68,21 @@ class ChunkLayout {
     // block is new or another value of it differs from `before`, and the
     // column itself is unchanged. `var_changed[i]` says that a text or bytes
     // value of block i changed. `before_payload` and `before_presence` may be
-    // empty for a chunk that had no state.
+    // empty for a chunk that had no state. A time set in `unset`
+    // (ChunkState::unset_times) counts as unchanged whatever the payload holds,
+    // and a block without another change gets its time before back.
     void StampCommitTime(std::span<const std::uint8_t> before_payload,
         std::span<const std::uint8_t> before_presence, std::span<const std::uint8_t> presence,
-        const std::vector<bool>& var_changed, std::uint64_t commit_time_ms, std::vector<std::uint8_t>* payload) const;
+        const std::vector<bool>& var_changed, std::uint64_t commit_time_ms, std::vector<std::uint8_t>* payload,
+        std::span<const std::uint8_t> unset = {}) const;
+    // The place of a block in ChunkState::unset_times, for the column at
+    // `place` in commit_time_columns(), and the bytes of all its bitmaps.
+    [[nodiscard]] std::size_t UnsetTimeBit(std::size_t place, std::size_t block) const noexcept {
+        return place * ((block_count_ + 7U) / 8U) * 8U + block;
+    }
+    [[nodiscard]] std::size_t UnsetTimeBytes() const noexcept {
+        return commit_time_columns_.size() * ((block_count_ + 7U) / 8U);
+    }
 
     // Throws std::invalid_argument naming the first entry of `vars` that is
     // not a value of a text or bytes column of a block present in

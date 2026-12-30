@@ -102,7 +102,8 @@ namespace {
 
 void ChunkLayout::StampCommitTime(std::span<const std::uint8_t> before_payload,
     std::span<const std::uint8_t> before_presence, std::span<const std::uint8_t> presence,
-    const std::vector<bool>& var_changed, std::uint64_t commit_time_ms, std::vector<std::uint8_t>* payload) const {
+    const std::vector<bool>& var_changed, std::uint64_t commit_time_ms, std::vector<std::uint8_t>* payload,
+    std::span<const std::uint8_t> unset) const {
     if (commit_time_columns_.empty()) return;
     std::array<std::uint8_t, 8> time{};
     for (std::size_t i = 0; i < time.size(); ++i) time[i] = static_cast<std::uint8_t>(commit_time_ms >> (8U * i));
@@ -128,6 +129,16 @@ void ChunkLayout::StampCommitTime(std::span<const std::uint8_t> before_payload,
             ReadValueBits(payload->data(), first, now.data(), column.width);
             return was != now;
         };
+        for (std::size_t place = 0U; place < commit_time_columns_.size(); ++place) {
+            if (!BitOrZero(unset, UnsetTimeBit(place, block))) continue;
+            // The payload only holds the default of a new block. With the time
+            // before, the column compares as one that no write touched.
+            const auto& column = fixed_[commit_time_columns_[place]];
+            const std::size_t first = column.values * 8U + block * column.width;
+            was.resize((column.width + 7U) / 8U);
+            ReadValueBits(before_payload.data(), first, was.data(), column.width);
+            WriteValueBits(payload->data(), first, was.data(), column.width);
+        }
         const bool block_changed = !BitOrZero(before_presence, block) || (block < var_changed.size() && var_changed[block]) ||
             std::any_of(fixed_.begin(), fixed_.end(), differs);
         if (!block_changed) continue;
