@@ -251,12 +251,13 @@ void EveryMemberBacksUpWhatItApplied() {
     (void)Revision(undecided.get());
 }
 
-// A member can be copied before its first entry.
+// A member can be copied before it applies its first entry. Its log starts at the
+// position of the copy that it was made from.
 void AMemberWithoutEntriesHasABackup() {
     Cluster group(1U);
     Server member(group, group.catalogs[0]);
     const auto cut = ReplyPosition(member.Run("BACKUP TO 'first'"));
-    assert(cut.entry == DirectoryLogPosition{});
+    assert((cut.entry == DirectoryLogPosition{1U, 1U}));
     ExpectStandalone(group, 0U, Backups(group) / "first", cut);
     Server restored(group, Restore(Backups(group) / "first"));
     Expect(restored.Run("GET BLOCK 0 0 FROM t"), Row(1U));
