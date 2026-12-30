@@ -150,7 +150,7 @@ Use this for an upgrade, new flags or work on a machine. A group of three takes 
 
 Stop no member while the leader has a change in [`pending_changes`](../../protocol/replication-group.md#changes-on-their-way) that is not `waiting`. Somebody else could be removing another voter, and both together can cost the majority.
 
-You can go back to the old program as long as it knows what the log uses. Before the upgrade note `entry_version` and `known_features`. Before you go back, compare them with `log_entry_version` and `log_features` [on every member](../../protocol/replication-group.md#versions-of-the-members).
+You can go back to the old program as long as it knows what the log uses. Before the upgrade note `entry_version` and `known_features`. Before you go back, compare them with `log_entry_version` and `log_features` [on every member](../../protocol/replication-group.md#versions-of-the-members). Enable no feature from then until the first voter with the old program is connected, because the leader cannot know yet that it comes back with another program. Read `log_features` again at that moment, before you go on with the next member.
 
 The leader waits up to [`--replication-handover-ms`](../../SERVER_FLAGS.md#replication-group) for the handover and stops in any case after that. The others then elect a leader as after a crash, 1 to 2 seconds after its last heartbeat. A second signal stops it at once. Give the process manager a longer limit than this flag, because the server still finishes its own work after the handover. These parts have no limit of their own:
 

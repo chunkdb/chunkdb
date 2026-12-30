@@ -2065,8 +2065,9 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     if (const auto reason = s.Fence(session_term); !reason.empty()) return reason;
-    // Under the same lock as every change of the members and of their programs.
-    if (features != 0U && !s.MembersWithout({kReplicationEntryVersion, features}).empty()) return "member_feature";
+    // Under the same lock as every change of the members and of their programs. Every
+    // member of a group can store the first version.
+    if ((version > 1U || features != 0U) && !s.MembersWithout({version, features}).empty()) return "member_feature";
     if (s.Last().index == std::numeric_limits<std::uint64_t>::max()) return "log_exhausted";
     const DirectoryLogPosition next{s.Hard().term, s.Last().index + 1U};
     Boundary after = s.boundaries.back();

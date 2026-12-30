@@ -5208,16 +5208,19 @@ std::string CommandEngine::ExecuteStatement(
                     // The users of a group have one random secret, which no statement shows, but
                     // a backup has it. Whoever may take one and has only MONITOR could test
                     // guesses of a weak peer secret with these digests. ADMIN on `*` may change
-                    // the members anyway. A server without the users of its group has no such
-                    // secret yet, and digests without it would be open to anybody's guesses.
+                    // the members anyway. A member without its first copy has a secret of its own,
+                    // so its digests would look like those of another peer secret. The copy
+                    // brings the users before it clears `joining`. A key of zeros is no secret, and
+                    // digests with it would be open to anybody's guesses.
+                    const auto* const group = catalog_->replication_group();
                     std::optional<std::vector<std::string>> secrets;
-                    if (config_.peer_secret && config_.users &&
+                    if (group != nullptr && !group->joining.load() && config_.peer_secret && config_.users &&
                         (!config_.require_auth || HasAdminOnEveryTable(CurrentUser(session)))) {
                         const auto key = config_.users->Secret();
                         if (std::ranges::any_of(key, [](std::uint8_t byte) { return byte != 0U; }))
                             secrets = config_.peer_secret->Digests(key);
                     }
-                    AppendReplicationGroup(reply, catalog_->replication_group(), ReplicationGroupReply::kShow, secrets);
+                    AppendReplicationGroup(reply, group, ReplicationGroupReply::kShow, secrets);
                     return reply;
                 },
                 [&](const cql::ReplicationProbe&) {

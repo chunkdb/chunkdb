@@ -456,8 +456,8 @@ class ReplicationElection {
     // Writes to the tables (docs/design/SYNCHRONOUS_WRITES.md).
     // Puts one write entry at the end of the leader's log, or answers why
     // not. Staging does not wait for the disk or the network. An entry that
-    // enables features gets member_feature while EveryVoterKnows is false for
-    // them.
+    // enables features or needs a later entry version than the first gets
+    // member_feature while EveryVoterKnows is false for them.
     [[nodiscard]] std::string_view StageWrite(std::uint64_t session_term, std::vector<std::uint8_t> payload,
         DirectoryLogPosition& position);
     // Writes and syncs every staged entry as one batch. False without work.

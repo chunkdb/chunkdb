@@ -64,7 +64,9 @@ A member appends `quorum_failover` to its final HELLO `features` array and adds 
 
 The first two are the numbers of the [peer greeting](#peer-sessions). Each member reports its own, and the leader reports those of the others in `progress`, as the member last said them. They are NULL if the member has said nothing to this leader, which is not the same as 0. A new leader forgets those of a member that is not connected, because that member can return with another program. While `connected` is false, the numbers are those of the last connection.
 
-An old program can read the log and the directory of a member if its `entry_version` is not below `log_entry_version` and its `known_features` has every bit of `log_features`. Note both numbers of the old program before an upgrade and compare them on every member before you go back. While one voter runs the old program, the leader writes nothing that this voter does not know.
+An old program can read the log and the directory of a member if its `entry_version` is not below `log_entry_version` and its `known_features` has every bit of `log_features`. Note both numbers of the old program before an upgrade and compare them on every member before you go back.
+
+Enable no feature from this comparison until the first voter with the old program is connected. The leader goes by what a voter said last in its term, so while that voter is stopped it still counts with the new program, and `ENABLE FEATURE` is accepted. The old program then refuses the entry. Once `progress` shows the voter as connected with the numbers of the old program, read `log_features` and `log_entry_version` again before you go on with the next member. If the old program does not know them, start the new program again on that member. From then on the leader writes nothing that this voter does not know, also in a later term.
 
 ### Digests of the peer secret
 

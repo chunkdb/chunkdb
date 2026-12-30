@@ -42,6 +42,7 @@
 #include "replication_election.hpp"
 #include "replication_group.hpp"
 #include "replication_members.hpp"
+#include "replication_peer_secret.hpp"
 #include "replication_push.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_startup.hpp"
@@ -635,7 +636,8 @@ void AnEmptyDirectoryJoins() {
     }
 }
 
-// Before the first copy the logins are in memory, and nothing makes a users file.
+// Before the first copy the logins are in memory, and nothing makes a users file. The
+// secret beside them is not that of the group, so no digest is made with it.
 void UsersComeWithTheCopy() {
     const test::ScopedTempDir temp{"chunkdb-join"};
     Group group(temp.path());
@@ -645,16 +647,25 @@ void UsersComeWithTheCopy() {
     const auto root = group.Root("b");
     auto member = group.Open("b");
     const auto first = User("helper");
-    const auto registry = std::make_shared<UserRegistry>(root, FirstUsers(first.first, first.second, {}));
+    std::array<std::uint8_t, 32> own{};
+    own.fill(0x5aU);
+    const auto registry = std::make_shared<UserRegistry>(root, FirstUsers(first.first, first.second, own));
+    const auto file = temp.path() / "peer-secret";
+    std::ofstream(file, std::ios::binary) << "a-secret-of-this-group\n";
+    std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    const auto secret = std::make_shared<const PeerSecret>(file.string());
     EngineConfig config;
     config.users = registry;
+    config.peer_secret = secret;
     CommandEngine engine(std::move(config), member->catalog);
     SessionState early;
     const auto hello = test::LoginOnEngine(engine, early, "helper", "secret");
     // A client that looks for a member to read from passes this one by.
     ExpectPart(hello, "$4\r\nrole\r\n$7\r\nunknown\r\n");
     ExpectPart(hello, "$4\r\nrole\r\n$7\r\njoining\r\n");
-    ExpectPart(engine.Execute(early, "SHOW REPLICATION GROUP\r\n"), "joining");
+    const auto show = engine.Execute(early, "SHOW REPLICATION GROUP\r\n");
+    ExpectPart(show, "$4\r\nrole\r\n$7\r\njoining\r\n");
+    assert(show.find("peer_secret_digests") == std::string::npos);
     ExpectPart(engine.Execute(early, "SHOW USERS\r\n"), "reason=replication_fenced");
     Refused("no copy of its group's directory", [&] { registry->Create("late", first.second, false); });
     assert(!std::filesystem::exists(root / kUsersFileName));
@@ -663,6 +674,13 @@ void UsersComeWithTheCopy() {
     group.Copy(*member);
     assert(registry->Find("admin") && !registry->Find("helper"));
     ExpectPart(engine.Execute(early, "SHOW REPLICATION GROUP\r\n"), "AUTH_REQUIRED reason=user_dropped");
+    // Now the member has the key that all others have.
+    const auto key = ReadUsersFile(group.Root("a")).value().secret;
+    assert(key != own);
+    SessionState admin;
+    assert(test::LoginOnEngine(engine, admin, "admin", "secret").starts_with('%'));
+    ExpectPart(engine.Execute(admin, "SHOW REPLICATION GROUP\r\n"),
+        "$19\r\npeer_secret_digests\r\n*1\r\n$32\r\n" + secret->Digests(key).at(0U) + "\r\n");
 }
 
 // A directory with anything of chunkdb in it is refused before the first write.
