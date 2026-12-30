@@ -78,6 +78,10 @@ struct TableIndexTestAccess {
         std::lock_guard lock(store.secondary_indexes_->staging);
         store.secondary_indexes_->capture_budget = bytes;
     }
+    static void FlushReady(ChunkStore& store) {
+        std::lock_guard lock(store.secondary_indexes_->mutex);
+        store.secondary_indexes_->FlushLocked(store, /*include_capture=*/false);
+    }
     static void WithLargeCacheLock(ChunkStore& store, const ChunkCoord& chunk, const std::function<void()>& action) {
         const auto large = store.GetOrCreateLargeChunk(store.geometry_.ChunkToLarge(chunk), std::nullopt, {});
         std::lock_guard lock(large->mutex);
@@ -2451,7 +2455,8 @@ void OnlineIndexBuildCaptureLimits() {
                 for (std::size_t n = 1U; n <= kMaxIndexRuns; ++n) {
                     assert(fixture.Run("SET BLOCK 0 0 IN t n = " + std::to_string(20U + n)).starts_with(":"));
                     store.CheckpointForTests(0, 0);
-                    assert(ParseIndexManifest(LoadFile(path)).runs.size() == std::min(n, kMaxIndexRuns - 1U));
+                    // A full capture merges and keeps a place for the base.
+                    assert(ParseIndexManifest(LoadFile(path)).runs.size() == (n < kMaxIndexRuns ? n : 1U));
                 }
             } else {
                 TableIndexTestAccess::SetCaptureBudget(store, SecondaryIndex::StageBytes(1U, 2U) + 1U);
@@ -2460,13 +2465,69 @@ void OnlineIndexBuildCaptureLimits() {
             }
         }
         resume.count_down();
-        assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
+        const auto created = create.get();
         SetIndexBuildHookForTests(nullptr);
-        assert(fixture.catalog->Require("t")->Info().indexes.empty());
-        assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+        if (run_limit) {
+            assert(created == "+OK\r\n");
+        } else {
+            assert(created.find("reason=index_build_cancelled") != std::string::npos);
+            assert(fixture.catalog->Require("t")->Info().indexes.empty());
+            assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+        }
+        // The merged capture still hides the state that the scan read.
+        assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE n = 7").starts_with("%3\r\n$4\r\nrows\r\n*0\r\n"));
         const auto key = run_limit ? std::to_string(20U + kMaxIndexRuns) : "9";
         assert(fixture.Run("GET BLOCKS FROM t COLUMNS n WHERE n = " + key).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
     }
+}
+
+// The files of a private build are no part of the table. A merge that fails ends
+// the build, and the checkpoint that wanted it goes on.
+void OnlineIndexBuildSurvivesNoFailedMerge() {
+    if (!kFailpointsCompiled) return;
+    test::ScopedTempDir directory("chunkdb-index-capture-merge");
+    TableFixture fixture(directory.path());
+    assert(fixture.Run(std::string(kIndexTable) + ", checkpoint_updates = 1000") == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(fixture.Run("CREATE INDEX ready ON t (n)") == "+OK\r\n");
+    std::latch scanned(1), resume(1);
+    const IndexBuildTestHook hook = [&](IndexBuildTestPoint point, std::stop_token) {
+        if (point != IndexBuildTestPoint::kAfterScan) return;
+        scanned.count_down();
+        resume.wait();
+    };
+    SetIndexBuildHookForTests(&hook);
+    SessionState builder;
+    assert(fixture.engine.Execute(builder, "HELLO 3\r\n").starts_with("%"));
+    auto create = std::async(std::launch::async,
+        [&] { return fixture.engine.Execute(builder, "CREATE INDEX idx ON t (n)\r\n"); });
+    scanned.wait();
+    {
+        const auto lease = fixture.catalog->Require("t")->Acquire();
+        assert(lease);
+        auto& store = lease->store();
+        const auto change = [&](std::size_t n) {
+            assert(fixture.Run("SET BLOCK 0 0 IN t n = " + std::to_string(20U + n)).starts_with(":"));
+        };
+        // The ready index merges on its way, so only the last checkpoint can fail.
+        for (std::size_t n = 1U; n < kMaxIndexRuns; ++n) {
+            change(n);
+            store.CheckpointForTests(0, 0);
+        }
+        TableIndexTestAccess::FlushReady(store);
+        change(kMaxIndexRuns);
+        TableIndexTestAccess::FlushReady(store);
+        const txn_test::ScopedEnv failure("CHUNKDB_FAILPOINT_INDEX_MERGE_FAIL_ONCE", "1");
+        store.CheckpointForTests(0, 0);
+    }
+    resume.count_down();
+    assert(create.get().find("reason=index_build_cancelled") != std::string::npos);
+    SetIndexBuildHookForTests(nullptr);
+    assert(!fixture.catalog->Fence("t") && fixture.catalog->Require("t")->Info().indexes.size() == 1U);
+    const auto rows = "GET BLOCKS FROM t COLUMNS n WHERE n = " + std::to_string(20U + kMaxIndexRuns);
+    assert(fixture.Run(rows).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+    assert(fixture.Run("CREATE INDEX idx ON t (n)") == "+OK\r\n");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
 }
 
 void OnlineIndexBuildDrainsInFlightCheckpoint() {
@@ -2501,13 +2562,10 @@ void OnlineIndexBuildDrainsInFlightCheckpoint() {
     TableIndexTestAccess::WithEvictionRegistry(*store, [&] {
         publish.count_down();
         // The builder tried the exclusive lock while this simulated
-        // eviction pass held it shared. Fail the checkpoint before releasing it.
+        // eviction pass held it shared. Its checkpoint ends the build.
         contended.wait();
         const txn_test::ScopedEnv fault("CHUNKDB_FAILPOINT_INDEX_MANIFEST_AFTER_REPLACE_FAIL_ONCE", "1");
-        bool failed = false;
-        try { store->CheckpointForTests(1, 0); }
-        catch (const std::runtime_error&) { failed = true; }
-        assert(failed);
+        store->CheckpointForTests(1, 0);
     });
     assert(create.get() == "index_build_cancelled");
     SetIndexBuildHookForTests(nullptr);
@@ -2969,13 +3027,53 @@ void AChangeStopsAPreparationOfItsTable() {
     group.Elect(0U, 1U);
     Session s(group.catalogs[0]);
     (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 7"));
+    (void)replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN other n = 7"));
     group.CatchUp(0U, 1U);
     for (const std::string statement : {"ALTER TABLE t ADD COLUMN m u16 DEFAULT 4",
-             "COMPACT TOMBSTONES t BEFORE 18446744073709551615", "DROP TABLE t"}) {
+             "COMPACT TOMBSTONES t BEFORE 18446744073709551615", "SWAP TABLES t, other", "ALTER TABLE t RENAME TO moved",
+             "DROP TABLE t"}) {
+        if (statement.starts_with("DROP")) {
+            replication_test::Expect(group.Write(0U, 1U, s, "ALTER TABLE moved RENAME TO t"), "+OK\r\n");
+            group.CatchUp(0U, 1U);
+        }
         assert(!group.Write(0U, 1U, s, statement).starts_with('-'));
         ExpectStoppedScan(group, 1U, [&] { group.CatchUp(0U, 1U); });
     }
     assert(!group.catalogs[1]->Find("t"));
+}
+
+// An index moves with its table. A restart finds it under the new name.
+void AnIndexKeepsItsTableUnderANewName() {
+    Cluster group(3U, 0U, kIndexedSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    const auto run = [&](const std::string& line) {
+        const auto reply = group.Write(0U, 1U, s, line);
+        if (reply.starts_with('-')) replication_test::Expect(reply, "a success");
+    };
+    run("SET BLOCK 0 0 IN t n = 7");
+    ChangeIndexes(group, CreateMemberIndex);
+    group.CatchUp(0U, 1U);
+    const auto definitions = group.catalogs[0]->Require("t")->Info().indexes;
+    assert(definitions.size() == 1U);
+    run("ALTER TABLE t RENAME TO moved");
+    run("SET BLOCK 4 0 IN moved n = 7");
+    group.CatchUp(0U, 1U);
+    run("SWAP TABLES moved, other");
+    run("SET BLOCK 8 0 IN other n = 7");
+    run("ALTER TABLE other RENAME TO t");
+    group.CatchUp(0U, 1U);
+    group.CatchUp(0U, 2U);
+    const auto rows = LookupSeven(group.catalogs[0]);
+    assert(rows.starts_with("%3\r\n$4\r\nrows\r\n*3\r\n"));
+    group.Crash(1U);
+    for (std::size_t i = 1U; i < 3U; ++i) {
+        assert(group.catalogs[i]->Require("t")->Info().indexes == definitions);
+        assert(LookupSeven(group.catalogs[i]) == rows);
+        assert(group.catalogs[i]->Require("moved")->Info().indexes.empty());
+    }
+    group.ExpectClean(1U);
+    group.ExpectClean(2U);
 }
 
 void AnInstallationStopsAPreparation() {
@@ -4205,6 +4303,7 @@ int main(int argc, char** argv) {
         run("DropCancelsOnlineIndexBuild", DropCancelsOnlineIndexBuild);
         run("DropCancelsColdIndexLoad", DropCancelsColdIndexLoad);
         run("OnlineIndexBuildCaptureLimits", OnlineIndexBuildCaptureLimits);
+        run("OnlineIndexBuildSurvivesNoFailedMerge", OnlineIndexBuildSurvivesNoFailedMerge);
         run("OnlineIndexBuildDrainsInFlightCheckpoint", OnlineIndexBuildDrainsInFlightCheckpoint);
         run("CatalogHealthDuringIndexBuild", CatalogHealthDuringIndexBuild);
         run("OnlineIndexBuildFencesFailedMaintenanceRestart", OnlineIndexBuildFencesFailedMaintenanceRestart);
@@ -4221,6 +4320,7 @@ int main(int argc, char** argv) {
         run("MembersPublishAnIndexFromTheLog", MembersPublishAnIndexFromTheLog);
         run("AMemberReplacesAnUnusablePreparation", AMemberReplacesAnUnusablePreparation);
         run("AChangeStopsAPreparationOfItsTable", AChangeStopsAPreparationOfItsTable);
+        run("AnIndexKeepsItsTableUnderANewName", AnIndexKeepsItsTableUnderANewName);
         run("AnInstallationStopsAPreparation", AnInstallationStopsAPreparation);
         run("AnInstallationStopsAnIndexFromTheLog", AnInstallationStopsAnIndexFromTheLog);
         run("AChangeStoppedInVainIsMadeAgain", AChangeStoppedInVainIsMadeAgain);

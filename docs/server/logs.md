@@ -36,6 +36,7 @@ These events are recorded:
 | `reload_tls` | RELOAD TLS. |
 | `enable_feature` | ENABLE FEATURE. |
 | `replication_hello` | REPLICATION HELLO peer admission. |
+| `replication_join` | REPLICATION JOIN of a server that asks for a place in the group. It asks again every second, and only a new answer on its connection makes a line. |
 | `migrate` | MIGRATE, with each table its steps name, once and in statement order, as `a,b`. |
 | `create_slot`, `drop_slot` | Durable feed slot statements. |
 | `apply_catalog` | APPLY CATALOG. |

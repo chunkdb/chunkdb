@@ -36,6 +36,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -63,6 +66,7 @@
 #include "replication_group.hpp"
 #include "replication_peer_secret.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_startup.hpp"
 #include "replication_tree.hpp"
 #include "replication_write_entry.hpp"
 #include "scram.hpp"
@@ -100,6 +104,19 @@ std::string ReadFile(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     assert(in.good());
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// In a child: ends it with the test, also when a signal ends the test.
+void EndWithParent() {
+#ifdef __linux__
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+}
+
+// What a test with several servers does now, so that a timeout says where it was.
+[[maybe_unused]] void Step(const std::string& text) {
+    std::fprintf(stderr, "step: %s\n", text.c_str());
+    std::fflush(stderr);
 }
 
 std::string RunToExit(const std::string& binary, const std::filesystem::path& log,
@@ -260,6 +277,7 @@ class ServerProcess {
     }
 
     [[nodiscard]] int exit_status() const noexcept { return exit_status_; }
+    [[nodiscard]] std::string Output() const { return ReadFile(log_); }
 
     void Signal(int signal_number) {
         assert(pid_ > 0);
@@ -284,6 +302,7 @@ class ServerProcess {
         pid_ = fork();
         assert(pid_ >= 0);
         if (pid_ == 0) {
+            EndWithParent();
             if (failpoint != nullptr) assert(setenv(failpoint, "1", 1) == 0);
             if (descriptor_limit != 0) {
                 rlimit limit{};
@@ -1241,6 +1260,10 @@ class RosterRelay {
         std::size_t cut = std::numeric_limits<std::size_t>::max()) : pid_(fork()) {
         assert(pid_ >= 0);
         if (pid_ != 0) return;
+        EndWithParent();
+        // The runner reads the output of the test until every holder has closed it.
+        const int nowhere = open("/dev/null", O_WRONLY);
+        if (nowhere < 0 || dup2(nowhere, STDOUT_FILENO) < 0 || dup2(nowhere, STDERR_FILENO) < 0) _exit(1);
         signal(SIGPIPE, SIG_IGN);
         for (;;) {
             const int downstream = accept(listener.socket(), nullptr, nullptr);
@@ -1601,15 +1624,19 @@ class CreatedServers {
         if (!list.empty()) options.insert(options.end(), {"--replication-peers", list});
         return options;
     }
-    void Start(std::size_t i, const std::vector<std::string>& options) {
+    void Start(std::size_t i, const std::vector<std::string>& options, const char* failpoint = nullptr) {
+        Step("start server " + std::to_string(i));
         relays_.at(i).clear();
-        servers_.at(i) = std::make_unique<ServerProcess>(binary_, Path(i), options);
-        for (unsigned int j = 0U; j < 4U; ++j)
+        servers_.at(i) = std::make_unique<ServerProcess>(binary_, Path(i), options, std::filesystem::path{}, 0,
+            failpoint);
+        // Two other members with their copies, probes and requests at once.
+        for (unsigned int j = 0U; j < 8U; ++j)
             relays_.at(i).push_back(std::make_unique<RosterRelay>(listeners_.at(i), servers_.at(i)->port()));
     }
     ServerProcess& Server(std::size_t i) { return *servers_.at(i); }
     // The flags without a listener of the harness.
     std::string Refusal(std::size_t i, std::vector<std::string> options, int exit_code = 1) const {
+        Step("server " + std::to_string(i) + " has to end by itself with " + std::to_string(exit_code));
         options.insert(options.end(), {"--data-dir", Path(i).string()});
         return RunToExit(binary_, temp_.path() / "refused.log", std::move(options), exit_code);
     }
@@ -1635,6 +1662,7 @@ class CreatedServers {
     // while the server goes from waiting to serving.
     chunkdb::slot_socket_test::Reply Await(std::size_t i, std::string_view field, std::string_view value) {
         using namespace chunkdb::slot_socket_test;
+        Step("wait for " + std::string(field) + "=" + std::string(value) + " on server " + std::to_string(i));
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         std::string seen;
         while (std::chrono::steady_clock::now() < until) {
@@ -1652,9 +1680,21 @@ class CreatedServers {
         throw std::runtime_error("server " + std::to_string(i) + " has no " + std::string(field) + "=" +
             std::string(value) + ": " + seen);
     }
+    // A server has to end soon, whatever it waits for.
     void Stop(std::size_t i) {
-        const int status = servers_.at(i)->Terminate();
-        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        Step("stop server " + std::to_string(i));
+        auto& server = *servers_.at(i);
+        server.Signal(SIGTERM);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (server.Alive()) {
+            if (std::chrono::steady_clock::now() >= until)
+                throw std::runtime_error("server " + std::to_string(i) + " does not stop:\n" + server.Output());
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const int status = server.exit_status();
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            throw std::runtime_error("server " + std::to_string(i) + " ended with wait status " + std::to_string(status) +
+                ":\n" + server.Output());
         servers_.at(i).reset();
     }
 
@@ -1752,17 +1792,20 @@ void TestCreateAmongPeers(const std::string& binary) {
     assert(client->Command("SHOW TABLES").value.find("reason=replication_fenced") != std::string::npos);
     assert(!ReadDataDirManifest(servers.Path(1U)));
 
+    // A signal ends the wait, and the directory is still empty.
+    servers.Stop(1U);
+    assert(!ReadDataDirManifest(servers.Path(1U)));
+    assert(!std::filesystem::exists(servers.Path(1U) / ".chunkdb.lock" / "replication.waiting"));
+    servers.Start(1U, servers.Options(1U, true, all));
+    (void)servers.Await(1U, "reason", "peer_unreachable");
+
     servers.Start(0U, servers.Options(0U, true, all));
     const auto created = servers.Await(0U, "writes_fenced", "f");
+    // The others join the new group by themselves.
     for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
-        const auto status = servers.Await(i, "reason", "group_found");
-        assert(Field(status, "detail").value.find(Field(created, "group_id").value) != std::string::npos);
-    }
-    // A signal ends the wait, and the directories are still empty.
-    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
-        servers.Stop(i);
-        assert(!ReadDataDirManifest(servers.Path(i)));
-        assert(!std::filesystem::exists(servers.Path(i) / ".chunkdb.lock" / "replication.waiting"));
+        const auto status = servers.Await(i, "role", "learner");
+        assert(Field(status, "group_id") == Field(created, "group_id"));
+        assert(Field(status, "identity") != Field(created, "identity"));
     }
 
     // Tables cannot come into a group that exists.
@@ -1772,6 +1815,211 @@ void TestCreateAmongPeers(const std::string& binary) {
     const auto joining = servers.Refusal(3U, servers.Options(3U, false, {0U, 3U}));
     assert(joining.find("this directory has tables") != std::string::npos);
     assert((ReadDataDirManifest(servers.Path(3U))->features.incompat & kFeatureQuorumFailover) == 0U);
+}
+
+// Servers with empty directories join a group that has data, follow it, come back
+// after a restart and after the loss of a disk. One without the secret does not.
+void TestJoinOverTheNetwork(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    CreatedServers servers(binary);
+    const std::vector<std::size_t> all{0U, 1U, 2U};
+    auto founder = servers.Options(0U, true, {});
+    const auto audit = servers.Path(0U).parent_path() / "audit.log";
+    founder.insert(founder.end(), {"--audit-log", audit.string()});
+    servers.Start(0U, founder);
+    const auto created = servers.Await(0U, "writes_fenced", "f");
+    servers.Connect(0U)->Ok("CREATE TABLE t (n u32) CHUNK 4 x 4");
+    const auto write = [&](unsigned int n) {
+        Step("write n=" + std::to_string(n));
+        ExpectType(servers.Connect(0U)->Command("SET BLOCK 0 0 IN t n = " + std::to_string(n)), ':');
+    };
+    const auto follows = [&](std::size_t i, unsigned int n) {
+        Step("wait for n=" + std::to_string(n) + " on server " + std::to_string(i));
+        const Reply expected{'*', "1", {{':', std::to_string(n), {}}}};
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        std::string seen;
+        while (std::chrono::steady_clock::now() < until) {
+            assert(servers.Server(i).Alive());
+            try {
+                const auto reply = servers.Connect(i)->Command("GET BLOCK 0 0 FROM t");
+                if (reply == expected) return;
+                seen = DescribeReply(reply);
+            } catch (const std::runtime_error& error) {
+                seen = error.what();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        throw std::runtime_error("server " + std::to_string(i) + " does not follow: " + seen);
+    };
+    write(5U);
+    const auto voter = servers.Options(1U, true, all);
+    auto learner = servers.Options(2U, false, all);
+    learner.insert(learner.end(), {"--replication-join-as", "learner"});
+    servers.Start(1U, voter);
+    servers.Start(2U, learner);
+    std::array<std::string, 3U> identities{};
+    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
+        const auto status = servers.Await(i, "role", "learner");
+        assert(Field(status, "group_id") == Field(created, "group_id") && Field(status, "genesis") == Field(created, "genesis"));
+        identities.at(i) = Field(status, "identity").value;
+        follows(i, 5U);
+    }
+    write(6U);
+    follows(1U, 6U);
+    follows(2U, 6U);
+
+    // The same flags serve the next start of a member, and later the secret alone.
+    servers.Stop(1U);
+    write(7U);
+    servers.Start(1U, voter);
+    follows(1U, 7U);
+    servers.Stop(1U);
+    servers.Start(1U, servers.Tls());
+    follows(1U, 7U);
+    assert(Field(servers.Await(1U, "role", "learner"), "identity").value == identities[1U]);
+    Step("give server 1 a vote");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (servers.Connect(0U)->Command("ALTER REPLICATION GROUP ADD MEMBER 'b'").value != "OK") {
+        assert(std::chrono::steady_clock::now() < until);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    write(8U);
+    follows(1U, 8U);
+
+    // A new disk is a new member, which takes the place of the lost learner.
+    servers.Stop(2U);
+    std::filesystem::remove_all(servers.Path(2U));
+    servers.Start(2U, learner);
+    follows(2U, 8U);
+    const auto replaced = servers.Await(2U, "role", "learner");
+    assert(Field(replaced, "identity").value != identities[2U]);
+    const auto members = servers.Await(0U, "role", "leader");
+    assert(Field(members, "voters").items.size() == 2U && Field(members, "learners").items.size() == 1U);
+    assert(Field(Field(members, "learners").items.front(), "identity") == Field(replaced, "identity"));
+
+    // The name of a voter is not free. The server goes on asking, on one connection
+    // and without a line in the audit log for each question.
+    auto twin = servers.Options(3U, false, {0U});
+    std::ranges::replace(twin, std::string("d"), std::string("b"));
+    servers.Start(3U, twin);
+    assert(Field(servers.Await(3U, "reason", "name_in_use"), "state").value == "joining");
+    const auto peers = [&] {
+        const auto log = ReadFile(audit);
+        std::size_t lines = 0U;
+        for (auto at = log.find("chunkdb.peer"); at != std::string::npos; at = log.find("chunkdb.peer", at + 1U)) ++lines;
+        return lines;
+    };
+    Step("count the audit lines of a server that waits");
+    // The log is written behind the statements.
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const auto before = peers();
+    std::this_thread::sleep_for(std::chrono::seconds(4));
+    assert(before != 0U && peers() == before);
+    servers.Stop(3U);
+    std::filesystem::remove_all(servers.Path(3U));
+
+    // Without the secret a server learns nothing and changes nothing.
+    const auto wrong = servers.Path(3U).parent_path() / "wrong-secret";
+    WriteFile(wrong, "not-the-secret-of-this-group\n");
+    std::filesystem::permissions(wrong, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    auto stranger = servers.Options(3U, false, {0U});
+    const auto file = std::ranges::find(stranger, std::string("--replication-peer-secret-file"));
+    *std::next(file) = wrong.string();
+    servers.Start(3U, stranger);
+    const auto refused = servers.Await(3U, "reason", "no_group");
+    assert(Field(refused, "state").value == "waiting");
+    assert(Field(refused, "detail").value.find("AUTH_FAILED") != std::string::npos);
+    servers.Stop(3U);
+    assert(!ReadReplicationJoin(servers.Path(3U)) && !ReadDataDirManifest(servers.Path(3U)));
+}
+
+// The leader builds an index together with two servers that joined, while a client
+// writes. Every member then has it, and none after the drop.
+void TestIndexesOverTheNetwork(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    CreatedServers servers(binary);
+    {
+        auto tables = std::make_shared<TableCatalog>(MemberConfig(servers.Path(0U)));
+        CommandEngine engine(EngineConfig{.require_auth = false}, tables);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+        assert(engine.Execute(session, "ENABLE FEATURE 'secondary_indexes'\r\n") == "+OK\r\n");
+        assert(engine.Execute(session, "CREATE TABLE t (n u32) CHUNK 4 x 4\r\n") == "+OK\r\n");
+        for (int x = 0; x < 400; x += 4)
+            assert(engine.Execute(session, "SET BLOCK " + std::to_string(x) + " 0 IN t n = 7\r\n").starts_with(':'));
+        (void)test::MakeUsers(servers.Path(0U), "admin", "secret");
+    }
+    const std::vector<std::size_t> all{0U, 1U, 2U};
+    servers.Start(0U, servers.Options(0U, true, {}));
+    (void)servers.Await(0U, "writes_fenced", "f");
+    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
+        servers.Start(i, servers.Options(i, false, all));
+        (void)servers.Await(i, "role", "learner");
+    }
+    // Waits until all members answer alike, and as the caller expects.
+    const auto agree = [&](std::string_view part) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        std::string seen;
+        while (std::chrono::steady_clock::now() < until) {
+            seen.clear();
+            std::vector<std::string> answers;
+            for (const auto i : all)
+                answers.push_back(DescribeReply(servers.Connect(i)->Command("GET BLOCKS FROM t COLUMNS n WHERE n = 9")));
+            for (const auto& answer : answers) seen += answer + '\n';
+            if (answers[0].find(part) != std::string::npos && answers[1] == answers[0] && answers[2] == answers[0]) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        throw std::runtime_error("the members have different indexes: " + seen);
+    };
+    agree("no_index");
+    std::atomic<bool> built{false};
+    std::jthread writer([&] {
+        const auto client = servers.Connect(0U);
+        for (int x = 0; !built.load() || x < 40; x = x + 4)
+            ExpectType(client->Command("SET BLOCK " + std::to_string(x % 400) + " 0 IN t n = 9"), ':');
+    });
+    servers.Connect(0U)->Ok("CREATE INDEX idx ON t (n)");
+    built.store(true);
+    writer.join();
+    agree("rows");
+    servers.Connect(0U)->Ok("CREATE INDEX IF NOT EXISTS idx ON t (n)");
+    assert(servers.Connect(1U)->Command("DROP INDEX idx ON t").value.find("reason=not_leader") != std::string::npos);
+    servers.Connect(0U)->Ok("DROP INDEX idx ON t");
+    agree("no_index");
+}
+
+// A server stops between its admission and its first copy, and another one with the
+// same member ID and its own endpoint takes the place. The first one learns it when
+// it comes back, although nobody connects to it any more.
+void TestALostPlaceIsNoticed(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    CreatedServers servers(binary);
+    servers.Start(0U, servers.Options(0U, true, {}));
+    (void)servers.Await(0U, "writes_fenced", "f");
+    servers.Start(2U, servers.Options(2U, false, {0U}), "CHUNKDB_FAILPOINT_CRASH_REPLICATION_JOIN_BEFORE_SEAL_ONCE");
+    Step("wait for the crash of server 2 after its admission");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (servers.Server(2U).Alive()) {
+        assert(std::chrono::steady_clock::now() < until);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const auto lost = InspectReplicationDirectory(servers.Path(2U));
+    assert(lost.unfinished && lost.membership->joined && lost.membership->admitted_by == servers.Endpoint(0U));
+
+    auto successor = servers.Options(3U, false, {0U});
+    std::ranges::replace(successor, std::string("d"), std::string("c"));
+    servers.Start(3U, successor);
+    const auto taken = servers.Await(3U, "role", "learner");
+    assert(Field(taken, "member_id").value == "c");
+    // Without a peer list it still knows who admitted it.
+    servers.Start(2U, servers.Options(2U, false, {}));
+    const auto removed = servers.Await(2U, "role", "removed");
+    assert(Field(removed, "identity").value == StoreIdHex(lost.membership->identity));
+    const auto learners = Field(servers.Await(0U, "role", "leader"), "learners");
+    assert(learners.items.size() == 1U && Field(learners.items.front(), "identity") == Field(taken, "identity"));
 }
 
 void TestTwoPopulatedServersRefuse(const std::string& binary) {
@@ -2711,6 +2959,11 @@ void TestRebuildFromCapturedPushes(const std::string& binary) {
 int main(int argc, char** argv) {
 #ifndef _WIN32
 #ifdef CHUNKDB_WITH_OPENSSL
+    // These tests talk to servers that end connections at any time, between two
+    // phases or with the users of a copy. OpenSSL writes without a flag against
+    // SIGPIPE, whose default action would end the test without a word. A server
+    // starts with the default action.
+    if (argc == 3 && std::string_view(argv[1]).starts_with("--replication-")) signal(SIGPIPE, SIG_IGN);
     if (argc == 3 && std::string_view(argv[1]) == "--replication-elections") {
         TestLiveElections(argv[2]);
         TestElectionDirectoryTransfer(argv[2]);
@@ -2721,6 +2974,13 @@ int main(int argc, char** argv) {
         TestCreateAmongPeers(argv[2]);
         TestTwoPopulatedServersRefuse(argv[2]);
         std::puts("replication group creation tests passed");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-join") {
+        TestJoinOverTheNetwork(argv[2]);
+        TestALostPlaceIsNoticed(argv[2]);
+        TestIndexesOverTheNetwork(argv[2]);
+        std::puts("replication group join test passed");
         return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-sync-writes") {

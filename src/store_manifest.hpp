@@ -148,9 +148,9 @@ struct StoreManifestReadHook {
 void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept;
 // Whether a top-level entry of a store directory is chunkdb state: chunk
 // directories (`L_<x>_<y>`), the manifest and bookkeeping (`chunkdb.*`,
-// `.chunkdb.*`). The writer lock and unpublished manifest temp files are not,
-// since a crashed or concurrent initialization leaves them before the store
-// exists. Anything else, such as `lost+found` on a volume root, is not
+// `.chunkdb.*`). The writer lock and unpublished temp files of the manifest and of
+// a decision to join a group are not, since a crashed or concurrent
+// initialization leaves them before the store exists. Anything else, such as `lost+found` on a volume root, is not
 // chunkdb's: store code neither reads nor descends into it.
 [[nodiscard]] bool IsStoreEntryName(const std::string& name);
 // The same for the entries of a data directory. The writer lock is none, because

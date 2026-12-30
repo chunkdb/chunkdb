@@ -38,6 +38,8 @@ class WalArchiver;
 
 struct StoreManifest;
 struct ChangeEntry;
+struct ChangeTable;
+struct FeatureDefinition;
 class ReplicationGroup;
 struct ReplicationElectionOptions;
 struct ReplicationWriteOptions;
@@ -122,6 +124,13 @@ class IndexDdlCommittedError : public std::runtime_error {
         : std::runtime_error("index definition committed; run RECOVER TABLE before using the table") {}
 };
 
+// CatalogConfig::startup_stop ended the start of a catalog. The directory is as
+// after a crash there.
+class StartupStoppedError : public std::runtime_error {
+  public:
+    StartupStoppedError() : std::runtime_error("the start was stopped before the directory was open") {}
+};
+
 // Bits naming TableOptions fields, for CatalogConfig::default_option_fields.
 enum TableOptionField : std::uint32_t {
     kOptionFieldDurabilityMode = 1U << 0U,
@@ -179,6 +188,9 @@ struct CatalogConfig {
     // Switches a managed directory to synchronous writes for good, and holds
     // their limits afterwards. Requires elections.
     std::shared_ptr<const ReplicationWriteOptions> replication_sync_writes{};
+    // Ends the start between two tables, between two entries of the log and
+    // during the scan of a table for an index from the log.
+    std::stop_token startup_stop{};
     bool slot_sync_interval_explicit = false;
     // Creation default for eligible fsync-wal primary tables.
     bool shared_durability_log_for_new_tables = true;
@@ -495,6 +507,17 @@ class Table : public std::enable_shared_from_this<Table> {
         std::chrono::milliseconds feed_linger = std::chrono::milliseconds(30000));
     // Blocks new leases, waits for running ones and hands out the store.
     [[nodiscard]] std::shared_ptr<ChunkStore> BeginExclusive(bool closing = false, std::stop_token cancelled = {}, bool* admitted = nullptr);
+    // The same for every table of one change. None closes while it waits for
+    // another: all serve until no backup has a pin, and then all still take
+    // entries of a replication log until the last lease ends. Otherwise an entry
+    // for a closed table would hold up the whole log, and with it the writers that
+    // have the others. The stores in the order of the tables, or none after
+    // `cancelled`. Without that token the stop of the statement throws. Throws
+    // TableNotFoundError if a table is gone. All tables are open again then.
+    [[nodiscard]] static std::vector<std::shared_ptr<ChunkStore>> BeginExclusiveAll(
+        std::span<const std::shared_ptr<Table>> tables, std::stop_token cancelled = {});
+    // The last step of both, under mutex_ with the table busy and no lease.
+    [[nodiscard]] std::shared_ptr<ChunkStore> TakeStoreLocked(bool admitted);
     // Ends BeginExclusive: serving again with `store`, or gone when null.
     void EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& options,
                       bool check_feed_error = false);
@@ -607,7 +630,8 @@ class Table : public std::enable_shared_from_this<Table> {
     using DdlMutex = StatementMutex;
     DdlMutex ddl_mutex_;
     std::size_t backup_pins_ = 0;
-    // Under mutex_, only during an admission pause.
+    // Under mutex_, only during an admission pause or before several tables
+    // close together.
     bool application_paused_ = false;
     std::size_t backup_pin_waiters_ = 0;
     // Written only while state_ is kBusy and no lease is active.
@@ -696,6 +720,11 @@ struct PreparedIndex {
     [[nodiscard]] explicit operator bool() const noexcept { return build != nullptr; }
 };
 
+// Runs once the table captures its writes for a build, before the scan and
+// before the DDL mutex of the table is free. It takes no lock of the catalog. `change` is the ALTER that would publish the index. Its
+// revision is the first one that the table had not given by then.
+using IndexCaptured = std::function<void(const PreparedIndex& index, const ChangeTable& change)>;
+
 // What a statement changes in a directory besides the content of its tables.
 enum class CatalogChange : std::uint8_t {
     kTable,  // CREATE, ALTER or DROP TABLE.
@@ -731,12 +760,22 @@ class TableCatalog {
     // `revision` meanwhile.
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
-    // A change of a table, of users, or a DROP with the grants on its table, from
-    // the log of a replication group. Changes nothing where a restart finds the
-    // change done. False if `stop` ended a scan or the wait for one. The table is
-    // then as before.
+    // A change of a table, of table names, of users or of features, with the
+    // grants that go or move with a table, from the log of a replication group.
+    // Changes nothing where a restart finds the change done. False if `stop` ended
+    // a scan or the wait for one. The table is then as before.
     [[nodiscard]] bool ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop = {});
     void ApplyReplicatedUsers(const ChangeEntry& entry);
+    void ApplyReplicatedNames(const ChangeEntry& entry);
+    // ENABLE FEATURE on the leader of a group (table_catalog_features.cpp). False
+    // if the directory and every table have the feature.
+    [[nodiscard]] bool EnableReplicatedFeature(const FeatureDefinition& feature);
+    // The change itself on every member. Without `decided` this is the leader's
+    // statement, which looks first whether there is anything to do.
+    [[nodiscard]] bool ChangeFeatures(const ChangeEntry& entry, bool decided);
+    void RequireMembersKnow(std::uint32_t features) const;
+    // Sets the bits in the directory manifest, which also holds the vote.
+    void PublishDirectoryFeatures(std::uint32_t features);
     // Publishes the one index that `image` has beyond the table, from a scan
     // beside reads. False if the change is another one, if only a reopen can
     // give the index a directory, or after `stop`.
@@ -887,8 +926,11 @@ class TableCatalog {
     void SetOptions(std::string_view name, const TableOptionsUpdate& update);
     // Replaces every option.
     void SetOptions(std::string_view name, const TableOptions& options);
+    // With `leader_term`, the caller's term in a group with synchronous writes,
+    // the other members build the index too, and the log takes it only once
+    // they are ready (ReplicationWrites::CreateIndex).
     void CreateIndex(std::string_view table, std::string name, std::string_view column, bool if_not_exists,
-        const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U);
+        const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U, std::uint64_t leader_term = 0U);
     // The steps of CREATE INDEX. A replication group prepares the index on its
     // members, and publishes it only once they are ready. PrepareIndex checks
     // the statement, captures the writes from then on and scans the chunks. No
@@ -896,9 +938,11 @@ class TableCatalog {
     // by PublishIndex, and before that by the state of the build. `refresh`
     // runs as in CreateIndex, but not for an index that is returned.
     [[nodiscard]] PreparedIndex PrepareIndex(std::string_view table, std::string name, std::string_view column,
-        bool if_not_exists, const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U);
+        bool if_not_exists, const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U,
+        const IndexCaptured& captured = {});
     // The same for a definition with an ID, which another member chose.
-    [[nodiscard]] PreparedIndex PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition);
+    [[nodiscard]] PreparedIndex PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
+        const IndexCaptured& captured = {});
     // Closes the table for the cut and adds the definition. In a replication
     // group this is a change of the log. After an exception the build is gone.
     void PublishIndex(const PreparedIndex& index, const std::function<void(bool)>& refresh = {});
@@ -1106,9 +1150,9 @@ class TableCatalog {
     void DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch,
         const ChangeEntry* replicated = nullptr);
     void RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled,
-        std::optional<StoreId> follower_epoch);
+        std::optional<StoreId> follower_epoch, const ChangeEntry* replicated = nullptr);
     void SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
-        std::optional<std::pair<StoreId, StoreId>> follower_epochs);
+        std::optional<std::pair<StoreId, StoreId>> follower_epochs, const ChangeEntry* replicated = nullptr);
     void SyncCatalogNamespace() const;
     // Migrate for a request with steps after it: every step of one table is
     // applied under one migration decision, or none is.
@@ -1136,7 +1180,7 @@ class TableCatalog {
     // caller holds both locks. They are free again when the scan starts.
     [[nodiscard]] PreparedIndex BuildIndex(const std::shared_ptr<Table>& table, TableIndexDefinition definition,
         std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl,
-        std::stop_token stop = {});
+        std::stop_token stop = {}, const IndexCaptured& captured = {});
     // The ready build of a definition that the replication log publishes: one
     // that this member prepared, or a new one. Nothing if the index cannot have
     // its directory while the table is open, or after `stop`.
@@ -1145,7 +1189,9 @@ class TableCatalog {
     void EndIndexBuild(const PreparedIndex& index, bool publish, const std::function<void(bool)>& refresh);
     // In a replication group, before a change closes the table, under its DDL
     // mutex. The build has a pin during its scan, and the change would hold up
-    // the log until the scan ends.
+    // the log until the scan ends. On the leader the statement of the change is
+    // refused instead, because its owner still waits for the index. A change of
+    // several tables calls this for all of them before it closes one.
     void StopIndexBuild(Table& table) const;
     // Reads every stored value of the column the table's recorded narrowing
     // names, under a lease and without catalog admission; the narrowing keeps

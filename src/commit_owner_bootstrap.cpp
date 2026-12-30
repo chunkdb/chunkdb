@@ -21,9 +21,10 @@ namespace {
 }
 
 void CheckCreationNamespace(const std::filesystem::path& directory, CommitOwnerBootstrapKind kind,
-    bool pending, bool manifested) {
+    bool pending, bool manifested, bool joining = false) {
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
+        if (joining && name == kReplicationGenesisFileName) continue;
         bool temporary = false;
         for (const auto* family : {"chunkdb.manifest.tmp.", "table.manifest.tmp.", "chunkdb.index.tmp."})
             temporary = temporary || name.starts_with(family);
@@ -156,7 +157,7 @@ std::optional<StoreId> CommitOwnerBootstrap::UnpublishedEmptyIdentity(const std:
 }
 
 DataDirManifest CommitOwnerBootstrap::InitializeDirectory(const std::filesystem::path& directory,
-    const ProcessLock& lock) {
+    const ProcessLock& lock, const std::vector<std::uint8_t>* joining) {
     const auto pending = ReadPending(directory);
     const auto existing = ReadDataDirManifest(directory);
     if (existing && !pending) Bad("directory creation already has a manifest");
@@ -164,6 +165,9 @@ DataDirManifest CommitOwnerBootstrap::InitializeDirectory(const std::filesystem:
     if (pending) {
         if (pending->kind != CommitOwnerBootstrapKind::kDirectory) Bad("creation kind differs");
         decision = *pending;
+        if (joining && decision.manifest != *joining) Bad("creation decision is not that of the group");
+    } else if (joining) {
+        decision = {CommitOwnerBootstrapKind::kDirectory, *joining};
     } else {
         DataDirManifest target{.features = kDefaultFeatures, .data_dir_id = NewStoreId(), .options = {}};
         target.commit_owner = CommitOwnerScope{target.data_dir_id, NewStoreId(), CommitOwnerRole::kCatalog};
@@ -172,7 +176,7 @@ DataDirManifest CommitOwnerBootstrap::InitializeDirectory(const std::filesystem:
     const auto target = ParseDataDirManifest(decision.manifest);
     RequireOpenableFeatures(target.features, AccessMode::kReadWrite);
     if (existing && SerializeDataDirManifest(*existing) != decision.manifest) Bad("manifest differs from creation decision");
-    CheckCreationNamespace(directory, decision.kind, pending.has_value(), existing.has_value());
+    CheckCreationNamespace(directory, decision.kind, pending.has_value(), existing.has_value(), joining != nullptr);
     CommitOwnerArtifactIo writer(directory, *target.commit_owner, lock, false);
     if (pending) writer.ValidateBootstrapTemporaries(decision);
     RequireInitialRoot(writer.ReadCanonicalRoot(), *target.commit_owner, existing.has_value());

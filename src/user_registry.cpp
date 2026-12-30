@@ -92,6 +92,12 @@ UserRegistry::UserRegistry(Users users) : read_only_(true), users_(std::move(use
     Publish(PreparePublication(std::make_shared<const Users>(users_)));
 }
 
+UserRegistry::UserRegistry(std::filesystem::path data_dir, Users first)
+    : data_dir_(std::filesystem::weakly_canonical(data_dir)), read_only_(false), without_file_(true),
+      users_(std::move(first)) {
+    Publish(PreparePublication(std::make_shared<const Users>(users_)));
+}
+
 UserRegistry::UserRegistry(
     std::filesystem::path data_dir,
     std::optional<std::pair<std::string, scram::Verifier>> first_admin,
@@ -162,6 +168,10 @@ void UserRegistry::SetMigrationHealth(std::shared_ptr<MigrationHealth> health) {
     Wakes wakes(this);
     std::lock_guard lock(mutex_);
     health->Check();
+    if (without_file_.load()) {
+        migration_health_ = std::move(health);
+        return;
+    }
     ConfirmPublication();
     const auto stored = ReadUsersFile(data_dir_);
     if (!stored) throw std::runtime_error("users file disappeared while binding the catalog");
@@ -244,6 +254,8 @@ void UserRegistry::CheckWritable() const {
     if (read_only_) {
         throw std::invalid_argument("users cannot change: the data directory is open read-only");
     }
+    if (without_file_.load())
+        throw std::invalid_argument("users cannot change: this member has no copy of its group's directory yet");
 }
 
 std::vector<std::uint8_t> UserRegistry::CurrentImage() const {
@@ -290,6 +302,7 @@ void UserRegistry::Reload() {
     if (!stored) throw std::runtime_error("the installed directory has no users file");
     // The installation made its file durable.
     publication_unknown_ = nullptr;
+    without_file_.store(false);
     if (users_ == *stored) return;
     auto publication = PreparePublication(std::make_shared<const Users>(*stored), /*installed=*/true);
     CommitPublication(std::move(*stored), std::move(publication), wakes);

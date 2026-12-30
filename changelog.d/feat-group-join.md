@@ -1,0 +1,3 @@
+- Join a replication group over the network: a server with an empty directory and `--replication-peers` proves the peer secret, asks the leader for a place, becomes a learner and copies the leader's directory with its users. An interrupted start goes on with the same identity, and a directory that holds anything of chunkdb is refused unchanged. (#485)
+- `--replication-join-as learner` lets a server join without asking for a vote. (#485)
+- `SHOW REPLICATION GROUP` and the HELLO reply have the state `joining` for a server that asks a group for a place, and the role `joining` for a member without its first copy. The leader lists servers that wait for a member ID in `joining`. (#485)

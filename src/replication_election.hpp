@@ -92,8 +92,8 @@ struct ElectionPeerStatus {
 };
 
 // Every value of ElectionStatus::role. The metrics have a sample for each.
-inline constexpr std::array<std::string_view, 6U> kElectionRoles{
-    "follower", "candidate", "leader", "learner", "removed", "fenced"};
+inline constexpr std::array<std::string_view, 7U> kElectionRoles{
+    "follower", "candidate", "leader", "learner", "joining", "removed", "fenced"};
 
 struct ElectionStatus {
     ReplicationTermVote state{};
@@ -120,6 +120,9 @@ struct ElectionStatus {
     std::uint64_t applied_durable = 0;
     // On the leader only, in name order.
     std::vector<ElectionPeerStatus> peers{};
+    // Servers that asked to join under the name of a member that keeps it. On the
+    // leader only.
+    std::vector<MemberRecord> joining{};
     // How many more voters can fail now without a stop of the writes. On the
     // leader only.
     std::optional<std::uint64_t> failures_tolerated{};
@@ -172,6 +175,41 @@ struct ElectionRead {
     std::string_view refusal{};
 };
 
+// Whom a leader waits for before it decides what the members have to prepare.
+struct ElectionFollowers {
+    // Of this leader, 0 if this member does not lead.
+    std::uint64_t term = 0;
+    MemberIdentity leader{};
+    // The latest configuration.
+    std::shared_ptr<const GroupMembers> members{};
+    // The members besides the leader, with or without a vote, that are
+    // connected and close to its log. Whoever leaves this list is not waited for.
+    std::vector<MemberIdentity> following{};
+};
+
+// What the group answers to a server that asks to join.
+struct ElectionJoin {
+    enum class State {
+        // Never as it asks now. `refusal` says why.
+        kRefused,
+        // Ask again later, or ask the leader that is named.
+        kNoLeader,
+        kRedirect,
+        // The entry that admits it is not committed yet, or another change is on
+        // its way.
+        kPending,
+        // A member has its name and keeps it.
+        kWaiting,
+        // It is a learner since the entry `admitted`.
+        kAdmitted
+    };
+    State state = State::kNoLeader;
+    std::string_view refusal{};
+    std::string leader{};
+    std::string leader_endpoint{};
+    std::uint64_t admitted = 0;
+};
+
 struct MembershipProposal {
     std::uint64_t term = 0;
     // The final entry, or the joint one where other entries can come between.
@@ -209,6 +247,15 @@ class ReplicationElection {
     // Another member said so of this one, which then starts no election any
     // more. Whether that is news.
     bool NoteRemoved();
+    // A server that proved the peer secret asks for a place as a learner, which
+    // later wants a vote or not. The leader puts it into the log and answers at
+    // once. The server asks again with the same identity until the entry is
+    // committed, also another leader, and never gets a second one. It takes the
+    // name of a learner that has been away for an election timeout, so that a
+    // server with a new disk comes back by itself. A name with a vote stays: only
+    // an operator knows whether that member is lost.
+    [[nodiscard]] ElectionJoin Join(const MemberRecord& request, bool wants_vote, const MemberVersions& versions,
+        const MemberVersions& needed);
     // Every member of both configurations but this one, and those that
     // introduced themselves. The second call waits until they differ from a
     // version that the caller has seen.
@@ -220,6 +267,9 @@ class ReplicationElection {
     // Raises the version floor of the directory manifest, which also holds
     // the term and the vote. Durable on return.
     void RaiseVersionFloor(std::uint64_t floor);
+    // Sets incompatible feature bits in the same file, durably. An entry of the
+    // log enabled them, and the tables have theirs.
+    void EnableFeatures(std::uint32_t features);
 
     // Register the incarnation observed at the peer's configured TLS
     // endpoint. Clear it when the outbound control connection closes. A peer
@@ -228,9 +278,18 @@ class ReplicationElection {
         MemberVersions versions = {});
     // Whether every other voter has said in this term that it can store such
     // entries. A majority is not enough: a voter that refuses one stays out
-    // until its upgrade, and the next failure then stops the writes. The caller
-    // knows its own version.
+    // until its upgrade, and the next failure then stops the writes. A learner
+    // counts only if it has said that it cannot. The caller knows its own
+    // version. The second call names those that stand in the way.
     [[nodiscard]] bool EveryVoterKnows(const MemberVersions& needed) const;
+    [[nodiscard]] std::vector<std::string> MembersWithout(const MemberVersions& needed) const;
+    [[nodiscard]] ElectionFollowers Followers() const;
+    // Whether `leader`, in this run of its server, leads this member in `term`.
+    [[nodiscard]] bool FollowsLeader(const MemberIdentity& leader, std::string_view instance_id,
+        std::uint64_t term) const;
+    // While this member scans a table for a change from the log, it lets others
+    // campaign first: as a leader it could take no write before the scan ends.
+    void DelayCampaign(bool delay);
     [[nodiscard]] std::optional<ElectionRequest> Request(const MemberIdentity& peer);
     [[nodiscard]] ElectionReply Receive(const MemberIdentity& peer, std::string_view instance_id,
         const ElectionRequest& request);
@@ -277,7 +336,9 @@ class ReplicationElection {
     // Why an application write is refused now, or nothing.
     [[nodiscard]] std::string_view ApplicationFence(std::uint64_t session_term) const;
     // Puts one write entry at the end of the leader's log, or answers why
-    // not. Staging does not wait for the disk or the network.
+    // not. Staging does not wait for the disk or the network. An entry that
+    // enables features gets member_feature while EveryVoterKnows is false for
+    // them.
     [[nodiscard]] std::string_view StageWrite(std::uint64_t session_term, std::vector<std::uint8_t> payload,
         DirectoryLogPosition& position);
     // Writes and syncs every staged entry as one batch. False without work.

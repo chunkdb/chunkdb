@@ -29,6 +29,7 @@ The reader requires the envelope tags specified for each file type in this refer
 
 New directories enable every registered baseline feature before serving requests.
 A directory adds bits through explicit `ENABLE FEATURE` or by starting a writer with WAL archiving or replication bootstrap enabled. Slot creation and migrations never enable missing bits.
+In a replication group with synchronous writes `ENABLE FEATURE` is a [log entry](replication-log.md#definition-entries). Each member sets the bits of its tables first and those of its directory last.
 The `quorum_failover` bit is reserved for checked activation during replication bootstrap. An online `ENABLE FEATURE 'quorum_failover'` on a standalone writer returns `INVALID_ARGUMENT reason=startup_required`.
 An image's or WAL header's features must be a subset of its table manifest's features.
 Unknown option, image-section, WAL-TLV, or WAL-record types may be skipped only when an enclosing feature set has an unknown bit.

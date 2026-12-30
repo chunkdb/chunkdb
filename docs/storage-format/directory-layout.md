@@ -14,7 +14,7 @@ data_dir/
   chunkdb.requests                    retained results of commits with an ID, from the first of them
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.feature.pending             decided feature activation, until it completes
-  chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes
+  chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes; the only file of a directory that asks to join a group
   chunkdb.replication.log             checked managed directory log, required once membership is published
   chunkdb.replication.segments/       entries of a version 4 directory log, from the first start with synchronous writes
   chunkdb.replication.inventory       sealed artifact inventory, including the applied table cut

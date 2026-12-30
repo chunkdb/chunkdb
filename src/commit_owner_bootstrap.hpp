@@ -121,8 +121,11 @@ class CommitOwnerBootstrap {
     [[nodiscard]] static std::unique_ptr<CommitOwnerStoreAdmission> BeginStoreAdmission(const StoreConfig& config);
     [[nodiscard]] static StoreManifest InitializeStandalone(const std::filesystem::path& directory,
         StoreManifest proposal, const Geometry& geometry, const ProcessLock& lock);
+    // `joining` is the manifest of the group that admitted this directory, which
+    // then shares the identity and the owner of the directories of that group.
+    // Its decision to join is the only other file that may be there.
     [[nodiscard]] static DataDirManifest InitializeDirectory(const std::filesystem::path& directory,
-        const ProcessLock& lock);
+        const ProcessLock& lock, const std::vector<std::uint8_t>* joining = nullptr);
     static void CompleteFeatureOwner(const std::filesystem::path& directory, const ProcessLock& lock);
     // Read-only facts for metadata preflight; never returns a serving ticket.
     static void ValidateDirectoryScopes(const std::filesystem::path& directory,

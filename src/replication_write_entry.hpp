@@ -12,6 +12,7 @@
 #include "chunkdb/types.hpp"
 #include "commit_group_format.hpp"
 #include "crypto.hpp"
+#include "feature_flags.hpp"
 
 namespace chunkdb {
 
@@ -193,6 +194,13 @@ struct ChangeEntry {
     friend bool operator==(const ChangeEntry&, const ChangeEntry&) = default;
 };
 
+// The features that an entry can set. A group has chunk_model, commit_groups,
+// catalog_revision and quorum_failover from its start, because it could not
+// work without them. It never gets the shared durability log and the archive.
+inline constexpr std::uint32_t kReplicatedFeatures = kFeatureFeedSlots | kFeatureMigrations | kFeatureTableLineage |
+    kFeatureSlotFilters | kFeatureActivation | kFeatureSlotPartitions | kFeatureMessages | kFeatureSecondaryIndexes |
+    kFeatureWriteTags | kFeatureCatalogApply;
+
 // They throw as the functions of a write entry do.
 [[nodiscard]] std::vector<std::uint8_t> EncodeChangeEntry(const ChangeEntry& entry);
 [[nodiscard]] ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload);
@@ -210,6 +218,8 @@ struct UsersDigests {
 // Moves the digest that the log reached before an entry to the one after it.
 // Throws std::runtime_error if the entry changes other users than those.
 void FollowUsers(const DirectoryLogEntry& entry, crypto::Sha256Digest* users);
+// The feature bits that an entry sets, 0 for every other entry.
+[[nodiscard]] std::uint32_t FeaturesOf(const DirectoryLogEntry& entry);
 
 // Throws std::runtime_error for a part that this version cannot apply. A
 // member that applied only the parts it knows would differ from the rest.
@@ -220,7 +230,8 @@ void RequireApplicable(const ChangeEntry& entry);
 // The tables that an entry changes as a whole. Such an entry runs alone, but
 // entries of other tables go on beside it.
 struct ChangeScope {
-    // Every table of the directory. `tables` is empty then.
+    // Every table of the directory, as for a feature that tables have too.
+    // `tables` is empty then.
     bool all = false;
     // Empty also for a change that touches no table.
     std::set<StoreId> tables{};
