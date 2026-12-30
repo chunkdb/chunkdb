@@ -2883,6 +2883,9 @@ std::string CommandEngine::ExecuteStatement(
                 require();
                 checked = generation;
             };
+            // A replication group can stage more than one entry, and the
+            // statement can wait before each.
+            const StageCheck at_stage(require);
             const ScopedDecisionHook at_decision([&] {
                 recheck();
                 if (catalog_refresh.scope) mark_catalog();
@@ -5402,14 +5405,26 @@ ReplicationWrites* CommandEngine::ManagedWrites() const noexcept {
     return group ? group->writes.get() : nullptr;
 }
 
-void CommandEngine::CommitEdit(const SessionState& session, ChunkStore& store, const std::string& table,
+std::optional<CommitGroupDecision> CommandEngine::CommitReplicated(SessionState& session, ReplicationWrites& writes,
+    std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining, const CommitRequestBinding* request) const {
+    std::vector<std::string> written;
+    for (const auto& table : tables)
+        if (table.writer) written.push_back(table.name);
+    const std::function<void()> require = [&] {
+        for (const auto& table : written) RequireRight(session, table, Right::kWrite);
+    };
+    const StageCheck at_stage(require);
+    return writes.Commit(std::move(tables), remaining, request, session.replication_term);
+}
+
+void CommandEngine::CommitEdit(SessionState& session, ChunkStore& store, const std::string& table,
     const TxnRequestHold* once, bool publishes_message, TxnGroupEdit& edit) {
     std::vector<TxnGroupTable> tables;
     tables.push_back(TxnGroupTable{.store = &store, .snapshot = nullptr, .name = table, .reads = {}, .writer = true,
         .publishes_message = publishes_message, .edit = &edit});
     const auto* request = once ? &once->request() : nullptr;
     if (auto* writes = ManagedWrites())
-        (void)writes->Commit(std::move(tables), config_.txn_max_duration, request, session.replication_term);
+        (void)CommitReplicated(session, *writes, std::move(tables), config_.txn_max_duration, request);
     else (void)catalog_->CommitTxnGroup(std::move(tables), config_.txn_max_duration, request);
 }
 
@@ -6691,11 +6706,13 @@ std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteAre
             std::vector<TxnGroupTable> tables;
             tables.push_back(TxnGroupTable{.store = &store, .snapshot = nullptr, .name = table, .reads = {},
                 .writes = std::move(writes), .writer = true, .statement = &group});
-            (void)replicated->Commit(std::move(tables), config_.txn_max_duration, nullptr, session.replication_term);
+            (void)CommitReplicated(session, *replicated, std::move(tables), config_.txn_max_duration, nullptr);
         } else {
             store.CommitStatementGroup(std::move(writes), group);
         }
     } catch (const ChunkConditionFailure& failure) {
+        // As for a write that changes nothing.
+        if (auto* replicated = ManagedWrites()) replicated->ConfirmLeadership(session.replication_term);
         return failure.what();
     }
     if (continuation) *continuation = std::move(pending);
@@ -6977,7 +6994,7 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
         }
         const auto* request = once ? &once->request() : nullptr;
         if (replicated == nullptr) return catalog_->CommitTxnGroup(std::move(tables), TxnRemaining(*txn), request);
-        const auto decision = replicated->Commit(std::move(tables), TxnRemaining(*txn), request, session.replication_term);
+        const auto decision = CommitReplicated(session, *replicated, std::move(tables), TxnRemaining(*txn), request);
         if (!decision) return NullReply();
         if (txn->multiple_writers || request) return TxnGroupReply(*decision);
         std::string reply;
