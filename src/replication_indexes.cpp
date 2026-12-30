@@ -152,6 +152,7 @@ struct ReplicationIndexes::Target {
     TableIndexDefinition definition{};
     // Only for the thread of the preparation.
     PreparedIndex index{};
+    std::size_t builds = 0U;
     bool published = false;
 
     // Whether its build is of no use any more.
@@ -182,6 +183,7 @@ struct ReplicationIndexes::Preparation {
             targets.push_back({.epoch = table.epoch, .revision = table.revision, .schema = table.schema_after,
                 .definition = manifest.indexes.back()});
         }
+        if (entry.ranges) capture_budget = std::make_shared<ServerByteBudget>(kPartsCaptureBytes);
         name = targets.front().definition.name;
         builds.resize(targets.size());
     }
@@ -190,6 +192,8 @@ struct ReplicationIndexes::Preparation {
     std::string name{};
     // The list stays as it is.
     std::vector<Target> targets{};
+    // For the parts of a sharded table together.
+    std::shared_ptr<ServerByteBudget> capture_budget{};
     std::uint64_t number = 0U;
     // Ends every wait of the thread for a table, and its scan.
     StatementControl control{Clock::now(), 0U};
@@ -260,6 +264,8 @@ void ReplicationIndexes::Statement::Add(const PreparedIndex& index) {
     {
         const std::lock_guard lock(owner_.mutex_);
         auto& led = owner_.led_.value();
+        // This one can take the place of another.
+        std::erase_if(led.builds, [](const auto& build) { return Over(*build); });
         led.builds.push_back(index.build);
         lost = led.lost;
     }
@@ -615,6 +621,7 @@ bool ReplicationIndexes::Release(Preparation& own, Target& target) {
     const auto index = std::exchange(target.index, {});
     std::optional<std::string> failure;
     if (Failed(*index.build)) failure = FailureOf(*index.build);
+    const bool outgrown = own.capture_budget && target.builds < kMaxPartBuilds && index.build->Outgrown();
     // This waits for the change that stopped the build.
     catalog_.DiscardIndex(index);
     {
@@ -624,7 +631,7 @@ bool ReplicationIndexes::Release(Preparation& own, Target& target) {
     }
     // After the publication the table has the index. The store of the build is gone a
     // moment before that. An installed directory has another table of this epoch.
-    if (!failure || index.build->interrupted.load() || catalog_.FindByEpoch(target.epoch) != index.table) return true;
+    if (!failure || outgrown || index.build->interrupted.load() || catalog_.FindByEpoch(target.epoch) != index.table) return true;
     const auto info = index.table->Info();
     if (std::ranges::find(info.indexes, target.definition) != info.indexes.end()) return true;
     Conclude(own, ReportState::kFailed, std::move(*failure));
@@ -645,7 +652,8 @@ bool ReplicationIndexes::Build(Preparation& own, Target& target) {
         target.index = catalog_.PrepareIndex(place.table, target.definition, [&](const PreparedIndex& captured, const ChangeTable&) {
             const std::lock_guard lock(mutex_);
             own.builds[own.PlaceOf(target)] = captured.build;
-        });
+        }, own.capture_budget);
+        ++target.builds;
         return true;
     } catch (const TableArgumentError& error) {
         if (error.reason() == "index_build_in_progress") {

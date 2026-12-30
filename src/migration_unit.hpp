@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -65,7 +66,8 @@ struct TableCatalog::PreparedUnit {
     std::shared_ptr<const CommitOwnerContext> creation_admission;
     std::optional<UserChange> user_change;
     // The builds of a new index of a sharded table, whose parts are among the members.
-    std::vector<PreparedIndex> builds{};
+    // The caller keeps them.
+    std::span<const PreparedIndex> builds{};
 };
 
 }  // namespace chunkdb

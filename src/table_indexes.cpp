@@ -626,7 +626,8 @@ TableSecondaryIndexes::Index PrepareTableIndexBuild(
     auto layers = std::make_unique<SecondaryIndex>(path, layout, column,
         TableIndexIdentity(manifest, definition), false, kTableIndexStageBytes);
     return {.column = column, .id = definition.id, .prefix = definition.prefix,
-        .layers = std::move(layers), .build_stop = build.stop};
+        .layers = std::move(layers), .build_stop = build.stop,
+        .captured = CaptureCharge(build.capture_budget), .reached = build.reached};
 }
 
 void RemoveTableIndexBuildWorkspace(const std::filesystem::path& root, const StoreId& epoch, std::uint32_t id) {
@@ -653,6 +654,14 @@ TableIndexBuild::State TableIndexBuild::state() const {
     const std::lock_guard lock(mutex);
     if (failure || stop.stop_requested() || store_owner.expired()) return State::kFailed;
     return scanned ? State::kReady : State::kScanning;
+}
+
+bool TableIndexBuild::Outgrown() const {
+    const std::lock_guard lock(mutex);
+    if (!scanned || dropped.load()) return false;
+    const auto limit = reached->load();
+    // One that reached its own limit during its own scan would do so again.
+    return limit == CaptureLimit::kStatement || (limit == CaptureLimit::kTable && !failure);
 }
 
 void TableIndexBuild::EndScan(SecondaryIndex::BuildBase scanned_base, std::exception_ptr scan_failure) {

@@ -34,6 +34,7 @@
 
 namespace chunkdb {
 
+class ServerByteBudget;
 class WalArchiver;
 
 struct StoreManifest;
@@ -1080,9 +1081,10 @@ class TableCatalog {
     [[nodiscard]] PreparedIndex PrepareIndex(std::string_view table, std::string name, std::string_view column,
         bool if_not_exists, const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U,
         const IndexCaptured& captured = {});
-    // The same for a definition with an ID, which another member chose.
+    // The same for a definition with an ID, which another member chose. The builds of the
+    // parts of a sharded table share a budget for what they capture.
     [[nodiscard]] PreparedIndex PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
-        const IndexCaptured& captured = {});
+        const IndexCaptured& captured = {}, std::shared_ptr<ServerByteBudget> capture_budget = {});
     // Closes the table for the cut and adds the definition. In a replication
     // group this is a change of the log. After an exception the build is gone.
     void PublishIndex(const PreparedIndex& index, const std::function<void(bool)>& refresh = {});
@@ -1367,7 +1369,7 @@ class TableCatalog {
     // caller holds both locks. They are free again when the scan starts.
     [[nodiscard]] PreparedIndex BuildIndex(const std::shared_ptr<Table>& table, TableIndexDefinition definition,
         std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl,
-        std::stop_token stop = {}, const IndexCaptured& captured = {});
+        std::stop_token stop = {}, const IndexCaptured& captured = {}, std::shared_ptr<ServerByteBudget> capture_budget = {});
     // The ready build of a definition that the replication log publishes: one
     // that this member prepared, or a new one. Nothing if the index cannot have
     // its directory while the table is open, or after `stop`.

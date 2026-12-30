@@ -26,6 +26,7 @@ inline constexpr std::size_t kMaxClusterGroups = 256U;
 inline constexpr std::size_t kMaxRangeMaps = 64U;
 inline constexpr std::size_t kMaxMapTables = 64U;
 inline constexpr std::size_t kMaxDroppedTables = 1024U;
+inline constexpr std::size_t kMaxUnknownTables = 128U;
 // A part has the name of its table, a dot and 16 digits, in at most 64 bytes.
 inline constexpr std::size_t kMaxShardedTableName = 47U;
 inline constexpr std::size_t kMaxLocalRanges = 16384U;
@@ -177,13 +178,19 @@ struct RangeRecords {
     // The IDs of tables that were dropped, the oldest first, so that a late CREATE does
     // not bring one back.
     std::vector<StoreId> dropped_tables{};
+    // The same for IDs that a DROP named and this group never had. They have a list of
+    // their own, or anyone could push out the ones above.
+    std::vector<StoreId> unknown_tables{};
     // Records of a later version that a member may ignore, by type and key.
     std::map<std::pair<std::uint16_t, std::vector<std::uint8_t>>, std::vector<std::uint8_t>> unknown{};
     friend bool operator==(const RangeRecords&, const RangeRecords&) = default;
 };
 
-// Remembers the ID, in place of the oldest one if there are kMaxDroppedTables.
+// Remember the ID, in place of the oldest one of a full list.
 void NoteDroppedTable(RangeRecords& records, const StoreId& table);
+void NoteUnknownTable(RangeRecords& records, const StoreId& table);
+// Whether the ID is in one of the two lists, so that no table gets it.
+[[nodiscard]] bool WasDropped(const RangeRecords& records, const StoreId& table);
 // Throws std::invalid_argument unless a group can have these records together.
 void CheckRangeRecords(const RangeRecords& records);
 // SHA-256 of the encoded records, with each definition by its digest. It is the same

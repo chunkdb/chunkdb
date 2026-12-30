@@ -508,9 +508,17 @@ void ATableIdBelongsToOneTable() {
     f.Makes(1U, kCreate + Id(2U));
     f.Makes(0U, "DROP TABLE IF EXISTS world" + Id(1U));
     assert(f.Table().id == Number(2U));
+    // The ID of the table under another name is a mistake, and nothing goes.
+    for (const std::string line : {"DROP TABLE IF EXISTS wrld", "DROP TABLE wrld"}) {
+        f.Refused(line + Id(2U), "INVALID_ARGUMENT reason=other_table ");
+        ExpectPart(f.Run(line + Id(2U)), "table 'world' has this ID");
+    }
     // A group that never had the table remembers the drop too.
     f.Makes(1U, "DROP TABLE IF EXISTS never" + Id(3U));
     f.Refused("CREATE TABLE never (n u16) IN MAP terrain" + Id(3U), "INVALID_ARGUMENT reason=table_dropped ");
+    f.Makes(0U, "DROP TABLE IF EXISTS never" + Id(3U));
+    const auto records = f.group.catalogs[0]->Ranges();
+    assert(records->dropped_tables == std::vector{Number(1U)} && records->unknown_tables == std::vector{Number(3U)});
     f.group.CatchUp(0U, 1U);
     f.group.Crash(1U);
     f.group.CatchUp(0U, 1U);

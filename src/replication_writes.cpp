@@ -1581,7 +1581,8 @@ bool ReplicationWrites::DecidingChange() noexcept { return DefinitionScope::curr
 
 void ReplicationWrites::CreateIndex(std::uint64_t session_term,
     const std::function<bool(const IndexOffering&, std::vector<PreparedIndex>&)>& prepare,
-    const std::function<void(std::span<const PreparedIndex>)>& publish) {
+    const std::function<void(std::span<const PreparedIndex>)>& publish,
+    const std::function<bool(const IndexOffering&, std::vector<PreparedIndex>&)>& renew) {
     using Outcome = ReplicationIndexes::Statement::Outcome;
     RequireLeader(session_term);
     ReplicationIndexes::Statement statement(*indexes_, session_term);
@@ -1615,20 +1616,30 @@ void ReplicationWrites::CreateIndex(std::uint64_t session_term,
         ChangeDefinition(session_term, [&] { publish({}); });
         return;
     }
-    const auto outcome = statement.Await(builds.list);
-    if (outcome == Outcome::kLost) Refuse("not_leader");
-    if (outcome == Outcome::kEnded) {
-        for (const auto& index : builds.list) catalog_.RequireReadyBuild(index);
-        // Another change took one of them away since.
-        throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
+    const auto again = [&] { return renew && renew(offering, builds.list); };
+    for (;;) {
+        const auto outcome = statement.Await(builds.list);
+        if (outcome == Outcome::kLost) Refuse("not_leader");
+        if (outcome == Outcome::kEnded) {
+            if (again()) continue;
+            for (const auto& index : builds.list) catalog_.RequireReadyBuild(index);
+            // Another change took one of them away since.
+            throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
+        }
+        // A DROP that holds the gate waits until this statement has given up.
+        std::stop_source ended;
+        std::vector<std::unique_ptr<std::stop_callback<std::function<void()>>>> notices;
+        for (const auto& index : builds.list)
+            notices.push_back(std::make_unique<std::stop_callback<std::function<void()>>>(
+                index.build->stop.get_token(), [&ended] { (void)ended.request_stop(); }));
+        try {
+            ChangeDefinition(session_term, [&] { publish(builds.list); }, ended.get_token());
+            return;
+        } catch (const TableArgumentError& error) {
+            // Writes went on until the tables closed.
+            if (error.reason() != "index_build_cancelled" || !again()) throw;
+        }
     }
-    // A DROP that holds the gate waits until this statement has given up.
-    std::stop_source ended;
-    std::vector<std::unique_ptr<std::stop_callback<std::function<void()>>>> notices;
-    for (const auto& index : builds.list)
-        notices.push_back(std::make_unique<std::stop_callback<std::function<void()>>>(
-            index.build->stop.get_token(), [&ended] { (void)ended.request_stop(); }));
-    ChangeDefinition(session_term, [&] { publish(builds.list); }, ended.get_token());
 }
 
 std::optional<Clock::time_point> ReplicationWrites::ExpireIndexBuilds() {

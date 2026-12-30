@@ -327,14 +327,16 @@ class ReplicationWrites {
     // its table captures writes, and appends it. False if there is nothing to publish.
     // The log takes the index once this member, a quorum and every member that follows
     // are ready, and no change before that waits for a scan. Then `publish` decides it
-    // among the other changes. Builds that are left at the end are discarded.
+    // among the other changes. If a build ends, `renew` can begin some of them again and
+    // says whether the statement goes on. Builds that are left at the end are discarded.
     struct IndexOffering {
         std::function<void(ChangeEntry)> offer{};
         std::function<void(const PreparedIndex&)> add{};
     };
     void CreateIndex(std::uint64_t session_term,
         const std::function<bool(const IndexOffering& offering, std::vector<PreparedIndex>& builds)>& prepare,
-        const std::function<void(std::span<const PreparedIndex> builds)>& publish);
+        const std::function<void(std::span<const PreparedIndex> builds)>& publish,
+        const std::function<bool(const IndexOffering& offering, std::vector<PreparedIndex>& builds)>& renew = {});
     [[nodiscard]] ReplicationIndexes& Indexes() const noexcept { return *indexes_; }
     // An index that the leader offers to this member. See
     // ReplicationIndexes::Answer.

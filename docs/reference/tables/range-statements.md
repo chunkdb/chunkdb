@@ -49,13 +49,13 @@ A statement changes the definition in one group and, in the same step, all parts
 
 CREATE TABLE makes an empty part in each range of the map that the group has. The name has at most 47 bytes. A map has at most 64 tables, and their chunk sizes can differ. The columns with their history, the options and the indexes of a sharded table take at most 1 MiB less 1 KiB. A table with three axes can use a map with two, which then does not divide the third axis. Options that the statement does not name have the built-in defaults, not those of the server flags.
 
-CREATE INDEX reads all parts of the group one after another while the table takes reads and writes, and then publishes the index in all of them together. If one build fails, no part gets the index. DROP INDEX of its name and DROP TABLE end it, and every other change of the table is refused with `reason=index_build_in_progress` until it is done. The [capture limit](secondary-indexes.md) applies to each part.
+CREATE INDEX reads all parts of the group one after another while the table takes reads and writes, and then publishes the index in all of them together. If one build fails, no part gets the index. DROP INDEX of its name and DROP TABLE end it, and every other change of the table is refused with `reason=index_build_in_progress` until it is done. The [capture limit](secondary-indexes.md) applies to each part, and all parts together capture at most 256 MiB on each member. A part that reaches a limit while it waits for the others is read again alone, at most three times. After that, or if a part reaches the limit while it is read, the statement ends with `reason=index_build_cancelled`, or with `index_build_failed` if this happened on another member.
 
 ### Several groups
 
 Send each statement to every group of the cluster, one statement after another. The second one starts after every group has answered the first one with `OK`.
 
-- `ID` is 32 hexadecimal digits that you draw once for the table. Give the same ID to every group. DROP TABLE removes only the table with this ID, and a repeat answers `OK`. An ID that was dropped never makes a table again, so a late CREATE TABLE does no harm. Each group remembers the last 1,024 dropped IDs. DESCRIBE shows the ID as `id`.
+- `ID` is 32 hexadecimal digits that you draw once for the table. Give the same ID to every group. DROP TABLE removes only the table with this ID, and a repeat answers `OK`. An ID that was dropped never makes a table again, so a late CREATE TABLE does no harm. Each group remembers the IDs of the last 1,024 tables that it dropped, and the last 128 IDs that DROP TABLE IF EXISTS named and it never had. Do not send a CREATE TABLE again after that many later drops. DESCRIBE shows the ID as `id`.
 - `AT DEFINITION` names the definition that the statement changes, by its key of 32 hexadecimal digits. DESCRIBE shows the present one as `definition_key`, and its number, which counts from 1, as `definition`. A group with this key makes the change. A group that has made it already answers `OK` and does nothing, so you can repeat a statement with the same text. Every other group refuses it with its own number and key. A statement that changes nothing, such as ADD COLUMN IF NOT EXISTS of a column that exists, leaves the definition as it is.
 - CREATE SLOT with `AT DEFINITION` has to name the OWNER, because the users of your sessions can differ.
 
@@ -95,7 +95,7 @@ Each of these replies means that nothing was read or written.
 | INVALID_ARGUMENT `reason=other_definition` | The table has another definition here than the statement names. `definition` and `key` are the present ones. | See [Groups that differ](#groups-that-differ). |
 | INVALID_ARGUMENT `reason=owner_required` | CREATE SLOT has AT DEFINITION and no OWNER. | Name the owner. |
 | INVALID_ARGUMENT `reason=table_id_required` | The cluster has several groups, and CREATE TABLE or DROP TABLE has no ID. | Give every group the same ID. |
-| INVALID_ARGUMENT `reason=other_table` | CREATE TABLE finds another table with the name or the ID, or its own table with another first definition. | Use another name, or a new ID. |
+| INVALID_ARGUMENT `reason=other_table` | CREATE TABLE finds another table with the name or the ID, or its own table with another first definition. DROP TABLE names the ID of a table with another name. | Use another name, or a new ID. For DROP TABLE correct the name. |
 | INVALID_ARGUMENT `reason=table_dropped` | The table with this ID was dropped. | Draw a new ID. |
 | INVALID_ARGUMENT `reason=range_limit` | The change has more than 64 parts or 64 slots, the group would have more than 1,024 parts, or the records of the ranges would have more than 64 MiB. | Use several migrations, or fewer tables. |
 | INVALID_ARGUMENT `reason=unknown_map` | CREATE TABLE names a map that this group does not know. | Check the name of the map. |

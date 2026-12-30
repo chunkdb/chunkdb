@@ -22,6 +22,8 @@
 #include <vector>
 
 #include "chunk_store_internal.hpp"
+#include "chunkdb/byte_budget.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feature_flags.hpp"
 #include "feed_slot_partitions.hpp"
@@ -272,7 +274,7 @@ bool TableCatalog::CreateSharded(const MigrationRequest& request) {
         for (const auto& [other, held] : records.tables)
             if (held.id == record.id)
                 throw TableArgumentError("other_table", "table '" + other + "' has this ID; nothing was changed");
-        if (std::ranges::find(records.dropped_tables, record.id) != records.dropped_tables.end())
+        if (WasDropped(records, record.id))
             throw TableArgumentError("table_dropped", "the table with the ID '" + StoreIdHex(record.id) +
                 "' was dropped; a new table needs a new ID; nothing was changed");
         std::optional<std::uint8_t> dims;
@@ -307,11 +309,15 @@ bool TableCatalog::EndShardedBuilds(const RangeRecords& records, const std::stri
     if (ending.empty()) return false;
     // As DROP INDEX of any other table, this no longer stops once a build does.
     if (index != nullptr) EnterStatementDecision();
-    for (const auto& build : ending) build.build->stop.request_stop();
-    // The next part can have begun meanwhile. One that begins after this finds a build
-    // before it stopped, and does not scan.
-    for (auto& build : active()) {
+    const auto end = [](const PreparedIndex& build) {
+        build.build->dropped.store(true);
         build.build->stop.request_stop();
+    };
+    for (const auto& build : ending) end(build);
+    // Another part, or this one again, can have begun meanwhile. A build that begins after
+    // this finds one that was dropped, and does not scan.
+    for (auto& build : active()) {
+        end(build);
         ending.push_back(std::move(build));
     }
     // Their statement gives them up without its turn among the changes.
@@ -329,14 +335,19 @@ bool TableCatalog::DropSharded(const MigrationRequest& request) {
             throw TableArgumentError("table_id_required", "the cluster has several groups, so DROP TABLE has to name the ID '...' of "
                 "table '" + request.table + "'; nothing was changed");
         const auto found = records.tables.find(request.table);
+        if (request.table_id)
+            for (const auto& [other, held] : records.tables)
+                if (held.id == *request.table_id && other != request.table)
+                    throw TableArgumentError("other_table", "table '" + other + "' has this ID, not '" + request.table +
+                        "'; nothing was changed");
         // Another table with this name is not the one that goes.
         if (found == records.tables.end() || (request.table_id && found->second.id != *request.table_id)) {
-            if (request.table_id && std::ranges::find(records.dropped_tables, *request.table_id) != records.dropped_tables.end())
+            if (request.table_id && WasDropped(records, *request.table_id))
                 return std::nullopt;
             if (request.table_id && request.if_exists) {
                 // A CREATE that comes later than this must not make the table.
                 auto next = records;
-                NoteDroppedTable(next, *request.table_id);
+                NoteUnknownTable(next, *request.table_id);
                 return next;
             }
             if (!request.if_exists)
@@ -355,13 +366,38 @@ void TableCatalog::CreateShardedIndex(const MigrationRequest& change, std::uint6
     if (!managed_writes_)
         throw std::invalid_argument("a sharded table needs a replication group with the feature 'range_parts'");
     auto& writes = *replication_group_->writes;
+    struct Part {
+        std::shared_ptr<Table> table{};
+        std::size_t builds = 0U;
+    };
+    // In the order of the builds.
+    std::vector<Part> parts;
+    TableRecord record;
+    TableIndexDefinition index;
+    const auto capture_budget = std::make_shared<ServerByteBudget>(kPartsCaptureBytes);
+    // `before` is the build that this one takes the place of.
+    const auto build = [&](const ReplicationWrites::IndexOffering& offering, Part& part, std::span<const PreparedIndex> others,
+                           const PreparedIndex& before) {
+        ++part.builds;
+        return PrepareIndex(part.table, index, [&](const PreparedIndex& captured, const ChangeTable&) {
+            offering.add(captured);
+            // A DROP that waits for the end of another one does not wait for this scan.
+            for (const auto& other : others)
+                if (other && !other.build->Outgrown()) RequireReadyBuild(other);
+            // From here another statement on the table is refused or ends the build.
+            const auto held = writes.StagedRanges().records;
+            const auto now = held->tables.find(change.table);
+            if (now == held->tables.end() || now->second != record || (before && before.build->dropped.load()))
+                throw TableArgumentError("index_build_cancelled", "another statement changed the table during its index build");
+        }, capture_budget);
+    };
     writes.CreateIndex(leader_term, [&](const ReplicationWrites::IndexOffering& offering, std::vector<PreparedIndex>& builds) {
         const auto staged = writes.StagedRanges();
         const auto& records = *staged.records;
         const auto found = records.tables.find(change.table);
         // The change itself gives the reason, and it makes the definition without a part.
         if (found == records.tables.end()) return true;
-        const auto& record = found->second;
+        record = found->second;
         RequireOwnRanges(records);
         if (!Follows(change, change.statement, records, record)) return false;
         const auto root = ReadDataDirManifest(config_.data_dir);
@@ -369,25 +405,24 @@ void TableCatalog::CreateShardedIndex(const MigrationRequest& change, std::uint6
         auto manifest = record.definition.manifest();
         CreateIndexOf(change, root->features, manifest);
         if (manifest.indexes == record.definition.manifest().indexes) return false;
-        const auto index = manifest.indexes.back();
+        index = manifest.indexes.back();
 
         // The offer names the revision that each part has not given yet. A member that
         // has everything before it has the same columns and indexes.
         ChangeEntry offer;
-        std::vector<std::shared_ptr<Table>> parts;
         for (const auto& [id, range] : records.ranges) {
             if (range.map != record.map || range.state == RangeState::kRetired) continue;
             const auto name = PartName(change.table, id);
             ThrowIfFenced(name);
-            parts.push_back(Find(name));
+            const auto table = Find(name);
+            const auto lease = table ? table->Acquire() : std::nullopt;
             // Its CREATE TABLE is still under way.
-            if (!parts.back()) throw TableNotFoundError("table '" + change.table + "' does not exist");
-            const auto lease = parts.back()->Acquire();
             if (!lease) throw TableNotFoundError("table '" + change.table + "' does not exist");
             const auto version = manifest.schema.version;
             offer.tables.push_back({.action = ChangeTable::Action::kAlter, .aspects = kChangeIndexes,
-                .epoch = parts.back()->store_id(), .name = name, .revision = lease->store().CompletedRevision().value_or(0U) + 1U,
+                .epoch = table->store_id(), .name = name, .revision = lease->store().CompletedRevision().value_or(0U) + 1U,
                 .schema_before = version, .schema_after = version});
+            parts.push_back({.table = table});
         }
         if (parts.empty()) return true;
         // Before every member scans its parts.
@@ -400,22 +435,30 @@ void TableCatalog::CreateShardedIndex(const MigrationRequest& change, std::uint6
         made.definition = SharedDefinition(record.id, manifest, record.definition.slots());
         offer.ranges = MakeRangeEntry(records, next, &staged.digest);
         offering.offer(std::move(offer));
-        for (const auto& part : parts) {
-            builds.push_back(PrepareIndex(part, index, [&](const PreparedIndex& captured, const ChangeTable&) {
-                offering.add(captured);
-                // A DROP that waits for the end of an earlier one does not wait for this scan.
-                for (const auto& earlier : builds) RequireReadyBuild(earlier);
-                // From here another statement on the table is refused or ends the build.
-                const auto held = writes.StagedRanges().records;
-                const auto now = held->tables.find(change.table);
-                if (now == held->tables.end() || now->second != record)
-                    throw TableArgumentError("index_build_cancelled", "another statement changed the table during its index build");
-            }));
-            // One that ended takes the others with it.
-            if (builds.back().build->state() != TableIndexBuild::State::kReady) break;
+        for (auto& part : parts) {
+            builds.push_back(build(offering, part, builds, {}));
+            // One that ended for good takes the others with it.
+            const auto& made_build = *builds.back().build;
+            if (made_build.state() != TableIndexBuild::State::kReady && !made_build.Outgrown()) break;
         }
         return true;
-    }, [&](std::span<const PreparedIndex> builds) { (void)ChangeDefinitions(change, nullptr, builds); });
+    }, [&](std::span<const PreparedIndex> builds) { (void)ChangeDefinitions(change, nullptr, builds); },
+    [&](const ReplicationWrites::IndexOffering& offering, std::vector<PreparedIndex>& builds) {
+        std::vector<std::size_t> outgrown;
+        for (std::size_t i = 0U; i < builds.size(); ++i) {
+            if (builds[i].build->state() == TableIndexBuild::State::kReady) continue;
+            if (!builds[i].build->Outgrown() || parts[i].builds >= kMaxPartBuilds) return false;
+            outgrown.push_back(i);
+        }
+        for (const auto i : outgrown) {
+            const auto before = std::exchange(builds[i], {});
+            DiscardIndex(before);
+            LogMessage(LogLevel::kInfo, LogComponent::kStore, "an index build of one part begins again after too many writes",
+                {{"table", parts[i].table->name()}, {"index", index.name}});
+            builds[i] = build(offering, parts[i], builds, before);
+        }
+        return !outgrown.empty();
+    });
 }
 
 bool TableCatalog::ChangeDefinitions(const MigrationRequest& request, UserRegistry* users,
@@ -604,7 +647,7 @@ bool TableCatalog::ChangeDefinitions(const MigrationRequest& request, UserRegist
     try {
         migration_health_->Check();
         PreparedUnit unit{.members = members, .images = {}, .creation_admission = nullptr, .user_change = std::nullopt,
-            .builds = {builds.begin(), builds.end()}};
+            .builds = builds};
         for (const auto& index : builds) RequireReadyBuild(index);
         if (entry.migration) unit.images.ledger.assign(1U, RecordOf(*entry.migration));
         for (auto& [name, member] : members) {
