@@ -232,7 +232,9 @@ void WhatDoesNotFitIsRefused() {
         ExpectPart(group.Write(0U, 1U, s, "ALTER TABLE other RENAME TO world"), "sharded table 'world'");
         const auto tables = group.Write(0U, 1U, s, "SHOW TABLES");
         ExpectPart(tables, "other");
-        assert(tables.find("world") == std::string::npos);
+        // Under its own name, and its part has none.
+        ExpectPart(tables, "world");
+        assert(tables.find("world.") == std::string::npos);
     }
     unchanged();
     // A part goes only with its range.

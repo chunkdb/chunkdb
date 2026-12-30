@@ -881,6 +881,15 @@ void AWatchStaysInItsRange() {
     ExpectFine("WATCH", later.Run("WATCH world RANGE 2"));
     ExpectError(later.Run("WATCH AREA 0 0 TO 8 0"), "INVALID_ARGUMENT", "cross_range");
     ExpectFine("other areas", later.Run("WATCH AREA 0 0 TO 7 0"));
+    // The watch knows its range by itself, not by the last table of the session.
+    later.state.table.reset();
+    ExpectError(later.Run("WATCH AREA 0 0 TO 8 0"), "INVALID_ARGUMENT", "cross_range");
+    ExpectFine("other areas", later.Run("WATCH AREA 0 0 TO 7 0"));
+    // A table without ranges has no border.
+    Session plain(f.group.catalogs[0]);
+    ExpectFine("WATCH", plain.Run("WATCH t AREA 0 0 TO 1 1"));
+    plain.state.table.reset();
+    ExpectFine("other areas", plain.Run("WATCH AREA 0 0 TO 100 1"));
 }
 }  // namespace
 

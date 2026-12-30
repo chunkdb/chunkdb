@@ -419,6 +419,8 @@ struct SessionState {
     // READ of that user on the table of the open watch, which the feed checks
     // while it streams; null without users.
     std::shared_ptr<ReadRightCheck> watch_right;
+    // The range that `watch` follows; null for a table that is not sharded.
+    std::shared_ptr<const TablePart> watch_part{};
     // Between HELLO 3 USER and AUTH: the SCRAM exchange in progress.
     std::shared_ptr<PendingLogin> pending_login;
     // The table the last statement named, kept so the next statement on it

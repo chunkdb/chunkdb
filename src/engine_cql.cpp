@@ -3605,6 +3605,7 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     auto state = table->SubscribeFeed(options);
                     auto reply = start_reply(state->position());
+                    session.watch_part = table->part() != nullptr ? table->Info().part : nullptr;
                     session.watch = std::move(state);
                     session.table = std::move(table);
                     return reply;
@@ -5971,7 +5972,7 @@ std::string CommandEngine::ReplaceWatchAreas(SessionState& session, const std::v
         return Protocol::Error("INVALID_ARGUMENT", "a slot watch keeps the areas of its slot", {{"reason", "slot_filters"}});
     if (session.catalog_watch) return Protocol::Error("INVALID_ARGUMENT", "WATCH CATALOG has no areas");
     if (!session.watch) return Protocol::Error("INVALID_ARGUMENT", "no watch is open");
-    if (const auto* const part = session.table->part(); part != nullptr) {
+    if (const auto& part = session.watch_part) {
         // A watch gets no change of another range, so an area there would look quiet.
         const auto* const routes = RoutesOf(session);
         const auto& group = catalog_->replication_group()->membership.group;
