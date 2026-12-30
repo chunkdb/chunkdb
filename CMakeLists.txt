@@ -145,6 +145,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/feature_flags.cpp
     src/feature_activation_records.cpp
     src/replication_group.cpp
+    src/replication_metrics.cpp
     src/replication_election.cpp
     src/file_layout.cpp
     src/geometry.cpp
@@ -962,6 +963,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME replication_backup COMMAND chunkdb_replication_backup_test)
     set_tests_properties(replication_backup PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_group_monitoring_test tests/group_monitoring_tests.cpp
+        src/exporter_client.cpp src/chunk_connection.cpp src/replication_receiver.cpp src/server_socket.cpp)
+    target_link_libraries(chunkdb_group_monitoring_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_group_monitoring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME group_monitoring COMMAND chunkdb_group_monitoring_test ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(group_monitoring PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_replication_copy_test tests/replication_copy_tests.cpp)
     target_link_libraries(chunkdb_replication_copy_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1326,6 +1334,22 @@ if(CHUNKDB_BUILD_TESTS)
         target_compile_definitions(chunkdb_server_channel_binding_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
         add_test(NAME server_channel_binding COMMAND chunkdb_server_channel_binding_test)
         set_tests_properties(server_channel_binding PROPERTIES TIMEOUT 120 LABELS "smoke")
+
+        add_executable(chunkdb_group_server_test
+            tests/group_server_tests.cpp
+            src/server.cpp src/server_socket.cpp src/server_tls.cpp
+            src/server_poller.cpp
+            src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
+        )
+        target_link_libraries(chunkdb_group_server_test PRIVATE chunkdb_core)
+        target_include_directories(chunkdb_group_server_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(WIN32)
+            target_link_libraries(chunkdb_group_server_test PRIVATE ws2_32)
+        endif()
+        target_link_libraries(chunkdb_group_server_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_compile_definitions(chunkdb_group_server_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
+        add_test(NAME group_server COMMAND chunkdb_group_server_test)
+        set_tests_properties(group_server PROPERTIES TIMEOUT 120 LABELS "smoke")
     endif()
 
     add_executable(chunkdb_server_migrations_protocol_test
@@ -1742,6 +1766,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
         chunkdb_replication_copy_test
+        chunkdb_group_monitoring_test
         chunkdb_replication_users_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
@@ -1858,7 +1883,8 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_large_world_bench_test
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
-        list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test chunkdb_server_channel_binding_test)
+        list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test chunkdb_server_channel_binding_test
+            chunkdb_group_server_test)
     endif()
     list(SORT CHUNKDB_TEST_TARGETS)
     if(MSVC)
@@ -1908,6 +1934,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_changes
         replication_backup
         replication_copy
+        group_monitoring
         replication_users
         migrations_engine
         feed_slot_records

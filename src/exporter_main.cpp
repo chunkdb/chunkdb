@@ -1,5 +1,6 @@
 // chunkdb_exporter: serves the metrics of a chunkdb server to Prometheus
-// (docs/EXPORTER.md).
+// (docs/EXPORTER.md), or checks once whether the server is ready
+// (docs/MONITORING.md).
 
 #include <charconv>
 #include <condition_variable>
@@ -8,6 +9,7 @@
 #include <exception>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -58,6 +60,7 @@ void PrintUsage() {
         << "Usage: chunkdb_exporter --uri <chunk[s]://[user@]host:port/> [--password-file <path>] [options]\n"
         << "  --uri <uri>                 The server. Use chunks:// for TLS. Omit the user with --auth none.\n"
         << "  --password-file <path>      Required only when the URI names a user. First line: their password.\n"
+        << "  --check <read|write>        Log in once, print whether the server is ready and exit: 0 ready, 1 not.\n"
         << "  --listen <host:port>        Where GET /metrics is served (" << kDefaultListen << ").\n"
         << "  --allow-remote              Allow --listen on an address that is not loopback.\n"
         << "  --tls-ca-file <path>        Certificates that verify the server; the system's otherwise.\n"
@@ -89,6 +92,8 @@ int main(int argc, char** argv) {
     std::pair<std::string, std::uint16_t> listen_address;
     bool allow_remote = false;
     bool uri_given = false;
+    std::optional<chunkdb::exporter::ReadinessCheck> check;
+    bool listen_given = false;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -103,6 +108,12 @@ int main(int argc, char** argv) {
                 options.password_file = value("--password-file");
             } else if (arg == "--listen") {
                 listen = value("--listen");
+                listen_given = true;
+            } else if (arg == "--check") {
+                const auto wanted = value("--check");
+                if (wanted == "read") check = chunkdb::exporter::ReadinessCheck::kRead;
+                else if (wanted == "write") check = chunkdb::exporter::ReadinessCheck::kWrite;
+                else throw std::invalid_argument("--check is read or write, got " + wanted);
             } else if (arg == "--allow-remote") {
                 allow_remote = true;
             } else if (arg == "--tls-ca-file") {
@@ -126,6 +137,8 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("unknown option " + arg);
             }
         }
+        if (check && (listen_given || allow_remote))
+            throw std::invalid_argument("--check serves nothing; leave out --listen and --allow-remote");
         if (!uri_given) throw std::invalid_argument("--uri is required");
         if (!options.uri.password.empty()) {
             throw std::invalid_argument("the URI must not carry a password; put it in --password-file");
@@ -160,6 +173,16 @@ int main(int argc, char** argv) {
     sigaddset(&stop_signals, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
 #endif
+
+    if (check) {
+        std::string message;
+        const bool ready = chunkdb::exporter::CheckReadiness(options, *check, message);
+        std::cout << message << std::endl;
+#ifdef _WIN32
+        WSACleanup();
+#endif
+        return ready ? 0 : 1;
+    }
 
     try {
         const auto& [host, port] = listen_address;

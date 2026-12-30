@@ -26,6 +26,7 @@
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
 #include "replication_log_segments.hpp"
+#include "replication_metrics.hpp"
 #include "replication_tree.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
@@ -881,11 +882,12 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
     }
     const auto& membership = group->membership;
     const bool show = kind == ReplicationGroupReply::kShow;
-    const auto status = group->election ? std::optional{group->election->Status()} : std::nullopt;
-    const auto term = status ? status->state.term : group->term.value_or(0U);
-    const auto members = status ? *status->members : membership ? FoundingMembers(*membership) : GroupMembers{};
+    const auto view = ViewReplicationGroup(*group);
+    const auto& status = view.status;
+    const auto term = view.term.value_or(0U);
+    const auto& members = view.members;
     map.Text("state", membership ? "bootstrapped" : "bootstrap_required");
-    map.Flag("writes_fenced", !status || !status->serving);
+    map.Flag("writes_fenced", !view.writable);
     map.Flag("elections_fenced", !status || !status->enabled);
     if (membership) {
         map.Text("group_id", StoreIdHex(membership->group));
@@ -898,7 +900,7 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
         map.Number("entry_version", kReplicationEntryVersion);
         map.Number("known_features", kKnownFeatures.incompat);
     }
-    if (status || (show && group->term)) map.Number("term", term);
+    if (status || (show && view.term)) map.Number("term", term);
     if (status) {
         map.Text("role", status->role);
         map.Text("leader_id", status->leader);
@@ -912,7 +914,7 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
             map.Text("voted_for", status->voted_for);
             map.Number("last_term", status->last.term);
             map.Number("last_index", status->last.index);
-            map.Number("applied_index", group->writes ? group->writes->Applied() : status->committed.index);
+            map.Number("applied_index", view.applied);
         }
         if (show && status->synchronous) {
             map.Number("durable_index", status->durable);
@@ -931,10 +933,9 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
             if (status->failures_tolerated) map.Number("failures_tolerated", *status->failures_tolerated);
         }
     }
-    if (show && (group->committed || status)) {
-        const auto committed = status ? status->committed : group->committed.value();
-        map.Number("commit_term", committed.term);
-        map.Number("commit_index", committed.index);
+    if (show && view.committed) {
+        map.Number("commit_term", view.committed->term);
+        map.Number("commit_index", view.committed->index);
     }
     if (show) {
         const auto learns = [](const MemberRecord& member) { return !member.voter && !member.incoming; };

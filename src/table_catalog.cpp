@@ -1893,6 +1893,7 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     if (writes) writes->Resume(paused, snapshot.boundary.entry.position);
     group->election->FinishInstall();
     group->recovery_required = false;
+    group->snapshots_installed.fetch_add(1U, std::memory_order_relaxed);
     if (writes) {
         ChangedDefinitions changed;
         changed.all = true;

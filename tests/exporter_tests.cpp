@@ -210,6 +210,9 @@ void TestFlags(const std::string& exporter) {
              "0.0.0.0:0"},
             1, "--allow-remote");
     refused({"--bogus"}, 2, "unknown option --bogus");
+    refused({"--uri", "chunk://127.0.0.1:4242/", "--check", "live"}, 2, "--check is read or write");
+    refused({"--uri", "chunk://127.0.0.1:4242/", "--check", "read", "--listen", "127.0.0.1:0"}, 2, "--check serves nothing");
+    refused({"--uri", "chunk://m@127.0.0.1:4242/", "--check", "read"}, 2, "--password-file is required");
     refused({"--log-level", "debug", "--help"}, 2, "invalid log level: debug");
 #ifndef _WIN32
     const auto shared = dir.path() / "shared.password";
@@ -255,6 +258,16 @@ void TestAgainstServer(Fixture& fixture) {
     assert(StatusLine(Http(port, "GET / HTTP/1.1\r\n\r\n")) == "HTTP/1.1 404 Not Found");
     assert(StatusLine(Http(port, "POST /metrics HTTP/1.1\r\n\r\n")) == "HTTP/1.1 405 Method Not Allowed");
     assert(StatusLine(Http(port, "nonsense\r\n\r\n")) == "HTTP/1.1 400 Bad Request");
+
+    // A readiness check needs a login and no right.
+    const auto check = [&](const std::string& ready_for, int code, std::string_view message) {
+        Process process(fixture.exporter, {"--check", ready_for, "--uri", fixture.Uri("plain"), "--password-file",
+            (fixture.dir.path() / "plain.password").string()});
+        const int status = process.Wait();
+        assert(status == code && process.Output().find(message) != std::string::npos);
+    };
+    check("read", 0, "ready for reads: standalone server");
+    check("write", 0, "ready for writes: standalone server");
 
     // A user without MONITOR: the server refuses SHOW METRICS.
     int plain_port = 0;
@@ -311,6 +324,7 @@ void TestAgainstServer(Fixture& fixture) {
     assert(Body(response) == std::string("# HELP chunkdb_up Whether chunkdb_exporter read the server's metrics in this "
                                          "scrape.\n# TYPE chunkdb_up gauge\nchunkdb_up 0\n"));
     exporter->WaitForLine("cannot read the server's metrics");
+    check("read", 1, "not ready: ");
     options.uri = chunkdb::ParseConnectionUri(fixture.Uri("monitor"));
     options.password_file = (fixture.dir.path() / "monitor.password").string();
     chunkdb::exporter::Exporter recovering(options, [&] { return now; });

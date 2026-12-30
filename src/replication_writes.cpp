@@ -331,6 +331,11 @@ std::size_t ReplicationWrites::Pending() const {
     return pending_.size();
 }
 
+std::size_t ReplicationWrites::Undecided(std::uint64_t committed) const {
+    std::lock_guard lock(mutex_);
+    return static_cast<std::size_t>(std::distance(pending_.upper_bound(committed), pending_.end()));
+}
+
 std::uint64_t ReplicationWrites::ServingTerm() const {
     std::lock_guard lock(mutex_);
     return serving_term_;

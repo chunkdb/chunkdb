@@ -18,6 +18,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -300,6 +301,14 @@ struct Cluster {
         Open(i);
     }
 };
+// Leaves the member as an installation that failed after its first change does.
+inline void NeedRestart(const Cluster& group, std::size_t member) {
+    // The catalog owns the group and only shows it to others as const.
+    auto& state = const_cast<ReplicationGroup&>(group.Group(member));
+    const std::unique_lock exclusive(state.publication);
+    state.recovery_required = true;
+}
+
 // The admitted peer session of one member, C by default, at another one.
 struct PeerSession {
     CommandEngine engine;

@@ -1,0 +1,74 @@
+# Example alerts for each chunkdb server (docs/MONITORING.md).
+# The scrape job is named chunkdb.
+groups:
+  - name: chunkdb-server
+    rules:
+      - alert: ChunkdbDown
+        expr: up{job="chunkdb"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No metrics from {{ $labels.instance }}"
+          description: "The exporter does not run, or it cannot reach the server or log in. Its log has the reason."
+
+      - alert: ChunkdbTableFenced
+        expr: chunkdb_table_fenced == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Table {{ $labels.table }} on {{ $labels.instance }} is fenced"
+          description: "SHOW STATUS has the reason. Repair the cause, then run RECOVER TABLE or restart the server."
+
+      - alert: ChunkdbSlotFrontierFrozen
+        expr: chunkdb_slot_frontier_frozen == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The slots of table {{ $labels.table }} on {{ $labels.instance }} stopped"
+          description: "A write to the disk failed. Repair the disk, then run RECOVER TABLE or restart the server."
+
+      - alert: ChunkdbInternalErrors
+        expr: increase(chunkdb_errors_total{code="internal"}[5m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Statements on {{ $labels.instance }} end with INTERNAL"
+          description: "The log of the server has the cause of each one."
+
+      - alert: ChunkdbCheckpointsFail
+        expr: increase(chunkdb_background_checkpoint_failures_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Checkpoints of table {{ $labels.table }} on {{ $labels.instance }} fail"
+          description: "The write-ahead log grows until they work again. Check the free disk space and the log."
+
+      - alert: ChunkdbExpiryFails
+        expr: increase(chunkdb_expiry_failed_passes_total[30m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Expiry of table {{ $labels.table }} on {{ $labels.instance }} fails"
+          description: "Expired blocks stay. The log of the server has the reason."
+
+      - alert: ChunkdbSlowPointCommands
+        expr: >-
+          histogram_quantile(0.99, sum by (job, instance, class, le)
+          (rate(chunkdb_command_duration_seconds_bucket{class=~"point_read|point_write"}[5m]))) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "1% of the {{ $labels.class }} commands on {{ $labels.instance }} take over 100 ms"
+          description: "Set the limit to what your application needs. Check the disk, the cache size and the free workers."
+
+      - alert: ChunkdbLoginsFail
+        expr: increase(chunkdb_auth_failures_total[5m]) > 20
+        labels:
+          severity: warning
+        annotations:
+          summary: "Many failed logins on {{ $labels.instance }}"
+          description: "A client has an old password, or somebody guesses passwords. The audit log names the users."
