@@ -2012,6 +2012,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_backup
         replication_copy
         group_monitoring
+        server_phase
         replication_users
         migrations_engine
         feed_slot_records
