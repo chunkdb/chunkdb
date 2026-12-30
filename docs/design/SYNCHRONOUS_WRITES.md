@@ -99,7 +99,7 @@ A configuration change can overlap writes. A proposal needs no earlier configura
 
 `SET BLOCK`, `DELETE BLOCK`, `SET CHUNK` and `COMMIT` of a write run on the leader with all their forms. `SET` and `DELETE` over an area or a block range and `SET CHUNKS` claim every chunk they select, evaluate all of them under the chunk locks and put the changed ones in one entry with one revision. A failed condition of one chunk refuses the statement. A conditional write is an ordinary entry, since the condition is decided under the claim. Expiry runs on the leader and commits each chunk like a write. Reads, transactions that only read, `WATCH`, `SHOW COMMIT`, `CHECK TABLE` and `FLUSH WAL` run on every member. [Replies](../protocol/replication-group.md#synchronous-writes)
 
-[Table definitions](#table-definitions) and [users](#users-and-grants) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
+[Table definitions](#table-definitions), [index definitions](#index-definitions), [users](#users-and-grants), [names](#renames-and-swaps) and [features](#features) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
 
 A statement can find nothing to do: a repeated `GRANT`, an `IF EXISTS` or `IF NOT EXISTS` that applies, a value that is there already, or a condition that fails. It stages no entry, so no quorum has seen it. An old leader that does not know of the next one would answer from an old state. The leader therefore begins a round of contact after it has looked, and answers once a quorum has answered requests from after that. A member answers only while it has voted for no later leader, so the round needs no clock. Without it the statement gets `stale_term`, `not_leader` or `no_quorum`.
 
@@ -131,11 +131,21 @@ A standalone server replaces an empty chunk with a tombstone at its next checkpo
 
 An `ALTER` has its own revision, so the feeds of all members carry the new columns at the same position. Catalog watches run on every member and keep the catalog epoch of their server.
 
-The entry of an index change has the resulting manifest too, and a member takes only the index definitions from it. No statement writes such an entry yet. A member uses a scan for this index that it has prepared, or scans first while reads go on, and closes the table only for the cut. A dropped index closes the table for a reopen. A scan keeps its table pinned, so every change that closes the table first stops a scan for an index there. The installation of a directory stops all scans, also that of an entry which the member applies, because the new directory has the effect of the entry. If the installation is given up, the member makes the change again. The end of a server stops such a scan too, and the next start makes the change from the log. Only a build at a reopen runs to its end.
-
 Entries find their tables by epoch. The name in an entry is the one that the table had when the entry was staged.
 
 `DROP TABLE` raises the version floor in `chunkdb.manifest`. The vote is in the same file, so the election writes both under its lock.
+
+## Index definitions
+
+`CREATE INDEX` first makes the members [build the index](INDEXES.md#replication-groups). Nothing is decided and no other change waits during that time. Then the publication is one entry like a change of a table. `DROP INDEX` needs no preparation.
+
+| Leadership ends | `CREATE INDEX` |
+|---|---|
+| During the builds | `not_leader`. All members drop their builds. |
+| After the entry was staged | `OUTCOME_UNKNOWN reason=leader_changed`. The next leader keeps or replaces the entry, and the members keep their builds until they know. |
+| After the commit, in the statement's turn | The statement finishes. |
+
+The entry of an index change has the resulting manifest, and a member takes only the index definitions from it. A member uses a scan for this index that it has prepared, or scans first while reads go on, and closes the table only for the cut. A dropped index closes the table for a reopen. A scan keeps its table pinned, so every change that closes the table first stops a scan for an index there. The installation of a directory stops all scans, also that of an entry which the member applies, because the new directory has the effect of the entry. If the installation is given up, the member makes the change again. The end of a server stops such a scan too, also during its start, and the next start makes the change from the log. Only a build at a reopen runs to its end.
 
 ## Users and grants
 
@@ -147,15 +157,50 @@ Entries find their tables by epoch. The name in an entry is the one that the tab
 
 The entry of a `DROP TABLE` also takes away the grants on exactly this name, so a later table of the name inherits none. Grants on a prefix and on `*` stay. The table goes first and the grants second, and a restart between them finds the table gone and finishes the grants.
 
+A rename [moves the grants](#renames-and-swaps) on exactly the old name in the same way.
+
 An election record repeats the digest of the users file. It is the digest that the log reached before the record, not that of the local file, because a new leader writes its record while changes of users can still wait for their application. Each member follows the digest through its log, also within one append that has a change of users and the next record. A change that does not start from the digest reached is refused before it is stored. After the redo of a start the file must have the digest of the applied position, or the member does not start. A file that was edited or restored by hand is found this way.
 
 A right that was revoked on the leader still works on another member until that member applies the entry, and a new password can fail there for the same time.
 
 The users of a copy and of a backup are those of its cut. A member that installs a copy cannot tell a user with a new password from another user of the same name, so it ends the open sessions of a user that has no verifier in common with the one before.
 
+## Renames and swaps
+
+`ALTER TABLE ... RENAME TO` is one entry with the epoch, the old name and the new name, a version floor and the records of the users whose grants move. `SWAP TABLES` is one entry with both tables and a version floor. Grants stay with the names there, so it changes no user.
+
+1. The leader closes the tables, makes their writes and their last revision durable, checks the new name and stages the entry. A refusal up to this point is definite, also one for a directory that already has the new name. A swap closes neither table while it waits for a backup or a statement on the other one, so entries for both are applied meanwhile.
+2. In its turn it writes the marker, records the version floor in the manifest of each table, moves the directories and syncs `tables/`. For a rename it then replaces the users file. It serves the tables under their new names, and the other members do the same.
+
+The ceilings of two version clocks differ, so every member records the floor of the entry and not its own. All members then report the same chunk versions, and any of them can lead with a new table of the old name. Opening a table with a name floor puts its ceiling above that floor. The next move or `DROP TABLE` then takes a higher floor, so one name never shows the same version for two tables. A swap marks the slots of both tables for a resync on every member, and a rename keeps them.
+
+A rename takes no revision of its own. Feeds keep their positions, and a watch of the table ends on every member. A consumer goes on in the same epoch under the new name.
+
+Writes from before the change name the table as it was called then. They follow its epoch, so a member that is behind, a redo after a restart and the repair of a WAL after a power loss find the table under either name.
+
+A restart looks for each epoch. Under the old name the redo makes the whole change. Under the new name it finishes the users. Two directories that cannot be exchanged in one step move under the [swap guard](SWAP_GUARD.md), which the start settles before it reads the log. No member can refuse a swap that the group has decided, so members use the guard on every platform where the file system has no exchange.
+
+## Features
+
+`ENABLE FEATURE` is an entry with the feature bits. A member that cannot store such an entry would stay out of the group until its upgrade, so the leader first asks what the programs of the others know. Each member names the bits of its program in the greeting of a connection and in its request to join.
+
+1. The statement waits for its place behind other changes. If the directory and all tables have the feature, it [asks a quorum](#statements-and-replies) and answers.
+2. Every voter must have said in this term that it knows the feature, or the statement gets `member_feature`. A voter that was connected in this term counts also while it is away. In the next term it has to say it again, because it can come back with another program. A learner stops the statement only if it has said that it does not know the feature. No write waits for a learner, and one that is away for good would hold up every feature.
+3. For a feature that tables have too, the statement closes all tables together and makes them durable. While it waits for the last reader or writer, the applying thread still gets into every table, because a writer can wait for an entry of a table that is free already. A feature of the directory alone closes no table.
+4. It checks the programs and the right of its user once more, stages the entry in the same step and waits as a table definition does.
+5. In its turn it writes the marker, the manifests of the tables, and the directory manifest last. That file has the vote too, so the election writes it under its lock. The other members do the same.
+
+An entry that needs the feature, such as a write with a tag or a new table, comes later in the log. Every member has finished the feature by then. A restart that finds the marker writes the bits that are missing and syncs the rest again.
+
+The entry is the journal. The decision file of a standalone server, `chunkdb.feature.pending`, never exists in a member, and a member that finds one does not start. A start also refuses a directory manifest that lacks a feature of an applied entry.
+
+A program that does not know a feature refuses the entry before it stores it. A server that asks to join has to know every feature of the directory and of the entries on their way. A learner whose program lacks one gets no vote.
+
+A group always has `chunk_model`, `commit_groups`, `catalog_revision`, `feature_activation` and `quorum_failover`. It refuses `shared_durability_log`, `wal_archive` and `wal_archive_time`: members write native WAL, and no member archives.
+
 ## The change marker
 
-A compaction, a change of a definition or a change of users is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then and their writes are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
+A compaction, a change of a definition, a rename, a swap, a change of users or of features is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then and their writes are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
 
 The marker stays until the next change. It says that its entry is committed, that every change before it is finished, and that the earlier writes of its tables are durable. A member that failed therefore begins no other change before its restart. A marker at or below the applied position says nothing more. A restart follows four rules:
 
@@ -178,7 +223,7 @@ The tables cannot tell all of this. Two changes of an option can leave the same 
 
 A leader whose log no longer has what a peer misses offers the members at its base instead of entries. The peer then asks for a snapshot on a separate connection. The leader does not send its live files, which change with every write. It makes a private copy:
 
-1. Wait until no backup links files on this member and no change of a table runs. Then pin every table and hold application between two entries. If a table changes or the set of tables is another one by then, release everything and start again. Otherwise take the backup cut of every table, its slots, the users, the last transaction ID and the retained results of request IDs, all at one applied index. Statements go on planning meanwhile, and their entries wait.
+1. Wait until no backup links files on this member and no change of a table runs. Then pin every table and hold application between two entries. If a table changes or the set of tables is another one by then, release everything and start again. Otherwise take the backup cut of every table, its slots, the users, the features, the last transaction ID and the retained results of request IDs, all at one applied index. Statements go on planning meanwhile, and their entries wait.
 2. Resume application. The backup keeps its cut by itself: it links images, WALs and [feed archives](../storage-format/feed-archives.md), leaves out later frames, and holds back checkpoints of a table until its files are linked.
 3. Describe the copied tables as a tree of files with their digests, and serve it [in pieces](../protocol/replication-group.md#fetch-a-table-tree).
 
@@ -188,4 +233,4 @@ Application never passes the commit index, so the cut is a prefix that every lat
 
 One copy serves every peer of the term. It goes away after ten minutes without a request, with the leadership and at the next start. The leader needs room for a second copy of its tables and of the history that their slots need.
 
-The receiver stages the pieces, reuses equal local files and continues after an interruption. It then waits for its statements. Heartbeats and votes do not wait behind that, so a long read starts no election. If the member still follows the same leader, it starts no election until the end, stops its applying thread and switches tables, users, catalog, migration ledger, request results, log and applied position under one [guard](../storage-format/replication-membership.md#guarded-directory-installation). A new term or a newer local commit in the meantime cancels the switch. The log starts again at the copy with a new segment. Tables that the member does not have at the same epoch are replaced, and the entries it held are no longer needed: the leader has all of them or has replaced them. While the new tables open, the member starts no election.
+The receiver stages the pieces, reuses equal local files and continues after an interruption. It then waits for its statements. Heartbeats and votes do not wait behind that, so a long read starts no election. If the member still follows the same leader, it starts no election until the end, stops its applying thread and switches tables, users, catalog, migration ledger, request results, log and applied position under one [guard](../storage-format/replication-membership.md#guarded-directory-installation). It sets the features of the copy in its own directory manifest right before the guard, because the guard names the bytes of that file. A stop in between leaves tables that lack a bit of the directory. The entry or the next copy brings it to them. A new term or a newer local commit in the meantime cancels the switch. The log starts again at the copy with a new segment. Tables that the member does not have at the same epoch are replaced, and the entries it held are no longer needed: the leader has all of them or has replaced them. While the new tables open, the member starts no election.

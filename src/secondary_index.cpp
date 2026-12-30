@@ -1694,9 +1694,11 @@ void SecondaryIndex::Flush(std::uint64_t oldest_snapshot, ChunkStore* serving_st
 
 void SecondaryIndex::Merge(std::uint64_t oldest_snapshot, ChunkStore* serving_store) {
     RequireWriter();
-    if (building_online_) throw std::logic_error("online capture cannot merge");
+    // A capture has only its own layers here. The base comes later as the oldest
+    // run, so a chunk without entries stays covered.
     if (pending_run_) FlushPendingRun(serving_store);
     if (manifest_.runs.size() <= 1U && delta_.empty()) return;
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_INDEX_MERGE_FAIL_ONCE")) throw std::runtime_error("injected index merge failure");
     const auto previous = manifest_.runs;
     const auto generation = NextGeneration();
     std::map<ChunkCoord, std::uint32_t> counts;

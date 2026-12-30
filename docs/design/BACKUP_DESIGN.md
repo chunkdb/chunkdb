@@ -84,7 +84,7 @@ Users come from the published registry, so a change that waits for its disk does
 
 A copy with a membership could start as a second member of its group. The copied root manifest loses the membership, term and vote and names the group, the log position and the prefix digest as [origin](../storage-format/data-directory-manifest.md). Completion, verification and restore refuse a manifest that still has `quorum_failover`. A restored directory gets a new directory ID, so its genesis differs from that of the old group, and no old member accepts it as a peer.
 
-A table without `table_lineage` cannot be restored, and a group cannot enable the feature. The backup is refused before it links a file.
+A table without `table_lineage` cannot be restored, and a group from an older seed can lack the feature until `ENABLE FEATURE` adds it. The backup is refused before it links a file.
 
 The copy for a member that is behind does not count as a running backup, and it does not remove the staging of one. A backup and such a copy can run at the same time, but only one of them captures. The other waits until the files of the first are linked. It holds up no table change while it waits, so `CREATE TABLE` still runs on the leader.
 

@@ -22,7 +22,11 @@
 
 namespace chunkdb {
 
-namespace cql { struct ReplicationRpc; }
+namespace cql {
+struct ReplicationJoin;
+struct ReplicationPrepare;
+struct ReplicationRpc;
+}
 class ProcessLock;
 class ReplicationGenesis;
 struct DataDirManifest;
@@ -44,6 +48,12 @@ struct ReplicationMembership {
     std::string endpoint{};
     // The directory was copied from a group that existed already.
     bool joined = false;
+    // Index of the log entry that admitted a joined member, 0 for a founder. Its
+    // own log lacks that entry until the first copy is here.
+    std::uint64_t admitted = 0U;
+    // The endpoint of the leader that admitted a joined member, and empty for a
+    // founder. Until the first copy it is the only member that this one knows.
+    std::string admitted_by{};
     // The roster of a bootstrap file in member-ID order: the members before the
     // first election record. Empty without such a file.
     std::vector<MemberRecord> founders{};
@@ -85,6 +95,41 @@ void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirMan
 [[nodiscard]] std::optional<ReplicationMembership> ReadReplicationDecision(
     const std::filesystem::path& root, const DataDirManifest& directory);
 void RequireStandaloneMutation(const std::filesystem::path& root);
+
+// What an empty directory decided on its way into a group that exists. It has no
+// manifest of its own, so this comes before everything else.
+struct ReplicationJoinDecision {
+    // Who the server will be, for good. The admitted index is 0.
+    MemberRecord self{};
+    // The only group that will do, if the request named one.
+    std::optional<StoreId> group{};
+    // The group that was found and asked. The server tells the others of it, so
+    // that nobody makes a second one.
+    StoreId asked{};
+    // Set once the group admitted it, with all that is needed to finish without
+    // another word from the group.
+    std::optional<ReplicationMembership> membership{};
+    // The directory manifest that the group shares, not yet with the membership,
+    // and the bytes of its chunkdb.catalog.
+    std::vector<std::uint8_t> manifest{};
+    std::vector<std::uint8_t> catalog{};
+};
+// Nothing if the directory has decided to join no group.
+[[nodiscard]] std::optional<ReplicationJoinDecision> ReadReplicationJoin(const std::filesystem::path& root);
+// Durable on return. Throws std::invalid_argument, and changes nothing, unless the
+// directory is empty but for an earlier decision of the same server. The caller
+// holds the writer lock.
+void DecideReplicationJoin(const std::filesystem::path& root, const ReplicationJoinDecision& decision);
+// Removes what a crash left of a decision that was not published. The caller holds
+// the writer lock.
+void RemoveUnpublishedDecision(const std::filesystem::path& root);
+// The first entry that belongs to chunkdb, besides locks and a decision to join.
+// Other files, such as lost+found on a volume, do not count.
+[[nodiscard]] std::optional<std::string> FindJoinObstacle(const std::filesystem::path& root);
+// Makes the directory of an admitted server a member at log index 0. It has no
+// users and no tables before it installs a copy of the leader's directory. Takes
+// both exclusive locks. The next call goes on after a crash.
+void FinishReplicationJoin(const std::filesystem::path& root);
 
 // Throws std::invalid_argument for a directory with a follower table or a feed
 // slot, which no group takes, and with `complete` for a table that lacks a
@@ -138,6 +183,10 @@ class ReplicationGroup {
     mutable BackupMaintenanceGate publication;
     // Set under exclusive publication before the first change to the cut.
     bool recovery_required = false;
+    // A joined member without its first copy. It has no tables and no users, so it
+    // takes no statement but those about the group. Cleared under exclusive
+    // publication.
+    std::atomic<bool> joining{false};
     [[nodiscard]] bool RecoveryRequired() const;
     // Held across one directory install, including its transfer and staging.
     std::mutex receiving;
@@ -183,6 +232,9 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
 // The answer of a member to REPLICATION PROBE. `features` are the incompatible
 // feature bits of its directory.
 void AppendReplicationProbe(std::string& reply, const ReplicationGroup& group, std::uint32_t features);
+// The answer to REPLICATION JOIN, from a session with the peer secret.
+[[nodiscard]] std::string HandleReplicationJoin(const ReplicationGroup& group, const std::filesystem::path& root,
+    const cql::ReplicationJoin& join, std::span<const std::optional<std::string>> parameters);
 // A statement of a peer session and the value of its parameter $1.
 struct ReplicationStatement {
     std::string line{};
@@ -196,5 +248,9 @@ struct ReplicationStatement {
 [[nodiscard]] std::optional<std::string> RefuseRemovedPeer(ReplicationElection& election, const MemberRecord& sender);
 [[nodiscard]] std::string HandleReplicationRpc(ReplicationElection& election, const MemberRecord& sender,
     const cql::ReplicationRpc& rpc, std::span<const std::optional<std::string>> parameters = {});
+// The answer of a member with synchronous writes to an index that its leader
+// offers. It does not wait for the build.
+[[nodiscard]] std::string HandleReplicationPrepare(const ReplicationGroup& group, const MemberRecord& sender,
+    const cql::ReplicationPrepare& prepare, std::span<const std::optional<std::string>> parameters);
 
 }  // namespace chunkdb

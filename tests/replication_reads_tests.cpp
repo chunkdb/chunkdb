@@ -549,6 +549,60 @@ void AWriteBesideATableChangeIsCovered() {
     Expect(third.Run(After(write.position, "GET BLOCK 0 0 FROM other", 0U)), Row(14U));
 }
 
+// Changes of names and features have positions, although no table gets a revision
+// from them. C finds the table under its new name once the wait is over.
+void AChangeOfNamesHasItsPosition() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    Session writer(group.catalogs[0]);
+    AskForPositions(writer);
+    Session reader(group.catalogs[2]);
+    (void)Split(group.Write(0U, 1U, writer, "SET BLOCK 0 0 IN other n = 6"));
+    group.CatchUp(0U, 2U);
+    struct Change {
+        std::string line;
+        std::string read;
+        std::string reply;
+    };
+    for (const auto& change : {Change{"ALTER TABLE t RENAME TO moved", "GET BLOCK 0 0 FROM moved", Row(1U)},
+             Change{"SWAP TABLES moved, other", "GET BLOCK 0 0 FROM other", Row(1U)},
+             Change{"ENABLE FEATURE 'secondary_indexes'", "GET BLOCK 0 0 FROM moved", Row(6U)}}) {
+        const auto done = Split(group.Write(0U, 1U, writer, change.line));
+        Expect(done.reply, "+OK\r\n");
+        Expect(done.position, TestPosition(group[0].Status().last));
+        auto waiting = Start(reader, After(done.position, change.read));
+        Waits::AwaitRead(group.Writes(2U));
+        ExpectWaiting(waiting);
+        group.CatchUp(0U, 2U);
+        Expect(waiting.get(), change.reply);
+    }
+}
+
+// CREATE INDEX answers after the log has the index and the table shows it.
+void AnIndexHasItsPosition() {
+    Cluster group(1U, 0U, {"ENABLE FEATURE 'secondary_indexes'"});
+    group.now = group[0].Status().deadline;
+    group[0].Tick();
+    while (group[0].SyncLog()) {}
+    while (group.Writes(0U).Step()) {}
+    Session session(group.catalogs[0]);
+    AskForPositions(session);
+    for (const std::string line : {"CREATE INDEX idx ON t (n)", "DROP INDEX idx ON t"}) {
+        const auto before = group[0].Status().last;
+        auto reply = Start(session, line);
+        while (reply.wait_for(0s) != std::future_status::ready) {
+            (void)group[0].SyncLog();
+            (void)group.Writes(0U).Step();
+            std::this_thread::yield();
+        }
+        const auto done = Split(reply.get());
+        Expect(done.reply, "+OK\r\n");
+        assert(done.index == before.index + 1U && group.Writes(0U).Applied() == done.index);
+        Expect(done.position, TestPosition(group[0].Status().last));
+    }
+}
+
 // The directory that C waits for ends the wait. A statement that waited inside
 // the publication gate would hold up that installation.
 void AnInstallationEndsAWait() {
@@ -636,6 +690,8 @@ int main() {
     APositionNamesItsGroup();
     ATransactionTakesItAtBegin();
     AWriteBesideATableChangeIsCovered();
+    AChangeOfNamesHasItsPosition();
+    AnIndexHasItsPosition();
     AnInstallationEndsAWait();
     AServerGivesItsWorkerBack();
     return 0;

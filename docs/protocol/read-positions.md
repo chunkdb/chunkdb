@@ -41,7 +41,7 @@ AFTER LATEST [WITHIN <ms>] <statement>
 
 A statement that waits holds no worker. Keep the connection open in both directions until the reply: if the client closes its side, the server ends the wait and the connection. It cannot see that while unread input of the client is in the way, and then the time limit ends the wait.
 
-While `ALTER TABLE`, `DROP TABLE` or `COMPACT TOMBSTONES` changes one table, the member counts as standing before that change for all tables. A statement that requires a later position waits for the end of the change, also if it reads another table. Choose `WITHIN` with that in mind, or ask another member.
+While a statement like `ALTER TABLE`, `SWAP TABLES`, `CREATE INDEX` or `COMPACT TOMBSTONES` changes whole tables, the member counts as standing before that change for all tables. A statement that requires a later position waits for the end of the change, also if it reads another table. A member that first has to scan a table for a new index can take long. Choose `WITHIN` with that in mind, or ask another member.
 
 A statement with parameters is refused at once if the user has no right on its table by the state that this member has now.
 
@@ -53,7 +53,7 @@ Put `AFTER` before `BEGIN` to give a transaction the requirement. Inside a trans
 | `BUSY reason=read_wait_budget` | Too many statements wait on this member, or their parameters are too large together. Ask another one, or try again. |
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | `AFTER LATEST` needs the leader. Both fields are empty while it is unknown. |
 | `INVALID_ARGUMENT reason=no_quorum` | No quorum confirmed this leader in time. Ask the other members for a new leader. |
-| `INVALID_ARGUMENT reason=replication_fenced` | This member failed, stops, has left the group or runs without synchronous writes. Use another one. |
+| `INVALID_ARGUMENT reason=replication_fenced` | This member failed, stops, has left the group, has [no copy of its directory yet](replication-group.md#a-server-without-a-group) or runs without synchronous writes. Use another one. |
 | `INVALID_ARGUMENT reason=position_group` | The position belongs to another group than this server. |
 | `INVALID_ARGUMENT reason=position_version` | The position has a form that this server does not know. Use a member that runs a newer version. |
 | `INVALID_ARGUMENT reason=position_unknown` | The group never committed this position. |

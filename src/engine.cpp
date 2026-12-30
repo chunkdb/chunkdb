@@ -35,6 +35,7 @@
 #include "table_indexes.hpp"
 #include "returning.hpp"
 #include "replication_group.hpp"
+#include "replication_indexes.hpp"
 #include "replication_metrics.hpp"
 #include "replication_peer_secret.hpp"
 #include "replication_reads.hpp"
@@ -437,15 +438,16 @@ std::optional<std::string> CommandEngine::TryExecute(SessionState& session, std:
 }
 
 namespace {
-// What keeps a leader and its members in contact. It uses only the election,
-// which has its own lock.
+// What keeps a leader and its members in contact. It uses only the election and
+// the index builds of this member, which have their own locks.
 bool PeerContact(const SessionState& session, std::string_view line) {
     if (!session.replication_peer) return false;
     const auto verb = TakeRequestWord(line);
     if (Protocol::CommandEquals(verb, "PING")) return true;
     if (!Protocol::CommandEquals(verb, "REPLICATION")) return false;
     const auto request = TakeRequestWord(line);
-    return Protocol::CommandEquals(request, "APPEND") || Protocol::CommandEquals(request, "VOTE");
+    return Protocol::CommandEquals(request, "APPEND") || Protocol::CommandEquals(request, "VOTE") ||
+        Protocol::CommandEquals(request, "PREPARE");
 }
 
 // What needs nothing of the directory: before a login that needs a user, HELLO
@@ -522,6 +524,11 @@ std::optional<std::string> CommandEngine::AdmitRead(std::shared_ptr<ReadTicket>&
     try {
         CheckStatementCancellation();
         const auto* group = catalog_->replication_group();
+        // The first copy can take far longer than any wait. PING gets this too:
+        // there is nothing here that a position could speak of.
+        if (config_.waiting || (group != nullptr && group->joining.load(std::memory_order_relaxed)))
+            throw TableArgumentError("replication_fenced",
+                "this server has no copy of the directory of its replication group yet; use another member");
         if (requirement.position && (group == nullptr || !group->membership ||
                 group->membership->group != requirement.position->group))
             throw TableArgumentError("position_group", "the position belongs to another replication group than this server");
@@ -1419,6 +1426,9 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
                 {"leader_id", refused->leader()}, {"leader_endpoint", refused->endpoint()}});
         return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", refused->reason()}});
     }
+    if (const auto* failed = dynamic_cast<const IndexBuildFailedError*>(&error))
+        return Protocol::Error("INVALID_ARGUMENT", error.what(),
+            {{"reason", "index_build_failed"}, {"member", failed->member()}});
     if (const auto* outcome = dynamic_cast<const ReplicationOutcomeUnknownError*>(&error))
         return Protocol::Error("OUTCOME_UNKNOWN", error.what(), {{"stage", outcome->stage()}, {"reason", outcome->reason()}});
     if (const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error)) {
@@ -1776,8 +1786,10 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     Protocol::AppendMapHeader(reply, managed ? 3U : 2U);
     Protocol::AppendBulk(reply, "role");
     const bool leads = synchronous && group->writes->ServingTerm() != 0U;
-    Protocol::AppendBulk(reply, synchronous ? std::string_view(leads ? "primary" : "follower")
-        : config_.waiting ? std::string_view("unknown") : catalog_->ReplicationRole());
+    // Without its first copy a member has nothing to read.
+    const bool unready = config_.waiting || (group && group->joining.load(std::memory_order_relaxed));
+    Protocol::AppendBulk(reply, unready ? std::string_view("unknown")
+        : synchronous ? std::string_view(leads ? "primary" : "follower") : catalog_->ReplicationRole());
     Protocol::AppendBulk(reply, "read_only");
     Protocol::AppendBoolean(reply, synchronous ? !leads
         : config_.waiting || catalog_->access_mode() == AccessMode::kReadOnly);

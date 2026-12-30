@@ -1865,6 +1865,23 @@ class Parser {
                 return fetch;
             }
             if (Accept("probe")) return ReplicationProbe{};
+            if (Accept("join")) {
+                ReplicationJoin join;
+                join.group = text();
+                join.entry_version = Unsigned("a log entry version", limit);
+                join.known_features = Unsigned("feature bits", limit);
+                join.member = IdParameter("REPLICATION JOIN");
+                join.learner = Accept("learner");
+                if (!join.learner) Expect("voter");
+                return join;
+            }
+            if (Accept("prepare")) {
+                ReplicationPrepare prepare;
+                prepare.instance = text();
+                prepare.term = Unsigned("an election term", limit);
+                prepare.change = IdParameter("REPLICATION PREPARE");
+                return prepare;
+            }
             const bool vote = Accept("vote");
             if (vote || Accept("append")) {
                 ReplicationRpc rpc;

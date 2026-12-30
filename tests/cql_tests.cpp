@@ -1214,6 +1214,16 @@ void TestPeerStatements() {
     ExpectError("REPLICATION HELLO 'g' 'i' 's' 'r'", "takes a parameter");
     (void)Get<cql::ReplicationProbe>("REPLICATION PROBE");
     ExpectError("REPLICATION PROBE 'g'", "column 19");
+    const auto join = Get<cql::ReplicationJoin>("REPLICATION JOIN 'g' 1 255 $1 VOTER", 1U);
+    assert(join.group == "g" && join.entry_version == 1U && join.known_features == 255U);
+    assert(join.member.index == 1U && !join.learner);
+    assert(Get<cql::ReplicationJoin>("REPLICATION JOIN '' 1 0 $1 LEARNER", 1U).learner);
+    ExpectError("REPLICATION JOIN 'g' 1 0 $1", "VOTER");
+    ExpectError("REPLICATION JOIN 'g' 1 0 'r' VOTER", "takes a parameter");
+    const auto prepare = Get<cql::ReplicationPrepare>("REPLICATION PREPARE 'i' 3 $1", 1U);
+    assert(prepare.instance == "i" && prepare.term == 3U && prepare.change.index == 1U);
+    ExpectError("REPLICATION PREPARE 'i' $1", "an election term");
+    ExpectError("REPLICATION PREPARE 'i' 3 'c'", "takes a parameter");
     const std::string digest(64U, '0');
     const auto append = "REPLICATION APPEND 'i' 3 2 7 '" + digest + "' 6";
     const auto beat = Get<cql::ReplicationRpc>(append);

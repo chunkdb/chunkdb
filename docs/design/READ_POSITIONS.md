@@ -44,4 +44,8 @@ If the member can be behind the position, the table definitions here can be olde
 
 The applied position stays before a change of a whole table until the change ends, although entries of other tables go on. A statement that needs a later position therefore waits for every table. The entries of tables outside the change are there, but the server knows which tables a statement reads only when it runs, and `BEGIN`, listings and changes of names read more than one. So the wait takes the safe side.
 
+A change without a revision of a table, such as a rename or a new index, has a position like every other entry. A member normally builds an index [before the log has it](SYNCHRONOUS_WRITES.md#index-definitions), so its applied position moves on at once. A member without that build scans the table first, and until then a statement with a later position waits or times out.
+
+A member that joined and has no copy of the directory yet refuses `AFTER` at once. It has no tables, and the copy can take far longer than a wait. The same holds for a server that still looks for its group. After the copy the position of the member is that of the copy.
+
 A member that fails, stops or leaves the group ends every wait. The registry of waits has a mutex of its own, which no thread holds while it takes another one. So the I/O thread can drop a wait without meeting a disk sync.

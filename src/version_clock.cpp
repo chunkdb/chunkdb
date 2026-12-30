@@ -819,7 +819,11 @@ void ChunkStore::StartFollowerClock() {
         managed_position_.store(position, std::memory_order_relaxed);
         persisted_position_ = position;
     }
-    ReserveReplicatedRevision(position);
+    // The chunks of a managed table that took a name report the name floor. The
+    // ceiling goes above it, because the next move and a DROP take their floor
+    // from the ceiling. An equal floor would give one name a version twice. A
+    // follower of a source has no name floor.
+    ReserveReplicatedRevision(std::max(position, name_floor_));
     version_clock_.store(position + 1U, std::memory_order_seq_cst);
 }
 

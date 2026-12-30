@@ -571,8 +571,11 @@ InstallPlan ReadPlan(const Path& root, const DataDirManifest& manifest, Replicat
         const auto before = input.Hash();
         const auto after = input.Hash();
         digests[i] = {before, after};
+        // The first copy of a joined member brings its users.
+        const bool first_users = kParts[i] == kUsersFileName && previous.index == 0U &&
+            manifest.replication_membership->joined;
         if (after == Digest{} || (before == Digest{} && kParts[i] != kReplicationAppliedName &&
-                kParts[i] != kCatalogRevisionFileName))
+                kParts[i] != kCatalogRevisionFileName && !first_users))
             Invalid("invalid guarded file digest");
         if (i == 0U) continue;
         const auto live = PartDigest(root / kParts[i]);

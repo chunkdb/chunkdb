@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -98,6 +100,33 @@ void TableCatalog::ApplyReplicatedUsers(const ChangeEntry& entry) {
         {{"users", std::to_string(entry.users->users.size())}});
 }
 
+void TableCatalog::ApplyReplicatedNames(const ChangeEntry& entry) {
+    // Changes run one after another, so the tables have their names from right
+    // before this one or from right after it. Two tables exchange them in one
+    // step.
+    std::size_t moved = 0U;
+    for (const auto& name : entry.names) {
+        const auto table = FindByEpoch(name.epoch);
+        if (table && table->name() == name.new_name) ++moved;
+        else if (!table || table->name() != name.old_name)
+            throw std::runtime_error("a replicated change names another table '" + name.old_name + "'");
+    }
+    const auto& first = entry.names.front();
+    if (moved == 0U) {
+        const auto topology = LockTopologyShared(StatementStopToken());
+        if (entry.names.size() == 2U) SwapAdmitted(first.old_name, first.new_name, {}, std::nullopt, &entry);
+        else RenameAdmitted(first.old_name, first.new_name, nullptr, {}, std::nullopt, &entry);
+        return;
+    }
+    if (moved != entry.names.size())
+        throw std::runtime_error("only one table of a replicated swap has its new name '" + first.new_name + "'");
+    // A restart after the move and before its sync or its grants. The marker
+    // of this entry came before the move, so the tables are durable.
+    SyncDirectoryPath(TablesDir());
+    if (entry.users) ApplyReplicatedUsers(entry);
+    else (void)ReplicationWrites::DecideDefinition({}, entry);
+}
+
 bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop) {
     using Action = ChangeTable::Action;
     RequireApplicable(entry);
@@ -106,6 +135,11 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         // of a name that this change frees.
         const std::lock_guard operations(operations_mutex_);
         RaiseVersionFloor(entry.version_floor);
+    }
+    if (entry.features != 0U) return ChangeFeatures(entry, /*decided=*/true);
+    if (!entry.names.empty()) {
+        ApplyReplicatedNames(entry);
+        return true;
     }
     if (entry.tables.empty()) {
         ApplyReplicatedUsers(entry);

@@ -43,6 +43,7 @@
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_write_entry.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
@@ -1232,6 +1233,20 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         return;
     }
     ++counters->checked;
+    const auto replication_pending_path = data_dir / chunkdb::kReplicationGenesisFileName;
+    std::optional<chunkdb::ReplicationJoinDecision> joining;
+    try {
+        joining = chunkdb::ReadReplicationJoin(data_dir);
+    } catch (const std::exception&) {
+        // Reported below, where every decision is checked.
+    }
+    if (joining) {
+        Report(counters, false, "replication_join_pending", replication_pending_path, joining->membership
+            ? "a group has admitted this directory; the next start of the server finishes it"
+            : "this directory asked to join a group; the next start of the server asks again");
+        // Nothing else is there before the manifest of the group.
+        if (!Present(manifest_path)) return;
+    }
     try {
         manifest = chunkdb::ReadDataDirManifest(data_dir);
         if (!manifest.has_value()) {
@@ -1355,7 +1370,6 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         if (owner_scope) return;
     }
 
-    const auto replication_pending_path = data_dir / chunkdb::kReplicationGenesisFileName;
     std::optional<chunkdb::ReplicationMembership> replication_pending;
     if (Present(replication_pending_path)) {
         ++counters->checked;
@@ -1364,10 +1378,13 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             replication_pending = chunkdb::ReadReplicationDecision(data_dir, *manifest);
             if (!replication_pending)
                 throw std::runtime_error("bootstrap decision disappeared during verification");
-            if (chunkdb::ReplicationGenesis::Digest(data_dir, *manifest, false) != replication_pending->genesis)
-                throw std::runtime_error("bootstrap cut differs from the decided genesis");
-            Report(counters, false, "replication_recovery_pending", replication_pending_path,
-                "genesis decision requires a managed server start to finish bootstrap");
+            // A joined directory is no cut of the founders.
+            if (!joining) {
+                if (chunkdb::ReplicationGenesis::Digest(data_dir, *manifest, false) != replication_pending->genesis)
+                    throw std::runtime_error("bootstrap cut differs from the decided genesis");
+                Report(counters, false, "replication_recovery_pending", replication_pending_path,
+                    "genesis decision requires a managed server start to finish bootstrap");
+            }
         } catch (const std::exception& error) {
             Report(counters, true, "replication_pending_invalid", replication_pending_path, error.what());
         }
@@ -1377,6 +1394,10 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     const auto replication_apply_path = data_dir / chunkdb::kReplicationApplyName;
     const auto replication_applied_path = data_dir / chunkdb::kReplicationAppliedName;
     const auto install = data_dir / chunkdb::kReplicationInstallName;
+    // Of a member: the features that finished entries of its log enabled, and
+    // those of entries that the next start or its leader still completes.
+    std::uint32_t enabled_features = 0U;
+    std::uint32_t coming_features = 0U;
     if (Present(install)) {
         ++counters->checked;
         try {
@@ -1412,7 +1433,17 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                     throw std::runtime_error("chunkdb.users differs from the users that the log names");
                 // The marker stays in place, so only one above the applied
                 // position means unfinished work.
-                if (chunkdb::ReadChangeMarker(data_dir, manifest->data_dir_id, *log))
+                const auto marker = chunkdb::ReadChangeMarker(data_dir, manifest->data_dir_id, *log);
+                // No start repeats a change before the marked one.
+                const auto finished = marker ? *marker - 1U : log->applied();
+                for (const auto& entry : log->entries())
+                    (entry.position.index <= finished ? enabled_features : coming_features) |= chunkdb::FeaturesOf(entry);
+                if ((enabled_features & ~manifest->features.incompat) != 0U)
+                    throw std::runtime_error("the directory manifest lacks a feature that the log enabled");
+                if (manifest->replication_membership->joined && log->committed() == 0U)
+                    Report(counters, false, "replication_copy_pending", replication_log_path,
+                        "this member has no tables before it copies the directory of its leader");
+                if (marker)
                     Report(counters, false, "replication_apply_pending", replication_apply_path,
                         "the next start finishes the replicated change that began here");
                 else if (log->committed() != log->applied())
@@ -1554,6 +1585,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     // Every table's owner context is checked before any table's chunks.
     std::set<chunkdb::StoreId> epochs;
     std::vector<std::optional<chunkdb::CommitOwnerScope>> table_scopes;
+    std::uint32_t held_features = 0U;
     for (const auto& table : tables) {
         std::optional<chunkdb::StoreManifest> manifest;
         try {
@@ -1586,6 +1618,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             Report(counters, true, "feature_ownership_invalid", table, "table owner scope differs from its admitted catalog");
         }
         table_scopes.push_back(manifest->commit_owner ? expected : std::optional<chunkdb::CommitOwnerScope>{});
+        held_features |= manifest->features.incompat;
     }
     if (!scopes_valid) return;
     for (std::size_t i = 0U; i < tables.size(); ++i) {
@@ -1600,8 +1633,18 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 if (root && manifest) {
                     const auto missing = chunkdb::TableScopedFeatures(root->features).incompat &
                         ~manifest->features.incompat & ~pending_feature;
-                    if (missing != 0U) Report(counters, true, "feature_owner_missing", chunkdb::StoreManifestPath(table),
-                        "directory enables missing table-owned bits " + chunkdb::DescribeFeatures({.incompat = missing}));
+                    // An interrupted installation of a copy leaves the bits of the
+                    // directory ahead of its tables, and the entry or the next copy
+                    // brings them. Then no table has such a bit, unless the entry is
+                    // under way. Nothing brings a bit whose entry is finished.
+                    const bool member = root->replication_term_vote && root->replication_term_vote->synchronous;
+                    const auto pending = member ? missing & ~enabled_features & (~held_features | coming_features) : 0U;
+                    const auto report = [&](bool is_error, const char* code, std::uint32_t bits) {
+                        if (bits != 0U) Report(counters, is_error, code, chunkdb::StoreManifestPath(table),
+                            "directory enables missing table-owned bits " + chunkdb::DescribeFeatures({.incompat = bits}));
+                    };
+                    report(true, "feature_owner_missing", missing & ~pending);
+                    report(false, "replication_copy_pending", pending);
                 }
             } catch (const std::exception& error) {
                 Report(counters, true, "feature_ownership_invalid", table, error.what());

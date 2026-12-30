@@ -244,7 +244,7 @@ void CommitNeedsAQuorum() {
     SessionState fresh;
     ExpectPart(leader.engine->Execute(fresh, "HELLO 3\r\n"), "sync_replication");
     ExpectPart(follower.Run("SET BLOCK 0 0 IN t n = 5"), "reason=not_leader leader_id=a leader_endpoint=chunks://a.example:4242/");
-    ExpectPart(leader.Run("CREATE INDEX i ON t (n)"), "reason=replication_fenced");
+    ExpectPart(leader.Run("CREATE SLOT 's' ON t"), "reason=replication_fenced");
     Expect(follower.Run("GET BLOCK 0 0 FROM t"), Row(1U));
 
     auto reply = std::async(std::launch::async, [&] { return leader.Run("SET BLOCK 0 0 IN t n = 5"); });
@@ -1033,7 +1033,6 @@ void TableDefinitionsReachEveryMember() {
     const auto change = [&](const std::string& line) { Expect(run(line), "+OK\r\n"); };
 
     ExpectPart(follower.Run("CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "reason=not_leader leader_id=a");
-    ExpectPart(s.Run("ALTER TABLE t RENAME TO u"), "reason=replication_fenced");
     change("CREATE TABLE fresh (n u16) CHUNK 4 x 4");
     ExpectPart(run("CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "TABLE_EXISTS");
     const auto last = group[0].Status().last;
@@ -1857,7 +1856,7 @@ void ALearnerFollowsBeforeItVotes() {
     group.CatchUp(0U, 1U);
     group[0].SetPeerInstance(Id("b"), {});
     assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
-    group[0].SetPeerInstance(Id("b"), group[1].instance, true);
+    group.Greet(0U, 1U);
     assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
     group.CatchUp(0U, 1U);
     (void)group.Deliver(0U, 1U);

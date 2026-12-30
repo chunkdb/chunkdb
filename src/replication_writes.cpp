@@ -22,9 +22,11 @@
 #include "file_permissions.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_group.hpp"
+#include "replication_indexes.hpp"
 #include "shared_file_input.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "txn_block_deltas.hpp"
 #include "txn_requests.hpp"
 #include "users.hpp"
@@ -88,8 +90,8 @@ ChangedDefinitions ChangedBy(const ChangeEntry& entry) {
     }
     ChangedDefinitions changed;
     changed.tables.assign(names.begin(), names.end());
-    // A slot names its table by epoch only.
-    changed.all = !entry.slots.empty() || entry.features != 0U;
+    // A slot names its table by epoch only. A watch shows no features.
+    changed.all = !entry.slots.empty();
     return changed;
 }
 
@@ -152,6 +154,7 @@ ReplicationWriteRefused::ReplicationWriteRefused(std::string_view reason, std::s
           reason == "not_leader" ? "this member is not the leader"
           : reason == "stale_term" ? "the leadership changed since this session logged in"
           : reason == "no_quorum" ? "the group has no quorum for it now"
+          : reason == "member_feature" ? "a member of the group cannot store it"
           : "managed replication has fenced writes")),
       reason_(reason), leader_(std::move(leader)), endpoint_(std::move(endpoint)) {}
 
@@ -217,8 +220,9 @@ void WriteClaims::Discard() noexcept {
 
 ReplicationWrites::ReplicationWrites(TableCatalog& catalog, std::shared_ptr<ReplicationElection> election,
     ReplicationWriteOptions options, DirectoryLogPosition applied)
-    : catalog_(catalog), election_(std::move(election)), options_(options), passed_(applied.index), reached_(applied),
-      terms_{applied}, cursor_(applied), applied_(applied.index) {}
+    : catalog_(catalog), election_(std::move(election)), options_(options), passed_(applied.index),
+      passed_term_(applied.term), reached_(applied), terms_{applied}, cursor_(applied), applied_(applied.index),
+      indexes_(std::make_unique<ReplicationIndexes>(catalog_, election_.get(), options_.index_idle)) {}
 
 ReplicationWrites::~ReplicationWrites() { Stop(); }
 
@@ -241,6 +245,8 @@ void ReplicationWrites::Stop() noexcept {
     // The background thread can wait for an entry of its own.
     LoseLeadership("leader_changed");
     StopTableChange();
+    // Their scans have pins, and no change waits for one any more.
+    indexes_->Stop();
     threads_.clear();
     LoseLeadership("leader_changed");
     if (!AwaitTableChangeOrStop()) {
@@ -610,18 +616,22 @@ void ReplicationWrites::Finish(PendingWrite& pending, PendingWrite::State state,
 }
 
 void ReplicationWrites::LoseLeadership(std::string_view reason) noexcept {
-    std::lock_guard lock(mutex_);
-    serving_term_ = 0U;
-    for (auto& item : pending_) Finish(*item.second, PendingWrite::State::kUnknown, reason);
-    pending_.clear();
-    claims_.Discard();
-    room_.notify_all();
-    emptied_.clear();
-    sweep_ = false;
-    // Its background thread drops the copy, which can have many files.
-    std::lock_guard background(background_mutex_);
-    copy_stop_.request_stop();
-    background_changed_.notify_all();
+    {
+        std::lock_guard lock(mutex_);
+        serving_term_ = 0U;
+        for (auto& item : pending_) Finish(*item.second, PendingWrite::State::kUnknown, reason);
+        pending_.clear();
+        claims_.Discard();
+        room_.notify_all();
+        emptied_.clear();
+        sweep_ = false;
+        // Its background thread drops the copy, which can have many files.
+        std::lock_guard background(background_mutex_);
+        copy_stop_.request_stop();
+        background_changed_.notify_all();
+    }
+    // A statement that begins to build an index now sees the term first.
+    indexes_->LoseLeadership();
 }
 
 void ReplicationWrites::OpenSequence(std::uint64_t term) {
@@ -836,17 +846,86 @@ void ReplicationWrites::Turn::Finish(std::exception_ptr failure) noexcept {
     if (pending_) owner_.EndTableChange(std::move(failure));
 }
 
-WriteGate::Hold ReplicationWrites::EnterExclusive() {
-    if (!exclusive_.Enter(StatementStopToken(), Clock::now() + options_.quorum_timeout)) {
+WriteGate::Hold ReplicationWrites::EnterExclusive(std::stop_token cancelled) {
+    std::stop_source either;
+    const std::stop_callback statement(StatementStopToken(), [&] { (void)either.request_stop(); });
+    const std::stop_callback other(cancelled, [&] { (void)either.request_stop(); });
+    const auto deadline = cancelled.stop_possible() ? std::nullopt : std::optional(Clock::now() + options_.quorum_timeout);
+    if (!exclusive_.Enter(either.get_token(), deadline)) {
         CheckStatementCancellation();
+        if (cancelled.stop_requested()) return {};
         Refuse("no_quorum");
     }
     return WriteGate::Hold(exclusive_);
 }
 
-void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change) {
+bool ReplicationWrites::DecidingChange() noexcept { return DefinitionScope::current != nullptr; }
+
+void ReplicationWrites::CreateIndex(std::uint64_t session_term,
+    const std::function<PreparedIndex(const std::function<void(const PreparedIndex&, const ChangeTable&)>&)>& prepare,
+    const std::function<void(bool)>& refresh) {
+    using Outcome = ReplicationIndexes::Statement::Outcome;
     RequireLeader(session_term);
-    auto exclusive = EnterExclusive();
+    ReplicationIndexes::Statement statement(*indexes_, session_term);
+    // LoseLeadership clears the term first and looks for this statement second.
+    if (ServingTerm() != session_term) Refuse("not_leader");
+    indexes_->EndPreparations();
+    const auto index = prepare([&](const PreparedIndex& captured, const ChangeTable& change) {
+        statement.Offer(captured, change);
+    });
+    if (!index) {
+        ConfirmLeadership(session_term);
+        return;
+    }
+    // Does nothing once the log has the index or its publication failed.
+    struct Discard {
+        TableCatalog& catalog;
+        const PreparedIndex& index;
+        ~Discard() {
+            try {
+                catalog.DiscardIndex(index);
+            } catch (const std::exception& error) {
+                LogMessage(LogLevel::kError, LogComponent::kStore, "an index build could not be ended",
+                    {{"index", index.build->definition.name}, {"error", error.what()}});
+            }
+        }
+    };
+    const Discard discard{catalog_, index};
+    const auto outcome = statement.Await(index);
+    if (outcome == Outcome::kLost) Refuse("not_leader");
+    if (outcome == Outcome::kEnded) {
+        // Throws the reason before it decides anything.
+        catalog_.PublishIndex(index, refresh);
+        throw std::logic_error("an index build that ended was published");
+    }
+    // A DROP that holds the gate waits until this statement has given up.
+    ChangeDefinition(session_term, [&] { catalog_.PublishIndex(index, refresh); }, index.build->stop.get_token());
+}
+
+std::optional<Clock::time_point> ReplicationWrites::ExpireIndexBuilds() {
+    // The position first: an entry that comes meanwhile only keeps a build.
+    const auto applied = Applied();
+    return indexes_->Expire(applied, election_->Status().last.index);
+}
+
+IndexReport ReplicationWrites::AnswerIndexOffer(const IndexOffer& offer) {
+    auto report = indexes_->Answer(offer);
+    // It ends a build that nobody asks for any more.
+    std::lock_guard lock(background_mutex_);
+    index_offered_ = true;
+    background_changed_.notify_all();
+    return report;
+}
+
+void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change,
+    std::stop_token cancelled) {
+    RequireLeader(session_term);
+    auto exclusive = EnterExclusive(std::move(cancelled));
+    if (!exclusive) {
+        // The end of the leadership ends the build too.
+        if (ServingTerm() != session_term) Refuse("not_leader");
+        throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
+    }
     Turn turn(*this, session_term);
     {
         const DefinitionScope scope(turn);
@@ -1003,6 +1082,17 @@ void ReplicationWrites::EndTableChange(std::exception_ptr failure) noexcept {
     }
     if (awaited) ReadWaits::Notify(reads_->Settle(Applied()));
     dirty_changed_.notify_all();
+    NoteTables();
+}
+
+void ReplicationWrites::NoteTables() {
+    std::uint64_t term = 0U;
+    {
+        std::lock_guard lock(mutex_);
+        // The change that still runs can wait for a build of an earlier term.
+        if (!change_) term = passed_term_;
+    }
+    indexes_->Applied(Applied(), term);
 }
 
 bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
@@ -1032,7 +1122,8 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         if (!await({})) return false;
         auto decoded = DecodeChangeEntry(entry.payload);
         auto scope = ScopeOf(decoded);
-        auto name = decoded.tables.empty() ? std::string() : decoded.tables.front().name;
+        auto name = !decoded.tables.empty() ? decoded.tables.front().name
+            : !decoded.names.empty() ? decoded.names.front().old_name : std::string();
         BeginTableChange(entry, std::move(scope), std::move(name),
             [this, definition = std::move(decoded)](const Mark& mark, std::stop_token stop) {
                 const auto changed = ChangedBy(definition);
@@ -1091,6 +1182,7 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
     {
         std::lock_guard lock(mutex_);
         passed_ = entry.position.index;
+        passed_term_ = entry.position.term;
         if (terms_.back().term != entry.position.term) {
             if (terms_.size() == kMaxTerms) terms_.erase(terms_.begin());
             terms_.push_back(entry.position);
@@ -1147,6 +1239,7 @@ bool ReplicationWrites::Step() {
             return true;
         }
     }
+    NoteTables();
     // The term start is applied, and with it everything before it. No entry
     // of this term can follow it before the sequence opens, so its revisions
     // and claims never start over ones in flight.
@@ -1167,8 +1260,9 @@ void ReplicationWrites::MakeTablesDurable(TableCatalog& catalog, const std::set<
         const auto table = catalog.FindByEpoch(epoch);
         auto lease = table ? table->AcquireForApply() : std::nullopt;
         if (!lease) {
-            // A DROP that the log holds took the table away. It is durable,
-            // so a restart needs none of the table's earlier writes.
+            // A change that the log holds took the table away or gave it
+            // another name. It made the earlier writes durable first, or a
+            // restart needs none of them.
             if (fenced(epoch) || (table && catalog.FindByEpoch(epoch) == table))
                 throw std::runtime_error("table " + (table ? "'" + table->name() + "'" : "of epoch " + StoreIdHex(epoch)) +
                     " closed before its writes were durable");
@@ -1244,11 +1338,14 @@ void ReplicationWrites::Resume(const Pause& pause, DirectoryLogPosition applied)
         // The directory has the effect of a change that stopped.
         DropStoppedChangeLocked();
         passed_ = applied.index;
+        passed_term_ = applied.term;
         reached_ = applied;
         terms_.assign(1U, applied);
         applied_.store(applied.index, std::memory_order_release);
     }
     ReadWaits::Notify(reads_->Settle(applied.index));
+    // A build for the tables that went away can begin again on the new ones.
+    NoteTables();
     std::lock_guard lock(dirty_mutex_);
     dirty_.clear();
     dirty_bytes_ = dirty_entries_ = undurable_bytes_ = 0U;
@@ -1363,6 +1460,7 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
         return std::pair(entry.before, entry.revision);
     };
     std::uint64_t floor = 0U;
+    const DefinitionScope deciding(turn);
     try {
         floor = catalog_.CompactTableTombstones(table, before, std::nullopt, decide).value();
     } catch (const std::exception&) {
@@ -1601,9 +1699,14 @@ void ReplicationWrites::RunBackground(std::stop_token stop) {
     };
     std::unique_lock lock(background_mutex_);
     while (!stop.stop_requested() && !Failed()) {
-        const auto idle = copy_ ? copy_used_ + kCopyIdle : Clock::now() + kCopyIdle;
+        index_offered_ = false;
+        lock.unlock();
+        const auto unasked = ExpireIndexBuilds();
+        lock.lock();
+        auto idle = copy_ ? copy_used_ + kCopyIdle : Clock::now() + kCopyIdle;
+        if (unasked) idle = std::min(idle, *unasked);
         (void)background_changed_.wait_until(lock, stop, idle, [&] {
-            return collect_ || copy_wanted_ || (copy_ && copy_stop_.stop_requested());
+            return collect_ || copy_wanted_ || index_offered_ || (copy_ && copy_stop_.stop_requested());
         });
         if (stop.stop_requested()) return;
         const bool wanted = copy_wanted_;
@@ -1752,7 +1855,7 @@ class ChangesBegun {
 }  // namespace
 
 void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& log,
-    std::span<const RepairedChunk> repaired) {
+    std::span<const RepairedChunk> repaired, std::stop_token stop) {
     const auto entries = log.entries();
     const auto marker = ReadChangeMarker(catalog.data_dir(), catalog.commit_owner_context_->scope().directory_id, log);
     // A member begins a change only once the group has committed it.
@@ -1800,6 +1903,7 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
     auto prefix = log.applied_prefix();
     auto position = log.applied_position();
     for (auto index = log.applied() + 1U; index <= committed; ++index) {
+        if (stop.stop_requested()) throw StartupStoppedError();
         const auto& entry = entries[EntryOffset(log, index)];
         const Mark mark = [&] { MarkChange(catalog, entry.position, crypto::Sha256Of(entry.payload)); };
         if (IsWriteEntry(entry)) {
@@ -1816,7 +1920,8 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
                 for (const auto& table : definition.tables)
                     if (table.action == ChangeTable::Action::kAlter) pass(table.epoch, table.revision);
             } else {
-                (void)ApplyDefinition(catalog, definition, mark);
+                // It can scan a whole table for an index.
+                if (!ApplyDefinition(catalog, definition, mark, stop)) throw StartupStoppedError();
             }
             const auto scope = ScopeOf(definition);
             tables.insert(scope.tables.begin(), scope.tables.end());
