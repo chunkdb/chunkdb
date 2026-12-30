@@ -51,7 +51,7 @@ void TheFileNamesPhaseAndProcess() {
     std::filesystem::create_directory(lock);
     const auto path = lock / kServerPhaseFileName;
     // An earlier process left its file, and half of another one.
-    std::ofstream(path) << "version=1\nphase=serving\nstarted=1\npid=1\n";
+    std::ofstream(path, std::ios::binary) << "version=1\nphase=serving\nstarted=1\npid=1\n";
     const auto half = path.string() + ".tmp.1.2.3.4";
     std::ofstream(half) << "version";
 
@@ -71,7 +71,7 @@ void TheFileNamesPhaseAndProcess() {
     // Nothing new, so nothing is written. Only what this process wrote is removed.
     std::filesystem::remove(path);
     assert(file.Set(ServerPhase::kServing, true) && !std::filesystem::exists(path));
-    std::ofstream(path) << "version=1\n";
+    std::ofstream(path, std::ios::binary) << "version=1\n";
     ServerPhaseFile next(temp.path());
     next.Discard();
     assert(std::filesystem::exists(path) && next.Set(ServerPhase::kWaiting));
