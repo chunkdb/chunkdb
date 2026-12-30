@@ -603,13 +603,22 @@ void TestDecisionPrecedesChange() {
     assert(!registry.Find("bot"));
 }
 
+// Makes a change that a log holds, as another member and a restart do.
+void Follow(const std::filesystem::path& data_dir, UserRegistry* registry, const chunkdb::UsersPatch& patch) {
+    chunkdb::DecidedUsersChange change(data_dir, registry);
+    change.Plan(patch);
+    change.Publish();
+}
+
 // Another member reaches the same file, byte for byte, from the changes alone.
 void TestDecidedChangesFollow() {
     using namespace chunkdb;
     test::ScopedTempDir leader_dir("chunkdb-user-registry-leader");
     test::ScopedTempDir member_dir("chunkdb-user-registry-member");
     UserRegistry leader(leader_dir.path(), std::make_pair(std::string("admin"), VerifierOf("secret")), kSecret);
+    test::ScopedTempDir closed_dir("chunkdb-user-registry-closed");
     AtomicWrite(member_dir.path() / kUsersFileName, UsersBytes(leader_dir), true, true);
+    AtomicWrite(closed_dir.path() / kUsersFileName, UsersBytes(leader_dir), true, true);
     UserRegistry member(member_dir.path(), std::nullopt, kSecret);
     member.SetDecide([](const UsersPatch&) { assert(false); });
     std::vector<UsersPatch> log;
@@ -635,20 +644,26 @@ void TestDecidedChangesFollow() {
         const auto count = log.size();
         change();
         assert(log.size() == count + 1U);
-        member.Apply(log.back());
+        Follow(member_dir.path(), &member, log.back());
         assert(UsersBytes(member_dir) == UsersBytes(leader_dir) && member.Snapshot() == leader.Snapshot());
         // A repeat, as after a restart, finds the change made.
         const auto generation = member.Generation();
-        member.Apply(log.back());
+        Follow(member_dir.path(), &member, log.back());
         assert(member.Generation() == generation);
+        // A start has no registry yet.
+        Follow(closed_dir.path(), nullptr, log.back());
+        assert(UsersBytes(closed_dir) == UsersBytes(leader_dir));
+        Follow(closed_dir.path(), nullptr, log.back());
+        assert(UsersBytes(closed_dir) == UsersBytes(leader_dir));
     }
     assert(woken == static_cast<int>(changes.size()));
 
     const auto file = UsersBytes(member_dir);
-    ExpectDiverged([&] { member.Apply(log.front()); }, "not the file");
+    ExpectDiverged([&] { Follow(member_dir.path(), &member, log.front()); }, "not the file");
+    ExpectDiverged([&] { Follow(closed_dir.path(), nullptr, log.front()); }, "not the file");
     assert(UsersBytes(member_dir) == file && member.Snapshot() == leader.Snapshot());
     UserRegistry read_only(member_dir.path(), std::nullopt, kSecret, true);
-    ExpectInvalid([&] { read_only.Apply(log.back()); }, "read-only");
+    ExpectInvalid([&] { Follow(member_dir.path(), &read_only, log.back()); }, "read-only");
 }
 
 // The decision stands when the file cannot follow it: the change is then
@@ -668,7 +683,7 @@ void TestDecidedChangeIsFinished() {
         assert(failed);
     }
     assert(log.size() == 1U && UsersBytes(dir) == file && !registry.Find("bot"));
-    registry.Apply(log.back());
+    Follow(dir.path(), &registry, log.back());
     assert(registry.Find("bot") && crypto::Sha256Of(UsersBytes(dir)) == log.back().after);
 
     {
@@ -685,9 +700,84 @@ void TestDecidedChangeIsFinished() {
     SetDirectorySyncObserverForTests([&](const std::filesystem::path& synced) {
         if (synced == data_dir) ++syncs;
     });
-    registry.Apply(log.back());
-    SetDirectorySyncObserverForTests({});
+    Follow(dir.path(), &registry, log.back());
     assert(syncs == 1 && crypto::Sha256Of(UsersBytes(dir)) == log.back().after);
+    // So does a start, which cannot know whether the file is durable.
+    Follow(data_dir, nullptr, log.back());
+    SetDirectorySyncObserverForTests({});
+    assert(syncs == 2);
+}
+
+// The users that a change plans become visible only when it is published, and
+// the registry waits for it.
+void TestPlannedChangeKeepsOthersOut() {
+    using namespace chunkdb;
+    test::ScopedTempDir dir("chunkdb-user-registry-planned");
+    UserRegistry registry(dir.path(), std::make_pair(std::string("admin"), VerifierOf("secret")), kSecret);
+    registry.Create("bot", VerifierOf("bot"), false);
+    registry.Grant("bot", "world", Right::kRead);
+    const auto file = UsersBytes(dir);
+    const auto forget = [](Users& users) { users.users.at("bot").grants.erase("world"); };
+    std::future<void> grant;
+    {
+        DecidedUsersChange change(dir.path(), &registry);
+        const auto patch = change.Plan(forget);
+        assert(patch && patch->users.size() == 1U && patch->before == crypto::Sha256Of(file));
+        assert(UsersBytes(dir) == file && !registry.Find("bot")->grants.empty());
+        grant = std::async(std::launch::async, [&] { registry.Grant("bot", "other", Right::kRead); });
+        change.Publish();
+        assert(crypto::Sha256Of(UsersBytes(dir)) == patch->after && registry.Find("bot")->grants.empty());
+        change.Publish();
+    }
+    grant.get();
+    assert(registry.Find("bot")->grants.size() == 1U && registry.Find("bot")->grants.contains("other"));
+
+    // Without Publish, or without a difference, nothing happens.
+    const auto kept = UsersBytes(dir);
+    {
+        DecidedUsersChange change(dir.path(), &registry);
+        assert(!change.Plan(forget));
+        change.Publish();
+    }
+    {
+        DecidedUsersChange change(dir.path(), &registry);
+        assert(change.Plan([](Users& users) { users.users.erase("bot"); }));
+    }
+    assert(UsersBytes(dir) == kept && registry.Find("bot"));
+}
+
+// An installed directory brings other users under the registry of a running
+// server. A connection stays with its user only if a verifier of it stayed.
+void TestInstalledUsers() {
+    using namespace chunkdb;
+    test::ScopedTempDir dir("chunkdb-user-registry-installed");
+    UserRegistry registry(dir.path(), std::make_pair(std::string("admin"), VerifierOf("secret")), kSecret);
+    registry.Create("kept", VerifierOf("kept"), false);
+    registry.Create("other", VerifierOf("before"), false);
+    registry.Create("gone", VerifierOf("gone"), false);
+    const auto connect = [&](const std::string& name) {
+        return registry.AcquireConnection(*registry.AuthenticationSnapshot(name)).ticket;
+    };
+    const auto kept = connect("kept");
+    const auto other = connect("other");
+    const auto gone = connect("gone");
+    int woken = 0;
+    const auto listener = registry.OnChange([&] { ++woken; });
+    registry.Reload();
+    assert(woken == 0);
+
+    auto installed = registry.Snapshot();
+    installed.users.erase("gone");
+    installed.users.at("kept").grants["world"] = Right::kRead;
+    installed.users.at("kept").added_verifier = VerifierOf("next");
+    installed.users.at("other") = User{.verifier = VerifierOf("after"), .manages_users = true, .grants = {}};
+    WriteUsersFile(dir.path(), installed);
+    registry.Reload();
+    assert(woken == 1 && registry.Snapshot() == installed);
+    assert(registry.FindForConnection("kept", kept)->grants.contains("world"));
+    assert(!registry.FindForConnection("other", other) && !registry.FindForConnection("gone", gone));
+    assert(registry.AdmitStatement(other).status == UserAdmissionStatus::kStale);
+    assert(registry.FindForConnection("other", connect("other"))->manages_users);
 }
 
 }  // namespace
@@ -743,5 +833,7 @@ int main() {
     TestDecisionPrecedesChange();
     TestDecidedChangesFollow();
     TestDecidedChangeIsFinished();
+    TestPlannedChangeKeepsOthersOut();
+    TestInstalledUsers();
     return 0;
 }

@@ -1509,25 +1509,26 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::WriteArea>(statement) || std::holds_alternative<cql::CopyArea>(statement);
 }
 
-// The other statements that a leader with synchronous writes puts in the log.
-[[nodiscard]] bool ReplicatedMaintenance(const cql::Statement& statement) {
-    return std::holds_alternative<cql::CompactTombstones>(statement);
-}
-
-// The table definitions that such a leader puts in the log. A follower table
-// and RENAME TO need more than this directory's tables.
-[[nodiscard]] bool ReplicatedDefinitionChange(const cql::Statement& statement) {
+// The other statements that belong to the log of a group with synchronous
+// writes, so that only its leader takes them. TableCatalog::ChangeDirectory
+// refuses those without a replicated form.
+[[nodiscard]] bool ChangesDirectory(const cql::Statement& statement) {
+    // A group has no follower tables.
     if (const auto* create = std::get_if<cql::CreateTable>(&statement))
         return std::ranges::none_of(create->options, [](const cql::Option& option) { return option.name == "follower"; });
-    if (const auto* alter = std::get_if<cql::AlterTable>(&statement))
-        return !std::holds_alternative<cql::RenameTable>(alter->change);
-    return std::holds_alternative<cql::DropTable>(statement);
+    return std::holds_alternative<cql::AlterTable>(statement) || std::holds_alternative<cql::DropTable>(statement) ||
+           std::holds_alternative<cql::CompactTombstones>(statement) || std::holds_alternative<cql::SwapTables>(statement) ||
+           std::holds_alternative<cql::CreateIndex>(statement) || std::holds_alternative<cql::DropIndex>(statement) ||
+           std::holds_alternative<cql::CreateSlot>(statement) || std::holds_alternative<cql::DropSlot>(statement) ||
+           std::holds_alternative<cql::Migrate>(statement) || std::holds_alternative<cql::EnableFeature>(statement) ||
+           std::holds_alternative<cql::CreateUser>(statement) || std::holds_alternative<cql::AlterUser>(statement) ||
+           std::holds_alternative<cql::DropUser>(statement) || std::holds_alternative<cql::GrantRight>(statement);
 }
 
 // What every member of a group with synchronous writes runs besides writes:
 // it reads or copies the member's applied cut, or changes only the connection.
-// The rest changes state that the replication log does not carry yet, or that
-// a new leader would not have.
+// The rest has no place in a group: it needs a follower table, or changes this
+// directory alone.
 [[nodiscard]] bool ManagedMember(const cql::Statement& statement) {
     return (AvailableReadOnly(statement) && !std::holds_alternative<cql::Ack>(statement)) ||
            std::holds_alternative<cql::Begin>(statement) || std::holds_alternative<cql::Watch>(statement) ||
@@ -2776,11 +2777,10 @@ std::string CommandEngine::ExecuteStatement(
             }
         }
         if (const auto* writes = ManagedWrites()) {
-            if (WritesBlocks(parsed.statement) || ReplicatedMaintenance(parsed.statement) ||
-                ReplicatedDefinitionChange(parsed.statement))
+            if (WritesBlocks(parsed.statement) || ChangesDirectory(parsed.statement))
                 writes->RequireLeader(session.replication_term);
             else if (!ManagedMember(parsed.statement))
-                return Protocol::Error("INVALID_ARGUMENT", "this statement has no replicated form yet",
+                return Protocol::Error("INVALID_ARGUMENT", "a replication group does not take this statement",
                     {{"reason", "replication_fenced"}});
         }
         if (session.transaction != nullptr && session.transaction->aborted.has_value() && !SessionControl(parsed.statement)) {
@@ -2933,6 +2933,9 @@ std::string CommandEngine::ExecuteStatement(
                 require();
                 checked = generation;
             };
+            // A replication group can stage more than one entry, and the
+            // statement can wait before each.
+            const StageCheck at_stage(require);
             const ScopedDecisionHook at_decision([&] {
                 recheck();
                 if (catalog_refresh.scope) mark_catalog();
@@ -2945,13 +2948,20 @@ std::string CommandEngine::ExecuteStatement(
             }
             recheck();
         };
-        // As change_catalog, for a table definition: a replication group
-        // takes it through its log.
-        const auto change_definition = [&](std::string_view table, const std::function<void()>& require,
-                                           const std::function<void()>& change) {
-            change_catalog(table, require, [&] {
-                if (auto* writes = ManagedWrites()) writes->ChangeDefinition(session.replication_term, change);
-                else change();
+        // As change_catalog, for a change that a replication group takes
+        // through its log.
+        const auto change_directory = [&](CatalogChange kind, std::string_view table, const std::function<void()>& require,
+                                          const std::function<void()>& change) {
+            change_catalog(table, require, [&] { catalog_->ChangeDirectory(kind, session.replication_term, change); });
+        };
+        // For a change of users. In a group it can wait for others, and one of
+        // them can take the right away, so `require` runs again once no other
+        // change can come before this one.
+        const auto change_users = [&](const std::function<void()>& require, const std::function<void()>& change) {
+            require();
+            catalog_->ChangeDirectory(CatalogChange::kUsers, session.replication_term, [&] {
+                require();
+                change();
             });
         };
         return std::visit(
@@ -3092,7 +3102,7 @@ std::string CommandEngine::ExecuteStatement(
                     };
                     catalog_->RequireDiskRoom();
                     bool applied = false;
-                    change_catalog(request.table, [&] {
+                    change_directory(CatalogChange::kMigration, request.table, [&] {
                         require_step(migration.statement);
                         for (const auto& migration_step : migration.then) require_step(migration_step);
                     }, [&] { applied = catalog_->Migrate(request, config_.users.get()); });
@@ -3271,8 +3281,10 @@ std::string CommandEngine::ExecuteStatement(
                     const auto table = RequireNamedTable(session, create.table, Right::kAdmin);
                     if (create.if_epoch && table->store_id() != *create.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
-                    (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
-                        SlotOwner(create, config_.require_auth, session.user), create.owner.has_value(), create.partitions.value_or(1U));
+                    catalog_->ChangeDirectory(CatalogChange::kSlot, session.replication_term, [&] {
+                        (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
+                            SlotOwner(create, config_.require_auth, session.user), create.owner.has_value(), create.partitions.value_or(1U));
+                    });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropSlot& drop) {
@@ -3283,7 +3295,8 @@ std::string CommandEngine::ExecuteStatement(
                     // that object even if the catalog name is retargeted.
                     if (drop.if_epoch && table->store_id() != *drop.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
-                    table->DropFeedSlot(drop.name, drop.if_exists);
+                    catalog_->ChangeDirectory(CatalogChange::kSlot, session.replication_term,
+                        [&] { table->DropFeedSlot(drop.name, drop.if_exists); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::ShowSlots& show) {
@@ -4230,7 +4243,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateTable& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_definition(create.table, [&] { RequireCreateRight(session, create.table); }, [&] {
+                    change_directory(CatalogChange::kTable, create.table, [&] { RequireCreateRight(session, create.table); }, [&] {
                         cql::CreateTable plain = create;
                         const auto follower = TakeFollowerOption(plain);
                         if (follower) RequireReplication(session);
@@ -4252,7 +4265,8 @@ std::string CommandEngine::ExecuteStatement(
                         if (const auto* rename = std::get_if<cql::RenameTable>(&alter.change))
                             RequireCreateRight(session, rename->new_name);
                     };
-                    change_definition(alter.table, require, [&] { std::visit(
+                    const auto kind = std::holds_alternative<cql::RenameTable>(alter.change) ? CatalogChange::kRename : CatalogChange::kTable;
+                    change_directory(kind, alter.table, require, [&] { std::visit(
                         Overloaded{
                             [&](const cql::AddColumn& add) {
                                 if (add.chunk_column) {
@@ -4350,7 +4364,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateIndex& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_catalog(create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
+                    change_directory(CatalogChange::kIndex, create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
                         catalog_->CreateIndex(create.table, create.name, create.column, create.if_not_exists,
                             [&](bool uncertain) { catalog_refresh.Publish(uncertain); }, create.prefix);
                     });
@@ -4358,7 +4372,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::DropIndex& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_catalog(drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); }, [&] {
+                    change_directory(CatalogChange::kIndex, drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); }, [&] {
                         catalog_->DropIndex(drop.table, drop.name, drop.if_exists,
                             [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
                     });
@@ -4366,7 +4380,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::DropTable& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_definition(drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
+                    change_directory(CatalogChange::kTable, drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
                         [&] { catalog_->Drop(drop.table, config_.users.get(), drop.if_exists); });
                     return Protocol::SimpleString("OK");
                 },
@@ -4832,7 +4846,7 @@ std::string CommandEngine::ExecuteStatement(
                     std::stop_callback shutdown(session.backup_cancelled, request_stop);
                     std::stop_callback statement(StatementStopToken(), request_stop);
                     // Grants stay with names: each table moves under a name the user administers.
-                    change_catalog(swap.first, [&] {
+                    change_directory(CatalogChange::kSwap, swap.first, [&] {
                         RequireRight(session, swap.first, Right::kAdmin);
                         RequireRight(session, swap.second, Right::kAdmin);
                     }, [&] { catalog_->SwapTables(swap.first, swap.second, cancelled.get_token()); });
@@ -5023,12 +5037,13 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateUser& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireManagesUsers(session);
-                    if (create.if_not_exists)
-                        config_.users->Create(create.user, [&] { return VerifierFrom(create.verifier, parameters); },
-                                              create.manages_users, true, create.requires_channel_binding);
-                    else config_.users->Create(create.user, VerifierFrom(create.verifier, parameters), create.manages_users,
-                                               false, create.requires_channel_binding);
+                    change_users([&] { RequireManagesUsers(session); }, [&] {
+                        if (create.if_not_exists)
+                            config_.users->Create(create.user, [&] { return VerifierFrom(create.verifier, parameters); },
+                                                  create.manages_users, true, create.requires_channel_binding);
+                        else config_.users->Create(create.user, VerifierFrom(create.verifier, parameters), create.manages_users,
+                                                   false, create.requires_channel_binding);
+                    });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::AlterUser& alter) {
@@ -5041,46 +5056,50 @@ std::string CommandEngine::ExecuteStatement(
                         // it logged in as, not a user created again under its name.
                         if (config_.require_auth && alter.user == session.user) {
                             const std::uint64_t incarnation = session.user_incarnation;
-                            const bool current = alter.verifier
-                                ? config_.users->SetOwnVerifier(alter.user, incarnation, verifier())
-                                : alter.added_verifier ? config_.users->AddOwnVerifier(alter.user, incarnation, verifier())
-                                : config_.users->DropOwnOldVerifier(alter.user, incarnation);
-                            if (!current) throw UserDroppedError();
+                            // Of itself it needs no right. The change checks
+                            // that it is still the same user.
+                            change_users([] {}, [&] {
+                                const bool current = alter.verifier
+                                    ? config_.users->SetOwnVerifier(alter.user, incarnation, verifier())
+                                    : alter.added_verifier ? config_.users->AddOwnVerifier(alter.user, incarnation, verifier())
+                                    : config_.users->DropOwnOldVerifier(alter.user, incarnation);
+                                if (!current) throw UserDroppedError();
+                            });
                             return Protocol::SimpleString("OK");
                         }
-                        RequireManagesUsers(session);
-                        if (alter.verifier) config_.users->SetVerifier(alter.user, verifier());
-                        else if (alter.added_verifier) config_.users->AddVerifier(alter.user, verifier());
-                        else config_.users->DropOldVerifier(alter.user);
-                    } else if (alter.max_connections || alter.statements_per_sec) {
-                        RequireManagesUsers(session);
-                        config_.users->SetLimits(alter.user, alter.max_connections, alter.statements_per_sec);
-                    } else if (alter.requires_channel_binding.has_value()) {
-                        RequireManagesUsers(session);
-                        config_.users->SetRequiresChannelBinding(alter.user, *alter.requires_channel_binding);
-                    } else {
-                        RequireManagesUsers(session);
-                        config_.users->SetManagesUsers(alter.user, *alter.manages_users);
+                        change_users([&] { RequireManagesUsers(session); }, [&] {
+                            if (alter.verifier) config_.users->SetVerifier(alter.user, verifier());
+                            else if (alter.added_verifier) config_.users->AddVerifier(alter.user, verifier());
+                            else config_.users->DropOldVerifier(alter.user);
+                        });
+                        return Protocol::SimpleString("OK");
                     }
+                    change_users([&] { RequireManagesUsers(session); }, [&] {
+                        if (alter.max_connections || alter.statements_per_sec)
+                            config_.users->SetLimits(alter.user, alter.max_connections, alter.statements_per_sec);
+                        else if (alter.requires_channel_binding.has_value())
+                            config_.users->SetRequiresChannelBinding(alter.user, *alter.requires_channel_binding);
+                        else config_.users->SetManagesUsers(alter.user, *alter.manages_users);
+                    });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropUser& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireManagesUsers(session);
-                    config_.users->Drop(drop.user, drop.if_exists);
+                    change_users([&] { RequireManagesUsers(session); }, [&] { config_.users->Drop(drop.user, drop.if_exists); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::GrantRight& grant) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireManagesUsers(session);
-                    // Inside catalog admission: a RENAME TO moving the
-                    // table's grants sees this change before or after it.
-                    catalog_->ChangeGrants([&] {
-                        if (grant.revoke) {
-                            config_.users->Revoke(grant.user, grant.table, grant.right, grant.server_rights);
-                        } else {
-                            config_.users->Grant(grant.user, grant.table, grant.right, grant.server_rights);
-                        }
+                    change_users([&] { RequireManagesUsers(session); }, [&] {
+                        // Inside catalog admission: a RENAME TO moving the
+                        // table's grants sees this change before or after it.
+                        catalog_->ChangeGrants([&] {
+                            if (grant.revoke) {
+                                config_.users->Revoke(grant.user, grant.table, grant.right, grant.server_rights);
+                            } else {
+                                config_.users->Grant(grant.user, grant.table, grant.right, grant.server_rights);
+                            }
+                        });
                     });
                     return Protocol::SimpleString("OK");
                 },
@@ -5096,7 +5115,8 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::EnableFeature& enable) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRightOnEveryTable(session, Right::kAdmin);
-                    (void)catalog_->EnableFeature(enable.name);
+                    catalog_->ChangeDirectory(CatalogChange::kFeature, session.replication_term,
+                        [&] { (void)catalog_->EnableFeature(enable.name); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::ShowReplicationGroup&) {
@@ -5471,14 +5491,28 @@ ReplicationWrites* CommandEngine::ManagedWrites() const noexcept {
     return group ? group->writes.get() : nullptr;
 }
 
-void CommandEngine::CommitEdit(const SessionState& session, ChunkStore& store, const std::string& table,
+std::optional<CommitGroupDecision> CommandEngine::CommitReplicated(SessionState& session, ReplicationWrites& writes,
+    std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining, const CommitRequestBinding* request,
+    const std::string* source) const {
+    std::vector<std::string> written;
+    for (const auto& table : tables)
+        if (table.writer) written.push_back(table.name);
+    const std::function<void()> require = [&] {
+        for (const auto& table : written) RequireRight(session, table, Right::kWrite);
+        if (source) RequireRight(session, *source, Right::kRead);
+    };
+    const StageCheck at_stage(require);
+    return writes.Commit(std::move(tables), remaining, request, session.replication_term);
+}
+
+void CommandEngine::CommitEdit(SessionState& session, ChunkStore& store, const std::string& table,
     const TxnRequestHold* once, bool publishes_message, TxnGroupEdit& edit) {
     std::vector<TxnGroupTable> tables;
     tables.push_back(TxnGroupTable{.store = &store, .snapshot = nullptr, .name = table, .reads = {}, .writer = true,
         .publishes_message = publishes_message, .edit = &edit});
     const auto* request = once ? &once->request() : nullptr;
     if (auto* writes = ManagedWrites())
-        (void)writes->Commit(std::move(tables), config_.txn_max_duration, request, session.replication_term);
+        (void)CommitReplicated(session, *writes, std::move(tables), config_.txn_max_duration, request);
     else (void)catalog_->CommitTxnGroup(std::move(tables), config_.txn_max_duration, request);
 }
 
@@ -6929,7 +6963,8 @@ std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteAre
                 .writes = std::move(writes), .writer = true, .statement = &group});
             // A group takes its tables in epoch order.
             if (two_tables && store.store_id() < source_store.store_id()) std::swap(tables.front(), tables.back());
-            (void)replicated->Commit(std::move(tables), config_.txn_max_duration, nullptr, session.replication_term);
+            (void)CommitReplicated(session, *replicated, std::move(tables), config_.txn_max_duration, nullptr,
+                two_tables ? &copy->source : nullptr);
         } else if (two_tables) {
             store.CommitStatementGroup(std::move(writes), group, {},
                 {TxnTableReads{.store = &source_store, .snapshot = nullptr, .coords = reads}});
@@ -6937,6 +6972,8 @@ std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteAre
             store.CommitStatementGroup(std::move(writes), group, reads);
         }
     } catch (const ChunkConditionFailure& failure) {
+        // As for a write that changes nothing.
+        if (auto* replicated = ManagedWrites()) replicated->ConfirmLeadership(session.replication_term);
         return failure.what();
     }
     if (continuation) *continuation = std::move(pending);
@@ -7218,7 +7255,7 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
         }
         const auto* request = once ? &once->request() : nullptr;
         if (replicated == nullptr) return catalog_->CommitTxnGroup(std::move(tables), TxnRemaining(*txn), request);
-        const auto decision = replicated->Commit(std::move(tables), TxnRemaining(*txn), request, session.replication_term);
+        const auto decision = CommitReplicated(session, *replicated, std::move(tables), TxnRemaining(*txn), request);
         if (!decision) return NullReply();
         if (txn->multiple_writers || request) return TxnGroupReply(*decision);
         std::string reply;

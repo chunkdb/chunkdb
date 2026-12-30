@@ -38,6 +38,7 @@
 #include "replication_group.hpp"
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
+#include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "catalog_revision.hpp"
 #include "catalog_apply.hpp"
@@ -1728,6 +1729,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             CleanupAtomicTmpArtifacts(config_.data_dir / kReplicationDirectoryLogName, /*exclusively_owned=*/true);
             CleanupAtomicTmpArtifacts(config_.data_dir / kReplicationAppliedName, /*exclusively_owned=*/true);
             CleanupAtomicTmpArtifacts(config_.data_dir / kReplicationApplyName, /*exclusively_owned=*/true);
+            CleanupAtomicTmpArtifacts(config_.data_dir / kUsersFileName, /*exclusively_owned=*/true);
             log = ReplicationDirectoryLog::Read(config_.data_dir, directory, std::nullopt);
             if (!log) throw std::runtime_error("synchronous writes require the replication directory log");
             log->Confirm();
@@ -1839,21 +1841,22 @@ void TableCatalog::EnableSynchronousWrites() {
 }
 
 void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, ReceivedSnapshot& snapshot,
-    const ReplicationTreeStager& stage, UserRegistry& users) {
+    const ReplicationTreeStager& stage) {
     auto* group = replication_group_.get();
-    if (!group || !group->election || !process_lock_ || !replication_serving_lease_ ||
-        std::filesystem::weakly_canonical(users.data_dir()) != config_.data_dir)
-        throw std::invalid_argument("an election snapshot requires a participating member and its user registry");
+    if (!group || !group->election || !process_lock_ || !replication_serving_lease_)
+        throw std::invalid_argument("an election snapshot requires a participating member");
     const std::lock_guard round(group->receiving);
     auto* const writes = group->writes.get();
     std::unique_lock<BackupMaintenanceGate> publish;
     ReplicationWrites::Pause paused;
     std::unique_lock<detail::CheckedSharedMutex> tables_lock;
-    if (writes) {
+    std::shared_ptr<UserRegistry> users;
+    {
+        const std::lock_guard operations(operations_mutex_);
+        users = users_;
         // Before the switch, because the tables of the cut need it. A higher
         // floor alone changes nothing.
-        const std::lock_guard operations(operations_mutex_);
-        RaiseVersionFloor(snapshot.version_floor);
+        if (writes) RaiseVersionFloor(snapshot.version_floor);
     }
     // This install takes exclusive publication before the election's lock.
     // Heartbeats and votes take only the second one, so they pass while a
@@ -1880,18 +1883,55 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     }
     OpenExistingTables();
     if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
-    users.SetMigrationHealth(migration_health_);
+    // The election and a DROP take their own locks, of the election and of the
+    // registry, before the tables lock, so neither is taken under it. Statements
+    // stay out until recovery_required is cleared, and the log until `paused`
+    // ends.
+    tables_lock.unlock();
+    if (users) users->Reload();
     group->inventory = resources_->replication_genesis_;
     if (writes) writes->Resume(paused, snapshot.boundary.entry.position);
-    // The election takes its lock before the tables lock, so it is not taken
-    // under it. Statements stay out until recovery_required is cleared.
-    tables_lock.unlock();
     group->election->FinishInstall();
     group->recovery_required = false;
     if (writes) {
-        writes->NotifyDefinitions({}, true);
-        writes->NotifyDefinitions({}, false);
+        ChangedDefinitions changed;
+        changed.all = true;
+        writes->NotifyDefinitions(changed, true);
+        writes->NotifyDefinitions(changed, false);
     }
+}
+
+void TableCatalog::AttachUsers(std::shared_ptr<UserRegistry> users) {
+    if (!replication_group_) {
+        users->SetMigrationHealth(migration_health_);
+        return;
+    }
+    // A change of the log holds this lock too, so none falls between the read
+    // of the file and the registry that the next one uses.
+    const std::lock_guard operations(operations_mutex_);
+    users->SetMigrationHealth(migration_health_);
+    if (managed_writes_) {
+        users->SetDecide([](const UsersPatch& patch) {
+            ChangeEntry decision;
+            decision.users = MakeChangeUsers(patch);
+            (void)ReplicationWrites::DecideDefinition({}, std::move(decision));
+        });
+    }
+    users_ = std::move(users);
+}
+
+void TableCatalog::ChangeDirectory(CatalogChange kind, std::uint64_t session_term, const std::function<void()>& change) {
+    if (!managed_writes_) {
+        change();
+        return;
+    }
+    auto& writes = *replication_group_->writes;
+    writes.RequireLeader(session_term);
+    // Every kind that no log entry carries yet is refused here and nowhere
+    // else.
+    if (kind != CatalogChange::kTable && kind != CatalogChange::kUsers)
+        throw TableArgumentError("replication_fenced", "this statement has no replicated form yet");
+    writes.ChangeDefinition(session_term, change);
 }
 
 void TableCatalog::CloseReplicatedTables() {
@@ -3069,22 +3109,8 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
     DropAdmitted(name, users, if_exists, std::nullopt);
 }
 
-namespace {
-// The users of a replication group are fixed, so a DROP cannot take the grants
-// on the table away, and a later table of the name must not inherit them.
-void RequireNoTableGrants(const std::filesystem::path& root, const std::string& table) {
-    const auto image = ReadUsersFileImage(root);
-    if (!image) return;
-    const auto registry = DecodeUsers(*image);
-    for (const auto& [name, user] : registry.users) {
-        if (user.grants.contains(table))
-            throw TableArgumentError("table_grants", "table '" + table + "' was not dropped: user '" + name +
-                "' has a grant on it, and a replication group cannot change grants");
-    }
-}
-}  // namespace
-
-void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch) {
+void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch,
+    const ChangeEntry* replicated) {
     RequireWritable("DROP TABLE");
     auto metadata = LockFeatureMetadataShared();
     // As RENAME TO: backup metadata capture and pinning exclude a drop, so a
@@ -3105,7 +3131,6 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
         }
     }
     if (table == nullptr) table = Require(name);
-    if (managed_writes_ && !ReplicationWrites::ApplyingDefinition()) RequireNoTableGrants(config_.data_dir, table->name_);
     std::lock_guard ddl(table->ddl_mutex_);
     if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
     StopIndexBuild(*table);
@@ -3159,10 +3184,28 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     // durably before the drop. Failing here fails the drop.
     const auto version_floor = store->version_clock_ceiling_.load(std::memory_order_acquire);
     RaiseVersionFloor(version_floor);
+    // The grants on exactly this name go with the table, or a later table of
+    // the name would inherit them. Prefix grants and `*` stay.
+    const auto remove_grants = [&](Users& next) {
+        bool changed = false;
+        for (auto& [_, user] : next.users) {
+            if (user.grants.erase(table->name_) != 0U) changed = true;
+        }
+        return changed;
+    };
+    std::optional<DecidedUsersChange> decided_users;
     if (managed_writes_) {
         // The earlier writes need no sync: nothing of the table is needed
         // after this.
         ChangeEntry decision;
+        if (!replicated) {
+            decided_users.emplace(config_.data_dir, users_.get());
+            if (auto patch = decided_users->Plan([&](Users& next) { (void)remove_grants(next); }))
+                decision.users = MakeChangeUsers(std::move(*patch));
+        } else if (replicated->users) {
+            decided_users.emplace(config_.data_dir, users_.get());
+            decided_users->Plan(UsersPatchOf(*replicated->users));
+        }
         decision.version_floor = std::max<std::uint64_t>(version_floor, 1U);
         decision.tables.push_back({.action = ChangeTable::Action::kDrop, .epoch = table->store_id_, .name = table->name_});
         (void)ReplicationWrites::DecideDefinition({}, std::move(decision));
@@ -3173,13 +3216,7 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     // Inside catalog admission, so a statement creating or granting the same
     // name follows the whole drop.
     const auto operation = UniqueOperationName(table->name_);
-    const auto grants = follower_epoch || managed_writes_ ? nullptr : PrepareGrantJournal(users, *table, /*rename=*/false, operation, [&](Users& next) {
-        bool changed = false;
-        for (auto& [_, user] : next.users) {
-            if (user.grants.erase(table->name_) != 0U) changed = true;
-        }
-        return changed;
-    });
+    const auto grants = follower_epoch || managed_writes_ ? nullptr : PrepareGrantJournal(users, *table, /*rename=*/false, operation, remove_grants);
     if (grants) WriteGrantJournal(*grants);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_JOURNAL_ONCE");
     maintenance.Dismiss();
@@ -3237,6 +3274,9 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     }
     retire.Dismiss();
     RetireTable(*table, options, FeedEndCause::kDropped);
+    // The entry has both. A restart between them finds the table gone and
+    // changes the users.
+    if (decided_users) decided_users->Publish();
     if (grants) {
         CompleteGrantJournal(*grants);
         RemoveDroppedTree(DroppedDir() / operation);

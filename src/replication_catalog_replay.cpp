@@ -303,36 +303,45 @@ bool IsElectionEntry(const DirectoryLogEntry& entry) {
     return entry.payload.size() >= 4U && std::ranges::equal(kElectionMagic, std::span(entry.payload).first(4U));
 }
 
-void CheckReplicatedHistory(const ReplicationMembership& membership, const ReplicationDirectoryLog& log) {
+std::optional<Digest> CheckReplicatedHistory(const ReplicationMembership& membership, const ReplicationDirectoryLog& log) {
     const auto& base = log.snapshot().entry;
     DirectoryLogPosition preceding{};
     auto members = FoundingMembers(membership);
-    crypto::Sha256Digest users{};
-    crypto::Sha256Digest catalog{};
-    bool known = false;
+    // Unknown before the first election record.
+    std::optional<Digest> users;
+    Digest catalog{};
+    std::optional<Digest> applied;
+    bool changed_later = false;
     // The log of a new group can begin with the entries of a time without
     // elections, which its replay has checked. They change no member.
     const auto read = [&](const DirectoryLogEntry& entry, bool follows) {
         if (!IsElectionEntry(entry)) {
-            if (IsTableEntry(entry)) CheckTableEntry(entry);
-            else if (known) BadReplay("legacy catalog entry after election admission");
+            if (IsTableEntry(entry)) {
+                CheckTableEntry(entry);
+                if (users) FollowUsers(entry, &*users);
+            } else if (users) {
+                BadReplay("legacy catalog entry after election admission");
+            }
             return;
         }
         auto record = DecodeMembersEntry(entry);
         if (follows) CheckMembersTransition(record, entry.position, members, preceding);
-        if (known && (record.users != users || record.catalog != catalog))
+        if (users && (record.users != *users || record.catalog != catalog))
             BadReplay("election records differ in the settled catalog");
         users = record.users;
         catalog = record.catalog;
-        known = true;
         members = std::move(record.members);
     };
     if (base.position.index != 0U) read(base, base.position.index == 1U && !log.base_covers_writes());
     preceding = base.position;
+    if (base.position.index == log.applied()) applied = users;
     for (const auto& entry : log.entries()) {
         read(entry, true);
         preceding = entry.position;
+        if (entry.position.index == log.applied()) applied = users;
+        else if (entry.position.index > log.applied() && UsersDigestsOf(entry)) changed_later = true;
     }
+    return changed_later ? std::nullopt : applied;
 }
 
 Bytes EncodeManagedCatalogEntry(const ManagedCatalogEntry& entry) {

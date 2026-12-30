@@ -11,6 +11,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "replication_directory_log.hpp"
+#include "users.hpp"
 
 namespace chunkdb {
 namespace {
@@ -610,10 +611,63 @@ ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload) {
     return entry;
 }
 
+ChangeUsers MakeChangeUsers(UsersPatch patch) {
+    ChangeUsers change;
+    change.before = patch.before;
+    change.after = patch.after;
+    change.users.reserve(patch.users.size());
+    for (auto& user : patch.users) {
+        auto& changed = change.users.emplace_back();
+        changed.name = std::move(user.name);
+        if (!user.record.empty()) changed.record = std::move(user.record);
+    }
+    return change;
+}
+
+UsersPatch UsersPatchOf(const ChangeUsers& change) {
+    UsersPatch patch;
+    patch.before = change.before;
+    patch.after = change.after;
+    patch.users.reserve(change.users.size());
+    for (const auto& user : change.users) {
+        auto& changed = patch.users.emplace_back();
+        changed.name = user.name;
+        if (user.record) changed.record = *user.record;
+    }
+    return patch;
+}
+
+std::optional<UsersDigests> UsersDigestsOf(const DirectoryLogEntry& entry) {
+    if (!IsDefinitionEntry(entry)) return std::nullopt;
+    const auto change = DecodeChangeEntry(entry.payload);
+    if (!change.users) return std::nullopt;
+    return UsersDigests{.before = change.users->before, .after = change.users->after};
+}
+
+void FollowUsers(const DirectoryLogEntry& entry, crypto::Sha256Digest* users) {
+    const auto digests = UsersDigestsOf(entry);
+    if (!digests) return;
+    if (digests->before != *users) Damaged("a change of users does not follow the users before it");
+    *users = digests->after;
+}
+
 void RequireApplicable(const ChangeEntry& entry) {
-    if (entry.tables.size() != 1U || !entry.names.empty() || !entry.slots.empty() || entry.users || entry.migration ||
-            entry.features != 0U)
-        Damaged("this version applies only the change of one table");
+    if (entry.tables.size() > 1U || !entry.names.empty() || !entry.slots.empty() || entry.migration || entry.features != 0U)
+        Damaged("this version applies only the change of one table and of users");
+    if (entry.users) {
+        // A DROP takes the grants on its table away.
+        if (!entry.tables.empty() && entry.tables.front().action != ChangeTable::Action::kDrop)
+            Damaged("this version changes users only alone or with a DROP");
+        // A later version can give a user more than this one knows. A member
+        // that stored such a record could not apply it.
+        try {
+            for (const auto& user : entry.users->users)
+                if (user.record) (void)DecodeUserRecord(user.name, *user.record);
+        } catch (const std::invalid_argument& error) {
+            Damaged(error.what());
+        }
+    }
+    if (entry.tables.empty()) return;
     const auto& table = entry.tables.front();
     if (table.aspects == (kChangeColumns | kChangeIndexes))
         Damaged("this version applies no change of columns and indexes at once");

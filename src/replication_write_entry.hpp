@@ -16,6 +16,7 @@
 namespace chunkdb {
 
 struct DirectoryLogEntry;
+struct UsersPatch;
 
 // The complete effect of one committed write in the replication directory
 // log (docs/storage-format/replication-log.md). Every member, the leader
@@ -195,6 +196,20 @@ struct ChangeEntry {
 // They throw as the functions of a write entry do.
 [[nodiscard]] std::vector<std::uint8_t> EncodeChangeEntry(const ChangeEntry& entry);
 [[nodiscard]] ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload);
+// The part of an entry for a change of users (users.hpp), and back.
+[[nodiscard]] ChangeUsers MakeChangeUsers(UsersPatch patch);
+[[nodiscard]] UsersPatch UsersPatchOf(const ChangeUsers& change);
+
+// The digests of chunkdb.users around an entry that changes users. Nothing for
+// every other entry.
+struct UsersDigests {
+    crypto::Sha256Digest before{};
+    crypto::Sha256Digest after{};
+};
+[[nodiscard]] std::optional<UsersDigests> UsersDigestsOf(const DirectoryLogEntry& entry);
+// Moves the digest that the log reached before an entry to the one after it.
+// Throws std::runtime_error if the entry changes other users than those.
+void FollowUsers(const DirectoryLogEntry& entry, crypto::Sha256Digest* users);
 
 // Throws std::runtime_error for a part that this version cannot apply. A
 // member that applied only the parts it knows would differ from the rest.
