@@ -729,7 +729,7 @@ void AnUnusableTableChangesNothing() {
     auto bytes = LoadFile(image);
     bytes.back() ^= 0xffU;
     AtomicWrite(image, bytes, true, true);
-    refuse(damaged, "table 't' is damaged");
+    refuse(damaged, "chunk image section 2 checksum mismatch");
 }
 
 // An older chunkdb wrote no chunkdb.manifest. Its directory is not an empty one.

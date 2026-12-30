@@ -530,7 +530,7 @@ void RestartRejectsOlderWal() {
 void StreamedGenesisInventory() {
     Fixture fixture(false);
     for (unsigned i = 0U; i < 512U; ++i) {
-        std::ofstream file(fixture.root / ("artifact-" + std::to_string(i) + std::string(96U, 'x')), std::ios::binary);
+        std::ofstream file(fixture.root / ("chunkdb.artifact-" + std::to_string(i) + std::string(96U, 'x')), std::ios::binary);
         assert(file);
     }
     const ProcessLock lock(fixture.root);
@@ -689,6 +689,8 @@ void MembershipCodec() {
     alone.joined = true;
     Reject([&] { (void)EncodeReplicationMembership(alone, synchronous); }, "the index of its admission");
     alone.admitted = 9U;
+    Reject([&] { (void)EncodeReplicationMembership(alone, synchronous); }, "endpoint");
+    alone.admitted_by = "chunks://a.example:4242/";
     assert(DecodeReplicationMembership(EncodeReplicationMembership(alone, synchronous), nullptr) == alone);
     assert(FoundingMembers(alone).members.empty() && FoundingMembers(alone).index == 0U);
     auto confused = membership;
@@ -700,6 +702,8 @@ void MembershipCodec() {
     alone.joined = false;
     Reject([&] { (void)EncodeReplicationMembership(alone, synchronous); }, "a founder has none");
     alone.admitted = 0U;
+    Reject([&] { (void)EncodeReplicationMembership(alone, synchronous); }, "a founder has none");
+    alone.admitted_by.clear();
     assert(ReplicationMemberDigest(alone) == ReplicationMemberDigest(membership));
     assert(ReplicationMemberDigest(ReadReplicationBootstrap(fixture.bootstrap, "c")) != ReplicationMemberDigest(membership));
 }

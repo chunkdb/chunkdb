@@ -20,7 +20,7 @@ Flag bit 0 marks a section that a reader must understand. A member keeps an unkn
 
 Section 1 is required and belongs to a directory that a bootstrap file made. It has the mode (`u8`: bit 0 for elections, bit 1 for synchronous writes), a member count (`u8`, 1 to 64), and the [member records](#member-record) in ascending member ID. The record of the receiving member has the identity, ID and endpoint of the option itself. At least one member has a vote. A bootstrap file names no identities, so every member derives the same ones: the first 16 bytes of SHA-256 over the ASCII domain `chunkdb bootstrap member v1`, the group ID and the member ID.
 
-Section 2 is required and belongs to a joined member. It has the admitted index (`u64`, at least 2), which is the index of the log entry that added the member. The member shows it to the others until its own log names it. A founder has no such section.
+Section 2 is required and belongs to a joined member. It has the admitted index (`u64`, at least 2), which is the index of the log entry that added the member, and the endpoint of the leader that admitted it (text). The member shows the index to the others until its own log names it. It asks at the endpoint for its place while no member connects to it. A founder has no such section.
 
 The root manifest CRC32 covers the option. An absent option with the bit set means bootstrap is incomplete. The option requires the bit and appears at most once. Bootstrap publishes it after it seals the [genesis cut](replication-genesis.md).
 

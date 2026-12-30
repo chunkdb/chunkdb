@@ -51,7 +51,7 @@ A creator that stops before its decision is durable asks again at the next start
 
 ### Joining
 
-A server with an empty directory asks the leader for a place with `REPLICATION JOIN`. It proves the peer secret first, and it checks the certificate of the leader and gets the proof of the secret back. The leader puts the server as a learner into the log, so a new leader knows it too. A learner counts in no majority, so a server that never arrives costs nothing.
+A server with an empty directory asks the leader for a place with `REPLICATION JOIN`. It proves the peer secret first, and it checks the certificate of the leader and gets the proof of the secret back. The leader puts the server as a learner into the log, so a new leader knows it too. A learner counts in no majority, so a server that never arrives holds up no write. It keeps one of the 64 places of the group until another server takes its member ID.
 The identity is random and belongs to one disk. The server stores it before it asks, so a repeated question finds the same entry. A new disk is a new identity: a member that forgot its vote could otherwise vote twice in one term.
 A new identity takes the member ID of a learner that has been away for an election timeout. A member with a vote keeps its ID until an operator removes it. An empty volume that was mounted by mistake must not take a vote away.
 The answer has the directory manifest and the catalog record, because the tables of all members have the same commit owner. The tables and the users come with a copy of the leader's directory. The entries since the genesis would not do, also if the leader still has all of them, because the founder can have had tables before the first one. So the member takes no entry before the copy.

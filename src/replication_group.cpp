@@ -64,7 +64,7 @@ constexpr std::uint16_t kRequiredSection = 1U;
 // Roster and mode of a directory that a bootstrap file made. A membership
 // without it has elections and synchronous writes.
 constexpr std::uint16_t kBootstrapSection = 1U;
-// The admitted index of a joined member.
+// The admitted index of a joined member, and the endpoint that admitted it.
 constexpr std::uint16_t kAdmissionSection = 2U;
 constexpr std::uint8_t kParticipating = 1U;
 constexpr std::uint8_t kSynchronous = 2U;
@@ -94,8 +94,9 @@ void CheckMembership(const ReplicationMembership& membership) {
     own.name = membership.local_member;
     own.endpoint = membership.endpoint;
     (void)EncodeMemberRecord(own);  // checks them
-    if (membership.joined ? membership.admitted < 2U : membership.admitted != 0U)
+    if (membership.joined ? membership.admitted < 2U : membership.admitted != 0U || !membership.admitted_by.empty())
         Bad("a joined member has the index of its admission, and a founder has none");
+    if (membership.joined) (void)EndpointKey(membership.admitted_by);  // checks it
     if (membership.founders.empty()) return;
     if (membership.joined) Bad("a joined member has no bootstrap roster");
     std::string_view previous;
@@ -343,8 +344,9 @@ std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembershi
     if (membership.joined) {
         WriteLe16(sections, kAdmissionSection);
         WriteLe16(sections, kRequiredSection);
-        WriteLe32(sections, 8U);
+        WriteLe32(sections, static_cast<std::uint32_t>(9U + membership.admitted_by.size()));
         WriteLe64(sections, membership.admitted);
+        PutText(sections, membership.admitted_by);
     }
     sections.insert(sections.end(), membership.unknown.begin(), membership.unknown.end());
     std::vector<std::uint8_t> bytes{kMembershipVersion};
@@ -391,6 +393,7 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
         if (type == kAdmissionSection) {
             MembershipReader admission(content);
             membership.admitted = admission.Number(8U);
+            membership.admitted_by = admission.Text();
             if (!admission.End()) Bad("trailing membership bytes");
             continue;
         }
@@ -708,14 +711,17 @@ std::optional<std::string> FindJoinObstacle(const std::filesystem::path& root) {
     const std::string decision(kReplicationGenesisFileName);
     for (const auto& entry : std::filesystem::directory_iterator(root)) {
         const auto name = entry.path().filename().string();
-        // The temporaries are of a start that published nothing.
-        if (name == decision || name.starts_with(decision + ".tmp.")) continue;
+        if (name == decision) continue;
         // The last two are of a single table, whose creation did not finish. The
         // owner of the new directory would refuse them later.
         if (IsDataDirEntryName(name) || name.starts_with("table.manifest.tmp.") ||
             name.starts_with("chunkdb.index.tmp.")) return name;
     }
     return std::nullopt;
+}
+
+void RemoveUnpublishedDecision(const std::filesystem::path& root) {
+    (void)CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName, /*exclusively_owned=*/true);
 }
 
 void DecideReplicationJoin(const std::filesystem::path& root, const ReplicationJoinDecision& decision) {
@@ -733,7 +739,6 @@ void DecideReplicationJoin(const std::filesystem::path& root, const ReplicationJ
     const auto file = MakeJoinDecision(decision);
     (void)ReadJoinDecision(file);  // checks what the next start has to read
     const auto path = root / kReplicationGenesisFileName;
-    (void)CleanupAtomicTmpArtifacts(path, /*exclusively_owned=*/true);
     const bool admitted = decision.membership.has_value();
     AtomicWrite(path, EncodeDecisionFile(file), true, true, nullptr, nullptr, false, [&] {
             CrashAtFailpoint(admitted ? "CHUNKDB_FAILPOINT_CRASH_REPLICATION_JOIN_BEFORE_ADMISSION_ONCE"

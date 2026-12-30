@@ -401,7 +401,9 @@ void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept {
 bool IsStoreEntryName(const std::string& name) {
     if (StartsWith(name, ".chunkdb.lock") ||
         StartsWith(name, std::string(kStoreManifestFileName) + ".tmp.") ||
-        StartsWith(name, "chunkdb.index.tmp.")) {
+        StartsWith(name, "chunkdb.index.tmp.") ||
+        // A server decides to join a group before it creates anything else.
+        StartsWith(name, std::string(kReplicationGenesisFileName) + ".tmp.")) {
         return false;
     }
     if (name == kStoreManifestFileName || StartsWith(name, "chunkdb.") ||
