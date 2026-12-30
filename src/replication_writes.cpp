@@ -953,7 +953,8 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         if (!await({})) return false;
         auto decoded = DecodeChangeEntry(entry.payload);
         auto scope = ScopeOf(decoded);
-        auto name = decoded.tables.empty() ? std::string() : decoded.tables.front().name;
+        auto name = !decoded.tables.empty() ? decoded.tables.front().name
+            : !decoded.names.empty() ? decoded.names.front().old_name : std::string();
         BeginTableChange(entry, std::move(scope), std::move(name),
             [this, definition = std::move(decoded)](const Mark& mark, std::stop_token stop) {
                 const auto changed = ChangedBy(definition);
@@ -1078,8 +1079,9 @@ void ReplicationWrites::MakeTablesDurable(TableCatalog& catalog, const std::set<
         const auto table = catalog.FindByEpoch(epoch);
         auto lease = table ? table->AcquireForApply() : std::nullopt;
         if (!lease) {
-            // A DROP that the log holds took the table away. It is durable,
-            // so a restart needs none of the table's earlier writes.
+            // A change that the log holds took the table away or gave it
+            // another name. It made the earlier writes durable first, or a
+            // restart needs none of them.
             if (fenced(epoch) || (table && catalog.FindByEpoch(epoch) == table))
                 throw std::runtime_error("table " + (table ? "'" + table->name() + "'" : "of epoch " + StoreIdHex(epoch)) +
                     " closed before its writes were durable");

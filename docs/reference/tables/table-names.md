@@ -10,7 +10,8 @@ CANCEL, KILL CONNECTION or a statement timeout can stop it before it commits to 
 Watches of either table end with INTERNAL `watched table was swapped; watch it again`.
 A consumer that watches the name again sees another epoch, so it resumes by [lineage](../../CHANGE_FEED.md) or rebuilds.
 Each slot of either table is then reached by another name, so its next watch without AFTER starts with resync.
-On Windows, a writer restart finishes an interrupted swap recorded on disk before serving either name.
+On Windows, and in a [replication group](../server/replication-group.md#take-writes-with-a-quorum) whose file system has no directory exchange, a restart finishes an interrupted swap recorded on disk before serving either name.
+A member of a replication group refuses RECOVER TABLE. If a swap or a rename fails there after the group has decided it, the member stops taking part, and its restart finishes the change. The rest of this page describes standalone servers where it names RECOVER TABLE.
 If a swap fails and fences both names, RECOVER TABLE on either name finishes any pending swap and opens that name. Recover the other name separately or restart the writer.
 If only one name stays fenced after the exchange, run RECOVER TABLE for that name.
 Each ordinary table records the name floor, a version above every chunk version either name gave before; its chunks written before the swap report it as their version, and its later writes get higher versions.

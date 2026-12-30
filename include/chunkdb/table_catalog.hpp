@@ -744,12 +744,13 @@ class TableCatalog {
     // `revision` meanwhile.
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
-    // A change of a table, of users or of features, or a DROP with the grants on
-    // its table, from the log of a replication group. Changes nothing where a
-    // restart finds the change done. False if `stop` ended a scan or the wait for
-    // one. The table is then as before.
+    // A change of a table, of table names, of users or of features, with the
+    // grants that go or move with a table, from the log of a replication group.
+    // Changes nothing where a restart finds the change done. False if `stop` ended
+    // a scan or the wait for one. The table is then as before.
     [[nodiscard]] bool ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop = {});
     void ApplyReplicatedUsers(const ChangeEntry& entry);
+    void ApplyReplicatedNames(const ChangeEntry& entry);
     // ENABLE FEATURE on the leader of a group (table_catalog_features.cpp). False
     // if the directory and every table have the feature.
     [[nodiscard]] bool EnableReplicatedFeature(const FeatureDefinition& feature);
@@ -1128,9 +1129,9 @@ class TableCatalog {
     void DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch,
         const ChangeEntry* replicated = nullptr);
     void RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled,
-        std::optional<StoreId> follower_epoch);
+        std::optional<StoreId> follower_epoch, const ChangeEntry* replicated = nullptr);
     void SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
-        std::optional<std::pair<StoreId, StoreId>> follower_epochs);
+        std::optional<std::pair<StoreId, StoreId>> follower_epochs, const ChangeEntry* replicated = nullptr);
     void SyncCatalogNamespace() const;
     // Migrate for a request with steps after it: every step of one table is
     // applied under one migration decision, or none is.

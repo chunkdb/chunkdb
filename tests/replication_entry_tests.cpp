@@ -415,8 +415,8 @@ Bytes UserRecord(const std::string& name) {
 }
 
 // A member stores only what it can apply. Until a statement uses the other
-// parts, that is the change of one table, of users or of features, or a DROP with
-// users.
+// parts, that is the change of one table, of names, of users or of features, or a
+// DROP or a rename with users.
 void MembersStoreOnlyWhatTheyApply() {
     const auto stores = [](const ChangeEntry& entry) {
         const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
@@ -434,7 +434,7 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(!stores(Sample()));
     // Its records are no users.
     for (const auto& part : Parts())
-        if (part.tables.empty() && part.features == 0U) assert(!stores(part));
+        if (part.tables.empty()) assert(stores(part) == (!part.names.empty() || part.features != 0U));
     ChangeEntry users;
     auto& changed = users.users.emplace();
     changed.before = {1U};
@@ -454,6 +454,16 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores(with_drop));
     with_drop.tables = {create};
     assert(!stores(with_drop));
+    // A rename moves grants. A swap leaves them with the names.
+    auto with_names = users;
+    with_names.version_floor = 50U;
+    with_names.names.resize(1U);
+    with_names.names[0].epoch = Epoch(1U);
+    with_names.names[0].old_name = "a";
+    with_names.names[0].new_name = "b";
+    assert(stores(with_names));
+    with_names.names.push_back({.epoch = Epoch(2U), .old_name = "b", .new_name = "a"});
+    assert(!stores(with_names));
     // Another part beside the table.
     for (const auto& part : Parts()) {
         if (!part.tables.empty()) continue;
@@ -487,6 +497,9 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores(features));
     const DirectoryLogEntry enabling{{1U, 1U}, EncodeChangeEntry(features)};
     assert(FeaturesOf(enabling) == kReplicatedFeatures);
+    features.names = Sample().names;
+    assert(!stores(features));
+    features.names.clear();
     features.features = 0U;
     features.users = users.users;
     const DirectoryLogEntry changing{{1U, 1U}, EncodeChangeEntry(features)};

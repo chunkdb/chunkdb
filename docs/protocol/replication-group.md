@@ -80,7 +80,7 @@ A member with the role `joining` answers its users in the same way until its fir
 
 ## Synchronous writes
 
-A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
+A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
 
 These are the complete replies of a member that is not the leader, of a leader without a quorum, of a leader to a session from an earlier term, and of a write that waited longer than `--replication-quorum-timeout-ms`.
 
@@ -104,9 +104,9 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
 | `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
-| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on the table of `COMPACT TOMBSTONES`, `ALTER TABLE` or `DROP TABLE`, or on any table for `ENABLE FEATURE`. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on a table of `COMPACT TOMBSTONES`, `ALTER TABLE`, `DROP TABLE` or `SWAP TABLES`, or on any table for `ENABLE FEATURE`. |
 | `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit, or the records of the users that one statement changes, exceed 20 MiB. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every rename, swap, index, slot and migration statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every index, slot and migration statement, or this member failed and needs a restart. |
 | `INVALID_ARGUMENT reason=member_feature` with `feature` | Not applied. The text of `ENABLE FEATURE` names the voters that have not said in this term that they know the feature, and the learners that do not know it. Start or upgrade them and repeat the statement. |
 | `INVALID_ARGUMENT reason=feature_unavailable` with `feature` | Not applied. A group cannot use this feature. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |

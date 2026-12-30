@@ -657,19 +657,21 @@ std::uint32_t FeaturesOf(const DirectoryLogEntry& entry) {
 }
 
 void RequireApplicable(const ChangeEntry& entry) {
-    if (entry.tables.size() > 1U || !entry.names.empty() || !entry.slots.empty() || entry.migration)
-        Damaged("this version applies only the change of one table, of users and of features");
+    if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) > 1U || !entry.slots.empty() || entry.migration)
+        Damaged("this version applies only the change of one table, of names, of users and of features");
     if (entry.features != 0U) {
-        if (!entry.tables.empty() || entry.users) Damaged("this version enables features only alone");
+        if (!entry.tables.empty() || !entry.names.empty() || entry.users)
+            Damaged("this version enables features only alone");
         // A member without the feature would refuse later entries that need it.
         if (const auto unknown = entry.features & ~kReplicatedFeatures; unknown != 0U)
             Damaged("this version cannot enable the features " + DescribeFeatures({.incompat = unknown}) +
                 " in a group; upgrade this member");
     }
     if (entry.users) {
-        // A DROP takes the grants on its table away.
-        if (!entry.tables.empty() && entry.tables.front().action != ChangeTable::Action::kDrop)
-            Damaged("this version changes users only alone or with a DROP");
+        // A DROP takes the grants on its table away, and a rename moves them.
+        // A swap leaves them with the names.
+        if ((!entry.tables.empty() && entry.tables.front().action != ChangeTable::Action::kDrop) || entry.names.size() > 1U)
+            Damaged("this version changes users only alone, with a DROP or with a rename");
         // A later version can give a user more than this one knows. A member
         // that stored such a record could not apply it.
         try {

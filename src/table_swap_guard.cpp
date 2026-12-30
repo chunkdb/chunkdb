@@ -504,7 +504,6 @@ bool ValidatePendingTableSwap(const std::filesystem::path& root, std::string* pa
     return true;
 }
 
-#ifdef _WIN32
 void SwapTableDirectoriesGuarded(const std::filesystem::path& root,
     const std::array<std::string, 2U>& names, const std::array<StoreId, 2U>& ids, bool& recovery_required) {
     const auto directory = ReadDataDirManifest(root);
@@ -539,6 +538,5 @@ void SwapTableDirectoriesGuarded(const std::filesystem::path& root,
     Complete(root, paths, SwapStep::kMoveSecond);
     recovery_required = false;
 }
-#endif
 
 }  // namespace chunkdb
