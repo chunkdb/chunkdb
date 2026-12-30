@@ -22,6 +22,12 @@ namespace {
 using namespace chunkdb;
 using namespace chunkdb::slot_socket_test;
 
+// The first value of a block, or the reply that came instead.
+std::uint64_t Value(const Reply& reply, const std::source_location& where = std::source_location::current()) {
+    if (reply.items.empty())
+        throw std::runtime_error(std::to_string(where.line()) + ": expected a block, got " + DescribeReply(reply));
+    return Number(reply.items[0], &reply, where);
+}
 std::string Backup(const std::filesystem::path& path) {
     std::string quoted;
     for (const char c : path.string()) { quoted += c; if (c == '\'') quoted += c; }
@@ -619,7 +625,7 @@ void StalledStreamReleasesWorker(bool tls, StalledStreamEnd end) {
         ++staged;
         assert(staged == past_end);
     }
-    assert(Number(admin->Command("GET BLOCK 0 0 FROM t").items.at(0)) == 17U);
+    assert(Value(admin->Command("GET BLOCK 0 0 FROM t")) == 17U);
     Error(admin->Command("BACKUP STREAM"), "BUSY");
     // The competing attempt also reports an abort. Count the active stream
     // separately and keep the hook installed until its cleanup is observable.
@@ -908,7 +914,7 @@ void DiskFullDuringBackupAndRestore() {
         assert(log.restore_path.load(std::memory_order_acquire));
     }
     assert(client->Command("RESTORE TABLE t FROM 'complete' AS recovered").type == '%');
-    assert(Number(client->Command("GET BLOCK 0 0 FROM recovered").items.at(0)) == 7U);
+    assert(Value(client->Command("GET BLOCK 0 0 FROM recovered")) == 7U);
 }
 // DROP TABLE sent while a backup lists and pins its tables waits for it: the
 // backup holds the table, and the drop then removes it.
@@ -960,8 +966,8 @@ void RestoreStatement() {
     assert(Field(reply, "epoch").value == StoreIdHex(harness.catalog->Find("t_restored")->store_id()));
     assert(Field(reply, "epoch").value != old_epoch);
     assert(Number(Field(reply, "files")) > 0U && Number(Field(reply, "bytes")) > 0U);
-    assert(Number(admin->Command("GET BLOCK 0 0 FROM t_restored").items.at(0)) == 7U);
-    assert(Number(admin->Command("GET BLOCK 0 0 FROM t").items.at(0)) == 8U);
+    assert(Value(admin->Command("GET BLOCK 0 0 FROM t_restored")) == 7U);
+    assert(Value(admin->Command("GET BLOCK 0 0 FROM t")) == 8U);
     const auto described = admin->Command("DESCRIBE t_restored");
     assert(Field(described, "epoch").value == Field(reply, "epoch").value);
     const auto slots = harness.catalog->Find("t_restored")->ListFeedSlots();
@@ -1126,12 +1132,12 @@ void SwapStatement() {
 
     auto txn = harness.Connect();
     txn->Ok("BEGIN");
-    assert(Number(txn->Command("GET BLOCK 0 0 FROM t").items.at(0)) == 8U);
+    assert(Value(txn->Command("GET BLOCK 0 0 FROM t")) == 8U);
     auto baseline = harness.Connect();
     baseline->Ok("BEGIN READ ONLY");
     const auto snapshot = baseline->Command("DESCRIBE t");
     assert(Field(snapshot, "epoch").value == live && Number(Field(snapshot, "revision")) == acked);
-    assert(Number(baseline->Command("GET BLOCK 0 0 FROM t").items.at(0)) == 8U);
+    assert(Value(baseline->Command("GET BLOCK 0 0 FROM t")) == 8U);
     admin->Ok("SWAP TABLES t, t_restored");
     Error(txn->Command("SET BLOCK 0 0 IN t n = 9"), "CONFLICT");
     txn->Ok("ROLLBACK");
@@ -1142,8 +1148,8 @@ void SwapStatement() {
     Error(publish, "CONFLICT");
     assert(publish.value.find("reason=table_changed") != std::string::npos);
     assert(Field(admin->Command("DESCRIBE t_restored"), "epoch").value == live);
-    assert(Number(admin->Command("GET BLOCK 0 0 FROM t").items.at(0)) == 7U);
-    assert(Number(admin->Command("GET BLOCK 0 0 FROM t_restored").items.at(0)) == 8U);
+    assert(Value(admin->Command("GET BLOCK 0 0 FROM t")) == 7U);
+    assert(Value(admin->Command("GET BLOCK 0 0 FROM t_restored")) == 8U);
 
     // Each name now reaches another table's slot, so a watch without AFTER
     // resyncs, until the consumer acknowledges a change after the resync.
@@ -1194,9 +1200,9 @@ void SwapStatement() {
     admin->Ok("CREATE USER reader VERIFIER '" + verifier + "'");
     admin->Ok("GRANT READ ON t TO reader");
     Client reader(harness.port, false); reader.Login("reader", "pw");
-    assert(Number(reader.Command("GET BLOCK 0 0 FROM t").items.at(0)) == 8U);
+    assert(Value(reader.Command("GET BLOCK 0 0 FROM t")) == 8U);
     user.Ok("SWAP TABLES t, t_restored");
-    assert(Number(reader.Command("GET BLOCK 0 0 FROM t").items.at(0)) == 7U);
+    assert(Value(reader.Command("GET BLOCK 0 0 FROM t")) == 7U);
     Error(reader.Command("GET BLOCK 0 0 FROM t_restored"), "NO_TABLE");
 }
 // ALTER TABLE ... RENAME TO keeps the epoch and the slot position under the
@@ -1218,13 +1224,13 @@ void RenameStatement() {
 
     auto txn = harness.Connect();
     txn->Ok("BEGIN");
-    assert(Number(txn->Command("GET BLOCK 1 1 FROM r").items.at(0)) == 3U);
+    assert(Value(txn->Command("GET BLOCK 1 1 FROM r")) == 3U);
     admin->Ok("ALTER TABLE r RENAME TO r_old");
     Error(txn->Command("SET BLOCK 0 0 IN r n = 9"), "CONFLICT");
     txn->Ok("ROLLBACK");
     Error(admin->Command("DESCRIBE r"), "NO_TABLE");
     assert(Field(admin->Command("DESCRIBE r_old"), "epoch").value == epoch);
-    assert(Number(admin->Command("GET BLOCK 1 1 FROM r_old").items.at(0)) == 3U);
+    assert(Value(admin->Command("GET BLOCK 1 1 FROM r_old")) == 3U);
     // The slot is reached by its new name at its saved position, without resync.
     assert(Start(watcher->Command("WATCH r_old SLOT 'consumer'")) == std::make_pair(epoch, acked));
     const auto after = Number(admin->Command("SET BLOCK 1 1 IN r_old n = 4"));
