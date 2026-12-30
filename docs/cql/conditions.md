@@ -4,7 +4,7 @@ WHERE keeps only present blocks for which the condition is true in GET AREA, GET
 
 [Area writes](../reference/chunks/area-writes.md) without WHERE affect present blocks. DELETE with WHERE also visits only present blocks. SET with WHERE creates a block at each absent position where the condition is true. Use `WHERE NOT EXISTS` to fill gaps.
 
-For a rectangular GET BLOCKS WHERE covering more than 16 chunks, a session with `block_value_lookup=true` needs a usable index or ALLOW SCAN. Without ALLOW SCAN, the server returns INVALID_ARGUMENT if no index qualifies (`reason=no_index`), the index is unavailable (`reason=index_unavailable`), or the plan exceeds a page bound (`reason=index_candidate_limit`). See [Rectangular block selections](../reference/chunks/chunk-statements.md#arguments).
+For a rectangular GET BLOCKS WHERE covering more than 16 chunks, a session with `block_value_lookup=true` needs a usable index or ALLOW SCAN. Without ALLOW SCAN, the server returns INVALID_ARGUMENT if no index qualifies (`reason=no_index`), the index is unavailable (`reason=index_unavailable`), or the plan exceeds a page bound (`reason=index_candidate_limit`). See [Rectangular block selections](../reference/chunks/chunk-statements.md#arguments). Put [EXPLAIN](../reference/blocks/explain.md) in front of a read to see its plan first.
 
 Use boolean values, EXISTS, comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`), IS [NOT] NULL, [NOT] BETWEEN, or [NOT] IN with a list of literals or parameters. Combine conditions with NOT, AND, and OR in that precedence order, or use parentheses. Values can use `+`, `-`, `*`, `/`, `%`, and unary minus.
 

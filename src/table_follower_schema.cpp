@@ -11,7 +11,9 @@
 #include "replication_push.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
+#include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "user_registry.hpp"
 
 namespace chunkdb {
 namespace {
@@ -86,6 +88,16 @@ bool TableCatalog::PublishReplicatedIndex(const std::shared_ptr<Table>& table, c
     return true;
 }
 
+void TableCatalog::ApplyReplicatedUsers(const ChangeEntry& entry) {
+    const std::lock_guard operations(operations_mutex_);
+    DecidedUsersChange change(config_.data_dir, users_.get());
+    change.Plan(UsersPatchOf(entry.users.value()));
+    (void)ReplicationWrites::DecideDefinition({}, entry);
+    change.Publish();
+    LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated users changed",
+        {{"users", std::to_string(entry.users->users.size())}});
+}
+
 bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop) {
     using Action = ChangeTable::Action;
     RequireApplicable(entry);
@@ -94,6 +106,10 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         // of a name that this change frees.
         const std::lock_guard operations(operations_mutex_);
         RaiseVersionFloor(entry.version_floor);
+    }
+    if (entry.tables.empty()) {
+        ApplyReplicatedUsers(entry);
+        return true;
     }
     const auto& change = entry.tables.front();
     if (change.action == Action::kCreate) {
@@ -109,7 +125,13 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
     if (change.action == Action::kDrop) {
         ThrowIfFenced(change.name);
         const auto table = Find(change.name);
-        if (table && table->store_id() == change.epoch) Drop(change.name);
+        if (table && table->store_id() == change.epoch) {
+            const auto topology = LockTopologyShared(StatementStopToken());
+            DropAdmitted(change.name, nullptr, false, std::nullopt, &entry);
+        } else if (entry.users) {
+            // A restart after the table went and before its grants.
+            ApplyReplicatedUsers(entry);
+        }
         return true;
     }
 

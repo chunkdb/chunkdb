@@ -47,6 +47,8 @@
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "crypto.hpp"
+#include "users.hpp"
 #include "txn_history.hpp"
 #include "wal_replay.hpp"
 #include "populated_index_format.hpp"
@@ -1404,7 +1406,10 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 Report(counters, false, "replication_inventory_pending", replication_inventory_path,
                     "genesis inventory requires a managed server start to finish publication");
             } else if (written) {
-                chunkdb::CheckReplicatedHistory(*manifest->replication_membership, *log);
+                const auto users = chunkdb::CheckReplicatedHistory(*manifest->replication_membership, *log);
+                const auto stored = chunkdb::ReadUsersFileImage(data_dir);
+                if (users && (!stored || chunkdb::crypto::Sha256Of(*stored) != *users))
+                    throw std::runtime_error("chunkdb.users differs from the users that the log names");
                 // The marker stays in place, so only one above the applied
                 // position means unfinished work.
                 if (chunkdb::ReadChangeMarker(data_dir, manifest->data_dir_id, *log))

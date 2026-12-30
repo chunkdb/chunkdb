@@ -31,7 +31,7 @@ UserConnectionTicket::~UserConnectionTicket() {
     if (state_->live.load(std::memory_order_acquire)) --state_->connections;
 }
 
-UserPublication UserRegistry::PreparePublication(std::shared_ptr<const Users> next) const {
+UserPublication UserRegistry::PreparePublication(std::shared_ptr<const Users> next, bool installed) const {
     std::shared_ptr<const Users> before;
     std::shared_ptr<const UserAdmissionMap> old;
     {
@@ -43,17 +43,25 @@ UserPublication UserRegistry::PreparePublication(std::shared_ptr<const Users> ne
     UserPublication result;
     result.users = std::move(next);
     result.admissions = entries;
+    const auto add = [&](const std::string& name, const User& user) {
+        entries->emplace(name, UserAdmissionEntry{std::make_shared<UserAdmissionState>(NewIncarnation(), user, admission_clock_)});
+    };
     for (const auto& [name, user] : result.users->users) {
         if (user.statements_per_sec > kMaxUserStatementsPerSecond)
             throw std::invalid_argument("statements_per_sec exceeds the admission history bound");
         const auto existing = old ? old->find(name) : UserAdmissionMap::const_iterator{};
         if (!old || existing == old->end()) {
-            entries->emplace(name, UserAdmissionEntry{std::make_shared<UserAdmissionState>(NewIncarnation(), user, admission_clock_)});
+            add(name, user);
+            continue;
+        }
+        const auto& previous = before->users.at(name);
+        if (installed && !HoldsVerifier(user, previous.verifier) &&
+            !(previous.added_verifier.has_value() && HoldsVerifier(user, *previous.added_verifier))) {
+            add(name, user);
             continue;
         }
         auto state = existing->second.state;
         auto entry = existing->second;
-        const auto& previous = before->users.at(name);
         // A login checked against a verifier the user no longer has, or
         // against the previous binding requirement, must not take a ticket.
         // Adding a verifier keeps those a login was checked against.
@@ -82,7 +90,9 @@ UserPublication UserRegistry::PreparePublication(std::shared_ptr<const Users> ne
         result.updates.push_back(std::move(update));
     }
     if (old) for (const auto& [name, entry] : *old) {
-        if (!result.users->users.contains(name)) result.updates.push_back(UserAdmissionUpdate{.state = entry.state, .retire = true});
+        const auto now = entries->find(name);
+        if (now == entries->end() || now->second.state != entry.state)
+            result.updates.push_back(UserAdmissionUpdate{.state = entry.state, .retire = true});
     }
     auto rights = std::make_shared<UserRightsView>();
     for (const auto& [name, user] : result.users->users) {

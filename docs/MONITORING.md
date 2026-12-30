@@ -90,7 +90,7 @@ chunkdb_exporter --check read --uri chunks://probe@a.example:4242/ --password-fi
 ready for reads: group member, state bootstrapped, role follower
 ```
 
-Create a user for it. It needs no right. Create it before you bootstrap a group, because a group refuses later changes of users.
+Create a user for it. It needs no right. In a group, create it on the leader, and every member has it.
 
 ```sh
 chunk-cli --uri "$CHUNKDB_URI" --new-password-file probe.password "CREATE USER probe PASSWORD"

@@ -271,9 +271,10 @@ void ABackupHasWholeTransactions() {
     // The value of both tables by log index.
     std::map<std::uint64_t, std::uint64_t> expected;
     const auto commit = [&](std::uint64_t n) {
-        Expect(s.Run("BEGIN"), "+OK\r\n");
-        for (const std::string table : {"t", "other"})
-            Expect(s.Run("SET BLOCK 0 0 IN " + table + " n = " + std::to_string(n)), "_\r\n");
+        const auto value = std::to_string(n);
+        // A backup beside it may hold a table while the transaction begins.
+        txn_test::BeginWithWrites([&] { return s.Run("BEGIN"); }, [&](const std::string& line) { return s.Run(line); },
+            {"SET BLOCK 0 0 IN t n = " + value, "SET BLOCK 0 0 IN other n = " + value});
         ExpectPart(group.Write(0U, 1U, s, "COMMIT"), "versions");
         expected.emplace(group[0].Status().committed.index, n);
         group.CatchUp(0U, 1U);

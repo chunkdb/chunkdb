@@ -306,7 +306,7 @@ CommandEngine::CommandEngine(
     if (config_.users) {
         if (!std::filesystem::equivalent(config_.users->data_dir(), catalog_->data_dir()))
             throw std::invalid_argument("users belong to another data directory");
-        config_.users->SetMigrationHealth(catalog_->migration_health());
+        catalog_->AttachUsers(config_.users);
     }
     if (config_.max_auth_failures == 0) {
         throw std::invalid_argument("max_auth_failures must be > 0");
@@ -327,16 +327,11 @@ CommandEngine::CommandEngine(
         [this](const CatalogScope& scope) { return ReadCatalog(scope); }, catalog_->feed_buffer_bytes(),
         std::make_unique<CatalogClock>(catalog_->data_dir(), mode, [this] { return CatalogDigest(); }));
     if (const auto* group = catalog_->replication_group(); group && group->writes) {
-        // Definitions that another member decided reach the catalog watches
-        // of this one too.
-        group->writes->ObserveDefinitions(this, [feed = catalog_feed_](const std::string& table, bool before) {
-            if (before) {
-                feed->Begin();
-                return;
-            }
-            CatalogScope scope{.tables = {}, .all_tables = table.empty()};
-            if (!table.empty()) scope.tables.push_back(table);
-            feed->Refresh(scope, {});
+        // Definitions and users that another member decided reach the catalog
+        // watches of this one too.
+        group->writes->ObserveDefinitions(this, [feed = catalog_feed_](const ChangedDefinitions& changed, bool before) {
+            if (before) feed->Begin();
+            else feed->Refresh(CatalogScope{.tables = changed.tables, .all_tables = changed.all}, {});
         });
     }
 }
@@ -1463,6 +1458,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         {"block_value_lookup"},
         {"channel_binding", 9},
         {"connection_controls", 7},
+        {"explain"},
         {"failover"},
         {"feed_progress", 3},
         {"feed_transactions"},

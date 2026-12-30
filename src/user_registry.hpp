@@ -139,15 +139,17 @@ class UserRegistry {
     // Readers do not wait for it. An empty function takes the step away.
     using Decide = std::function<void(const UsersPatch&)>;
     void SetDecide(Decide decide);
-    // Makes a change that is already decided, without `decide`. Does nothing
-    // when the file has it already. Throws like ApplyUsersPatch.
-    void Apply(const UsersPatch& patch);
+    // Reads the file again after an installed directory replaced it. A user
+    // that has no verifier in common with the one of its name before can be
+    // another one, so its connections end like those of a dropped user.
+    void Reload();
     [[nodiscard]] const std::filesystem::path& data_dir() const noexcept { return data_dir_; }
     void SetMigrationHealth(std::shared_ptr<MigrationHealth> health);
     void SetMigrationTestHook(MigrationTestHook* hook) noexcept { test_hook_.store(hook, std::memory_order_release); }
 
   private:
     friend class TableCatalog;
+    friend class DecidedUsersChange;
     friend struct UserRegistryTestAccess;
     std::atomic<MigrationTestHook*> test_hook_{nullptr};
     std::shared_ptr<MigrationHealth> migration_health_;
@@ -178,8 +180,8 @@ class UserRegistry {
     // What publishing `next` changes besides it: admission state, the
     // incarnation of each user and the rights view. Prepared under mutex_
     // before anything changes, so a failure leaves users, file and view as
-    // they were.
-    [[nodiscard]] UserPublication PreparePublication(std::shared_ptr<const Users> next) const;
+    // they were. With `installed`, see Reload.
+    [[nodiscard]] UserPublication PreparePublication(std::shared_ptr<const Users> next, bool installed = false) const;
     // Under mutex_: makes `next` visible. The caller moves the generation
     // past it and marks `wakes` changed. It runs after the durable decision,
     // so it cannot fail: PreparePublication allocated everything it needs.
@@ -208,6 +210,40 @@ class UserRegistry {
     std::shared_ptr<const RightsView> rights_;
     std::mutex listeners_mutex_;
     std::vector<std::weak_ptr<const std::function<void()>>> listeners_;
+};
+
+// A change of the users that is one part of a decided change of the directory:
+// first its plan, then the decision of the caller, then Publish. It works on the
+// open registry, or on the file alone while there is none, as at a start. From
+// the constructor on the registry takes no other change.
+class DecidedUsersChange {
+  public:
+    // `registry` may be null and outlives this object.
+    DecidedUsersChange(std::filesystem::path data_dir, UserRegistry* registry);
+    DecidedUsersChange(const DecidedUsersChange&) = delete;
+    DecidedUsersChange& operator=(const DecidedUsersChange&) = delete;
+
+    // Plans what `change` makes of the users. Nothing if it leaves them as they
+    // are, and then there is nothing to publish.
+    [[nodiscard]] std::optional<UsersPatch> Plan(const std::function<void(Users&)>& change);
+    // Plans a change that is decided already. Throws like ApplyUsersPatch. When
+    // the file has the change, it is durable afterwards.
+    void Plan(const UsersPatch& patch);
+    // Replaces the file and shows the planned users.
+    void Publish();
+
+  private:
+    void Take(Users next, std::vector<std::uint8_t> image);
+
+    const std::filesystem::path data_dir_;
+    UserRegistry* const registry_;
+    // Declared before `lock_`: runs the callbacks once it is released.
+    UserRegistry::Wakes wakes_;
+    std::unique_lock<StatementMutex> lock_;
+    std::vector<std::uint8_t> image_;
+    std::optional<UserRegistry::Planned> planned_;
+    // Without a registry.
+    std::optional<std::vector<std::uint8_t>> next_image_;
 };
 
 // Whether one logged-in user still has the rights for a table, replication,

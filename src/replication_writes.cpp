@@ -27,6 +27,7 @@
 #include "store_manifest.hpp"
 #include "txn_block_deltas.hpp"
 #include "txn_requests.hpp"
+#include "users.hpp"
 #include "wal_replay.hpp"
 #include "wal_writer.hpp"
 
@@ -67,6 +68,8 @@ struct AppliedDefinition {
 };
 thread_local const AppliedDefinition* applying_definition = nullptr;
 
+thread_local const std::function<void()>* stage_check = nullptr;
+
 // Follows its epoch, because a later change can have given it another name.
 // The name in the entry only finds it faster.
 std::shared_ptr<Table> FindTable(const TableCatalog& catalog, const std::string& name, const StoreId& epoch) {
@@ -74,17 +77,18 @@ std::shared_ptr<Table> FindTable(const TableCatalog& catalog, const std::string&
     return table && table->store_id() == epoch ? table : catalog.FindByEpoch(epoch);
 }
 
-// The names whose definitions an entry changes. An empty one stands for all of
-// them.
-std::set<std::string> ChangedNames(const ChangeEntry& entry) {
+ChangedDefinitions ChangedBy(const ChangeEntry& entry) {
     std::set<std::string> names;
     for (const auto& table : entry.tables) names.insert(table.name);
     for (const auto& name : entry.names) {
         names.insert(name.old_name);
         names.insert(name.new_name);
     }
-    if (names.empty()) names.emplace();
-    return names;
+    ChangedDefinitions changed;
+    changed.tables.assign(names.begin(), names.end());
+    // A slot names its table by epoch only.
+    changed.all = !entry.slots.empty() || entry.features != 0U;
+    return changed;
 }
 
 // Cuts the native WAL of one chunk at its first invalid frame. Ordinary
@@ -148,6 +152,9 @@ ReplicationWriteRefused::ReplicationWriteRefused(std::string_view reason, std::s
           : reason == "no_quorum" ? "the group has no quorum for it now"
           : "managed replication has fenced writes")),
       reason_(reason), leader_(std::move(leader)), endpoint_(std::move(endpoint)) {}
+
+StageCheck::StageCheck(const std::function<void()>& check) noexcept : previous_(std::exchange(stage_check, &check)) {}
+StageCheck::~StageCheck() { stage_check = previous_; }
 
 bool WriteGate::Enter(std::stop_token stop, std::optional<Clock::time_point> deadline) {
     std::unique_lock lock(mutex_);
@@ -288,6 +295,37 @@ void ReplicationWrites::RequireLeader(std::uint64_t session_term) const {
     Refuse("no_quorum");
 }
 
+void ReplicationWrites::ConfirmLeadership(std::uint64_t session_term) {
+    // Background work answers nobody, and it must not ask the election.
+    if (background_writer) return;
+    if (stage_check != nullptr) (*stage_check)();
+    const auto read = election_->RequestRead();
+    if (!read.refusal.empty() || read.term != session_term) {
+        RequireLeader(session_term);
+        Refuse("stale_term");
+    }
+    struct Waiting {
+        explicit Waiting(std::atomic<std::size_t>& waiting) noexcept : count(waiting) { count.fetch_add(1U); }
+        ~Waiting() { count.fetch_sub(1U); }
+        Waiting(const Waiting&) = delete;
+        Waiting& operator=(const Waiting&) = delete;
+        std::atomic<std::size_t>& count;
+    };
+    const Waiting waiting(confirming_);
+    const auto stop = StatementStopToken();
+    const auto deadline = Clock::now() + options_.quorum_timeout;
+    const auto leads = [&](const ElectionProgress& progress) {
+        return progress.enabled && progress.leading && progress.term == read.term;
+    };
+    auto progress = election_->Progress();
+    while (leads(progress) && progress.reads < read.round && !stop.stop_requested() && Clock::now() < deadline)
+        progress = election_->WaitForProgress(progress, deadline, stop);
+    if (leads(progress) && progress.reads >= read.round) return;
+    CheckStatementCancellation();
+    if (!leads(progress)) RequireLeader(session_term);
+    Refuse("no_quorum");
+}
+
 std::size_t ReplicationWrites::Pending() const {
     std::lock_guard lock(mutex_);
     return pending_.size();
@@ -355,7 +393,11 @@ std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGrou
     ManagedCommit commit{.tables = std::move(tables), .deadline = Clock::now() + remaining, .request = request,
         .session_term = session_term, .claims = claims};
     ChunkStore::StageManagedCommit(*this, commit);
-    if (!commit.pending) return std::nullopt;
+    if (!commit.pending) {
+        hold.Release();
+        ConfirmLeadership(session_term);
+        return std::nullopt;
+    }
     // The entry owns the claims now, whatever this statement does.
     hold.active = false;
     Await(*commit.pending);
@@ -363,8 +405,8 @@ std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGrou
     return std::move(commit.decision);
 }
 
-ReplicationWrites::ClaimHold::~ClaimHold() {
-    if (!active) return;
+void ReplicationWrites::ClaimHold::Release() noexcept {
+    if (!std::exchange(active, false)) return;
     std::lock_guard lock(owner.mutex_);
     owner.claims_.Leave(*request);
 }
@@ -451,6 +493,7 @@ std::shared_ptr<PendingWrite> ReplicationWrites::StagePayload(std::vector<std::u
     pending->exclusive = exclusive;
     if (request) pending->request.emplace(request->user, std::string(request->id.begin(), request->id.end()));
 
+    if (stage_check != nullptr) (*stage_check)();
     // From here a stop cannot say "not applied".
     EnterStatementDecision();
     std::unique_lock lock(mutex_);
@@ -663,9 +706,9 @@ void ReplicationWrites::ObserveDefinitions(const void* owner, DefinitionObserver
     else observers_.erase(owner);
 }
 
-void ReplicationWrites::NotifyDefinitions(const std::string& table, bool before) {
+void ReplicationWrites::NotifyDefinitions(const ChangedDefinitions& changed, bool before) {
     std::lock_guard lock(observers_mutex_);
-    for (const auto& item : observers_) item.second(table, before);
+    for (const auto& item : observers_) item.second(changed, before);
 }
 
 ReplicationWrites::Turn::~Turn() {
@@ -733,18 +776,23 @@ WriteGate::Hold ReplicationWrites::EnterExclusive() {
 
 void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change) {
     RequireLeader(session_term);
-    const auto exclusive = EnterExclusive();
+    auto exclusive = EnterExclusive();
     Turn turn(*this, session_term);
-    const DefinitionScope scope(turn);
-    try {
-        change();
-    } catch (const std::exception&) {
-        turn.Finish(std::current_exception());
-        // The group has the change. Only this member failed to make it.
-        if (turn.taken()) ThrowUnknown(false, "storage");
-        throw;
+    {
+        const DefinitionScope scope(turn);
+        try {
+            change();
+        } catch (const std::exception&) {
+            turn.Finish(std::current_exception());
+            // The group has the change. Only this member failed to make it.
+            if (turn.taken()) ThrowUnknown(false, "storage");
+            throw;
+        }
     }
     turn.Finish(nullptr);
+    if (turn.taken()) return;
+    exclusive.Release();
+    ConfirmLeadership(session_term);
 }
 
 bool ReplicationWrites::AwaitTableChange(std::stop_token stop) {
@@ -912,19 +960,16 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         auto name = decoded.tables.empty() ? std::string() : decoded.tables.front().name;
         BeginTableChange(entry, std::move(scope), std::move(name),
             [this, definition = std::move(decoded)](const Mark& mark, std::stop_token stop) {
-                const auto names = ChangedNames(definition);
-                const auto notify = [&](bool before) {
-                    for (const auto& changed : names) NotifyDefinitions(changed, before);
-                };
-                notify(true);
+                const auto changed = ChangedBy(definition);
+                NotifyDefinitions(changed, true);
                 bool done = false;
                 try {
                     done = ApplyDefinition(catalog_, definition, mark, std::move(stop));
                 } catch (const std::exception&) {
-                    notify(false);
+                    NotifyDefinitions(changed, false);
                     throw;
                 }
-                notify(false);
+                NotifyDefinitions(changed, false);
                 return done;
             });
     } else if (maintenance && maintenance->chunks.empty()) {
@@ -1216,7 +1261,7 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
     std::uint64_t session_term) {
     RequireLeader(session_term);
     (void)SweepTable(table, session_term);
-    const auto exclusive = EnterExclusive();
+    auto exclusive = EnterExclusive();
     Turn turn(*this, session_term);
     const auto decide = [&](ChunkStore& store, std::uint64_t completed) {
         MaintenanceEntry entry{.epoch = store.store_id(), .name = table->name(),
@@ -1229,14 +1274,18 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
         });
         return std::pair(entry.before, entry.revision);
     };
+    std::uint64_t floor = 0U;
     try {
-        const auto floor = catalog_.CompactTableTombstones(table, before, std::nullopt, decide).value();
-        turn.Finish(nullptr);
-        return floor;
+        floor = catalog_.CompactTableTombstones(table, before, std::nullopt, decide).value();
     } catch (const std::exception&) {
         turn.Finish(std::current_exception());
         throw;
     }
+    turn.Finish(nullptr);
+    if (turn.taken()) return floor;
+    exclusive.Release();
+    ConfirmLeadership(session_term);
+    return floor;
 }
 
 std::shared_ptr<const DirectoryCopy> ReplicationWrites::RequestCopy(std::uint64_t term, std::uint64_t index) {
@@ -1366,6 +1415,7 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
         if (!CreateOwnerOnlyDirectory(copy->directory)) throw std::runtime_error("the directory copy already exists");
         std::optional<DirectoryLogSnapshot> boundary;
         RetainedCommits commits;
+        std::vector<std::uint8_t> users;
         std::uint64_t version_floor = 0U;
         {
             const auto cut = CutForCopy([&](DirectoryLogPosition position) {
@@ -1375,6 +1425,9 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
                 commits.last_txn = catalog_.last_txn_.load();
                 commits.requests = catalog_.Requests().Records();
                 ReadDirectoryRecords(root, &commits);
+                // No change of users runs at a cut, so the file is that of its
+                // entry. The record of the boundary has its digest.
+                users = ReadUsersFileImage(root).value();
                 version_floor = catalog_.version_floor_;
             });
             options.private_copy = true;
@@ -1393,7 +1446,7 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
             copy->records.tree = DescribeReplicationTree(tables, sink);
         }, false, false, nullptr, nullptr, false);
         copy->snapshot = EncodeReplicationSnapshot(root, membership, *boundary,
-            {.records = copy->records, .version_floor = version_floor}, ReadTableNamespace(tables), &commits);
+            {.records = copy->records, .version_floor = version_floor}, ReadTableNamespace(tables), users, &commits);
         copy->digest = crypto::Sha256Of(copy->snapshot);
         LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "copied the directory for a member behind the log",
             {{"index", std::to_string(copy->position.index)},

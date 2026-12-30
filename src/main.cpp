@@ -701,7 +701,7 @@ int main(int argc, char** argv) {
             std::copy(secret_bytes.begin(), secret_bytes.end(), secret.begin());
             engine_config.users =
                 std::make_shared<chunkdb::UserRegistry>(store_config.data_dir, std::move(first_admin), secret,
-                    catalog->access_mode() == chunkdb::AccessMode::kReadOnly || catalog->replication_group() != nullptr);
+                    catalog->access_mode() == chunkdb::AccessMode::kReadOnly);
         }
         if (audit_log_path.has_value()) {
             engine_config.audit = std::make_shared<chunkdb::AuditLog>(*audit_log_path);
@@ -735,7 +735,7 @@ int main(int argc, char** argv) {
             election_workers = chunkdb::StartElectionWorkers(*catalog->replication_group(), peer_credentials, store_config.data_dir,
                 [&](const auto& source, auto& snapshot, const auto& stage) {
                     try {
-                        catalog->InstallElectionDirectory(source, snapshot, stage, *engine_config.users);
+                        catalog->InstallElectionDirectory(source, snapshot, stage);
                     } catch (const std::exception&) {
                         // Statements are fenced now. Only a restart recovers.
                         if (catalog->replication_group()->RecoveryRequired()) {

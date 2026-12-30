@@ -32,7 +32,7 @@ Put the preferred indexed comparison first in a top-level AND. The first usable 
 
 A text or bytes prefix index can serve `label = 'apple'` or a bytewise range such as `label >= 'app' AND label < 'apq'`. Bounds reaching the declared prefix length can share a key with other values, so the condition compares the full value for each candidate. Rows that share a truncated key use chunk coordinates and local block order within that key.
 
-An OR or NOT around the whole condition, IS NULL, `<>`, and computations on the indexed operand do not select an index. A condition with potentially failing integer arithmetic uses a scan so it reports evaluation errors even on rows an index would skip. ALLOW SCAN permits the fallback wherever a usable index is absent. The server still chooses an eligible index.
+An OR or NOT around the whole condition, IS NULL, `<>`, and computations on the indexed operand do not select an index. A condition with potentially failing integer arithmetic uses a scan so it reports evaluation errors even on rows an index would skip. ALLOW SCAN permits the fallback wherever a usable index is absent. The server still chooses an eligible index. [EXPLAIN](explain.md) shows which index a read uses, or why it needs a scan.
 
 BEGIN and BEGIN READ ONLY can use an index. A lookup sees the transaction's snapshot and its own staged changes, including deletions. A read-only server serves eligible queries from manifest-listed index runs when they cover the chunk state visible on disk. If they lag, a writer checkpoint can make the index usable while the reader stays open.
 
