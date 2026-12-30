@@ -31,7 +31,7 @@ using Clock = std::chrono::steady_clock;
 
 // For a connection to the leader with the snapshot metadata, and for each piece.
 constexpr std::chrono::seconds kSourceTimeout{30};
-// For the connection, the login and the answer to a probe.
+// For the connection, the login and the answer to a probe or to a request to join.
 constexpr std::chrono::seconds kProbeTimeout{5};
 constexpr std::size_t kMaxControlReplyBytes = 65536U;
 
@@ -420,6 +420,34 @@ ReplicationProbeAnswer ProbeReplicationPeer(const std::string& endpoint, const R
         answer.endpoint = endpoint;
         answer.failure = error.what();
         return answer;
+    }
+}
+
+ReplicationJoinAnswer JoinReplicationGroup(const std::string& endpoint, const ReplicationJoinRequest& request,
+    const ReplicationPeerCredentials& credentials, std::stop_token stop) {
+    using State = ReplicationJoinAnswer::State;
+    const auto failed = [](State state, const std::exception& error) {
+        ReplicationJoinAnswer answer;
+        answer.state = state;
+        answer.detail = error.what();
+        return answer;
+    };
+    try {
+#ifdef _WIN32
+        const WinsockSession sockets;
+#endif
+        const auto deadline = Clock::now() + kProbeTimeout;
+        // An admission has the directory manifest, which can be larger than any
+        // other control reply.
+        ChunkConnection peer(PeerOptions(endpoint, credentials, kReplicationPieceBytes + kMaxControlReplyBytes),
+            deadline, stop);
+        try {
+            return ReadJoinReply(QueryPeer(peer, ReplicationJoinStatement(request), deadline, stop));
+        } catch (const ServerReplyError& error) {
+            return failed(State::kRefused, error);
+        }
+    } catch (const std::exception& error) {
+        return failed(State::kFailed, error);
     }
 }
 

@@ -26,6 +26,11 @@ struct ReplicationPeerCredentials {
 [[nodiscard]] ReplicationProbeAnswer ProbeReplicationPeer(const std::string& endpoint,
     const ReplicationPeerCredentials& credentials, std::stop_token stop);
 
+// Asks the member at `endpoint` for a place in its group. What goes wrong is in
+// the answer.
+[[nodiscard]] ReplicationJoinAnswer JoinReplicationGroup(const std::string& endpoint,
+    const ReplicationJoinRequest& request, const ReplicationPeerCredentials& credentials, std::stop_token stop);
+
 // Installs a complete directory from the elected leader, with a stager that
 // fetches its tables.
 using ElectionDirectoryInstall = std::function<void(const ElectionDirectory&, ReceivedSnapshot&,

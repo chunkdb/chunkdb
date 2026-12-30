@@ -50,6 +50,11 @@ class UserRegistry {
     // Users in memory alone, for a server that waits for its replication group.
     // They belong to no directory, and every change is refused.
     explicit UserRegistry(Users users);
+    // The registry of a joined member before its first copy. The directory has no
+    // users file yet, and none is made: the copy brings the one of the group.
+    // Until Reload reads that, `first` are in memory alone and nothing can change
+    // them.
+    UserRegistry(std::filesystem::path data_dir, Users first);
 
     [[nodiscard]] std::optional<User> Find(const std::string& name) const;
     // A user with its incarnation: a number assigned when the registry
@@ -148,7 +153,8 @@ class UserRegistry {
     // Readers do not wait for it. An empty function takes the step away.
     using Decide = std::function<void(const UsersPatch&)>;
     void SetDecide(Decide decide);
-    // Reads the file again after an installed directory replaced it. A user
+    // Reads the file again after an installed directory replaced it, or for the
+    // first time after the first copy of a joined member. A user
     // that has no verifier in common with the one of its name before can be
     // another one, so its connections end like those of a dropped user.
     void Reload();
@@ -203,6 +209,8 @@ class UserRegistry {
 
     const std::filesystem::path data_dir_;
     const bool read_only_;
+    // Set while there is no users file. Cleared under mutex_.
+    std::atomic<bool> without_file_{false};
     const UserAdmissionClock admission_clock_;
     mutable StatementMutex mutex_;
     Users users_;

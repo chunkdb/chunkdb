@@ -30,14 +30,37 @@ chunkdb_server --data-dir ./member-a --replication-create --replication-member a
   --admin-user admin --admin-password-file ./admin-password
 ```
 
-- If a listed server is in a group, this one creates none. It stops with an error if its directory has tables. Without tables it goes on waiting, because a server cannot join a group over the network yet.
+- If a listed server is in a group, this one creates none and [joins that group](#join-a-group). It stops with an error if its directory is not empty.
 - If a listed server does not answer, this one waits. So a server that starts again on an empty disk never makes a second group beside the first one.
 - If all of them answer and none has a group, one of those with `--replication-create` creates it: the one with tables, else the lowest member ID. Two servers with tables create nothing.
-- Without `--replication-create` a server without tables only waits.
+- Without `--replication-create` a server only waits for a group that it can join.
 
 While a server waits, it takes the logins of the users in its directory, or of the first administrator if there are none. It answers `PING` and `SHOW REPLICATION GROUP` and refuses every other statement, `BACKUP` included, with `replication_fenced`. `reason` and `detail` say what it waits for. [All reasons](../../protocol/replication-group.md#a-server-without-a-group)
 
 `--replication-group` with the ID of an existing group protects a server from every other one. Such a server never creates a group.
+
+## Join a group
+
+Start a server with an empty directory, the group's peer secret and the endpoint of at least one member in `--replication-peers`. It finds the leader, becomes a learner and copies the leader's directory. The group goes on with its writes meanwhile.
+
+```sh
+chunkdb_server --data-dir ./member-b --replication-member b \
+  --replication-endpoint chunks://b.example:4242/ --replication-peers chunks://a.example:4242/,chunks://b.example:4242/ \
+  --replication-peer-secret-file ./peer-secret --replication-peer-ca-file ./group-ca.pem \
+  --listen-uri chunks://0.0.0.0:4242/ --tls-cert ./b.pem --tls-key ./b.key
+```
+
+- The directory must hold nothing of chunkdb. The server refuses any other one and leaves it as it is. Files of the system, such as `lost+found`, do not matter.
+- The users of the group come with the copy. Until then only the first administrator from the flags or the environment can log in, to read `SHOW REPLICATION GROUP`. All other statements get `replication_fenced`.
+- The state is `joining` while the group admits the server, with a `reason` and a `detail`. Afterwards the `role` is `joining` until the copy is complete, and then `learner`.
+- If the start is interrupted, run the same command again. The server goes on with the same identity, and the group never lists it twice.
+- Leave space for the tables on the new server, and for a second copy of them on the leader.
+
+A new member has no vote. The leader lists it in `learners` and shows in `progress` how far it is. Give it a vote with [`ALTER REPLICATION GROUP ADD MEMBER`](#elect-a-leader-and-change-voters) once it follows. `--replication-join-as learner` records that the member shall stay without one.
+
+A server that lost its disk starts again with the same flags and an empty directory. If it was a learner, the new identity takes its place after 2 seconds without contact. If it had a vote, the server waits with the reason `name_in_use`, because only you can know that the old member is lost. Remove the old member then, and the server joins by itself. Do this only while the other voters are a majority, and check that the old server does not run any more.
+
+The secret alone admits a server to the group and to all its data. Nobody without it can add a member, and a server that does not know it learns nothing about the group.
 
 ## Bootstrap a group
 
@@ -96,7 +119,7 @@ Election admission is recorded in that directory for good. Keep the election fla
 
 A learner with an older cut gets the leader's users, catalog and tables while elections run. It serves its old cut during the transfer. Allow space for a second copy of the tables on the same filesystem. A transfer that does not fit is refused. The tables arrive in pieces of at most 1 MiB, each within 30 seconds. If the transfer fails, the server logs the error, keeps the pieces that arrived and tries again after a pause of one second, which doubles up to one minute. A failure after publication has begun fences statements and stops the server with exit status 1. Restart it to finish recovery.
 
-To replace a voter whose disk is lost, keep its identity out of service. Provision spare learners at bootstrap, because no statement adds a member later. Copy the saved genesis seed to a new directory, bootstrap it as an unused learner, and start it with elections on. After `applied_index` reaches the leader's `commit_index`, add the learner and then remove the lost voter.
+In a group with synchronous writes a new server can always [join over the network](#join-a-group). In a group without them, to replace a voter whose disk is lost, keep its identity out of service. Provision spare learners at bootstrap, because such a group takes no other server later. Copy the saved genesis seed to a new directory, bootstrap it as an unused learner, and start it with elections on. After `applied_index` reaches the leader's `commit_index`, add the learner and then remove the lost voter.
 
 Use `SHOW REPLICATION GROUP` to locate the leader, then open a fresh session there. Wait for `role=leader` and `writes_fenced=false`. With ADMIN on `*`, add a caught-up bootstrap learner or remove a voter. For example, with learner `d` provisioned and running, issue each change separately and wait for `OK` before the next.
 
@@ -147,4 +170,4 @@ A member whose disk is slower than the writes holds up the group if the majority
 
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`, and one that looks for its group `state=waiting` with the `reason`. Managed servers report `state=bootstrap_required` or `state=bootstrapped`, the write and election fences and the voters, of which there are none before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. Compare `last_index`, `commit_index` and `applied_index` for lag. With synchronous writes the leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`, and one that looks for its group `state=waiting` or `state=joining` with the `reason`. Managed servers report `state=bootstrap_required` or `state=bootstrapped`, the write and election fences and the voters, of which there are none before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. A member with the role `joining` still copies its first directory and serves no data. Compare `last_index`, `commit_index` and `applied_index` for lag. With synchronous writes the leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)

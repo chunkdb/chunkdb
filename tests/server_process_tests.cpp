@@ -1604,7 +1604,8 @@ class CreatedServers {
     void Start(std::size_t i, const std::vector<std::string>& options) {
         relays_.at(i).clear();
         servers_.at(i) = std::make_unique<ServerProcess>(binary_, Path(i), options);
-        for (unsigned int j = 0U; j < 4U; ++j)
+        // Two other members with their copies, probes and requests at once.
+        for (unsigned int j = 0U; j < 8U; ++j)
             relays_.at(i).push_back(std::make_unique<RosterRelay>(listeners_.at(i), servers_.at(i)->port()));
     }
     ServerProcess& Server(std::size_t i) { return *servers_.at(i); }
@@ -1745,17 +1746,20 @@ void TestCreateAmongPeers(const std::string& binary) {
     assert(client->Command("SHOW TABLES").value.find("reason=replication_fenced") != std::string::npos);
     assert(!ReadDataDirManifest(servers.Path(1U)));
 
+    // A signal ends the wait, and the directory is still empty.
+    servers.Stop(1U);
+    assert(!ReadDataDirManifest(servers.Path(1U)));
+    assert(!std::filesystem::exists(servers.Path(1U) / ".chunkdb.lock" / "replication.waiting"));
+    servers.Start(1U, servers.Options(1U, true, all));
+    (void)servers.Await(1U, "reason", "peer_unreachable");
+
     servers.Start(0U, servers.Options(0U, true, all));
     const auto created = servers.Await(0U, "writes_fenced", "f");
+    // The others join the new group by themselves.
     for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
-        const auto status = servers.Await(i, "reason", "group_found");
-        assert(Field(status, "detail").value.find(Field(created, "group_id").value) != std::string::npos);
-    }
-    // A signal ends the wait, and the directories are still empty.
-    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
-        servers.Stop(i);
-        assert(!ReadDataDirManifest(servers.Path(i)));
-        assert(!std::filesystem::exists(servers.Path(i) / ".chunkdb.lock" / "replication.waiting"));
+        const auto status = servers.Await(i, "role", "learner");
+        assert(Field(status, "group_id") == Field(created, "group_id"));
+        assert(Field(status, "identity") != Field(created, "identity"));
     }
 
     // Tables cannot come into a group that exists.
@@ -1765,6 +1769,96 @@ void TestCreateAmongPeers(const std::string& binary) {
     const auto joining = servers.Refusal(3U, servers.Options(3U, false, {0U, 3U}));
     assert(joining.find("this directory has tables") != std::string::npos);
     assert((ReadDataDirManifest(servers.Path(3U))->features.incompat & kFeatureQuorumFailover) == 0U);
+}
+
+// Servers with empty directories join a group that has data, follow it, come back
+// after a restart and after the loss of a disk. One without the secret does not.
+void TestJoinOverTheNetwork(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    CreatedServers servers(binary);
+    const std::vector<std::size_t> all{0U, 1U, 2U};
+    servers.Start(0U, servers.Options(0U, true, {}));
+    const auto created = servers.Await(0U, "writes_fenced", "f");
+    servers.Connect(0U)->Ok("CREATE TABLE t (n u32) CHUNK 4 x 4");
+    const auto write = [&](unsigned int n) {
+        ExpectType(servers.Connect(0U)->Command("SET BLOCK 0 0 IN t n = " + std::to_string(n)), ':');
+    };
+    const auto follows = [&](std::size_t i, unsigned int n) {
+        const Reply expected{'*', "1", {{':', std::to_string(n), {}}}};
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        std::string seen;
+        while (std::chrono::steady_clock::now() < until) {
+            assert(servers.Server(i).Alive());
+            try {
+                const auto reply = servers.Connect(i)->Command("GET BLOCK 0 0 FROM t");
+                if (reply == expected) return;
+                seen = DescribeReply(reply);
+            } catch (const std::runtime_error& error) {
+                seen = error.what();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        throw std::runtime_error("server " + std::to_string(i) + " does not follow: " + seen);
+    };
+    write(5U);
+    const auto voter = servers.Options(1U, true, all);
+    auto learner = servers.Options(2U, false, all);
+    learner.insert(learner.end(), {"--replication-join-as", "learner"});
+    servers.Start(1U, voter);
+    servers.Start(2U, learner);
+    std::array<std::string, 3U> identities{};
+    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
+        const auto status = servers.Await(i, "role", "learner");
+        assert(Field(status, "group_id") == Field(created, "group_id") && Field(status, "genesis") == Field(created, "genesis"));
+        identities.at(i) = Field(status, "identity").value;
+        follows(i, 5U);
+    }
+    write(6U);
+    follows(1U, 6U);
+    follows(2U, 6U);
+
+    // The same flags serve the next start of a member, and later the secret alone.
+    servers.Stop(1U);
+    write(7U);
+    servers.Start(1U, voter);
+    follows(1U, 7U);
+    servers.Stop(1U);
+    servers.Start(1U, servers.Tls());
+    follows(1U, 7U);
+    assert(Field(servers.Await(1U, "role", "learner"), "identity").value == identities[1U]);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (servers.Connect(0U)->Command("ALTER REPLICATION GROUP ADD MEMBER 'b'").value != "OK") {
+        assert(std::chrono::steady_clock::now() < until);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    write(8U);
+    follows(1U, 8U);
+
+    // A new disk is a new member, which takes the place of the lost learner.
+    servers.Stop(2U);
+    std::filesystem::remove_all(servers.Path(2U));
+    servers.Start(2U, learner);
+    follows(2U, 8U);
+    const auto replaced = servers.Await(2U, "role", "learner");
+    assert(Field(replaced, "identity").value != identities[2U]);
+    const auto members = servers.Await(0U, "role", "leader");
+    assert(Field(members, "voters").items.size() == 2U && Field(members, "learners").items.size() == 1U);
+    assert(Field(Field(members, "learners").items.front(), "identity") == Field(replaced, "identity"));
+
+    // Without the secret a server learns nothing and changes nothing.
+    const auto wrong = servers.Path(3U).parent_path() / "wrong-secret";
+    WriteFile(wrong, "not-the-secret-of-this-group\n");
+    std::filesystem::permissions(wrong, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    auto stranger = servers.Options(3U, false, {0U});
+    const auto file = std::ranges::find(stranger, std::string("--replication-peer-secret-file"));
+    *std::next(file) = wrong.string();
+    servers.Start(3U, stranger);
+    const auto refused = servers.Await(3U, "reason", "no_group");
+    assert(Field(refused, "state").value == "waiting");
+    assert(Field(refused, "detail").value.find("AUTH_FAILED") != std::string::npos);
+    servers.Stop(3U);
+    assert(!ReadReplicationJoin(servers.Path(3U)) && !ReadDataDirManifest(servers.Path(3U)));
 }
 
 void TestTwoPopulatedServersRefuse(const std::string& binary) {
@@ -2714,6 +2808,11 @@ int main(int argc, char** argv) {
         TestCreateAmongPeers(argv[2]);
         TestTwoPopulatedServersRefuse(argv[2]);
         std::puts("replication group creation tests passed");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-join") {
+        TestJoinOverTheNetwork(argv[2]);
+        std::puts("replication group join test passed");
         return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-sync-writes") {

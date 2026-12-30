@@ -6,7 +6,7 @@ The server replicates tables asynchronously, promotes a follower table by hand, 
 | --- | --- |
 | Table replication with [WATCH REPLICATION](REPLICATION_FEED.md) and [APPLY](REPLICATION_APPLY.md) | Works on standalone servers |
 | `PROMOTE TABLE` | Works on standalone servers |
-| [Managed groups](../reference/server/replication-group.md): creation, bootstrap, directory log, directory transfer, elections, membership | Works |
+| [Managed groups](../reference/server/replication-group.md): creation, joining, bootstrap, directory log, directory transfer, elections, membership | Works |
 | [Application writes with a quorum](#synchronous-writes) | Works in a group from `--replication-create`, and with `--replication-sync-writes on` in a bootstrapped one. Without either every member refuses them. |
 | `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, users and grants in such a group | Works |
 | Renames, indexes, slots, migrations and features in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
@@ -48,11 +48,19 @@ With a peer list a server first asks every listed one, because a second group be
 An answer can be older than a restart of its server with other flags. So the creator first tells everyone that it creates, and then asks all of them once more. Of two servers that both do this, at least one sees the other and steps back.
 A creator that stops before its decision is durable asks again at the next start. After the decision it is a member and asks nobody. Meanwhile the others get no answer from it and wait.
 
+### Joining
+
+A server with an empty directory asks the leader for a place with `REPLICATION JOIN`. It proves the peer secret first, and it checks the certificate of the leader and gets the proof of the secret back. The leader puts the server as a learner into the log, so a new leader knows it too. A learner counts in no majority, so a server that never arrives costs nothing.
+The identity is random and belongs to one disk. The server stores it before it asks, so a repeated question finds the same entry. A new disk is a new identity: a member that forgot its vote could otherwise vote twice in one term.
+A new identity takes the member ID of a learner that has been away for an election timeout. A member with a vote keeps its ID until an operator removes it. An empty volume that was mounted by mistake must not take a vote away.
+The answer has the directory manifest and the catalog record, because the tables of all members have the same commit owner. The tables and the users come with a copy of the leader's directory. The entries since the genesis would not do, also if the leader still has all of them, because the founder can have had tables before the first one. So the member takes no entry before the copy.
+The copy is a [guarded installation](../storage-format/replication-membership.md#guarded-directory-installation) like that of a member that fell behind. Until it is complete the member has the role `joining`, answers no reads and never campaigns.
+
 ### Bootstrap
 
 All members of a bootstrapped group start from byte-identical copies of one stopped directory. The genesis digest covers that copy.
 The first start stores the digest, the group ID, the local member ID and the roster in a synced decision before it publishes the membership. The directory then has the feature `quorum_failover` and never serves standalone writes again.
-A roster entry binds a member ID to an endpoint. The roster is the list of members before the first election. From then on every election record in the log names all members with their identities and endpoints, and the newest one counts. No statement adds a member yet, so a learner that joins later must already be in the roster.
+A roster entry binds a member ID to an endpoint. The roster is the list of members before the first election. From then on every election record in the log names all members with their identities and endpoints, and the newest one counts. With synchronous writes other servers can [join](#joining) later. Without them a learner that starts later must already be in the roster.
 An interrupted bootstrap keeps the directory fenced and resumes from its decision.
 
 ### Directory log
@@ -96,7 +104,7 @@ A learner must hold the leader's committed cut before it can become a voter. Wit
 | The leader stops after a majority stored it | Every later leader has the change. |
 | The network splits | The side with a majority can elect a leader. The other side accepts no change. |
 | A member returns with an old term | It learns the new term, and follows. |
-| A member loses its disk | Remove it and add another identity from the roster. |
+| A member loses its disk | It joins again with a new identity. A learner is replaced by itself, a voter after an operator removes it. |
 
 ## Synchronous writes
 

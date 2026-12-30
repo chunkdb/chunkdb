@@ -687,14 +687,19 @@ void MembershipCodec() {
     const auto founder = FoundingMembers(alone);
     assert(founder.members.size() == 1U && founder.members.front() == Founder("b"));
     alone.joined = true;
+    Reject([&] { (void)EncodeReplicationMembership(alone, synchronous); }, "the index of its admission");
+    alone.admitted = 9U;
     assert(DecodeReplicationMembership(EncodeReplicationMembership(alone, synchronous), nullptr) == alone);
     assert(FoundingMembers(alone).members.empty() && FoundingMembers(alone).index == 0U);
     auto confused = membership;
     confused.joined = true;
+    confused.admitted = 2U;
     Reject([&] { (void)EncodeReplicationMembership(confused); }, "a joined member has no bootstrap roster");
 
     // The digest names the group and this member, whoever the others are.
     alone.joined = false;
+    Reject([&] { (void)EncodeReplicationMembership(alone, synchronous); }, "a founder has none");
+    alone.admitted = 0U;
     assert(ReplicationMemberDigest(alone) == ReplicationMemberDigest(membership));
     assert(ReplicationMemberDigest(ReadReplicationBootstrap(fixture.bootstrap, "c")) != ReplicationMemberDigest(membership));
 }

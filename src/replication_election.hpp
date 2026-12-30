@@ -110,6 +110,9 @@ struct ElectionStatus {
     std::uint64_t applied_durable = 0;
     // On the leader only, in name order.
     std::vector<ElectionPeerStatus> peers{};
+    // Servers that asked to join under the name of a member that keeps it. On the
+    // leader only.
+    std::vector<MemberRecord> joining{};
     // How many more voters can fail now without a stop of the writes. On the
     // leader only.
     std::optional<std::uint64_t> failures_tolerated{};
@@ -157,6 +160,29 @@ struct ElectionRead {
     std::string_view refusal{};
 };
 
+// What the group answers to a server that asks to join.
+struct ElectionJoin {
+    enum class State {
+        // Never as it asks now. `refusal` says why.
+        kRefused,
+        // Ask again later, or ask the leader that is named.
+        kNoLeader,
+        kRedirect,
+        // The entry that admits it is not committed yet, or another change is on
+        // its way.
+        kPending,
+        // A member has its name and keeps it.
+        kWaiting,
+        // It is a learner since the entry `admitted`.
+        kAdmitted
+    };
+    State state = State::kNoLeader;
+    std::string_view refusal{};
+    std::string leader{};
+    std::string leader_endpoint{};
+    std::uint64_t admitted = 0;
+};
+
 struct MembershipProposal {
     std::uint64_t term = 0;
     // The final entry, or the joint one where other entries can come between.
@@ -194,6 +220,15 @@ class ReplicationElection {
     // Another member said so of this one, which then starts no election any
     // more. Whether that is news.
     bool NoteRemoved();
+    // A server that proved the peer secret asks for a place as a learner, which
+    // later wants a vote or not. The leader puts it into the log and answers at
+    // once. The server asks again with the same identity until the entry is
+    // committed, also another leader, and never gets a second one. It takes the
+    // name of a learner that has been away for an election timeout, so that a
+    // server with a new disk comes back by itself. A name with a vote stays: only
+    // an operator knows whether that member is lost.
+    [[nodiscard]] ElectionJoin Join(const MemberRecord& request, bool wants_vote, const MemberVersions& versions,
+        const MemberVersions& needed);
     // Every member of both configurations but this one, and those that
     // introduced themselves. The second call waits until they differ from a
     // version that the caller has seen.

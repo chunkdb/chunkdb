@@ -12,6 +12,18 @@ After activation, the server syncs and seals the directory cut. It publishes a c
 | after it and before the decision | No standalone server serves the directory. The same command goes on, and looks for a group first if it has a peer list. |
 | after the decision | The server finishes the group with the stored ID and identity. It needs only the peer secret and its TLS files. |
 
+A server that joins a group checks its directory before it writes anything. It then makes its identity durable, and only then asks the group. The admission is an entry in the log of the group, so it is on a majority before the server hears of it. What the server needs from there on is in one file, which it replaces as a whole.
+
+| The start of a joining server ends | The next start |
+|---|---|
+| before its request is durable | The directory is empty. The server makes a new identity. |
+| after it, before or after the leader commits the entry | The server asks again with the same identity. The leader answers from its log and adds no second entry. |
+| after the admission is durable | The server finishes the directory without another member. It needs only the peer secret and its TLS files. |
+| as a member without its first copy | The server refuses reads and copies the directory when a leader appears. |
+| during the first installation | The guard decides: still no copy, or the complete one. |
+
+A server whose disk is lost after its request has a new identity. The old one stays in the list as a learner without a vote until the new one takes its place.
+
 A persisted member retains its local identity across restart. Ordinary managed startup checks the ownership of the inventory and log, streams the inventory to check the complete namespace and file sizes, and verifies the digests of metadata and other files read at open. Chunk loading checks the exact image, WAL and rollback inputs against the seal before interpreting them. A valid but shorter WAL prevents startup. A managed cold WAL read checks length before allocating and verifies the content on the open handle. Same-size changes to a live deferred artifact cause a read error when it is loaded. Startup checks archived feed names and file extents. Offline verification checks their digests. An orphaned replication log, inventory, apply decision or applied-position record fences both server and offline mutations. Ordinary restore cannot install managed membership. [Replication membership storage format](../storage-format/replication-membership.md)
 
 Each changed log state is written to a temporary file, synced, renamed over the previous log and confirmed by syncing the parent. The replacement publishes the matching entries, removal of a conflicting uncommitted suffix and the new commit bound together. A successful append reports the last position it matched, and the committed index advances at most through that position. An empty or partial append keeps the untouched suffix. A short or older commit bound cannot regress a previously committed index. An uncertain replacement fences further use of that log instance. Startup checks and syncs the surviving file before serving genesis. An interrupted bootstrap keeps append fenced.

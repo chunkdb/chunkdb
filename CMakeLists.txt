@@ -945,6 +945,14 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_startup_crash chunkdb_replication_startup_test --crash)
     set_tests_properties(replication_startup replication_startup_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_join_test tests/replication_join_tests.cpp)
+    target_link_libraries(chunkdb_replication_join_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_join_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_join COMMAND chunkdb_replication_join_test)
+    set_tests_properties(replication_join PROPERTIES TIMEOUT 300)
+    chunkdb_add_crash_test(replication_join_crash chunkdb_replication_join_test --crash)
+    set_tests_properties(replication_join_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
     target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_writes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1079,6 +1087,9 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_create_process COMMAND chunkdb_server_process_test --replication-create
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_create_process PROPERTIES TIMEOUT 240)
+            add_test(NAME replication_join_process COMMAND chunkdb_server_process_test --replication-join
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_join_process PROPERTIES TIMEOUT 240)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1736,6 +1747,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_member_list_test
         chunkdb_replication_peers_test
         chunkdb_replication_startup_test
+        chunkdb_replication_join_test
         chunkdb_replication_writes_test
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
@@ -1903,6 +1915,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_member_list
         replication_peers
         replication_startup
+        replication_join
         replication_writes
         replication_changes
         replication_backup

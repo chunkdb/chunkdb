@@ -1232,6 +1232,20 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         return;
     }
     ++counters->checked;
+    const auto replication_pending_path = data_dir / chunkdb::kReplicationGenesisFileName;
+    std::optional<chunkdb::ReplicationJoinDecision> joining;
+    try {
+        joining = chunkdb::ReadReplicationJoin(data_dir);
+    } catch (const std::exception&) {
+        // Reported below, where every decision is checked.
+    }
+    if (joining) {
+        Report(counters, false, "replication_join_pending", replication_pending_path, joining->membership
+            ? "a group has admitted this directory; the next start of the server finishes it"
+            : "this directory asked to join a group; the next start of the server asks again");
+        // Nothing else is there before the manifest of the group.
+        if (!Present(manifest_path)) return;
+    }
     try {
         manifest = chunkdb::ReadDataDirManifest(data_dir);
         if (!manifest.has_value()) {
@@ -1355,7 +1369,6 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         if (owner_scope) return;
     }
 
-    const auto replication_pending_path = data_dir / chunkdb::kReplicationGenesisFileName;
     std::optional<chunkdb::ReplicationMembership> replication_pending;
     if (Present(replication_pending_path)) {
         ++counters->checked;
@@ -1364,10 +1377,13 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             replication_pending = chunkdb::ReadReplicationDecision(data_dir, *manifest);
             if (!replication_pending)
                 throw std::runtime_error("bootstrap decision disappeared during verification");
-            if (chunkdb::ReplicationGenesis::Digest(data_dir, *manifest, false) != replication_pending->genesis)
-                throw std::runtime_error("bootstrap cut differs from the decided genesis");
-            Report(counters, false, "replication_recovery_pending", replication_pending_path,
-                "genesis decision requires a managed server start to finish bootstrap");
+            // A joined directory is no cut of the founders.
+            if (!joining) {
+                if (chunkdb::ReplicationGenesis::Digest(data_dir, *manifest, false) != replication_pending->genesis)
+                    throw std::runtime_error("bootstrap cut differs from the decided genesis");
+                Report(counters, false, "replication_recovery_pending", replication_pending_path,
+                    "genesis decision requires a managed server start to finish bootstrap");
+            }
         } catch (const std::exception& error) {
             Report(counters, true, "replication_pending_invalid", replication_pending_path, error.what());
         }
@@ -1410,6 +1426,9 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 const auto stored = chunkdb::ReadUsersFileImage(data_dir);
                 if (users && (!stored || chunkdb::crypto::Sha256Of(*stored) != *users))
                     throw std::runtime_error("chunkdb.users differs from the users that the log names");
+                if (manifest->replication_membership->joined && log->committed() == 0U)
+                    Report(counters, false, "replication_copy_pending", replication_log_path,
+                        "this member has no tables before it copies the directory of its leader");
                 // The marker stays in place, so only one above the applied
                 // position means unfinished work.
                 if (chunkdb::ReadChangeMarker(data_dir, manifest->data_dir_id, *log))

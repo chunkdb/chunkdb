@@ -472,6 +472,18 @@ struct ReplicationHello {
 };
 // Asks a server whether it is in a group or waits for one.
 struct ReplicationProbe {};
+// A server without a group asks for a place in that of the receiver.
+struct ReplicationJoin {
+    // Empty for any group.
+    std::string group;
+    // What the program of the sender can store and open.
+    std::uint64_t entry_version = 0;
+    std::uint64_t known_features = 0;
+    // The record of the sender, which no entry has admitted yet.
+    Parameter member;
+    // Without it the member wants a vote once it has caught up.
+    bool learner = false;
+};
 // A part of the leader's directory: its snapshot, or a piece of a table tree.
 struct ReplicationFetch {
     // The snapshot of this term, at this index or above.
@@ -655,6 +667,7 @@ using Statement = std::variant<
     ReplicationRpc,
     ReplicationHello,
     ReplicationProbe,
+    ReplicationJoin,
     ReplicationFetch,
     ShowConnections,
     Cancel,

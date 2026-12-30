@@ -20,6 +20,8 @@
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
 #include "replication_members.hpp"
+#include "replication_push.hpp"
+#include "replication_write_entry.hpp"
 #include "shared_file_input.hpp"
 #include "store_manifest.hpp"
 #include "user_registry.hpp"
@@ -77,6 +79,13 @@ void AppendFlag(std::string& reply, std::string_view key, bool value) {
 
 ReplicationDirectoryState InspectReplicationDirectory(const std::filesystem::path& root) {
     ReplicationDirectoryState state;
+    state.join = ReadReplicationJoin(root);
+    if (state.join && state.join->membership) {
+        state.membership = state.join->membership;
+        state.unfinished = true;
+        return state;
+    }
+    state.used = FindJoinObstacle(root).has_value();
     const auto manifest = ReadDataDirManifest(root);
     if (!manifest) return state;
     const auto decision = ReadReplicationDecision(root, *manifest);
@@ -88,6 +97,9 @@ ReplicationDirectoryState InspectReplicationDirectory(const std::filesystem::pat
 }
 
 void CheckReplicationStartup(const ReplicationStartupRequest& request, const ReplicationDirectoryState& directory) {
+    if (directory.join && !directory.membership && request.peers.empty())
+        Refuse("this directory asked to join a replication group; start it with --replication-peers and the other flags "
+            "of its first start");
     if (!request.given()) return;
     if (directory.membership) {
         const auto& own = *directory.membership;
@@ -118,6 +130,13 @@ void CheckReplicationStartup(const ReplicationStartupRequest& request, const Rep
     if (directory.tables && !request.create)
         Refuse("this directory has tables, and a server joins a replication group with an empty directory; "
             "--replication-create makes a new group of it");
+    if (directory.used && !request.create)
+        Refuse("this directory belongs to a server of its own, and a server joins a replication group with an empty "
+            "directory; --replication-create makes a new group of it");
+    if (directory.join && (directory.join->self.name != request.member ||
+            EndpointKey(directory.join->self.endpoint) != EndpointKey(request.endpoint)))
+        Refuse("this directory asked to join a replication group as '" + directory.join->self.name + "' at " +
+            directory.join->self.endpoint + "; use the same flags, or an empty directory");
 }
 
 std::vector<std::string> OtherReplicationPeers(const ReplicationStartupRequest& request) {
@@ -248,6 +267,150 @@ ReplicationStartupChoice ChooseReplicationStart(const ReplicationStartupRequest&
     return choice;
 }
 
+ReplicationStatement ReplicationJoinStatement(const ReplicationJoinRequest& request) {
+    ReplicationStatement statement;
+    statement.line = "REPLICATION JOIN '" + request.group + "' " + std::to_string(kReplicationEntryVersion) + " " +
+        std::to_string(kKnownFeatures.incompat) + " $1 " + (request.learner ? "LEARNER" : "VOTER");
+    statement.parameter = EncodeMemberRecord(request.self);
+    return statement;
+}
+
+ReplicationJoinAnswer ReadJoinReply(const ChunkReplyMap& reply) {
+    using Join = ReplicationJoinAnswer::State;
+    ReplicationJoinAnswer answer;
+    const auto& state = Text(reply, "state");
+    if (state == "no_leader") {
+        answer.state = Join::kNoLeader;
+    } else if (state == "pending") {
+        answer.state = Join::kPending;
+    } else if (state == "waiting") {
+        answer.state = Join::kWaiting;
+    } else if (state == "redirect") {
+        answer.state = Join::kRedirect;
+        answer.leader_endpoint = Text(reply, "leader_endpoint");
+        (void)EndpointKey(answer.leader_endpoint);
+    } else if (state == "admitted") {
+        answer.state = Join::kAdmitted;
+        answer.group = Text(reply, "group_id");
+        answer.genesis = Text(reply, "genesis");
+        const auto index = ParseDecimal<std::uint64_t>(Text(reply, "admitted_index", ':'));
+        if (!index) throw std::runtime_error("invalid join reply field admitted_index");
+        answer.admitted = *index;
+        const auto bytes = [&](std::string_view name) {
+            const auto raw = crypto::Bytes(Text(reply, name));
+            return std::vector<std::uint8_t>(raw.begin(), raw.end());
+        };
+        answer.manifest = bytes("manifest");
+        answer.catalog = bytes("catalog");
+    } else {
+        throw std::runtime_error("unknown join state " + state);
+    }
+    return answer;
+}
+
+ReplicationJoin::ReplicationJoin(std::filesystem::path root, const ReplicationStartupRequest& request,
+    ReplicationPeerJoin ask)
+    : root_(std::move(root)), request_(request), ask_(std::move(ask)), decision_(ReadReplicationJoin(root_)) {}
+
+ReplicationJoin::Step ReplicationJoin::Ask(std::span<const ReplicationProbeAnswer> answers, std::size_t peer,
+    std::stop_token stop) {
+    using Join = ReplicationJoinAnswer::State;
+    const auto& found = answers[peer];
+    if ((found.features & ~std::uint64_t{kKnownFeatures.incompat}) != 0U)
+        Refuse("the replication group " + found.group + " uses features that this program does not know; upgrade it "
+            "before it joins");
+    if (!decision_) {
+        ReplicationJoinDecision decision;
+        decision.self.identity = NewStoreId();
+        decision.self.name = request_.member;
+        decision.self.endpoint = request_.endpoint;
+        decision.group = request_.group;
+        DecideReplicationJoin(root_, decision);
+        decision_ = std::move(decision);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_JOIN_AFTER_REQUEST_ONCE");
+    }
+    const ReplicationJoinRequest request{found.group, decision_->self, request_.learner};
+    // Any member of the group can know the leader. The one that was found sends us
+    // on if that is old news.
+    auto endpoint = found.endpoint;
+    for (const auto& answer : answers) {
+        if (answer.failure.empty() && answer.group == found.group && !answer.leader_endpoint.empty()) {
+            endpoint = answer.leader_endpoint;
+            break;
+        }
+    }
+    const auto step = [](std::string_view reason, std::string detail) {
+        Step result;
+        result.reason = reason;
+        result.detail = std::move(detail);
+        return result;
+    };
+    constexpr unsigned int kHops = 3U;
+    for (unsigned int hop = 0U; hop < kHops; ++hop) {
+        const auto answer = ask_(endpoint, request, stop);
+        switch (answer.state) {
+            case Join::kAdmitted: {
+                Admit(request, answer);
+                Step result;
+                result.admitted = true;
+                return result;
+            }
+            case Join::kRedirect:
+                endpoint = answer.leader_endpoint;
+                continue;
+            case Join::kFailed:
+                if (endpoint == found.endpoint) return step("peer_unreachable", endpoint + ": " + answer.detail);
+                endpoint = found.endpoint;
+                continue;
+            case Join::kRefused:
+                return step("join_refused", endpoint + ": " + answer.detail);
+            case Join::kPending:
+                return step("admission_pending", "the leader at " + endpoint + " adds this server to the group");
+            case Join::kWaiting:
+                return step("name_in_use", "the group has another member '" + request_.member + "' that has a vote or is in "
+                    "contact; remove that member, or give this server another --replication-member");
+            case Join::kNoLeader:
+                break;
+        }
+        break;
+    }
+    return step("no_leader", "the replication group " + found.group + " has no leader that answers");
+}
+
+void ReplicationJoin::Admit(const ReplicationJoinRequest& request, const ReplicationJoinAnswer& answer) {
+    const auto group = ParseEpochHex(answer.group);
+    const auto genesis = std::string_view(answer.genesis);
+    const auto first = ParseEpochHex(genesis.substr(0U, 32U));
+    const auto second = ParseEpochHex(genesis.size() == 64U ? genesis.substr(32U) : std::string_view{});
+    if (!group || !first || !second || answer.group != request.group)
+        throw std::runtime_error("the leader admitted this server to another replication group");
+    auto next = *decision_;
+    auto& membership = next.membership.emplace();
+    membership.group = *group;
+    std::ranges::copy(*first, membership.genesis.begin());
+    std::ranges::copy(*second, membership.genesis.begin() + 16);
+    membership.identity = next.self.identity;
+    membership.local_member = next.self.name;
+    membership.endpoint = next.self.endpoint;
+    membership.joined = true;
+    membership.admitted = answer.admitted;
+    auto manifest = ParseDataDirManifest(answer.manifest);
+    RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
+    constexpr auto kNeeded = kFeatureCommitGroups | kFeatureCatalogRevision;
+    if (manifest.replication_membership || (manifest.features.incompat & kFeatureQuorumFailover) != 0U ||
+        (manifest.features.incompat & kNeeded) != kNeeded)
+        throw std::runtime_error("the leader sent a directory manifest that no member has");
+    manifest.features.incompat |= kFeatureQuorumFailover;
+    next.manifest = SerializeDataDirManifest(manifest);
+    next.catalog = answer.catalog;
+    // What the last step publishes has to fit, because there is no way back.
+    manifest.replication_membership = membership;
+    manifest.replication_term_vote = ReplicationTermVote{.term = 0U, .voted_for = {}, .participating = true, .synchronous = true};
+    (void)SerializeDataDirManifest(manifest);
+    DecideReplicationJoin(root_, next);
+    decision_ = std::move(next);
+}
+
 ReplicationWaiting::ReplicationWaiting(ReplicationStartupRequest request, bool tables)
     : request_(std::move(request)), tables_(tables), others_(OtherReplicationPeers(request_)),
       list_(ReplicationPeerListDigest(request_)), reason_("starting"), detail_("asking the listed servers") {}
@@ -266,7 +429,7 @@ void ReplicationWaiting::AppendProbe(std::string& reply) const {
 void ReplicationWaiting::AppendStatus(std::string& reply) const {
     const std::lock_guard lock(mutex_);
     Protocol::AppendMapHeader(reply, 7U);
-    AppendText(reply, "state", "waiting");
+    AppendText(reply, "state", joining_ ? "joining" : "waiting");
     AppendFlag(reply, "writes_fenced", true);
     AppendFlag(reply, "elections_fenced", true);
     AppendText(reply, "member_id", request_.member);
@@ -288,7 +451,7 @@ void ReplicationWaiting::Show(bool creating, std::string_view reason, std::strin
 }
 
 bool ReplicationWaiting::AwaitCreate(const ReplicationPeerProbe& probe, std::stop_token stop,
-    std::chrono::milliseconds pause) {
+    std::chrono::milliseconds pause, ReplicationJoin* join) {
     bool announced = false;
     while (!stop.stop_requested()) {
         std::vector<ReplicationProbeAnswer> answers(others_.size());
@@ -312,7 +475,17 @@ bool ReplicationWaiting::AwaitCreate(const ReplicationPeerProbe& probe, std::sto
                 Show(true, choice.reason, std::move(choice.detail));
                 continue;
             case Choice::Kind::kJoin:
-                // A server cannot join yet. The request to do so belongs here.
+                if (join != nullptr) {
+                    {
+                        const std::lock_guard lock(mutex_);
+                        joining_ = true;
+                    }
+                    auto step = join->Ask(answers, choice.peer, stop);
+                    if (step.admitted) return true;
+                    choice.reason = step.reason;
+                    choice.detail = std::move(step.detail);
+                }
+                [[fallthrough]];
             case Choice::Kind::kWait:
                 announced = false;
                 Show(false, choice.reason, std::move(choice.detail));

@@ -5,7 +5,7 @@
 | State | Fields |
 |---|---|
 | `standalone` | `state` only |
-| `waiting` | `state`, `writes_fenced` and `elections_fenced` both true, `member_id`, `endpoint`, `reason` and `detail`. See [A server without a group](#a-server-without-a-group) |
+| `waiting`, `joining` | `state`, `writes_fenced` and `elections_fenced` both true, `member_id`, `endpoint`, `reason` and `detail`. See [A server without a group](#a-server-without-a-group) |
 | `bootstrap_required` | `state`, `writes_fenced` and `elections_fenced` both true, and an empty `voters` array |
 | `bootstrapped` | `state`, both fence booleans, `group_id`, `member_id`, `identity`, `genesis`, unsigned `configuration_index`, `voters`, unsigned `commit_term` and `commit_index`, and unsigned `term` |
 
@@ -19,7 +19,7 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 
 | Election field | Meaning |
 |---|---|
-| `role` | Bulk string `follower`, `candidate`, `leader`, `learner`, `removed` or `fenced`. Voting eligibility uses the latest durable configuration, including a pending change. `removed` means that this log or another member says that the group took this member out. It starts no election any more. |
+| `role` | Bulk string `follower`, `candidate`, `leader`, `learner`, `joining`, `removed` or `fenced`. `joining` is a learner that has no copy of the leader's directory yet. Voting eligibility uses the latest durable configuration, including a pending change. `removed` means that this log or another member says that the group took this member out. It starts no election any more. |
 | `leader_id`, `leader_endpoint` | Advisory member ID and registered URI, empty while unknown. |
 | `writes_fenced` | False only when the leader can admit managed membership writes. With `mode` `synchronous` it then takes application writes and table definitions too. User, index and slot changes remain fenced. |
 | `elections_fenced` | True when the election service is disabled or a local failure requires recovery. Learners cannot campaign, and a candidate counts their votes only after its log admits them as voters. |
@@ -29,11 +29,14 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 | `mode` | `membership`, or `synchronous` when the leader also takes writes to tables. |
 | `durable_index`, `applied_durable_index` | SHOW with `synchronous` only. Unsigned ends of the synced local log and of the entries that the tables hold durably. |
 | `progress` | SHOW with `synchronous` only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, and boolean `needs_snapshot`. `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
+| `joining` | SHOW on a `synchronous` leader only. Array of the servers that asked to join under the ID of another member and wait, each a map with `member_id`, `identity` and `endpoint`. A server that has not asked for 10 seconds is left out. |
 | `failures_tolerated` | SHOW on a `synchronous` leader only. Unsigned number of voters that can fail now before writes stop. It counts voters that are connected and at most 1,024 entries behind, less the majority. During a joint change the smaller set decides. |
 
 ## A server without a group
 
-A server that looks for its group has the state `waiting`. It advertises `quorum_failover`, and the map `replication.group` of its final HELLO has the same fields as SHOW, so a client or a readiness check can tell it from a standalone server there. `replication.role` is `unknown` and `read_only` is true. Every statement except `PING` and `SHOW REPLICATION GROUP` receives `INVALID_ARGUMENT reason=replication_fenced`. The connection ends when the server starts to serve.
+A server that looks for its group has the state `waiting`. It has the state `joining` from the moment it asks a group for a place until it starts as a member. It advertises `quorum_failover`, and the map `replication.group` of its final HELLO has the same fields as SHOW, so a client or a readiness check can tell it from a standalone server there. `replication.role` is `unknown` and `read_only` is true. Every statement except `PING` and `SHOW REPLICATION GROUP` receives `INVALID_ARGUMENT reason=replication_fenced`. The connection ends when the server starts to serve.
+
+A member with the role `joining` answers its users in the same way until its first copy is complete, and its `replication.role` is `unknown`. Its logins end then, unless the group has a user with the same verifier.
 
 `reason` is one of the words below. `detail` is a text for people and can change.
 
@@ -41,7 +44,7 @@ A server that looks for its group has the state `waiting`. It advertises `quorum
 |---|---|
 | `starting` | The first answers are on their way. |
 | `no_group` | The server creates no group, and no listed server that answers is in one. |
-| `peer_unreachable` | A listed server does not answer. It could have a group, so nobody creates one. |
+| `peer_unreachable` | A listed server does not answer. It could have a group, so nobody creates one. While the server joins, no member of the group answers. |
 | `peer_list_differs` | A listed server has another peer list. |
 | `peer_endpoint` | A listed server has another endpoint than the list says. |
 | `equal_names` | Two servers have the same member ID. |
@@ -49,6 +52,10 @@ A server that looks for its group has the state `waiting`. It advertises `quorum
 | `other_creator` | Another server creates the group. |
 | `creating` | This server creates the group. |
 | `group_found` | A listed server is in a group. |
+| `admission_pending` | The leader adds this server to the group. |
+| `no_leader` | The group has no leader that answers. |
+| `name_in_use` | The group has another member with this member ID that has a vote or is in contact. |
+| `join_refused` | The group does not take this server. `detail` has the error of the leader. |
 | `group_mismatch` | A listed server is in another group than the one that `--replication-group` names. |
 | `several_groups` | The listed servers are in different groups. |
 
@@ -118,6 +125,36 @@ REPLICATION PROBE
 
 The reply is a map. `state` is `waiting`, `creating` or `member`, and `member_id` and `endpoint` are those of the server that answers. A server without a group adds the booleans `create` and `tables`, which say whether it may create the group and whether its directory has tables, and `peers`. That is SHA-256 in hex over the ASCII domain `chunkdb replication peer list v1` and, for each endpoint of its list and its own, sorted and without repeats, the length in decimal digits, a colon and the endpoint in its compared form. A server that says `creating` has decided to create the group and asks everyone once more before it does. A member adds `group_id`, `genesis`, `leader_id` and `leader_endpoint`, both empty while unknown, and the unsigned `features` of its directory. The session of a user receives `AUTH_FAILED reason=peer_required`.
 
+A server with an empty directory asks a group for a place with one more statement that needs only this login.
+
+```sql
+REPLICATION JOIN 'group-id' <entry-version> <known-features> $1 VOTER|LEARNER
+```
+
+The group ID can be empty. The two numbers are the `entry_version` and `known_features` of the peer greeting below. The parameter is the [member record](../storage-format/replication-membership.md#member-record) of the server, with the admitted index 0 and no state. The server chooses its identity at random and stores it before it asks. `VOTER` says that the member wants a vote once it has caught up. The answer comes at once and is a map with the bulk string `state`. Repeat the statement with the same identity every second until it is `admitted`. The leader never adds one identity twice.
+
+| `state` | Meaning |
+|---|---|
+| `redirect` | Ask the leader. It is in `leader_id` and `leader_endpoint`. |
+| `no_leader` | This member knows no leader that can commit an entry. |
+| `pending` | The entry that adds the member is not committed yet, or another change of the members is on its way. |
+| `waiting` | The member ID belongs to a member that has a vote, or that the leader heard of within the last 2 seconds. A learner that is away longer loses its place to the new identity. |
+| `admitted` | The server is a learner. The map has `group_id`, `genesis`, the unsigned `admitted_index`, and as binary bulk strings `manifest` and `catalog`. The first is the [directory manifest](../storage-format/data-directory-manifest.md) of the group without the bit `quorum_failover` and the membership, the second the `chunkdb.catalog` record. |
+
+| Error | Meaning |
+|---|---|
+| `AUTH_FAILED reason=peer_required` | The session has no login with the peer secret. |
+| `AUTH_FAILED reason=peer_mismatch` | The record cannot be read or claims to be a member. |
+| `INVALID_ARGUMENT reason=group_mismatch` | The server belongs to another group. |
+| `INVALID_ARGUMENT reason=peer_mismatch` | The group knows the identity with another member ID or endpoint. |
+| `INVALID_ARGUMENT reason=endpoint_in_use` | Another member has the endpoint. |
+| `INVALID_ARGUMENT reason=member_feature` | The program cannot store the entries of the group or open its directory. Upgrade it. |
+| `INVALID_ARGUMENT reason=group_full` | The group has 64 members. |
+| `INVALID_ARGUMENT reason=log_exhausted` | The log has no index left. |
+| `INVALID_ARGUMENT reason=replication_fenced` | The server is in no group, or its group has no elections or no synchronous writes. |
+
+The users are not in the answer. They come with the first [copy of the directory](#fetch-a-snapshot).
+
 The peer then opens a control session with the statement below. The first three arguments are quoted CQL text literals.
 
 ```sql
@@ -149,7 +186,7 @@ A leader with synchronous writes sends SNAPSHOT to a peer in the same mode that 
 
 A receiver in that mode, or one whose applied catalog differs from the record, refuses the statement and needs the leader's directory. It opens another peer session to the leader and [fetches a snapshot](#fetch-a-snapshot) at the named position or above.
 
-A member with synchronous writes sends up to 1 MiB of entries at once or a single larger one, and any other member one election record. The receiver syncs what it takes before it reports a match. When its tables are far behind, it takes only the first entries of a batch, or none, and the match names the last one that it holds. Send the rest at the next heartbeat. It refuses a [write or maintenance entry](../storage-format/replication-log.md) unless it has the same mode, which the peer HELLO reports as boolean `sync_writes`. A leader can send heartbeats on a second connection while a large append is on its way. They name a position that the peer already confirmed.
+A member with synchronous writes sends up to 1 MiB of entries at once or a single larger one, and any other member one election record. The receiver syncs what it takes before it reports a match. When its tables are far behind, it takes only the first entries of a batch, or none, and the match names the last one that it holds. Send the rest at the next heartbeat. A member with the role `joining` takes no entry, grants no vote and reports index 0. From the first statement whose commit index reaches its own admission it fetches the directory of the leader. The leader sends it heartbeats without entries meanwhile. A member refuses a [write or maintenance entry](../storage-format/replication-log.md) unless it has the same mode, which the peer HELLO reports as boolean `sync_writes`. A leader can send heartbeats on a second connection while a large append is on its way. They name a position that the peer already confirmed.
 
 Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. The reply to an append also has unsigned `applied`, the index of the last entry that the tables of the receiver have. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. If the named position lies below the receiver's own compacted base, the refusal reports its committed index with the prefix digest there. A member with synchronous writes does so for every position that it does not hold. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
 

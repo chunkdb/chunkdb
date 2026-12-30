@@ -1492,8 +1492,10 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     Protocol::AppendMapHeader(reply, managed ? 3U : 2U);
     Protocol::AppendBulk(reply, "role");
     const bool leads = synchronous && group->writes->ServingTerm() != 0U;
-    Protocol::AppendBulk(reply, synchronous ? std::string_view(leads ? "primary" : "follower")
-        : config_.waiting ? std::string_view("unknown") : catalog_->ReplicationRole());
+    // Without its first copy a member has nothing to read.
+    const bool unready = config_.waiting || (group && group->joining.load(std::memory_order_relaxed));
+    Protocol::AppendBulk(reply, unready ? std::string_view("unknown")
+        : synchronous ? std::string_view(leads ? "primary" : "follower") : catalog_->ReplicationRole());
     Protocol::AppendBulk(reply, "read_only");
     Protocol::AppendBoolean(reply, synchronous ? !leads
         : config_.waiting || catalog_->access_mode() == AccessMode::kReadOnly);

@@ -1578,6 +1578,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
                 "; check it with chunkdb_verify");
         }
     }
+    if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir)) && ReadReplicationJoin(config_.data_dir))
+        throw std::runtime_error("this directory is on its way into a replication group; start chunkdb_server with "
+            "--replication-peers and --replication-peer-secret-file");
     // Refuse an unconverted directory before the writer lock touches it.
     // OpenDataDirManifest repeats the check under the lock.
     if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir)) && !CommitOwnerBootstrap::ReadPending(config_.data_dir)) {
@@ -1645,8 +1648,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
     // Only the server settles this one, before it opens the catalog.
     if (group_decision && group_decision->founders.empty())
-        throw std::runtime_error("the creation of a replication group is not finished; start chunkdb_server with "
-            "--replication-peer-secret-file on this directory");
+        throw std::runtime_error("the " + std::string(group_decision->joined ? "admission to" : "creation of") +
+            " a replication group is not finished; start chunkdb_server with --replication-peer-secret-file on this "
+            "directory");
     if (directory.replication_membership) {
         if (!replication_serving_lease_ || !process_lock_ || activation)
             throw std::runtime_error("replication recovery requires exclusive admission and settled features");
@@ -1780,6 +1784,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             };
             resources_->managed_hooks_ = std::move(hooks);
         }
+        // Its log, tables and users come with the first copy.
+        replication_group_->joining.store(managed_writes_ && replication_group_->membership &&
+            replication_group_->membership->joined && applied.index == 0U);
         replication_group_->election = std::move(election);
         replication_group_->inventory = resources_->replication_genesis_;
     }
@@ -1896,6 +1903,7 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     group->inventory = resources_->replication_genesis_;
     if (writes) writes->Resume(paused, snapshot.boundary.entry.position);
     group->election->FinishInstall();
+    group->joining.store(false);
     group->recovery_required = false;
     if (writes) {
         ChangedDefinitions changed;
