@@ -49,6 +49,7 @@
 #include "replication_receiver.hpp"
 #include "replication_startup.hpp"
 #include "replication_writes.hpp"
+#include "server_phase.hpp"
 #include "user_registry.hpp"
 #include "users.hpp"
 #include "chunkdb/table_catalog.hpp"
@@ -102,13 +103,20 @@ struct BeforeStop {
     std::chrono::milliseconds limit{0};
 };
 
-// Serves until a signal, or until `ended` says so.
+// How often the server looks whether its certificate was renewed.
+constexpr std::chrono::seconds kTlsFilesInterval{5};
+
+// Serves until a signal, or until `ended` says so. `report` publishes the phase of the
+// server and is called until it says that nothing can change any more.
 void Serve(chunkdb::ChunkServer& server, const std::shared_ptr<chunkdb::AuditLog>& audit, bool tls_enabled,
-    const std::function<bool()>& ended, const BeforeStop& before_stop = {}) {
+    const std::function<bool()>& ended, const std::function<bool()>& report, const BeforeStop& before_stop = {}) {
+    if (tls_enabled) server.WatchTls(kTlsFilesInterval);
     const std::jthread signal_watcher([&](std::stop_token served) {
         std::uint64_t hangups = 0;
+        bool reported = false;
         while (!served.stop_requested() && !g_shutdown_requested.load() && !ended()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (!reported) reported = report();
             if (const auto seen = g_hangups.load(); seen != hangups) {
                 hangups = seen;
                 if (tls_enabled) {
@@ -180,7 +188,8 @@ chunkdb::Users UsersInMemory(const std::optional<chunkdb::FirstAdministrator>& a
 bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, const std::filesystem::path& root,
     chunkdb::ServerConfig& config, chunkdb::EngineConfig engine_config,
     const std::optional<chunkdb::FirstAdministrator>& administrator,
-    const chunkdb::ReplicationPeerCredentials& credentials, const std::shared_ptr<ssl_ctx_st>& tls) {
+    const chunkdb::ReplicationPeerCredentials& credentials, const std::shared_ptr<ssl_ctx_st>& tls,
+    const std::string& tls_files, chunkdb::ServerPhaseFile& phase) {
     const chunkdb::ReplicationWaitingRoom room(root);
     // Another process could have used the directory until now.
     const auto directory = chunkdb::InspectReplicationDirectory(root);
@@ -198,7 +207,7 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
     const auto audit = engine_config.audit;
     const auto engine = std::make_shared<chunkdb::CommandEngine>(std::move(engine_config),
         std::make_shared<chunkdb::TableCatalog>(std::move(empty)));
-    chunkdb::ChunkServer server(config, engine, tls);
+    chunkdb::ChunkServer server(config, engine, tls, tls_files);
     chunkdb::ReplicationPeerClient peers(credentials);
     chunkdb::ReplicationJoin join(root, request,
         [&](const std::string& endpoint, const chunkdb::ReplicationJoinRequest& asked, std::stop_token stop) {
@@ -218,10 +227,17 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
             }
             chosen.store(true);
         });
-        Serve(server, audit, config.tls_enabled, [&] { return chosen.load(); });
+        Serve(server, audit, config.tls_enabled, [&] { return chosen.load(); }, [&] {
+            (void)phase.Set(waiting->joining() ? chunkdb::ServerPhase::kJoining : chunkdb::ServerPhase::kWaiting);
+            return false;
+        });
     }
     if (g_shutdown_requested.load()) return false;
-    if (failure) std::rethrow_exception(failure);
+    if (failure) {
+        // The directory is refused, so it stays as it was.
+        phase.Discard();
+        std::rethrow_exception(failure);
+    }
     config.port = server.port();
     return create;
 }
@@ -374,8 +390,8 @@ void PrintUsage() {
         << "  --tls-cert <path-to-cert.pem>\n"
         << "  --tls-key <path-to-key.pem>\n"
         << "  --tls-min-version <1.2|1.3>\n"
-        << "      Lowest TLS version accepted (1.2). RELOAD TLS, or SIGHUP outside\n"
-        << "      Windows, reloads the certificate and key from their files.\n";
+        << "      Lowest TLS version accepted (1.2). The server takes a renewed certificate\n"
+        << "      and key from their files by itself; RELOAD TLS, or SIGHUP outside Windows, at once.\n";
 }
 
 }  // namespace
@@ -931,11 +947,14 @@ int main(int argc, char** argv) {
         if (elections) catalog_config.replication_elections = std::make_shared<chunkdb::ReplicationElectionOptions>();
         if (sync_writes)
             catalog_config.replication_sync_writes = std::make_shared<const chunkdb::ReplicationWriteOptions>(write_options);
+        chunkdb::ServerPhaseFile phase(store_config.data_dir);
         std::shared_ptr<ssl_ctx_st> prepared_tls;
+        std::string prepared_files;
         catalog_config.replication_transport_check = [&] {
             if (!engine_config.require_auth || !server_config.tls_enabled)
                 throw std::invalid_argument("managed replication requires SCRAM authentication and a TLS listener");
 #ifdef CHUNKDB_WITH_OPENSSL
+            prepared_files = chunkdb::server_detail::TlsFiles(server_config);
             prepared_tls = std::shared_ptr<SSL_CTX>(chunkdb::server_detail::BuildTlsContext(server_config), SSL_CTX_free);
 #else
             throw std::invalid_argument("managed replication requires a server built with TLS");
@@ -952,7 +971,7 @@ int main(int argc, char** argv) {
             if (enter_group && !chunkdb::OtherReplicationPeers(replication).empty()) {
                 if (audit_log_path.has_value()) engine_config.audit = std::make_shared<chunkdb::AuditLog>(*audit_log_path);
                 if (!AwaitReplicationGroup(replication, store_config.data_dir, server_config, engine_config, first_admin,
-                        peer_credentials, prepared_tls))
+                        peer_credentials, prepared_tls, prepared_files, phase))
                     return 0;
                 group_directory = chunkdb::InspectReplicationDirectory(store_config.data_dir);
             }
@@ -963,8 +982,12 @@ int main(int argc, char** argv) {
             if (g_shutdown_requested.load()) return 0;
             // Either runs to its end or a crash, and leaves a directory that the
             // next start takes.
-            if (group_directory.join) chunkdb::FinishReplicationJoin(store_config.data_dir);
-            else chunkdb::CreateReplicationGroup(catalog_config, first_admin, replication);
+            if (group_directory.join) {
+                chunkdb::FinishReplicationJoin(store_config.data_dir);
+            } else {
+                chunkdb::CreateReplicationGroup(catalog_config, first_admin, replication,
+                    [&phase] { (void)phase.Set(chunkdb::ServerPhase::kConverting); });
+            }
             if (g_shutdown_requested.load()) return 0;
         }
         const auto catalog = with_directory_hint([&] {
@@ -1004,7 +1027,7 @@ int main(int argc, char** argv) {
         }
         const auto audit = engine_config.audit;
         auto engine = std::make_shared<chunkdb::CommandEngine>(engine_config, catalog);
-        chunkdb::ChunkServer server(server_config, engine, std::move(prepared_tls));
+        chunkdb::ChunkServer server(server_config, engine, std::move(prepared_tls), std::move(prepared_files));
 
         const bool tls_enabled = server_config.tls_enabled;
         HandleSignals(tls_enabled || audit != nullptr);
@@ -1026,6 +1049,15 @@ int main(int argc, char** argv) {
                         throw;
                     }
                 }, replication.peers);
+        const auto* const group = catalog->replication_group();
+        const auto report = [&] {
+            // It has no writer lock and no phase but this one. The check asks its port.
+            if (read_only) return true;
+            if (server.port() == 0U) return false;
+            const auto now = group ? chunkdb::GroupPhase(*group) : chunkdb::ServerPhase::kServing;
+            const bool started = !group || now == chunkdb::ServerPhase::kCaughtUp;
+            return phase.Set(now, started) && started;
+        };
         // A member that cannot store or apply a committed write is out of the group. A
         // restart applies its log again.
         BeforeStop before_stop;
@@ -1033,7 +1065,7 @@ int main(int argc, char** argv) {
             before_stop.limit = handover;
             before_stop.run = [&](std::stop_token stop) { replicated_writes->LeaveLeadership(handover, std::move(stop)); };
         }
-        Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); }, before_stop);
+        Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); }, report, before_stop);
         for (auto& worker : election_workers) worker.request_stop();
         election_workers.clear();
         return install_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;

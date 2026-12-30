@@ -49,6 +49,7 @@
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "scram.hpp"
+#include "server_phase.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
@@ -558,6 +559,7 @@ void AnEmptyDirectoryJoins() {
         auto status = member->Election().Status();
         assert(status.role == "joining" && status.members->members.empty() && status.last.index == 0U);
         assert(member->Election().Self().admitted == membership.admitted);
+        assert(GroupPhase(member->Group()) == ServerPhase::kJoining);
         // It never starts an election, however long nobody comes.
         group.now += 10 * kSilence;
         group.leader->Election().Tick();
@@ -576,6 +578,7 @@ void AnEmptyDirectoryJoins() {
         assert(member->Election().Status().last.index == 0U);
         const auto wanted = member->Election().WantedDirectory().value();
         assert(wanted.position.index >= membership.admitted);
+        assert(GroupPhase(member->Group()) == ServerPhase::kCopying);
         const auto offer = group.leader->Election().Request(membership.identity).value();
         assert(offer.entries.empty());
         assert(group.leader->Election().Status().peers.front().needs_snapshot);
@@ -583,6 +586,8 @@ void AnEmptyDirectoryJoins() {
         group.Copy(*member);
 
         assert(!member->Group().joining.load());
+        // The copy is as old as its cut, and the leader can be further by now.
+        assert(GroupPhase(member->Group()) == ServerPhase::kServing);
         status = member->Election().Status();
         assert(status.role == "learner" && status.members->members.size() == 2U);
         const auto users = LoadFile(root / kUsersFileName);
@@ -592,6 +597,7 @@ void AnEmptyDirectoryJoins() {
         Expect(group.Write("CREATE TABLE late (n u16) CHUNK 4 x 4"), "+OK\r\n");
         (void)Revision(group.Write("SET BLOCK 0 0 IN late n = 9"));
         group.CatchUp(*member);
+        assert(GroupPhase(member->Group()) == ServerPhase::kCaughtUp);
         member->Login();
         Expect(member->Run("GET BLOCK 0 0 FROM late"), Row(9U));
         ExpectPart(member->Run("SET BLOCK 0 0 IN late n = 1"), "reason=not_leader");

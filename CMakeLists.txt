@@ -156,6 +156,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/metrics.cpp
     src/process_lock.cpp
     src/protocol.cpp
+    src/server_phase.cpp
     src/request_framing.cpp
     src/reply_stream.cpp
     src/replication_push.cpp
@@ -987,6 +988,12 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_startup_crash chunkdb_replication_startup_test --crash)
     set_tests_properties(replication_startup replication_startup_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_server_phase_test tests/server_phase_tests.cpp)
+    target_link_libraries(chunkdb_server_phase_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_server_phase_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME server_phase COMMAND chunkdb_server_phase_test)
+    set_tests_properties(server_phase PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_replication_join_test tests/replication_join_tests.cpp)
     target_link_libraries(chunkdb_replication_join_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_join_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1195,6 +1202,9 @@ if(CHUNKDB_BUILD_TESTS)
     if(NOT WIN32)
         target_sources(chunkdb_server_process_test PRIVATE src/server_socket.cpp)
         add_dependencies(chunkdb_server_process_test chunkdb_restore)
+        add_test(NAME server_started_process COMMAND chunkdb_server_process_test --started
+            $<TARGET_FILE:chunkdb_server> ${CMAKE_CURRENT_SOURCE_DIR}/scripts/docker/healthcheck.sh)
+        set_tests_properties(server_started_process PROPERTIES TIMEOUT 240)
         if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
             target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
             add_test(NAME replication_election_process COMMAND chunkdb_server_process_test --replication-elections
@@ -1919,6 +1929,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_restore_test
         chunkdb_replication_copy_test
         chunkdb_group_monitoring_test
+        chunkdb_server_phase_test
         chunkdb_replication_users_test
         chunkdb_replication_features_test
         chunkdb_replication_renames_test
@@ -2101,6 +2112,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_restore
         replication_copy
         group_monitoring
+        server_phase
         replication_users
         replication_features
         replication_renames

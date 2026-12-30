@@ -265,6 +265,8 @@ class ServerProcess {
 
     [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
 
+    [[nodiscard]] pid_t pid() const noexcept { return pid_; }
+
     [[nodiscard]] bool Alive() {
         int status = 0;
         const pid_t done = waitpid(pid_, &status, WNOHANG);
@@ -684,6 +686,65 @@ void TestTlsReloadsOnHangup(const std::string& binary) {
     WaitForText(log, "TLS reload failed");
     assert(server.Alive());
     assert(served().find("second") != std::string::npos);
+    const int status = server.Terminate();
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+#ifdef __linux__
+constexpr bool kCheckRuns = true;
+#else
+// The check compares the file with /proc.
+constexpr bool kCheckRuns = false;
+#endif
+
+std::filesystem::path PhaseFile(const std::filesystem::path& directory) {
+    return directory / ".chunkdb.lock" / "server.phase";
+}
+
+// `chunkdb-healthcheck started`, as in the container of the server.
+bool Started(const std::string& check, const ServerProcess& server) {
+    return std::system(("sh '" + check + "' started /proc/" + std::to_string(server.pid()) +
+        "/cmdline > /dev/null 2>&1").c_str()) == 0;
+}
+
+// Waits for the phase and compares it with the check.
+void AwaitPhase(const std::string& check, ServerProcess& server, const std::filesystem::path& directory,
+    const std::string& phase, bool started) {
+    const auto wanted = "phase=" + phase + "\nstarted=" + (started ? "1" : "0") + "\n";
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    std::string seen;
+    for (;;) {
+        if (std::filesystem::exists(PhaseFile(directory))) seen = ReadFile(PhaseFile(directory));
+        // A restarted server writes its first phase when it serves. Until then the file
+        // is that of the process before.
+        const bool own = !kCheckRuns || seen.find("\npid=" + std::to_string(server.pid()) + "\n") != std::string::npos;
+        if (own && seen.find(wanted) != std::string::npos) break;
+        if (!server.Alive() || std::chrono::steady_clock::now() >= until)
+            throw std::runtime_error("no phase " + phase + " in " + directory.string() + ": " + seen);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (kCheckRuns) assert(Started(check, server) == started);
+}
+
+// A standalone server has started once it serves. The file of a server that was
+// killed counts for no later one.
+void TestStandalonePhase(const std::string& binary, const std::string& check) {
+    chunkdb::test::ScopedTempDir dir("chunkdb-process-phase");
+    const auto data = dir.path() / "data";
+    std::string killed;
+    {
+        ServerProcess server(binary, data);
+        AwaitPhase(check, server, data, "serving", true);
+        killed = ReadFile(PhaseFile(data));
+        server.Kill();
+    }
+    assert(ReadFile(PhaseFile(data)) == killed);
+    ServerProcess server(binary, data);
+    AwaitPhase(check, server, data, "serving", true);
+    // The server has said its last word, so it does not write the file again.
+    WriteFile(PhaseFile(data), killed);
+    if (kCheckRuns) assert(!Started(check, server));
+    assert(Command(server.port(), "PING") == "+PONG\r\n");
     const int status = server.Terminate();
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
@@ -1836,6 +1897,8 @@ void TestCreateAmongPeers(const std::string& binary) {
     assert(refused.find("this directory has tables") != std::string::npos);
     const auto joining = servers.Refusal(3U, servers.Options(3U, false, {0U, 3U}));
     assert(joining.find("this directory has tables") != std::string::npos);
+    // The first one was refused after a wait, and neither left a phase.
+    assert(!std::filesystem::exists(PhaseFile(servers.Path(3U))));
     assert((ReadDataDirManifest(servers.Path(3U))->features.incompat & kFeatureQuorumFailover) == 0U);
 }
 
@@ -2799,6 +2862,92 @@ void TestTwoPopulatedServersRefuse(const std::string& binary) {
         TableCatalog standalone(MemberConfig(servers.Path(i)));
         assert(!standalone.replication_group() && standalone.access_mode() == AccessMode::kReadWrite);
     }
+}
+
+// A member has started once it has caught up with a leader. One that waits, that has
+// no place yet or that finds no leader has not, although each answers its port.
+void TestMemberPhases(const std::string& binary, const std::string& check) {
+    CreatedServers servers(binary);
+    const auto await = [&](std::size_t i, const std::string& phase, bool started) {
+        AwaitPhase(check, servers.Server(i), servers.Path(i), phase, started);
+    };
+    servers.Start(1U, servers.Options(1U, false, {0U, 1U}));
+    await(1U, "waiting", false);
+    servers.Start(0U, servers.Options(0U, true, {}));
+    await(0U, "caught_up", true);
+    await(1U, "caught_up", true);
+
+    // The name of a voter is taken, so this one goes on asking.
+    auto twin = servers.Options(2U, false, {0U});
+    std::ranges::replace(twin, std::string("c"), std::string("a"));
+    servers.Start(2U, twin);
+    await(2U, "joining", false);
+    servers.Stop(2U);
+
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (servers.Connect(0U)->Command("ALTER REPLICATION GROUP ADD MEMBER 'b'").value != "OK") {
+        assert(std::chrono::steady_clock::now() < until);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    // The survivor of a lost majority serves reads, and nobody can tell how old they are.
+    servers.Stop(0U);
+    servers.Stop(1U);
+    servers.Start(1U, servers.Tls());
+    (void)servers.Await(1U, "role", "candidate");
+    await(1U, "serving", false);
+    servers.Start(0U, servers.Tls());
+    await(0U, "caught_up", true);
+    await(1U, "caught_up", true);
+}
+
+// Nobody asks for a reload here. The files come as Kubernetes mounts a secret: each
+// version in a directory of its own, behind a link that is swapped.
+void TestRenewedCertificateIsTaken(const std::string& binary) {
+    if (std::system("openssl version > /dev/null 2>&1") != 0) {
+        std::puts("openssl command not found; the renewal of a certificate not tested");
+        return;
+    }
+    chunkdb::test::ScopedTempDir dir("chunkdb-process-tls-renewal");
+    const auto make = [&](const std::string& name) {
+        std::filesystem::create_directory(dir.path() / name);
+        const auto base = (dir.path() / name / "tls").string();
+        assert(std::system(("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 "
+                            "-subj /CN=" + name + " -keyout " + base + ".key -out " + base + ".crt > /dev/null 2>&1")
+                               .c_str()) == 0);
+    };
+    const auto swap = [&](const std::string& name) {
+        std::filesystem::create_directory_symlink(name, dir.path() / "..data_tmp");
+        std::filesystem::rename(dir.path() / "..data_tmp", dir.path() / "..data");
+    };
+    for (const auto* name : {"first", "second", "mixed"}) make(name);
+    std::filesystem::copy_file(dir.path() / "first" / "tls.key", dir.path() / "mixed" / "tls.key",
+        std::filesystem::copy_options::overwrite_existing);
+    swap("first");
+    for (const auto* file : {"tls.crt", "tls.key"})
+        std::filesystem::create_symlink(std::filesystem::path("..data") / file, dir.path() / file);
+    const auto log = dir.path() / "server.log";
+    ServerProcess server(binary, dir.path() / "data", {"--auth", "none", "--listen-uri", "chunks://127.0.0.1:0/",
+        "--tls-cert", (dir.path() / "tls.crt").string(), "--tls-key", (dir.path() / "tls.key").string()}, log);
+    const auto served = [&] {
+        return Output("openssl s_client -connect 127.0.0.1:" + std::to_string(server.port()) +
+                      " < /dev/null 2> /dev/null | openssl x509 -noout -subject 2> /dev/null");
+    };
+    assert(served().find("first") != std::string::npos);
+    swap("second");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (served().find("second") == std::string::npos) {
+        assert(std::chrono::steady_clock::now() < until);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    swap("mixed");
+    const auto failed = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (ReadFile(log).find("TLS reload failed") == std::string::npos) {
+        assert(std::chrono::steady_clock::now() < failed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    assert(served().find("second") != std::string::npos);
+    const int status = server.Terminate();
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 // Members built up to a compacted election log without sockets. The clock
@@ -4289,6 +4438,15 @@ int main(int argc, char** argv) {
         return 0;
     }
 #endif
+    if (argc == 4 && std::string_view(argv[1]) == "--started") {
+        TestStandalonePhase(argv[2], argv[3]);
+#ifdef CHUNKDB_WITH_OPENSSL
+        TestMemberPhases(argv[2], argv[3]);
+        TestRenewedCertificateIsTaken(argv[2]);
+#endif
+        std::puts("server phase and certificate renewal tests passed");
+        return 0;
+    }
     if (argc == 4 && std::string_view(argv[1]) == "--replication-failures") {
         TestPrimaryCrashBeforeApply(argv[2]);
         TestReplicationLinkGap(argv[2]);

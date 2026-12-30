@@ -467,6 +467,11 @@ void ReplicationWaiting::AppendStatus(std::string& reply, bool detailed) const {
     if (detailed) AppendText(reply, "detail", detail_);
 }
 
+bool ReplicationWaiting::joining() const {
+    const std::lock_guard lock(mutex_);
+    return joining_;
+}
+
 bool ReplicationWaiting::Show(bool creating, const ReplicationStartupChoice& choice) {
     {
         const std::lock_guard lock(mutex_);
@@ -579,7 +584,7 @@ ReplicationWaitingRoom::~ReplicationWaitingRoom() {
 }
 
 void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstAdministrator>& administrator,
-    const ReplicationStartupRequest& request) {
+    const ReplicationStartupRequest& request, const std::function<void()>& converting) {
     const auto root = standalone.data_dir;
     if (std::filesystem::is_directory(root)) {
         RequireNotBackupDirectory(root, AccessMode::kReadWrite);
@@ -606,7 +611,7 @@ void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstA
         for (const auto* feature : {"feature_activation", "commit_groups", "catalog_revision", "table_lineage"})
             (void)catalog.EnableFeature(feature);
     }
-    SealReplicationGroup(root, request.member, request.endpoint);
+    SealReplicationGroup(root, request.member, request.endpoint, converting);
 }
 
 }  // namespace chunkdb

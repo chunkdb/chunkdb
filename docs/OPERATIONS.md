@@ -9,7 +9,7 @@ Run one writer per data directory on a local filesystem. For a fresh directory, 
 chunkdb_server --data-dir ./data --backup-dir ./backups --admin-user admin --admin-password-file ./admin.password
 ```
 
-The default address is `127.0.0.1:4242` and authentication is SCRAM. The first administrator has MANAGES USERS and ADMIN on `*`. Later starts use the saved users. Set `--listen-uri chunks://host:4242/`, `--tls-cert` and `--tls-key` for TLS. After renewing those files, run RELOAD TLS with ADMIN on `*`. See [Server flags](SERVER_FLAGS.md) for connection timeouts, worker limits, read-only service and logging.
+The default address is `127.0.0.1:4242` and authentication is SCRAM. The first administrator has MANAGES USERS and ADMIN on `*`. Later starts use the saved users. Set `--listen-uri chunks://host:4242/`, `--tls-cert` and `--tls-key` for TLS. The server takes renewed files [by itself](server/tls-and-proxy.md#renew-the-certificate). See [Server flags](SERVER_FLAGS.md) for connection timeouts, worker limits, read-only service and logging.
 
 Use a separate login for each service. ADMIN includes WRITE and READ, and grants apply to table names, including matching prefixes and the wildcard `*`. MONITOR, BACKUP and REPLICATION are separate server rights. Create a private `monitor.password` file and set `CHUNKDB_URI` to your administrator's connection URI, for example `chunk://admin@127.0.0.1:4242/`. The CLI prompts for the administrator's password when needed. See [Users and rights](USERS.md) for password rotation, channel binding and the full rights table.
 
