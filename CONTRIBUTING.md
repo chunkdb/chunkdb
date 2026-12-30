@@ -278,6 +278,7 @@ Use a compiler with those runtimes (Linux Clang if the macOS toolchain lacks lib
 | `commit_group` | Commit group decision, receipt and seal records, journal header, journal inventory and ID inventory. |
 | `commit_owner` | Commit owner scope, root, pages, tree keys, member, coverage, group, observation and edge values, counter record. |
 | `replication` | Replication push decoder and reader (`APPLY`), member records and election records of a group. |
+| `ranges` | The file `chunkdb.ranges`, and the log entries that change it or copy a range. |
 
 ```bash
 scripts/ci/fuzz.sh 60 [TARGET...]
@@ -285,7 +286,7 @@ scripts/ci/fuzz.sh 60 [TARGET...]
 
 The script builds `build/fuzz` and runs each target for the given seconds.
 It starts from seeds written by `chunkdb_fuzz_seeds` with the production serializers, the corpus kept in `build/fuzz/fuzz/corpus`, and `fuzz/regression`.
-Metadata harnesses test both the raw input and a copy with its outer CRC repaired.
+Metadata harnesses and `ranges` test both the raw input and a copy with its outer CRC repaired.
 Storage harnesses also repair WAL header and frame checksums or the image directory checksum.
 The archive, coordinate index and commit harnesses repair the inner checksums, digests and stated extents of their formats the same way.
 The commit harnesses parse a copy with only checksums repaired, so a changed length reaches its extent check, and then a copy with the extents set from the input.

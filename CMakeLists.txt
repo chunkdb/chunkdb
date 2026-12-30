@@ -220,6 +220,9 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
     src/replication_members.cpp
+    src/range_map.cpp
+    src/range_records.cpp
+    src/range_change.cpp
     src/replication_peer_secret.cpp
     src/replication_snapshot.cpp
     src/replication_tree.cpp
@@ -929,6 +932,27 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_replication_members_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_members_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_members COMMAND chunkdb_replication_members_test)
+
+    add_executable(chunkdb_range_map_test tests/range_map_tests.cpp)
+    target_link_libraries(chunkdb_range_map_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_range_map_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME range_map COMMAND chunkdb_range_map_test)
+
+    add_executable(chunkdb_range_records_test tests/range_records_tests.cpp)
+    target_link_libraries(chunkdb_range_records_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_range_records_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME range_records COMMAND chunkdb_range_records_test)
+
+    add_executable(chunkdb_range_change_test tests/range_change_tests.cpp)
+    target_link_libraries(chunkdb_range_change_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_range_change_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME range_change COMMAND chunkdb_range_change_test)
+
+    add_executable(chunkdb_range_change_model_test tests/range_change_model_tests.cpp)
+    target_link_libraries(chunkdb_range_change_model_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_range_change_model_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME range_change_model COMMAND chunkdb_range_change_model_test)
+    set_tests_properties(range_change_model PROPERTIES TIMEOUT 120)
 
     add_executable(chunkdb_replication_member_list_test tests/replication_member_list_tests.cpp
         src/chunk_connection.cpp src/replication_receiver.cpp src/server_socket.cpp)
@@ -1760,6 +1784,10 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_group_test
         chunkdb_replication_election_test
         chunkdb_replication_members_test
+        chunkdb_range_map_test
+        chunkdb_range_records_test
+        chunkdb_range_change_test
+        chunkdb_range_change_model_test
         chunkdb_replication_member_list_test
         chunkdb_replication_peers_test
         chunkdb_replication_writes_test
@@ -1928,6 +1956,10 @@ if(CHUNKDB_BUILD_TESTS)
         replication_group
         replication_election
         replication_members
+        range_map
+        range_records
+        range_change
+        range_change_model
         replication_member_list
         replication_peers
         replication_writes

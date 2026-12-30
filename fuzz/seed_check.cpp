@@ -9,6 +9,7 @@
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
 #include "populated_index_format.hpp"
+#include "range_records.hpp"
 #include "replication_members.hpp"
 #include "replication_push.hpp"
 #include "secondary_index.hpp"
@@ -303,6 +304,26 @@ void Replication() {
     Seed("replication", "members-joint", members(Kind::kJoint, 8U, 3U));
     Seed("replication", "members-final", members(Kind::kFinal, 9U, 2U));
 }
+
+void Ranges() {
+    const auto file = [](std::size_t ranges, std::size_t changes) {
+        return [=](const Bytes& bytes) {
+            const auto decoded = DecodeRangeFile(bytes);
+            if (decoded.records.ranges.size() != ranges || decoded.records.changes.size() != changes)
+                throw std::runtime_error("seed file does not hold its ranges");
+        };
+    };
+    Seed("ranges", "file", file(1U, 0U));
+    Seed("ranges", "file-split", file(2U, 1U));
+    const auto entry = [](const Bytes& bytes) {
+        if (DecodeRangeEntry(bytes).records.size() != 4U) throw std::runtime_error("seed entry does not hold its records");
+    };
+    Seed("ranges", "entry", entry);
+    Seed("ranges", "entry-removal", entry);
+    Seed("ranges", "import", [](const Bytes& bytes) {
+        if (DecodeRangeImportEntry(bytes).chunks.size() != 1U) throw std::runtime_error("seed copy does not hold its chunk");
+    });
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -315,5 +336,6 @@ int main(int argc, char** argv) {
     CommitGroup();
     CommitOwner();
     Replication();
+    Ranges();
     return failures == 0 ? 0 : 1;
 }
