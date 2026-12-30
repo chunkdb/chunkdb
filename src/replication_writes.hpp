@@ -316,7 +316,11 @@ class ReplicationWrites {
         std::function<void()> notify);
     // Of a ticket that is done or past its deadline. Throws ReadRefused unless
     // the tables have what it requires.
-    void FinishRead(const ReadTicket& ticket) const;
+    void FinishRead(const ReadTicket& ticket);
+    // Lets reads of the latest state go on whose round a quorum has answered.
+    // Whoever brings the election an answer calls this, because the applying
+    // thread can wait for a disk or for a change of a table.
+    void ConfirmReads();
     // This member could not apply or store an entry and needs a restart.
     [[nodiscard]] bool Failed() const noexcept { return failed_.load(std::memory_order_acquire); }
     // The entries that are staged and not decided yet.
@@ -398,8 +402,6 @@ class ReplicationWrites {
 
     [[noreturn]] void Refuse(std::string_view reason) const;
     [[noreturn]] void RefuseRead(std::string_view reason) const;
-    // Lets reads of the latest state go on whose round a quorum has answered.
-    void ConfirmReads();
     // Whether the group committed this position, of an index that the tables
     // have, as far as this process still knows.
     [[nodiscard]] bool InHistory(DirectoryLogPosition position) const;

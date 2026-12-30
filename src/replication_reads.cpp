@@ -12,7 +12,7 @@
 namespace chunkdb {
 namespace {
 
-constexpr std::uint64_t kMaxReadWaitMs = 86'400'000U;
+constexpr std::uint64_t kMaxReadWaitMs = 60'000U;
 constexpr std::uint64_t kPositionVersion = 1U;
 
 bool IsWord(const cql::lexer::Token& token, std::string_view word) {

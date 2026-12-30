@@ -21,6 +21,7 @@
 #include "replication_election.hpp"
 #include "replication_push.hpp"
 #include "replication_tree.hpp"
+#include "replication_writes.hpp"
 #include "server_socket.hpp"
 #include "store_manifest.hpp"
 
@@ -146,6 +147,7 @@ void RunPulse(std::stop_token stop, const ReplicationGroup& group, const MemberR
                 if (const auto request = peer ? election.Pulse(destination.identity) : std::nullopt) {
                     const auto fields = QueryPeer(*peer, ReplicationRpcStatement(election.instance, *request), until, stop);
                     election.ObservePulse(destination.identity, *request, ParseReceipt(fields, false));
+                    if (group.writes) group.writes->ConfirmReads();
                 } else if (peer && peer->Query("PING", until, stop) != "PONG") {
                     throw std::runtime_error("invalid peer heartbeat");
                 }
@@ -188,6 +190,7 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const MemberRe
                     const auto fields = QueryPeer(peer, ReplicationRpcStatement(election.instance, *request), until, stop);
                     const auto receipt = ParseReceipt(fields, request->vote);
                     election.Observe(destination.identity, *request, receipt);
+                    if (group.writes) group.writes->ConfirmReads();
                     // Stream a retained suffix without a heartbeat delay per
                     // entry. A peer that took less has to apply some first.
                     const auto sent = request->previous.index + request->entries.size();

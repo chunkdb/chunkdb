@@ -539,17 +539,43 @@ std::string CommandEngine::ExecuteAfter(
     return ExecutePlanned(session, statement, parameters, continuation, reserve_reply, backup_stream, nullptr);
 }
 
-void CommandEngine::AddPosition(const SessionState& session, std::string& response) const {
+namespace {
+// A prepared text and then another reply.
+class PrefixedReply final : public ReplyContinuation {
+  public:
+    PrefixedReply(std::string prefix, std::unique_ptr<ReplyContinuation> reply)
+        : prefix_(std::move(prefix)), reply_(std::move(reply)) {}
+    std::string Next(std::size_t max_bytes) override {
+        auto out = prefix_.substr(sent_, max_bytes);
+        sent_ += out.size();
+        if (out.size() < max_bytes) out += reply_->Next(max_bytes - out.size());
+        return out;
+    }
+    [[nodiscard]] bool done() const noexcept override { return sent_ == prefix_.size() && reply_->done(); }
+    [[nodiscard]] std::size_t encoded_size() const noexcept override { return prefix_.size() + reply_->encoded_size(); }
+
+  private:
+    const std::string prefix_;
+    std::size_t sent_ = 0U;
+    const std::unique_ptr<ReplyContinuation> reply_;
+};
+}  // namespace
+
+void CommandEngine::AddPosition(const SessionState& session, std::string& response,
+    std::unique_ptr<ReplyContinuation>* continuation) const {
     const auto* group = catalog_->replication_group();
+    const bool continued = continuation != nullptr && *continuation != nullptr;
     // The pushes of a watch have positions of their own.
-    if (response.empty() || session.Watching() || group == nullptr || !group->writes || !group->membership) return;
+    if ((response.empty() && !continued) || session.Watching() || group == nullptr || !group->writes ||
+        !group->membership) return;
     const auto reached = group->writes->Reached();
     std::string attribute = "|2\r\n";
     Protocol::AppendBulk(attribute, "position");
     Protocol::AppendBulk(attribute, FormatReadPosition({group->membership->group, reached}));
     Protocol::AppendBulk(attribute, "position_index");
     Protocol::AppendInteger(attribute, reached.index);
-    response.insert(0U, attribute);
+    if (response.empty()) *continuation = std::make_unique<PrefixedReply>(std::move(attribute), std::move(*continuation));
+    else response.insert(0U, attribute);
 }
 
 bool CommandEngine::PeerConnection(const SessionState& session) noexcept {
@@ -665,7 +691,8 @@ std::string CommandEngine::ExecutePlanned(
     if (logged && info.verb != nullptr) {
         LogStatement(session, info, started, response);
     }
-    if (session.hello_options.positions.value_or(false)) [[unlikely]] AddPosition(session, response);
+    if (session.hello_options.positions.value_or(false)) [[unlikely]]
+        AddPosition(session, response, continuation);
     return response;
 }
 
@@ -1141,33 +1168,56 @@ CommandEngine::PayloadRequest CommandEngine::PlanAfter(SessionState& session, st
             .frame_count = cql::CountParameterTokens(line)};
     const auto statement = line.substr(prefix.bytes);
     auto request = PlanParameters(session, statement, block_syntax_budget);
-    // The tables here can be older than the statement expects, so their
-    // definitions neither refuse it yet nor bound its frames.
-    constexpr std::size_t kBytes = kVarMaxChunkBytesLimit + static_cast<std::size_t>(kMaxColumnsPerTable) * 8U;
-    if (request.plan == PayloadPlan::kDiscard) {
-        std::size_t count = 0U;
-        try {
-            auto text = statement;
-            while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.remove_suffix(1U);
-            count = cql::Parse(text).parameters;
-        } catch (const cql::ParseError&) {
-            return request;
-        }
-        request.plan = PayloadPlan::kParameters;
-        request.reject_response.clear();
-        request.parameter_limits.assign(count, kBytes);
-        request.parameter_bytes_limit = kBytes;
-    } else if (request.plan == PayloadPlan::kParameters) {
-        std::size_t total = 0U;
-        for (const auto limit : request.parameter_limits)
-            total += std::min(limit, request.parameter_bytes_limit - total);
-        total = std::max(total, kBytes);
-        std::ranges::fill(request.parameter_limits, total);
-        request.parameter_bytes_limit = total;
+    const auto admit = [&] {
+        request.after = std::make_shared<const ReadRequirement>(prefix.requirement);
+        request.after_bytes = prefix.bytes;
+    };
+    const bool refused = request.plan == PayloadPlan::kDiscard;
+    StatementLogInfo named;
+    if (request.plan != PayloadPlan::kNone && MayBeBehind(prefix.requirement)) DescribeLine(statement, named);
+    if (named.table.empty()) {
+        if (!refused) admit();
+        return request;
     }
-    request.after = std::make_shared<const ReadRequirement>(prefix.requirement);
-    request.after_bytes = prefix.bytes;
+    // The table here can be older than the one the statement is meant for, or
+    // not exist yet. So its definition neither refuses the statement nor
+    // bounds the frames that hold its values. Missing rights still do.
+    if (refused) {
+        const auto code = ErrorCodeOf(request.reject_response);
+        if ((code != "NO_TABLE" && code != "INVALID_ARGUMENT" && code != "OUT_OF_RANGE") ||
+            !RightOnTable(session, named.table)) return request;
+    }
+    constexpr std::size_t kBytes = kVarMaxChunkBytesLimit + static_cast<std::size_t>(kMaxColumnsPerTable) * 8U;
+    auto text = statement;
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.remove_suffix(1U);
+    const auto parsed = cql::Parse(text);
+    request.parameter_limits.resize(parsed.parameters, 0U);
+    std::size_t total = 0U;
+    for (const auto limit : request.parameter_limits)
+        total += std::min(limit, request.parameter_bytes_limit - total);
+    request.parameter_bytes_limit = std::max(total, kBytes);
+    for (auto& limit : request.parameter_limits) limit = std::max(limit, kBytes);
+    const auto fixed = [&](cql::Parameter parameter, std::size_t limit) {
+        if (parameter.index != 0U) request.parameter_limits.at(parameter.index - 1U) = limit;
+    };
+    std::visit([&](const auto& form) {
+        if constexpr (requires { form.tag.index; }) fixed(form.tag, kMaxWriteTagBytes);
+        if constexpr (requires { form.id.index; }) fixed(form.id, kMaxRequestIdBytes);
+        if constexpr (requires { form.publish->payload; }) {
+            const auto* payload = form.publish ? std::get_if<cql::Parameter>(&form.publish->payload) : nullptr;
+            if (payload != nullptr) fixed(*payload, kMaxFeedMessageBytes);
+        }
+    }, parsed.statement);
+    request.plan = PayloadPlan::kParameters;
+    request.reject_response.clear();
+    admit();
     return request;
+}
+
+bool CommandEngine::MayBeBehind(const ReadRequirement& requirement) const {
+    const auto* group = catalog_->replication_group();
+    if (group == nullptr || !group->writes) return false;
+    return !requirement.position || requirement.position->entry.index > group->writes->Applied();
 }
 
 std::string CommandEngine::ErrorReply(const std::exception& error) {

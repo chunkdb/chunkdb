@@ -1530,7 +1530,7 @@ void TestSynchronousWrites(const std::string& binary) {
     while (connect(leader())->Command("AFTER LATEST GET BLOCK 0 0 FROM t").type != '*') {}
     // More reads wait for a position than the server has workers.
     {
-        const auto line = "AFTER POSITION '1:a0123456789abcdef0123456789abcde:1:1000000000' WITHIN 120000 "
+        const auto line = "AFTER POSITION '1:a0123456789abcdef0123456789abcde:1:1000000000' WITHIN 60000 "
             "GET BLOCK 0 0 FROM t";
         std::vector<std::unique_ptr<Client>> waiting;
         for (unsigned int i = 0U; i < 4U; ++i) {

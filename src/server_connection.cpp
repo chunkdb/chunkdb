@@ -146,17 +146,13 @@ bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connecti
                         if (owner && waiting) owner->Touch(waiting);
                     });
                 if (!refused_read && connection->read_ticket) {
-                    // It can wait for long, so it keeps neither this worker nor
-                    // more credit than its parameters take.
-                    std::size_t kept = 0U;
-                    for (const auto& parameter : connection->parameters)
-                        if (parameter) kept += parameter->size();
-                    if (io->data_credit_->TryResize(connection->payload_credit, kept))
-                        connection->payload_credit_bytes = kept;
-                    connection->reply_credit.reset();
-                    connection->reply_credit_bytes = 0U;
-                    connection->read_waiting = true;
-                    return park();
+                    // It can wait for long, so it does not keep this worker.
+                    if (io->HoldWaitingRead(*connection)) return park();
+                    connection->read_ticket.reset();
+                    refused_read = Protocol::Error("BUSY",
+                        "too many statements wait for a position here; ask another member or try again",
+                        {{"reason", "read_wait_budget"}});
+                    engine_->ObserveReply(MetricsRegistry::CommandClass::kOther, std::chrono::steady_clock::now(), *refused_read);
                 }
             }
             if (!io->ReserveReply(*connection, 65536U, false)) {
@@ -316,7 +312,8 @@ bool ChunkServer::HandleClient(const std::shared_ptr<ServerConnection>& connecti
                 if (!pack_replies()) return false;
                 if (!keep_connection) return park();
                 if (!io->Write<Measure>(*connection, true, replied)) return false;
-                if (connection->phase != ServerConnection::Phase::kInput || session.Watching()) return park();
+                if (connection->phase != ServerConnection::Phase::kInput || session.Watching() ||
+                    connection->waiting_line_credit) return park();
                 if constexpr (Spin) {
                     if (!connection->tls && !session.transaction && !connection->pending.empty() &&
                         worker_availability_.load(std::memory_order_acquire) == WorkerAvailability::kShort) return park();

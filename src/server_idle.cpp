@@ -131,6 +131,7 @@ void IdleIo::Start() {
     // cannot take what logged-in connections read and control with.
     login_credit_ = std::make_shared<ConnectionByteBudget>(16777216U, wake);
     login_line_credit_ = std::make_shared<ConnectionByteBudget>(16777216U, wake);
+    read_wait_credit_ = std::make_shared<ConnectionByteBudget>(kReadWaitBytes, [] {});
     backup_producer_ = std::thread([this] { RunBackupProducer(); });
     thread_ = std::thread([this] {
         if (server_.config_.request_timing) Run<true>();
@@ -550,9 +551,12 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
     // Before login, kept frames are charged by the lengths their headers give,
     // as each header arrives, and drained frames are not kept or charged.
     const bool login = !connection.session.greeted;
+    // Behind AFTER the tables here can bound no frame, so the limits can be
+    // far above what the frames hold.
+    const bool by_length = login || (!discard && plan.after != nullptr);
     if (discard || plan.plan == CommandEngine::PayloadPlan::kParameters) {
         if (!connection.framing_started) {
-            if (!login && !connection.payload_credit && !connection.waiting_credit) {
+            if (!by_length && !connection.payload_credit && !connection.waiting_credit) {
                 std::size_t retained = 0U;
                 bool opaque = discard;
                 for (std::size_t i = 0U; !discard && i < plan.parameter_limits.size(); ++i) {
@@ -596,7 +600,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
                 }
             }
             if (connection.waiting_credit) return true;
-            if (login) { connection.payload_credit.reset(); connection.payload_credit_bytes = 0U; }
+            if (by_length) { connection.payload_credit.reset(); connection.payload_credit_bytes = 0U; }
             connection.frames = std::make_unique<ParameterFrameDecoder>(ParameterFrameRules{
                 .frame_count = discard ? plan.frame_count : plan.parameter_limits.size(),
                 .limits = plan.parameter_limits,
@@ -617,13 +621,14 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
             return true;
         }
         const auto pieces = connection.frames->pieces();
-        const auto charged = [&] { return login ? connection.payload_credit_bytes : std::numeric_limits<std::size_t>::max(); };
+        const auto charged = [&] { return by_length ? connection.payload_credit_bytes : std::numeric_limits<std::size_t>::max(); };
         bool complete = connection.frames->Consume(connection.pending, LineBytes(connection), charged());
-        while (!complete && login && connection.frames->kept_bytes() > connection.payload_credit_bytes) {
-            if (!ChargeLoginInput(connection)) {
+        while (!complete && by_length && connection.frames->kept_bytes() > connection.payload_credit_bytes) {
+            if (!ChargeInput(connection, login ? *login_credit_ : *data_credit_)) {
                 // Unread frames follow the line, so the refused request closes.
-                ReplyTerminalInputError(connection,
-                    Protocol::Error("BUSY", "login input byte budget is full", {{"reason", "input_budget"}}));
+                ReplyTerminalInputError(connection, Protocol::Error("BUSY",
+                    login ? "login input byte budget is full" : "input byte budget is full",
+                    {{"reason", "input_budget"}}));
                 return true;
             }
             complete = connection.frames->Consume(connection.pending, LineBytes(connection), charged());
@@ -759,12 +764,12 @@ void IdleIo::CheckStatements() {
         hook->Run(FeedDeliveryTestHook::Point::kAfterStatementTrackerScan, statements_.size());
 }
 
-bool IdleIo::ChargeLoginInput(ServerConnection& connection) {
+bool IdleIo::ChargeInput(ServerConnection& connection, ConnectionByteBudget& pool) {
     const auto bytes = connection.frames->kept_bytes();
-    if (login_credit_->Owns(connection.payload_credit)) {
-        if (!login_credit_->TryResize(connection.payload_credit, bytes)) return false;
+    if (pool.Owns(connection.payload_credit)) {
+        if (!pool.TryResize(connection.payload_credit, bytes)) return false;
     } else {
-        auto credit = login_credit_->TryAcquire(bytes);
+        auto credit = pool.TryAcquire(bytes);
         if (!credit) return false;
         connection.payload_credit = std::move(credit);
     }
@@ -1250,6 +1255,11 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
     if (connection.pending.empty() && !(keep && data_line_credit_->Owns(connection.line_credit))) {
         std::string{}.swap(connection.pending.bytes);
         connection.line_credit.reset();
+    } else if (!connection.pending.empty() && !connection.line_credit) {
+        // A wait for a position gave the credit up. Whoever goes on with the
+        // buffered input needs it again.
+        connection.line_credit = TakeLineCredit(connection);
+        connection.waiting_line_credit = !connection.line_credit;
     }
     connection.output_deadline.reset();
     connection.session.reply_not_before = {};
@@ -1273,7 +1283,7 @@ bool IdleIo::Write(ServerConnection& connection, bool keep, std::optional<std::c
     connection.io_wait = POLLIN;
     connection.idle_deadline = clock() +
         std::chrono::milliseconds(server_.config_.idle_connection_timeout_ms);
-    if (!connection.pending.empty()) connection.read_ready = true;
+    if (!connection.pending.empty()) connection.read_ready = !connection.waiting_line_credit;
 #ifdef CHUNKDB_WITH_OPENSSL
     else if (connection.tls) {
         // A successful write can expose TLS input that the socket poller
@@ -1296,6 +1306,7 @@ void IdleIo::ResetRequest(ServerConnection& connection, bool keep) {
         std::vector<std::optional<std::string>>{}.swap(connection.parameters);
     connection.frames.reset();
     connection.payload_credit.reset();
+    connection.read_credit.reset();
     connection.framing_started = false;
     connection.payload_rejection.clear();
     connection.payload = {};
@@ -1412,6 +1423,51 @@ bool IdleIo::Progress(ServerConnection& connection) {
     return alive && Parse<Measure>(connection);
 }
 
+bool IdleIo::HoldWaitingRead(ServerConnection& connection) {
+    auto& pending = connection.pending;
+    pending.bytes.erase(0U, pending.cursor);
+    pending.cursor = 0U;
+    pending.bytes.shrink_to_fit();
+    connection.request_line.shrink_to_fit();
+    std::size_t bytes = pending.bytes.capacity() + connection.request_line.capacity();
+    for (const auto& parameter : connection.parameters)
+        if (parameter) bytes += parameter->capacity();
+    bytes = std::max(bytes, kMinReadWaitBytes);
+    auto credit = bytes <= kReadWaitBytes ? read_wait_credit_->TryAcquire(bytes) : nullptr;
+    if (!credit) return false;
+    connection.read_credit = std::move(credit);
+    connection.line_credit.reset();
+    connection.payload_credit.reset();
+    connection.payload_credit_bytes = 0U;
+    connection.reply_credit.reset();
+    connection.reply_credit_bytes = 0U;
+    connection.read_waiting = connection.read_watched = true;
+    return true;
+}
+
+bool IdleIo::ClientGone(ServerConnection& connection) {
+    char byte{};
+    // Input that comes first hides the end of the connection, and the socket
+    // stays readable. The wait then ends as if nobody looked.
+#ifdef CHUNKDB_WITH_OPENSSL
+    if (connection.tls) {
+        ERR_clear_error();
+        const int count = SSL_peek(connection.tls, &byte, 1);
+        const int error = count > 0 ? SSL_ERROR_NONE : SSL_get_error(connection.tls, count);
+        if (error == SSL_ERROR_WANT_READ) return false;
+        connection.read_watched = false;
+        return error != SSL_ERROR_NONE && error != SSL_ERROR_WANT_WRITE;
+    }
+#endif
+    const auto count = recv(connection.socket, &byte, 1, MSG_PEEK);
+    if (count < 0) {
+        const auto error = CurrentSocketErrorCode();
+        return !WouldBlock(error) && !IsSocketInterruptedError(error);
+    }
+    connection.read_watched = false;
+    return count == 0;
+}
+
 bool IdleIo::StillWaits(ServerConnection& connection) {
     // Queued again, so that CheckStatements answers a cancellation, a timeout
     // and a KILL as for any statement that waits for a worker.
@@ -1436,7 +1492,15 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
         }
         return;
     }
-    if (connection->read_waiting && StillWaits(*connection)) return;
+    if (connection->read_waiting) {
+        const bool readable = std::exchange(connection->read_ready, false);
+        if (readable && connection->read_watched && ClientGone(*connection)) {
+            server_.CloseClient(*connection);
+            connection.reset();
+            return;
+        }
+        if (StillWaits(*connection)) return;
+    }
     bool alive = true;
     if (connection->record->killed.load()) {
         // The control request can arrive after this pass scanned queued
@@ -1731,7 +1795,9 @@ void IdleIo::Run() {
         }
         const bool delayed = connection.phase == Phase::kReply && Clock::now() < connection.session.reply_not_before;
         const bool parked = connection.phase == Phase::kReady || connection.waiting_line_credit;
-        const auto events = static_cast<short>(parked || delayed || connection.waiting_credit ? 0 : connection.io_wait);
+        const bool watched = connection.read_waiting && connection.read_watched;
+        const auto events = static_cast<short>(watched ? POLLIN :
+            parked || delayed || connection.waiting_credit ? 0 : connection.io_wait);
         if constexpr (Measure) {
             auto* timing = connection.phase == Phase::kInput ? connection.request_timing.get() : nullptr;
             poller_.Set<true>(token, connection.socket, events,

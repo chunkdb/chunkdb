@@ -81,6 +81,7 @@ Positioned Split(const std::string& reply) {
 void AskForPositions(Session& session) {
     session.state = SessionState{};
     const auto hello = session.engine->Execute(session.state, "HELLO 3 WITH positions=true\r\n");
+    assert(hello.starts_with('%'));
     ExpectPart(hello, "$9\r\npositions\r\n#t\r\n");
     ExpectPart(hello, "$14\r\nread_positions\r\n");
 }
@@ -129,7 +130,7 @@ void ThePositionText() {
     const auto latest = TakeReadPrefix("AFTER LATEST PING");
     assert(!latest.requirement.position && latest.requirement.within == kDefaultReadWait);
     for (const auto* bad : {"AFTER", "AFTER PING", "AFTER POSITION PING", "AFTER POSITION $1 PING",
-             "AFTER LATEST WITHIN PING", "AFTER LATEST WITHIN -1 PING", "AFTER LATEST WITHIN 86400001 PING"}) {
+             "AFTER LATEST WITHIN PING", "AFTER LATEST WITHIN -1 PING", "AFTER LATEST WITHIN 60001 PING"}) {
         bool refused = false;
         try {
             (void)TakeReadPrefix(bad);
@@ -166,6 +167,21 @@ void ASessionLearnsPositions() {
     (void)Revision(same.reply);
     assert(same.position == write.position);
     Expect(plain.Run("GET BLOCK 0 0 FROM t"), Row(3U));
+    // A server takes large replies in slices, here of a few bytes.
+    for (const auto* line : {"GET CHUNK 0 0 FROM t", "GET AREA 0 0 TO 1 1 FROM t", "SCAN CHUNKS FROM t"}) {
+        std::unique_ptr<ReplyContinuation> rest;
+        auto sliced = asking.engine->Execute(asking.state, std::string(line) + "\r\n", {}, &rest);
+        assert(sliced.empty() && rest);
+        const auto size = rest->encoded_size();
+        while (rest) {
+            sliced += rest->Next(7U);
+            if (rest->done()) rest.reset();
+        }
+        assert(sliced.size() == size);
+        const auto whole = Split(sliced);
+        Expect(whole.reply, plain.Run(line));
+        assert(whole.position == write.position);
+    }
 
     // It works on the member that gave it, at once.
     Expect(plain.Run(After(write.position, "GET BLOCK 0 0 FROM t", 0U)), Row(3U));
@@ -326,6 +342,53 @@ void LatestNeedsAnAnswerFromAfterwards() {
     assert(group.Deliver(0U, 1U));
     (void)group.Writes(0U).Step();
     Expect(read.get(), Row(1U));
+}
+
+// The applying thread can be busy with a disk or a table when the answer
+// comes. Nobody steps the leader here.
+void AnAnswerCountsWithoutTheApplyingThread() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    Session leader(group.catalogs[0]);
+    // Whoever brought the answer looks at the waiting reads.
+    auto read = Start(leader, "AFTER LATEST WITHIN 60000 GET BLOCK 0 0 FROM t");
+    Waits::AwaitRead(group.Writes(0U));
+    assert(group.Deliver(0U, 1U));
+    group.Writes(0U).ConfirmReads();
+    Expect(read.get(), Row(1U));
+    // Even if nobody does, the end of the wait finds it.
+    read = Start(leader, "AFTER LATEST WITHIN 3000 GET BLOCK 0 0 FROM t");
+    Waits::AwaitRead(group.Writes(0U));
+    assert(group.Deliver(0U, 1U));
+    Expect(read.get(), Row(1U));
+}
+
+// Two of five are no quorum, however often the second one answers.
+void OneAnswerOfFourIsNotEnough() {
+    Cluster group(5U);
+    group.now = group[0].Status().deadline;
+    group[0].Tick();
+    assert(group.Deliver(0U, 1U) && group.Deliver(0U, 2U) && group[0].Status().role == "leader");
+    for (unsigned int i = 0U; i < 8U && group.Writes(0U).ServingTerm() == 0U; ++i) {
+        (void)group[0].SyncLog();
+        (void)group.Deliver(0U, 1U);
+        (void)group.Deliver(0U, 2U);
+        while (group.Writes(0U).Step()) {}
+    }
+    assert(group.Writes(0U).ServingTerm() != 0U);
+    Session leader(group.catalogs[0]);
+    std::shared_ptr<ReadTicket> ticket;
+    const ReadRequirement latest{.position = {}, .within = 60s};
+    assert(!leader.engine->AdmitRead(ticket, latest, {}) && ticket);
+    for (unsigned int i = 0U; i < 3U; ++i) {
+        assert(group.Deliver(0U, 1U));
+        (void)group.Writes(0U).Step();
+        assert(!leader.engine->AdmitRead(ticket, latest, {}) && ticket && !ticket->Confirmed());
+    }
+    assert(group.Deliver(0U, 2U));
+    (void)group.Writes(0U).Step();
+    assert(!leader.engine->AdmitRead(ticket, latest, {}) && !ticket);
 }
 
 void ASingleVoterIsAQuorum() {
@@ -523,6 +586,17 @@ void AServerGivesItsWorkerBack() {
     const auto plan = engine.PlanPayload(reader.state, line);
     assert(plan.plan == CommandEngine::PayloadPlan::kParameters && plan.after && plan.parameter_limits.size() == 1U);
     Expect(line.substr(plan.after_bytes), " SET BLOCK 0 0 IN later n = $1\r\n");
+    // What no table decides keeps its limit.
+    const auto limits = engine.PlanPayload(reader.state,
+        After(write.position, "SET BLOCK 0 0 IN later n = $1 PUBLISH 'c' $2 TAG $3 ID $4") + "\r\n").parameter_limits;
+    assert(limits.size() == 4U && limits[0] > kMaxFeedMessageBytes && limits[1] == kMaxFeedMessageBytes &&
+        limits[2] == 256U && limits[3] == 64U);
+    // A member that has the position has the tables too.
+    const auto here = After(TestPosition({}), "SET BLOCK 0 0 IN t n = $1") + "\r\n";
+    assert(engine.PlanPayload(reader.state, here).parameter_limits.at(0U) == 8U);
+    const auto absent = engine.PlanPayload(reader.state,
+        After(TestPosition({}), "SET BLOCK 0 0 IN later n = $1") + "\r\n");
+    assert(absent.plan == CommandEngine::PayloadPlan::kDiscard && !absent.after);
     const auto refused = engine.PlanPayload(reader.state, "AFTER NOTHING SET BLOCK 0 0 IN t n = $1\r\n");
     assert(refused.plan == CommandEngine::PayloadPlan::kDiscard && !refused.after && refused.frame_count == 1U);
     ExpectPart(refused.reject_response, "SYNTAX");
@@ -553,6 +627,8 @@ int main() {
     ANewLeaderKeepsTheRule();
     ACutEntryIsNoPosition();
     LatestNeedsAnAnswerFromAfterwards();
+    AnAnswerCountsWithoutTheApplyingThread();
+    OneAnswerOfFourIsNotEnough();
     ASingleVoterIsAQuorum();
     ADeposedLeaderDoesNotKnowTheLatest();
     ARestartKeepsTheRule();

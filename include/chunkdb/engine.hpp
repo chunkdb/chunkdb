@@ -458,7 +458,8 @@ class CommandEngine {
         CommitRequestFingerprint* transcript = nullptr;
         // The line began with AFTER, whose first `after_bytes` the caller cuts
         // off. The rest of the plan is that of the statement behind it, which
-        // runs once AdmitRead lets it.
+        // runs once AdmitRead lets it. The limits of its frames can be far
+        // above what they hold, so charge each one by its announced length.
         std::shared_ptr<const ReadRequirement> after{};
         std::size_t after_bytes = 0U;
     };
@@ -608,8 +609,12 @@ class CommandEngine {
         std::unique_ptr<ReplyContinuation>* continuation,
         const std::function<void(std::size_t)>* reserve_reply,
         BackupStreamTransport* backup_stream);
-    // Puts the position that this member has reached before a reply.
-    void AddPosition(const SessionState& session, std::string& response) const;
+    // Puts the position that this member has reached before a reply, also one
+    // that a continuation holds.
+    void AddPosition(const SessionState& session, std::string& response,
+        std::unique_ptr<ReplyContinuation>* continuation) const;
+    // Whether the tables here can lack what the statement asks for.
+    [[nodiscard]] bool MayBeBehind(const ReadRequirement& requirement) const;
     // AUTH_REQUIRED for a session whose user was dropped, closing it after
     // the reply; empty while the user exists.
     [[nodiscard]] std::string LostUserReply(SessionState& session) const;

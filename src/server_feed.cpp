@@ -1437,6 +1437,7 @@ void ChunkServer::CloseClient(ServerConnection& connection) {
     }
     connection.read_ticket.reset();
     connection.read_waiting = false;
+    connection.read_credit.reset();
     connection.parameters.clear();
     connection.frames.reset();
     connection.reply_continuation.reset();

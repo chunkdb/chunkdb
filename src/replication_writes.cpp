@@ -337,6 +337,7 @@ std::shared_ptr<ReadTicket> ReplicationWrites::StartRead(const ReadRequirement& 
 }
 
 void ReplicationWrites::ConfirmReads() {
+    if (!reads_->any()) return;
     const auto mark = reads_->Unconfirmed();
     if (mark == 0U) return;
     const auto progress = election_->Progress();
@@ -351,7 +352,9 @@ void ReplicationWrites::ConfirmReads() {
     ReadWaits::Notify(ended);
 }
 
-void ReplicationWrites::FinishRead(const ReadTicket& ticket) const {
+void ReplicationWrites::FinishRead(const ReadTicket& ticket) {
+    // An answer can be there that nobody has looked at yet.
+    if (!ticket.done()) ConfirmReads();
     if (!ticket.done()) RefuseRead(ticket.Confirmed() ? "position_timeout" : "no_quorum");
     if (!ticket.refusal().empty()) RefuseRead(ticket.refusal());
     // The index alone says nothing about an entry that a later leader cut and

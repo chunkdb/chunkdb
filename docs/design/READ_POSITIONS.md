@@ -18,18 +18,28 @@ A leader can lose entries that nobody committed, and the next one uses their ind
 
 ## The latest state
 
-A leader that was replaced can believe for a while that it still leads. Its clock proves nothing. `AFTER LATEST` therefore begins a round. Every request to a peer carries the number of the last round that began before it. A peer that accepts such a request in the leader's term had voted for no later leader when it got it. Once a quorum of the latest configuration has done so, no other leader can have committed anything before the round began.
+A leader that was replaced can believe for a while that it still leads. Its clock proves nothing. `AFTER LATEST` therefore begins a round. Every request to a peer remembers the number of the last round that began before it. A peer that accepts such a request in the leader's term had voted for no later leader when it got it. Once a quorum of the latest configuration has done so, no other leader can have committed anything before the round began.
 
 The commit index that the leader reads then covers every write acknowledged before the statement arrived, also by earlier leaders, because the leader waits until an entry of its own term is committed. The statement runs when the tables have that index. An answer to a request from before the round does not count, even if it arrives later. One round serves all statements that wait when a request goes out, and a heartbeat goes out at once if no entries do.
+
+The thread that brings an answer lets the waiting statements go on, because the applying thread can wait for a disk or for a change of a table. A worker looks once more before it refuses a statement with `no_quorum`.
 
 A wait belongs to one term. If the leadership ends, it is refused, even if the same member leads again.
 
 ## Waiting
 
-A waiting statement holds no worker and no lock. The worker starts the wait and gives the connection back to the I/O thread. There the statement counts as queued again, so CANCEL, KILL, the statement timeout and a shutdown end it as they end any queued statement. The applying thread wakes it, and `WITHIN` bounds it. A worker then checks the result and runs the statement. While it waits, it keeps input credit for its parameters only.
+A waiting statement holds no worker and no lock. The worker starts the wait and gives the connection back to the I/O thread. There the statement counts as queued again, so CANCEL, KILL, the statement timeout and a shutdown end it as they end any queued statement. The applying thread wakes it, and `WITHIN` bounds it. A worker then checks the result and runs the statement.
+
+A wait returns its line, input and output credit, so it takes nothing that other statements need. Its line, parameters and buffered input are charged to a pool of 128 MiB for all waits instead, with at least 16 KiB each. That allows 8,192 waits. One more gets `BUSY` and the connection goes on. After the reply the connection takes line credit again before it reads on.
+
+The I/O thread looks at the socket of a waiting statement without taking input. If the client has closed it, the wait and the connection end.
 
 The wait comes before the publication gate of the member. An installation of the leader's directory waits for all holders of that gate, and it can be just what the statement waits for.
 
-The frames of a statement behind `AFTER` are read without the table definitions of this member, because those can still be older. The statement is checked against the tables when it runs.
+If the member can be behind the position, the table definitions here can be older than the statement expects. They then neither refuse it before the wait nor bound the frames that hold its values. The limits of tags, IDs and messages stay, and so do missing rights. Each frame is charged by the length that its header gives. The statement is checked against the tables when it runs.
+
+## A change of a table
+
+The applied position stays before a change of a whole table until the change ends, although entries of other tables go on. A statement that needs a later position therefore waits for every table. The entries of tables outside the change are there, but the server knows which tables a statement reads only when it runs, and `BEGIN`, listings and changes of names read more than one. So the wait takes the safe side.
 
 A member that fails, stops or leaves the group ends every wait. The registry of waits has a mutex of its own, which no thread holds while it takes another one. So the I/O thread can drop a wait without meeting a disk sync.
