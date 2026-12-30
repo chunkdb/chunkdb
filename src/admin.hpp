@@ -19,6 +19,14 @@ namespace chunkdb {
 // refuses a backup or incomplete restore directory before taking the lock.
 void ResetPassword(const std::filesystem::path& data_dir, const std::string& user, std::string_view password);
 
+// Makes `user` of the data directory an administrator with this password,
+// offline and with one write of the users file: MANAGES USERS and ADMIN on `*`.
+// Creates a missing user, and the users file of a directory without one. An
+// existing user keeps its other rights, its limits and its channel binding
+// requirement, and logs in with the new password alone. Refuses what
+// ResetPassword refuses, a bad user name and a directory without a manifest.
+void SetAdministrator(const std::filesystem::path& data_dir, const std::string& user, std::string_view password);
+
 // Revisions a rebuilt clock skips above the highest revision on disk, so a
 // revision handed out but never written (a relaxed-durability write lost in
 // a crash, a rolled-back frame) is not issued again.

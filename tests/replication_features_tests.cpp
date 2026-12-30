@@ -635,8 +635,16 @@ void ACopyHasTheFeaturesOfItsCut() {
         Expect(other.Run("GET BLOCK 0 0 FROM mortal"), "*2\r\n:" + std::to_string(value) + "\r\n_\r\n");
         assert(reply.wait_for(0s) == std::future_status::timeout && copying.wait_for(0s) == std::future_status::timeout);
         held.Release();
+        // The statement has the feature gate until its entry is committed, and the
+        // copy looks at the owner of the directory once more behind that gate. So
+        // both need the messages of the group from here on.
+        group.Pump(0U, 1U, [&] {
+            copying.wait();
+            reply.wait();
+            return true;
+        });
         copying.get();
-        Expect(group.Pump(0U, 1U, [&] { return reply.get(); }), "+OK\r\n");
+        Expect(reply.get(), "+OK\r\n");
     };
 
     const auto base = std::filesystem::canonical(group.temp.path());

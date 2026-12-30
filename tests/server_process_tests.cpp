@@ -38,6 +38,9 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -103,6 +106,19 @@ std::string ReadFile(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     assert(in.good());
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// In a child: ends it with the test, also when a signal ends the test.
+void EndWithParent() {
+#ifdef __linux__
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+}
+
+// What a test with several servers does now, so that a timeout says where it was.
+void Step(const std::string& text) {
+    std::fprintf(stderr, "step: %s\n", text.c_str());
+    std::fflush(stderr);
 }
 
 std::string RunToExit(const std::string& binary, const std::filesystem::path& log,
@@ -263,6 +279,7 @@ class ServerProcess {
     }
 
     [[nodiscard]] int exit_status() const noexcept { return exit_status_; }
+    [[nodiscard]] std::string Output() const { return ReadFile(log_); }
 
     void Signal(int signal_number) {
         assert(pid_ > 0);
@@ -287,6 +304,7 @@ class ServerProcess {
         pid_ = fork();
         assert(pid_ >= 0);
         if (pid_ == 0) {
+            EndWithParent();
             if (failpoint != nullptr) assert(setenv(failpoint, "1", 1) == 0);
             if (descriptor_limit != 0) {
                 rlimit limit{};
@@ -1244,6 +1262,10 @@ class RosterRelay {
         std::size_t cut = std::numeric_limits<std::size_t>::max()) : pid_(fork()) {
         assert(pid_ >= 0);
         if (pid_ != 0) return;
+        EndWithParent();
+        // The runner reads the output of the test until every holder has closed it.
+        const int nowhere = open("/dev/null", O_WRONLY);
+        if (nowhere < 0 || dup2(nowhere, STDOUT_FILENO) < 0 || dup2(nowhere, STDERR_FILENO) < 0) _exit(1);
         signal(SIGPIPE, SIG_IGN);
         for (;;) {
             const int downstream = accept(listener.socket(), nullptr, nullptr);
@@ -1605,6 +1627,7 @@ class CreatedServers {
         return options;
     }
     void Start(std::size_t i, const std::vector<std::string>& options, const char* failpoint = nullptr) {
+        Step("start server " + std::to_string(i));
         relays_.at(i).clear();
         servers_.at(i) = std::make_unique<ServerProcess>(binary_, Path(i), options, std::filesystem::path{}, 0,
             failpoint);
@@ -1615,6 +1638,7 @@ class CreatedServers {
     ServerProcess& Server(std::size_t i) { return *servers_.at(i); }
     // The flags without a listener of the harness.
     std::string Refusal(std::size_t i, std::vector<std::string> options, int exit_code = 1) const {
+        Step("server " + std::to_string(i) + " has to end by itself with " + std::to_string(exit_code));
         options.insert(options.end(), {"--data-dir", Path(i).string()});
         return RunToExit(binary_, temp_.path() / "refused.log", std::move(options), exit_code);
     }
@@ -1640,6 +1664,7 @@ class CreatedServers {
     // while the server goes from waiting to serving.
     chunkdb::slot_socket_test::Reply Await(std::size_t i, std::string_view field, std::string_view value) {
         using namespace chunkdb::slot_socket_test;
+        Step("wait for " + std::string(field) + "=" + std::string(value) + " on server " + std::to_string(i));
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         std::string seen;
         while (std::chrono::steady_clock::now() < until) {
@@ -1657,9 +1682,21 @@ class CreatedServers {
         throw std::runtime_error("server " + std::to_string(i) + " has no " + std::string(field) + "=" +
             std::string(value) + ": " + seen);
     }
+    // A server has to end soon, whatever it waits for.
     void Stop(std::size_t i) {
-        const int status = servers_.at(i)->Terminate();
-        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        Step("stop server " + std::to_string(i));
+        auto& server = *servers_.at(i);
+        server.Signal(SIGTERM);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (server.Alive()) {
+            if (std::chrono::steady_clock::now() >= until)
+                throw std::runtime_error("server " + std::to_string(i) + " does not stop:\n" + server.Output());
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const int status = server.exit_status();
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            throw std::runtime_error("server " + std::to_string(i) + " ended with wait status " + std::to_string(status) +
+                ":\n" + server.Output());
         servers_.at(i).reset();
     }
 
@@ -1796,9 +1833,11 @@ void TestJoinOverTheNetwork(const std::string& binary) {
     const auto created = servers.Await(0U, "writes_fenced", "f");
     servers.Connect(0U)->Ok("CREATE TABLE t (n u32) CHUNK 4 x 4");
     const auto write = [&](unsigned int n) {
+        Step("write n=" + std::to_string(n));
         ExpectType(servers.Connect(0U)->Command("SET BLOCK 0 0 IN t n = " + std::to_string(n)), ':');
     };
     const auto follows = [&](std::size_t i, unsigned int n) {
+        Step("wait for n=" + std::to_string(n) + " on server " + std::to_string(i));
         const Reply expected{'*', "1", {{':', std::to_string(n), {}}}};
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         std::string seen;
@@ -1842,6 +1881,7 @@ void TestJoinOverTheNetwork(const std::string& binary) {
     servers.Start(1U, servers.Tls());
     follows(1U, 7U);
     assert(Field(servers.Await(1U, "role", "learner"), "identity").value == identities[1U]);
+    Step("give server 1 a vote");
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (servers.Connect(0U)->Command("ALTER REPLICATION GROUP ADD MEMBER 'b'").value != "OK") {
         assert(std::chrono::steady_clock::now() < until);
@@ -1873,6 +1913,7 @@ void TestJoinOverTheNetwork(const std::string& binary) {
         for (auto at = log.find("chunkdb.peer"); at != std::string::npos; at = log.find("chunkdb.peer", at + 1U)) ++lines;
         return lines;
     };
+    Step("count the audit lines of a server that waits");
     // The log is written behind the statements.
     std::this_thread::sleep_for(std::chrono::seconds(1));
     const auto before = peers();
@@ -1964,6 +2005,7 @@ void TestALostPlaceIsNoticed(const std::string& binary) {
     servers.Start(0U, servers.Options(0U, true, {}));
     (void)servers.Await(0U, "writes_fenced", "f");
     servers.Start(2U, servers.Options(2U, false, {0U}), "CHUNKDB_FAILPOINT_CRASH_REPLICATION_JOIN_BEFORE_SEAL_ONCE");
+    Step("wait for the crash of server 2 after its admission");
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (servers.Server(2U).Alive()) {
         assert(std::chrono::steady_clock::now() < until);
@@ -3206,6 +3248,11 @@ void TestRebuildFromCapturedPushes(const std::string& binary) {
 int main(int argc, char** argv) {
 #ifndef _WIN32
 #ifdef CHUNKDB_WITH_OPENSSL
+    // These tests talk to servers that end connections at any time, between two
+    // phases or with the users of a copy. OpenSSL writes without a flag against
+    // SIGPIPE, whose default action would end the test without a word. A server
+    // starts with the default action.
+    if (argc == 3 && std::string_view(argv[1]).starts_with("--replication-")) signal(SIGPIPE, SIG_IGN);
     if (argc == 3 && std::string_view(argv[1]) == "--replication-elections") {
         TestLiveElections(argv[2]);
         TestElectionDirectoryTransfer(argv[2]);

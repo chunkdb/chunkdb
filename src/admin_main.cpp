@@ -1,6 +1,7 @@
 // chunkdb_admin: offline administration of a data directory.
 //
 //   chunkdb_admin --data-dir <dir> reset-password <user> --password-file <file>
+//   chunkdb_admin --data-dir <dir> set-administrator <user> --password-file <file>
 //   chunkdb_admin --data-dir <dir> rebuild-version-clock
 //   chunkdb_admin --data-dir <dir> quarantine --table <table> --chunk <cx> <cy> [<cz>] [--force]
 
@@ -19,9 +20,11 @@ namespace {
 
 void PrintUsage() {
     std::cerr << "Usage: chunkdb_admin --data-dir <dir> reset-password <user> --password-file <file>\n"
+              << "       chunkdb_admin --data-dir <dir> set-administrator <user> --password-file <file>\n"
               << "       chunkdb_admin --data-dir <dir> rebuild-version-clock\n"
               << "       chunkdb_admin --data-dir <dir> quarantine --table <table> --chunk <cx> <cy> [<cz>] [--force]\n"
               << "  reset-password gives <user> the password in <file> (its first line).\n"
+              << "  set-administrator does the same and gives <user> MANAGES USERS and ADMIN on *; it creates a missing user.\n"
               << "  rebuild-version-clock writes each table's lost or damaged revision clock above every revision on disk.\n"
               << "  quarantine moves a damaged chunk's image and WAL into the table's .chunkdb.quarantine directory,\n"
               << "  so the table opens without the chunk; --force moves a chunk the checks find no damage in.\n"
@@ -32,6 +35,13 @@ int ResetPasswordCommand(const std::string& data_dir, const std::string& user, c
     const auto password = chunkdb::ReadFirstLineSecret(password_file, "password");
     chunkdb::ResetPassword(data_dir, user, password);
     std::cout << "password of " << user << " reset\n";
+    return 0;
+}
+
+int SetAdministratorCommand(const std::string& data_dir, const std::string& user, const std::string& password_file) {
+    const auto password = chunkdb::ReadFirstLineSecret(password_file, "password");
+    chunkdb::SetAdministrator(data_dir, user, password);
+    std::cout << "administrator " << user << " set\n";
     return 0;
 }
 
@@ -109,18 +119,20 @@ int main(int argc, char** argv) {
         }
     }
     const bool quarantine_options = !table.empty() || chunk_given || force;
-    const bool reset = !password_file.empty() && !quarantine_options && positional.size() == 2 &&
-        positional[0] == "reset-password";
+    const bool password_command = !password_file.empty() && !quarantine_options && positional.size() == 2;
+    const bool reset = password_command && positional[0] == "reset-password";
+    const bool administrator = password_command && positional[0] == "set-administrator";
     const bool rebuild = password_file.empty() && !quarantine_options && positional.size() == 1 &&
         positional[0] == "rebuild-version-clock";
     const bool quarantine = password_file.empty() && positional.size() == 1 && positional[0] == "quarantine" &&
         !table.empty() && (chunk.size() == 2U || chunk.size() == 3U);
-    if (data_dir.empty() || (!reset && !rebuild && !quarantine)) {
+    if (data_dir.empty() || (!reset && !administrator && !rebuild && !quarantine)) {
         PrintUsage();
         return 2;
     }
     try {
         if (quarantine) return QuarantineCommand(data_dir, table, chunk, force);
+        if (administrator) return SetAdministratorCommand(data_dir, positional[1], password_file);
         return reset ? ResetPasswordCommand(data_dir, positional[1], password_file) : RebuildVersionClockCommand(data_dir);
     } catch (const std::exception& e) {
         std::cerr << "chunkdb_admin: " << e.what() << "\n";

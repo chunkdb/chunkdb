@@ -1,0 +1,3 @@
+- The Docker image runs as the fixed user and group 999:999, given by number, so Kubernetes accepts `runAsNonRoot` and a volume keeps its owner across images. Existing named volumes need no change. (#489)
+- `chunkdb_restore --check` runs the checks of a restore on a backup directory or stream, prints the replication origin, the tables and the size, and restores nothing. (#489)
+- `chunkdb_admin set-administrator` creates a user or replaces its password on a stopped standalone data directory, with MANAGES USERS and ADMIN on `*`. (#489)
