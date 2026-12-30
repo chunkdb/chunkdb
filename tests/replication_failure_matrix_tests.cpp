@@ -291,6 +291,7 @@ class Trio {
     }
     void Restart(std::size_t member) {
         peers_.clear();
+        StandStill(member);
         cluster_.Kill(member);
         // What the member left behind is not damaged.
         std::ostringstream report;
@@ -313,6 +314,9 @@ class Trio {
     }
     // The files of all members as they are now, as if every process was killed.
     void SaveAll() const {
+        for (const auto member : {voter(), third()}) StandStill(member);
+        // A statement can wait on the leader, and its table is closed until then.
+        (void)cluster_.Writes(leader_).AwaitTableChange();
         for (std::size_t i = 0U; i < 3U; ++i) CopyDirectory(cluster_.Path(i), Saved(i));
     }
     // Starts all members on the files of SaveAll. Nobody leads then.
@@ -327,6 +331,13 @@ class Trio {
     }
 
   private:
+    // Ends what this member still does beside the steps of a test. A copy of its files is
+    // not made in one moment, so nothing may change them meanwhile. A build of an index
+    // begins again after a change that failed, also on a member that needs a restart.
+    void StandStill(std::size_t member) const {
+        (void)cluster_.Writes(member).AwaitTableChange();
+        cluster_.Writes(member).Indexes().Stop();
+    }
     [[nodiscard]] std::filesystem::path Saved(std::size_t i) const {
         return cluster_.temp.path() / ("saved-" + cluster_.names[i]);
     }

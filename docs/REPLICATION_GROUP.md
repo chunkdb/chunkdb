@@ -65,7 +65,7 @@ chunk-cli --tls-ca ./group-ca.pem --managed \
   --uri chunks://admin@a.example:4242,b.example:4242,c.example:4242/ shell
 ```
 
-Users, tables and all other definitions belong to the group, so create them once, on the leader. Send a write with an [ID](protocol/request-ids.md) if a repeat after a lost answer must not apply twice. A read on another member than the leader can be a moment behind.
+Users, tables and all other definitions belong to the group, so create them once, on the leader. Send a write with an [ID](protocol/request-ids.md) if a repeat after a lost answer must not apply twice. A read on another member than the leader can be a moment behind. To see your own writes there, ask for [read positions](protocol/read-positions.md) and put `AFTER POSITION` before the read.
 
 ## Add a server
 
@@ -113,6 +113,7 @@ Never start two servers with copies of one directory, and never put an older cop
 | `INVALID_ARGUMENT reason=stale_term` | Nothing was changed. The leadership moved since your login. Log in again. |
 | `INVALID_ARGUMENT reason=no_quorum` | Nothing was changed. The leader has no majority now, or another statement keeps the table. Repeat after a pause. If it lasts, look for members that are down. |
 | `OUTCOME_UNKNOWN` | The write can be made or not. Repeat a write that has an ID. Otherwise read the data on the leader first. |
+| `TIMEOUT reason=position_timeout` | This member does not have the position that `AFTER` asks for yet. Ask another member, or wait longer. |
 | `INVALID_ARGUMENT reason=replication_fenced` | The statement is for a standalone server, the server is not a member yet, or this member failed. For the last case read its log and restart it. |
 | `INVALID_ARGUMENT reason=would_lose_quorum` | The change of the members would stop all writes. Bring a voter back first. |
 | `INVALID_ARGUMENT reason=member_alive` | The member that you replace still answers. Stop it, and repeat the statement. |

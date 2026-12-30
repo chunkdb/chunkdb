@@ -47,7 +47,7 @@ The log is one sequence for all tables. An entry gets its index under the order 
 | `ENABLE FEATURE` and writes | All tables close, if tables have the feature too | The same |
 | Positions of slots | An entry of its own at most every 100 ms, ordered like a write of each of its tables | The same |
 
-An entry names its table by epoch, so the writes before a rename or a swap still find it. The applied position of a member stays before a change until the change has ended. A restart then repeats what follows it, and the [change marker](SYNCHRONOUS_WRITES.md#the-change-marker) tells it which changes are complete.
+An entry names its table by epoch, so the writes before a rename or a swap still find it. The applied position of a member stays before a change until the change has ended, and a read that requires a later [position](READ_POSITIONS.md) waits until then. A restart then repeats what follows it, and the [change marker](SYNCHRONOUS_WRITES.md#the-change-marker) tells it which changes are complete.
 
 ## What is not in the log
 
