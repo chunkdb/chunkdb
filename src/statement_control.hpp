@@ -34,6 +34,10 @@ class StatementControl {
     inline static constexpr std::uint64_t kMaxTimeoutMs = 86400000U;
     StatementControl(Clock::time_point admitted, std::uint64_t timeout_ms, Now now = &Clock::now);
     bool Start();
+    // The worker that started the statement gave it back before it did
+    // anything, and Start follows again. True if a stop came meanwhile, which
+    // TakeQueuedStop then finds.
+    bool Requeue();
     bool RequestStop(StatementStopReason reason);
     std::optional<StatementStopReason> TakeQueuedStop();
     void Check();

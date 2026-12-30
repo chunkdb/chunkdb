@@ -35,6 +35,7 @@
 #include "replication_indexes.hpp"
 #include "replication_joined_group.hpp"
 #include "replication_members.hpp"
+#include "replication_reads.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "test_utils.hpp"
@@ -42,6 +43,14 @@
 
 namespace chunkdb {
 struct ReplicationWritesTestAccess {
+    // A statement that waits for a position or for a quorum.
+    static void AwaitRead(const ReplicationWrites& writes) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!writes.reads_->any()) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+    }
     // The owner of the gate, and `count` - 1 that wait for it.
     static void AwaitExclusive(ReplicationWrites& writes, std::size_t count) {
         const auto queued = [&] {
@@ -900,6 +909,107 @@ void AStopWithoutASuccessorIsQuick(const std::filesystem::path& saved, std::uint
     alone.Write();
 }
 
+// ------------------------------------------------------- read positions and a handover
+
+std::string After(const JoinedServer& server, DirectoryLogPosition entry, const std::string& statement,
+    unsigned int within = 60000U) {
+    return "AFTER POSITION '" + FormatReadPosition({server.Group().membership->group, entry}) + "' WITHIN " +
+        std::to_string(within) + ' ' + statement;
+}
+
+// The last block that the group wrote.
+std::string LastBlock(const JoinedGroup& group) { return "GET BLOCK " + std::to_string(group.written()) + " 0 FROM t"; }
+
+std::future<std::string> Start(const JoinedGroup& group, const std::string& label, const std::string& line) {
+    return std::async(std::launch::async, [&server = group[label], line] { return server.Run(line); });
+}
+
+// A position of the old leader holds on the new one at once, and one of the new leader
+// on the old one. A wait for a position does not end with the leadership.
+void APositionHoldsAcrossATransfer(const std::filesystem::path& saved, std::uint64_t written) {
+    JoinedGroup group(saved, {"a", "b", "c"}, written);
+    group.Write();
+    const auto& a = group["a"];
+    const auto old = a.Writes().Reached();
+    const auto last = group.Status().last;
+    // The next term begins with the entry behind this one, so the old term has none there.
+    auto next = Start(group, "a", After(a, {last.term + 1U, last.index + 1U}, "PING"));
+    ReplicationWritesTestAccess::AwaitRead(a.Writes());
+    auto never = Start(group, "a", After(a, {last.term, last.index + 1U}, "PING"));
+    assert(!Ready(next));
+    Expect(group.Run(kTransfer + " TO 'b'"), Leads("b", last.term + 1U));
+    AwaitLeader(group, "b");
+    Expect(Finish(group, next), "+PONG\r\n");
+    ExpectPart(Finish(group, never), "ERR INVALID_ARGUMENT reason=position_unknown ");
+    Expect(group["b"].Run(After(a, old, LastBlock(group), 0U)), Row(group.written()));
+    auto third = Start(group, "c", After(a, old, LastBlock(group)));
+    Expect(Finish(group, third), Row(group.written()));
+
+    group.Cut("a");
+    group.Write();
+    const auto fresh = group["b"].Writes().Reached();
+    assert(fresh.term == last.term + 1U);
+    auto late = Start(group, "a", After(a, fresh, LastBlock(group)));
+    ReplicationWritesTestAccess::AwaitRead(a.Writes());
+    group.Turn();
+    assert(!Ready(late));
+    group.Heal("a");
+    Expect(Finish(group, late), Row(group.written()));
+    ExpectSettled(group, {"a", "b", "c"});
+}
+
+// The old leader answers a read of the latest state as long as a majority follows it,
+// also after its question. Once B has a majority, A can still take itself for the
+// leader, and then it must not answer.
+void ALatestReadDuringATransfer(const std::filesystem::path& saved, std::uint64_t written) {
+    JoinedGroup group(saved, {"a", "b", "c"}, written);
+    const auto term = Term(group, "a");
+    const std::string latest = "AFTER LATEST WITHIN 60000 ";
+    auto attempt = Begin(group, "a", "b");
+    const auto question = Question(group, "a", "b");
+    auto read = Start(group, "a", latest + "GET BLOCK 1 0 FROM t");
+    ReplicationWritesTestAccess::AwaitRead(group["a"].Writes());
+    (void)group.Deliver("a", "c");
+    group.Apply("a");
+    Expect(read.get(), Row(1U));
+
+    auto late = Start(group, "a", latest + "GET BLOCK 1 0 FROM t");
+    ReplicationWritesTestAccess::AwaitRead(group["a"].Writes());
+    assert(Ask(group, "a", "b", question).accepted);
+    // A hears nothing of the next term.
+    group.Cut("a");
+    AwaitLeader(group, "b");
+    group.Write();
+    Expect(group.Run(latest + LastBlock(group)), Row(group.written()));
+    assert(!Ready(late) && group["a"].Status().role == "leader" && Term(group, "a") == term);
+    group.Heal("a");
+    ExpectPart(Finish(group, late), "ERR INVALID_ARGUMENT reason=not_leader ");
+    const auto result = Finish(group, attempt.result);
+    assert(result.state == State::kMoved && result.leader == "b" && result.term == term + 1U);
+    ExpectSettled(group, {"a", "b", "c"});
+}
+
+// A client keeps its position when the leader stops for good, and the server that
+// starts again takes a later one.
+void APositionHoldsAcrossAPlannedStop(const std::filesystem::path& saved, std::uint64_t written) {
+    JoinedGroup group(saved, {"a", "b", "c"}, written);
+    group.Write();
+    const auto old = group["a"].Writes().Reached();
+    auto leaving = std::async(std::launch::async, [&] { group["a"].Writes().LeaveLeadership(1h); });
+    Finish(group, leaving);
+    const std::string next = group["b"].Status().role == "follower" ? "c" : "b";
+    AwaitLeader(group, next);
+    group.Kill("a");
+    Expect(group[next].Run(After(group[next], old, LastBlock(group), 0U)), Row(group.written()));
+    group.Write();
+    const auto fresh = group[next].Writes().Reached();
+    assert(fresh.term > old.term && fresh.index > old.index);
+    group.Start("a");
+    auto read = Start(group, "a", After(group["a"], fresh, LastBlock(group)));
+    Expect(Finish(group, read), Row(group.written()));
+    ExpectSettled(group, {"a", "b", "c"});
+}
+
 // ------------------------------------------------------ a leader that loses its vote
 
 // C lost its disk for the group, came back with it and leads. Its replacement X has a
@@ -1061,6 +1171,9 @@ int main(int argc, char** argv) {
         APlannedStopHandsOver(three.path(), written);
         AStopWithoutASuccessorIsQuick(three.path(), written);
         AStopAfterATransferIsAHandover(three.path(), written);
+        APositionHoldsAcrossATransfer(three.path(), written);
+        ALatestReadDuringATransfer(three.path(), written);
+        APositionHoldsAcrossAPlannedStop(three.path(), written);
         const test::ScopedTempDir replaced{"chunkdb-handover"};
         const auto kept = SaveReplacedLeader(replaced.path());
         AReplacedLeaderHandsOver(replaced.path(), kept);

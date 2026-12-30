@@ -214,6 +214,8 @@ struct ReplicationElection::State {
     std::uint64_t leader_changes = 0;
     // Another member said that the group took this one out.
     bool removed = false;
+    // The committed configuration here says so.
+    bool left = false;
     // See DelayCampaign.
     bool delayed = false;
     // See StopCampaigning.
@@ -538,6 +540,7 @@ struct ReplicationElection::State {
             [this](const auto& entry) { return entry.second.admitted <= committed; }) != 0U;
         if (dialed[0] == latest && dialed[1] == settled && !decided) return;
         dialed = {latest, settled};
+        left = !settled->members.empty() && settled->Find(local) == nullptr;
         Dial();
     }
     void Dial() {
@@ -1194,7 +1197,8 @@ struct ReplicationElection::State {
 
     ElectionProgress Progress() const {
         return {.term = Hard().term, .leading = role == Role::kLeader, .enabled = enabled,
-            .ready = enabled ? std::min(committed, Durable()) : 0U, .reads = reads_confirmed};
+            .ready = enabled ? std::min(committed, Durable()) : 0U, .reads = reads_confirmed,
+            .removed = removed || left};
     }
 };
 
@@ -2255,6 +2259,16 @@ ElectionRead ReplicationElection::RequestRead() {
     s.ConfirmReads();
     s.peer_work.notify_all();
     return {.term = s.Hard().term, .round = s.reads_begun};
+}
+
+std::optional<std::uint64_t> ReplicationElection::ReadIndex(std::uint64_t term) const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    // Before its term start commits, a leader does not know how much of its
+    // log an earlier one has committed.
+    if (!s.enabled || s.role != Role::kLeader || s.Hard().term != term || s.At(s.committed).position.term != term)
+        return std::nullopt;
+    return s.committed;
 }
 
 void ReplicationElection::NoteApplied(std::uint64_t index, std::uint64_t complete) {

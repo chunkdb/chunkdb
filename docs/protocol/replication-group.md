@@ -121,7 +121,7 @@ New writes wait while the leader hands over. The leader gives up a member that i
 
 ## Synchronous writes
 
-A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `CREATE INDEX`, `DROP INDEX`, `CREATE SLOT`, `DROP SLOT`, `WATCH` with `SLOT`, `MIGRATE` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
+A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. A statement can [require a position](read-positions.md) that this cut must have reached. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `CREATE INDEX`, `DROP INDEX`, `CREATE SLOT`, `DROP SLOT`, `WATCH` with `SLOT`, `MIGRATE` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
 
 These are the complete replies of a member that is not the leader, of a leader without a quorum, of a leader to a session from an earlier term, and of a write that waited longer than `--replication-quorum-timeout-ms`.
 

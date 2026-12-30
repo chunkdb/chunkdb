@@ -187,11 +187,18 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     // One connection's step on this thread; its failure closes only it.
     template <bool Measure = false>
     void Serve(std::shared_ptr<ServerConnection>& connection, bool first_service);
+    // A worker gives a statement behind AFTER up to wait. It keeps nothing of
+    // the credit that other statements need. False if too many wait already.
+    bool HoldWaitingRead(ServerConnection& connection);
+    // Whether that statement still waits. If not, a worker goes on.
+    bool StillWaits(ServerConnection& connection);
+    // Whether its client closed the connection. Takes no input.
+    static bool ClientGone(ServerConnection& connection);
     void Abandon(std::shared_ptr<ServerConnection>& connection, const std::exception& error);
     template <bool Measure> void PumpCredits();
-    // Charges a request before login for the kept frame lengths its headers
-    // gave so far; false when the login credit cannot hold them.
-    bool ChargeLoginInput(ServerConnection& connection);
+    // Charges a request for the kept frame lengths its headers gave so far;
+    // false when `pool` cannot hold them.
+    bool ChargeInput(ServerConnection& connection, server_detail::ConnectionByteBudget& pool);
     // The longest line a connection may send: before login kMaxLoginLineBytes.
     std::size_t LineBytes(const ServerConnection& connection) const noexcept;
     // Line credit for one unfinished line, before login from its own reserve.
@@ -218,6 +225,10 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     static constexpr std::size_t kPipelineOutputBytes = 16777216U;
     std::shared_ptr<server_detail::ConnectionByteBudget> pipeline_output_credit_;
     std::shared_ptr<server_detail::ConnectionByteBudget> login_credit_, login_line_credit_;
+    // Lines, parameters and buffered input of statements that wait for a
+    // position. Each one is charged a minimum, which bounds their number.
+    static constexpr std::size_t kReadWaitBytes = 134217728U, kMinReadWaitBytes = 16384U;
+    std::shared_ptr<server_detail::ConnectionByteBudget> read_wait_credit_;
     // Cache admission never waits for space or takes it from frame credit.
     const std::shared_ptr<ServerByteBudget> block_syntax_budget_ = std::make_shared<ServerByteBudget>(16777216U);
     std::deque<std::weak_ptr<ServerConnection>> data_waiters_, control_waiters_;
