@@ -31,6 +31,9 @@ void SyncDirectoryPath(const std::filesystem::path& path);
 #ifdef CHUNKDB_FAILPOINTS
 // Runs on the calling thread before opening a directory for sync.
 void SetBeforeDirectorySyncHookForTests(std::function<void(const std::filesystem::path&)> hook);
+// Asked on the calling thread at each sync of a file or a directory. The sync fails
+// as if the device had refused it if the hook returns true.
+void SetSyncFailureHookForTests(std::function<bool(const std::filesystem::path&)> hook);
 void SyncFilePath(const std::filesystem::path& path, bool inject_failure);
 void SyncDirectoryPath(const std::filesystem::path& path, bool inject_failure);
 [[nodiscard]] bool SyncFilePathIfPresent(const std::filesystem::path& path, bool inject_failure);

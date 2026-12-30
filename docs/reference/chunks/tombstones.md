@@ -15,6 +15,6 @@ In a [replication group](../server/replication-group.md#take-writes-with-a-quoru
 SCAN CHUNKS with SINCE below that floor returns `RESYNC_REQUIRED reason=history_lost` with `floor`, `epoch` and, when known, `current`.
 
 Compaction does not discard a durable slot's independently retained history.
-A failure during publication fences the table. Use [RECOVER TABLE](../tables/recovery.md) or restart the writer to bring the table back into service.
+A failure during publication fences the table. Use [RECOVER TABLE](../tables/recovery.md) or restart the writer to bring the table back into service. In a replication group RECOVER TABLE is refused. A leader that cannot finish a compaction that the group has decided returns `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` and stops leading. Restart that member, which finishes the compaction, and use the new leader.
 
 [Chunk and area reference index](../CHUNKS.md)

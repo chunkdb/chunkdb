@@ -1299,6 +1299,10 @@ class RosterRelay {
     RosterRelay(const RosterRelay&) = delete;
     RosterRelay& operator=(const RosterRelay&) = delete;
 
+    // Open connections stay open and new ones are taken by the system, but no byte passes.
+    void Freeze() const { assert(kill(pid_, SIGSTOP) == 0); }
+    void Thaw() const { assert(kill(pid_, SIGCONT) == 0); }
+
   private:
     // Returns whether the cut closed the connection.
     static bool Forward(int downstream, int upstream, std::size_t left) {
@@ -1702,6 +1706,17 @@ class CreatedServers {
         }
         throw std::runtime_error("server " + std::to_string(i) + " has no " + std::string(field) + "=" +
             std::string(value) + ": " + seen);
+    }
+    // The network loses all that the others send to this server. They also refuse what it
+    // sends to them, because they talk only to members that they reach. A client of the
+    // test connects without a relay and still gets answers.
+    void Cut(std::size_t i) const {
+        Step("cut server " + std::to_string(i) + " off");
+        for (const auto& relay : relays_.at(i)) relay->Freeze();
+    }
+    void Heal(std::size_t i) const {
+        Step("connect server " + std::to_string(i) + " again");
+        for (const auto& relay : relays_.at(i)) relay->Thaw();
     }
     // Without a clean stop, and nobody answers at its endpoint any more.
     void Kill(std::size_t i) {
@@ -4238,6 +4253,604 @@ void TestTheMajorityIsLost(const std::string& binary, const std::string& restore
     const auto joined = group.Show(2U);
     assert(Field(joined, "group_id").value == new_group && Field(joined, "identity").value != StoreIdHex(old.identity));
 }
+
+// Clients that go on while the servers of a group fail: two that write single blocks, one
+// with transactions over two tables, one that reads a slot, and one that changes
+// definitions. Each repeats a step until the group confirms it, so at the end the test
+// knows exactly what the group has to have.
+class GroupHistory {
+  public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::size_t kServers = 4U;
+    static constexpr std::size_t kSingle = 2U;
+    // Two that write single blocks, the transactions, the definitions and the consumer.
+    static constexpr std::size_t kClients = kSingle + 3U;
+    static constexpr std::size_t kTransactions = kSingle;
+    static constexpr std::size_t kDefinitions = kSingle + 1U;
+    static constexpr std::size_t kConsumer = kSingle + 2U;
+
+    // The whole test has to be over by `until`.
+    explicit GroupHistory(Clock::time_point until) : until_(until) {}
+    ~GroupHistory() {
+        {
+            const std::lock_guard lock(mutex_);
+            given_up_ = true;
+            changed_.notify_all();
+        }
+        for (auto& thread : threads_) thread.join();
+    }
+    GroupHistory(const GroupHistory&) = delete;
+    GroupHistory& operator=(const GroupHistory&) = delete;
+
+    void Begin() {
+        for (std::size_t client = 0U; client < kClients; ++client) threads_.emplace_back([this, client] { Run(client); });
+    }
+    // The port of a server that is up, or 0.
+    void Up(std::size_t server, std::uint16_t port) { ports_.at(server) = port; }
+    void Down(std::size_t server) { ports_.at(server) = 0U; }
+
+    // A session on the leader among the servers that are up, or none for now.
+    [[nodiscard]] std::unique_ptr<Client> Connect(std::size_t* leader = nullptr) const {
+        for (std::size_t i = 0U; i < kServers; ++i) {
+            const auto port = ports_.at(i).load();
+            if (port == 0U) continue;
+            try {
+                auto client = std::make_unique<Client>(port, true);
+                client->Login();
+                if (Boolean(Field(client->Command("SHOW REPLICATION GROUP"), "writes_fenced"))) continue;
+                if (leader != nullptr) *leader = i;
+                return client;
+            } catch (const std::runtime_error&) {
+                // It stops or starts. The next look finds another one.
+            } catch (const std::logic_error&) {
+                // The users come with the first copy. Before it the server has only the
+                // administrator of its flags, for whom no key was prepared.
+            }
+        }
+        return nullptr;
+    }
+
+    // Starts servers while no client has a connection or is inside a call. A process that
+    // forks copies the locks of its other threads, and its child keeps every connection
+    // open.
+    template <class Call>
+    void Rest(const Call& call) {
+        std::unique_lock lock(mutex_);
+        resting_ = true;
+        WaitFor(lock, "a client does not rest", [this] { return at_rest_ == kClients; });
+        call();
+        resting_ = false;
+        changed_.notify_all();
+    }
+    // Until every client has made some more steps.
+    void Await() {
+        std::unique_lock lock(mutex_);
+        auto target = steps_;
+        for (std::size_t client = 0U; client < kClients; ++client) target.at(client) += client == kDefinitions ? 2U : 10U;
+        WaitFor(lock, "the group does not go on", [&] {
+            for (std::size_t client = 0U; client < kClients; ++client)
+                if (steps_.at(client) < target.at(client)) return false;
+            return true;
+        });
+    }
+    // Each client confirms its last step. The consumer reads until it has everything.
+    void End() {
+        {
+            std::unique_lock lock(mutex_);
+            ending_ = true;
+            changed_.notify_all();
+            WaitFor(lock, "a client does not end", [this] { return ended_ == kClients; });
+        }
+        for (auto& thread : threads_) thread.join();
+        threads_.clear();
+    }
+
+    [[nodiscard]] static std::string Block(std::size_t client) { return std::to_string(4U * client) + " 0"; }
+    // Call these after End.
+    [[nodiscard]] std::uint64_t Count(std::size_t client) const { return made_.at(client); }
+    [[nodiscard]] const std::vector<std::string>& Migrations() const { return migrations_; }
+    // Everything that was acknowledged came at least once, and in order without a gap from
+    // the start of each watch on.
+    void CheckConsumer() const {
+        std::set<std::uint64_t> seen;
+        for (const auto& [start, revisions] : watches_) {
+            auto last = start;
+            for (const auto revision : revisions) {
+                assert(revision > last && "a watch went back");
+                last = revision;
+            }
+            for (auto written = written_.upper_bound(start); written != written_.end() && *written <= last; ++written)
+                assert(std::ranges::binary_search(revisions, *written) && "a watch left a change out");
+            seen.insert(revisions.begin(), revisions.end());
+        }
+        assert(std::ranges::includes(seen, written_));
+    }
+
+  private:
+    template <class Reached>
+    void WaitFor(std::unique_lock<std::mutex>& lock, const std::string& what, const Reached& reached) {
+        if (changed_.wait_until(lock, until_, reached)) return;
+        auto text = what;
+        for (std::size_t client = 0U; client < kClients; ++client)
+            text += "\n  client " + std::to_string(client) + " made " + std::to_string(steps_.at(client)) +
+                " steps, last trouble: " + trouble_.at(client);
+        throw std::runtime_error(text);
+    }
+
+    void Run(std::size_t client) {
+        std::unique_ptr<Client> connection;
+        for (bool confirmed = true;;) {
+            {
+                std::unique_lock lock(mutex_);
+                if (given_up_) return;
+                if (resting_) {
+                    connection.reset();
+                    ++at_rest_;
+                    changed_.notify_all();
+                    changed_.wait(lock, [this] { return !resting_ || given_up_; });
+                    --at_rest_;
+                    continue;
+                }
+                bool over = ending_ && client != kConsumer && confirmed;
+                if (client == kConsumer && ended_ == kClients - 1U && Complete()) {
+                    lock.unlock();
+                    over = LeaveSlot(connection);
+                    if (!over) connection.reset();
+                    lock.lock();
+                    if (!over) continue;
+                }
+                if (over) {
+                    ++ended_;
+                    changed_.notify_all();
+                    return;
+                }
+            }
+            std::string trouble;
+            try {
+                if (!connection) connection = Open(client);
+                confirmed = connection && Make(client, *connection, trouble);
+            } catch (const std::runtime_error& error) {
+                // The connection is gone, and with it the answer.
+                confirmed = false;
+                trouble = error.what();
+            }
+            if (confirmed) {
+                const std::lock_guard lock(mutex_);
+                // An event of the slot counts, and not a look for one.
+                if (client != kConsumer) ++steps_.at(client);
+                changed_.notify_all();
+            } else {
+                connection.reset();
+                const std::lock_guard lock(mutex_);
+                if (!trouble.empty()) trouble_.at(client) = trouble;
+            }
+            if (!confirmed) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            else if (client == kDefinitions) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+    }
+
+    [[nodiscard]] std::unique_ptr<Client> Open(std::size_t client) {
+        auto connection = Connect();
+        if (!connection || client != kConsumer) return connection;
+        const auto slots = connection->Command("SHOW SLOTS ON t");
+        if (slots.type != '*') return nullptr;
+        const auto position = Number(Field(slots.items.at(0U), "acked"));
+        assert(position >= position_ && "the position of the slot went back");
+        position_ = position;
+        const auto watch = connection->Command("WATCH t SLOT 's'");
+        if (watch.type != '%') return nullptr;
+        watches_.emplace_back(Start(watch).second, std::vector<std::uint64_t>{});
+        return connection;
+    }
+    // One step, which is the same one again until the group has confirmed it.
+    bool Make(std::size_t client, Client& connection, std::string& trouble) {
+        if (client == kConsumer) return Consume(connection, trouble);
+        if (client == kDefinitions) return Define(connection, trouble);
+        const auto next = made_.at(client) + 1U;
+        const auto id = "c" + std::to_string(client) + "-" + std::to_string(next);
+        std::uint64_t revision = 0U;
+        if (client == kTransactions) {
+            connection.Send(chunkdb::test::LineWithFrame("BEGIN ID $1", id));
+            auto reply = connection.Read();
+            for (const std::string table : {"t", "other"})
+                if (reply.type != '-')
+                    reply = connection.Command("SET BLOCK " + Block(client) + " IN " + table + " n = " + std::to_string(next));
+            if (reply.type != '-') reply = connection.Command("COMMIT");
+            if (reply.type != '%') {
+                trouble = reply.value;
+                return false;
+            }
+            revision = Number(Field(Field(reply, "versions"), "t"));
+        } else {
+            connection.Send(chunkdb::test::LineWithFrame("SET BLOCK " + Block(client) + " IN t n = n + 1 ID $1", id));
+            const auto reply = connection.Read();
+            if (reply.type != ':') {
+                trouble = reply.value;
+                return false;
+            }
+            revision = Number(reply);
+        }
+        made_.at(client) = next;
+        const std::lock_guard lock(mutex_);
+        written_.insert(revision);
+        return true;
+    }
+    // Every statement can be repeated after an unknown outcome.
+    bool Define(Client& connection, std::string& trouble) {
+        constexpr std::uint64_t kKinds = 8U;
+        const auto round = std::to_string(made_.at(kDefinitions) / kKinds);
+        // Some statements of a later round find nothing to do.
+        const auto name = std::to_string(made_.at(kDefinitions) / kKinds % 3U);
+        std::string migration;
+        std::string line;
+        switch (made_.at(kDefinitions) % kKinds) {
+            case 0U:
+                migration = "up_" + round;
+                line = "MIGRATE '" + migration + "' ALTER TABLE t ADD COLUMN c" + round + " u8 NULL; ALTER TABLE other ADD COLUMN c" +
+                    round + " u8 NULL; CREATE SLOT 'x" + round + "' ON other; GRANT READ ON t TO app";
+                break;
+            case 1U: line = "CREATE USER IF NOT EXISTS u" + name + " VERIFIER '" + verifier_ + "'"; break;
+            case 2U: line = "CREATE INDEX IF NOT EXISTS i" + name + " ON other (n)"; break;
+            case 3U: line = "CREATE TABLE IF NOT EXISTS s" + name + " (n u32) CHUNK 4 x 4"; break;
+            case 4U: line = "GRANT WRITE ON s" + name + " TO u" + name; break;
+            case 5U:
+                migration = "down_" + round;
+                line = "MIGRATE '" + migration + "' ALTER TABLE t DROP COLUMN c" + round + "; ALTER TABLE other DROP COLUMN c" +
+                    round + "; DROP SLOT 'x" + round + "' ON other; REVOKE READ ON t FROM app";
+                break;
+            case 6U: line = "DROP INDEX IF EXISTS i" + name + " ON other"; break;
+            default: line = "DROP TABLE IF EXISTS s" + std::to_string((made_.at(kDefinitions) / kKinds + 1U) % 3U); break;
+        }
+        connection.Line(line);
+        // An index is built on all members first.
+        const auto reply = connection.Read(std::chrono::seconds(60));
+        const bool done = migration.empty() ? reply.value == "OK" : reply.value == "applied" || reply.value == "skipped";
+        if (!done) {
+            trouble = line + ": " + reply.value;
+            return false;
+        }
+        if (!migration.empty()) migrations_.push_back(migration);
+        ++made_.at(kDefinitions);
+        return true;
+    }
+    // Reads one event and acknowledges it. True if there is none yet.
+    bool Consume(Client& connection, std::string& trouble) {
+        if (!connection.Ready(std::chrono::milliseconds(50))) return true;
+        const auto event = connection.Read();
+        if (event.type != '>') {
+            trouble = event.value;
+            return false;
+        }
+        const auto& kind = event.items.at(0U).value;
+        if (kind != "change" && kind != "progress") {
+            assert(kind == "schema" && "nothing moves this slot");
+            return true;
+        }
+        const auto revision = Number(event.items.at(2U));
+        if (kind == "change") {
+            watches_.back().second.push_back(revision);
+            const std::lock_guard lock(mutex_);
+            latest_ = revision;
+            ++steps_.at(kConsumer);
+            changed_.notify_all();
+        }
+        connection.Line("ACK " + std::to_string(revision));
+        return true;
+    }
+    // Whether the consumer has the last change that a client knows of. Each watch
+    // delivers in order, so it has the ones before it too. Needs the mutex.
+    [[nodiscard]] bool Complete() const { return written_.empty() || latest_ >= *written_.rbegin(); }
+    // The group has the last position once this returns true.
+    bool LeaveSlot(std::unique_ptr<Client>& connection) {
+        try {
+            if (!connection) connection = Open(kConsumer);
+            if (!connection) return false;
+            connection->Line("UNWATCH");
+            auto reply = connection->Read();
+            while (reply.type == '>') reply = connection->Read();
+            return reply.type == '+';
+        } catch (const std::runtime_error&) {
+            // A new leader has to answer it.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return false;
+        }
+    }
+
+    const Clock::time_point until_;
+    const std::string verifier_ = chunkdb::scram::FormatVerifier(chunkdb::scram::MakeVerifier("of-a-user",
+        chunkdb::crypto::RandomBytes(16U), chunkdb::scram::kMinIterations));
+    std::array<std::atomic<std::uint16_t>, kServers> ports_{};
+
+    std::mutex mutex_{};
+    std::condition_variable changed_{};
+    bool resting_ = false;
+    bool ending_ = false;
+    bool given_up_ = false;
+    std::size_t at_rest_ = 0U;
+    std::size_t ended_ = 0U;
+    std::array<std::uint64_t, kClients> steps_{};
+    std::array<std::string, kClients> trouble_{};
+    // The revisions of table t that the group acknowledged.
+    std::set<std::uint64_t> written_{};
+    // The last change that the consumer got.
+    std::uint64_t latest_ = 0U;
+
+    // Each of these belongs to one client until End.
+    std::array<std::uint64_t, kClients> made_{};
+    std::vector<std::string> migrations_{};
+    // The start of each watch and the changes that it sent.
+    std::vector<std::pair<std::uint64_t, std::vector<std::uint64_t>>> watches_{};
+    std::uint64_t position_ = 0U;
+    std::vector<std::thread> threads_{};
+};
+
+// The whole life of a group under a constant load. Its first server dies while it creates
+// the group. Then the leadership moves by a statement, with the death of the leader and
+// with a cut network, a follower is cut off, every server stops and starts as for an
+// upgrade, a new server takes the vote of a live member while the leader is cut off, a
+// server that lost its disk is replaced and is cut off before it has its vote, and at last all
+// servers die at once. Nothing acknowledged is lost or made twice, and all members end
+// with the same.
+void TestAWholeHistory(const std::string& binary) {
+    using namespace chunkdb;
+    using Members = std::vector<std::size_t>;
+    const auto until = GroupHistory::Clock::now() + std::chrono::seconds(540);
+    const auto pause = [&] {
+        if (GroupHistory::Clock::now() >= until) throw std::runtime_error("the test takes too long");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    };
+    CreatedServers servers(binary);
+    {
+        const auto tables = std::make_shared<TableCatalog>(MemberConfig(servers.Path(0U)));
+        CommandEngine engine(EngineConfig{.require_auth = false}, tables);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+        for (const std::string line : {"ENABLE FEATURE 'secondary_indexes'", "CREATE TABLE t (n u32) CHUNK 4 x 4",
+                 "CREATE TABLE other (n u32) CHUNK 4 x 4", "CREATE SLOT 's' ON t"})
+            assert(engine.Execute(session, line + "\r\n") == "+OK\r\n");
+        for (std::size_t client = 0U; client < GroupHistory::kSingle; ++client)
+            assert(engine.Execute(session, "SET BLOCK " + GroupHistory::Block(client) + " IN t n = 0\r\n").starts_with(':'));
+        (void)test::MakeUsers(servers.Path(0U), "admin", "secret");
+    }
+    const Members founders{0U, 1U, 2U};
+    const Members every{0U, 1U, 2U, 3U};
+    const auto name = [&](std::size_t i) { return servers.Path(i).filename().string(); };
+    // Writes that wait for a quorum must not keep the statements of this test out.
+    const auto flags = [&](std::vector<std::string> options) {
+        options.insert(options.end(), {"--workers", "8"});
+        return options;
+    };
+
+    Step("the first server dies while it creates the group, and the others end too");
+    servers.Start(0U, flags(servers.Options(0U, true, founders)), "CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE");
+    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) servers.Start(i, flags(servers.Options(i, false, founders)));
+    while (servers.Server(0U).Alive()) pause();
+    const int crashed = servers.Server(0U).exit_status();
+    assert(WIFEXITED(crashed) && WEXITSTATUS(crashed) == 86);
+    servers.Discard(0U);
+    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) servers.Kill(i);
+    for (const auto i : founders) servers.Start(i, flags(servers.Options(i, i == 0U, founders)));
+
+    GroupHistory history(until);
+    const auto up = [&](std::size_t i) { history.Up(i, servers.Server(i).port()); };
+    for (const auto i : founders) up(i);
+    // Repeats `look` on the leader until it is content, and returns that server.
+    const auto await = [&](const std::string& what, const auto& look) {
+        Step("wait until " + what);
+        std::string seen = "no leader";
+        for (; GroupHistory::Clock::now() < until; std::this_thread::sleep_for(std::chrono::milliseconds(50))) {
+            std::size_t leader = 0U;
+            const auto client = history.Connect(&leader);
+            if (!client) continue;
+            try {
+                const auto status = client->Command("SHOW REPLICATION GROUP");
+                seen = DescribeReply(status);
+                if (look(*client, status)) return leader;
+            } catch (const std::runtime_error& error) {
+                // The leader left. Another one has the answer.
+                seen = error.what();
+            }
+        }
+        throw std::runtime_error("not in time: " + what + ", " + seen);
+    };
+    const auto voters_are = [&](const Reply& status, const Members& members) {
+        const auto& items = Field(status, "voters").items;
+        return items.size() == members.size() && Field(status, "incoming_voters").items.empty() &&
+            std::ranges::all_of(members, [&](std::size_t i) {
+                return std::ranges::any_of(items, [&](const Reply& entry) { return Field(entry, "member_id").value == name(i); });
+            });
+    };
+    // These are the members, all of them vote, and one of them can fail.
+    const auto complete = [&](const Members& members) {
+        return await("all members vote and one of them can fail", [&](Client&, const Reply& status) {
+            return voters_are(status, members) && Field(status, "learners").items.empty() &&
+                !Boolean(Field(status, "writes_fenced")) && Number(Field(status, "failures_tolerated")) == 1U;
+        });
+    };
+    const auto change = [&](const std::string& line) {
+        (void)await(line, [&](Client& client, const Reply&) { return client.Command(line).value == "OK"; });
+    };
+    // A member starts again with nothing but its secret and its certificate.
+    const auto again = [&](std::size_t i) { servers.Start(i, flags(servers.Tls())); };
+
+    (void)complete(founders);
+    const auto verifier = scram::MakeVerifier("of-the-app", crypto::RandomBytes(16U), scram::kMinIterations);
+    change("CREATE USER IF NOT EXISTS app VERIFIER '" + scram::FormatVerifier(verifier) + "'");
+    history.Begin();
+    history.Await();
+
+    {
+        const auto next = name((complete(founders) + 1U) % founders.size());
+        // A repeat is harmless, also after a lost reply.
+        (void)await("server " + next + " leads by a statement", [&](Client& client, const Reply&) {
+            const auto reply = client.Command("ALTER REPLICATION GROUP TRANSFER LEADERSHIP TO '" + next + "'");
+            return reply.type == '%' && Field(reply, "leader_id").value == next;
+        });
+        history.Await();
+    }
+    {
+        const auto lost = complete(founders);
+        Step("kill the leader, server " + std::to_string(lost));
+        history.Down(lost);
+        servers.Server(lost).Kill();
+        history.Await();
+        history.Rest([&] { again(lost); });
+        up(lost);
+    }
+    {
+        const auto lonely = complete(founders);
+        servers.Cut(lonely);
+        (void)await("another member leads", [&](Client&, const Reply& status) {
+            return Field(status, "member_id").value != name(lonely);
+        });
+        // It cannot reach a majority, so it takes no writes any more.
+        (void)servers.Await(lonely, "writes_fenced", "t");
+        history.Await();
+        servers.Heal(lonely);
+    }
+    {
+        const auto lonely = (complete(founders) + 1U) % founders.size();
+        servers.Cut(lonely);
+        history.Await();
+        servers.Heal(lonely);
+        (void)complete(founders);
+    }
+    {
+        // As for an upgrade, the leader last.
+        const auto last = complete(founders);
+        for (std::size_t step = 1U; step <= founders.size(); ++step) {
+            const auto next = (last + step) % founders.size();
+            history.Down(next);
+            servers.Stop(next);
+            history.Await();
+            history.Rest([&] { again(next); });
+            up(next);
+            (void)complete(founders);
+        }
+        history.Await();
+    }
+
+    // The leader is cut off right after it got the statement. The others have the change or
+    // not, and then make it. A member that is to leave can lead by then.
+    Members members;
+    {
+        auto spare = flags(servers.Options(3U, false, every));
+        spare.insert(spare.end(), {"--replication-join-as", "learner"});
+        history.Rest([&] { servers.Start(3U, spare); });
+        up(3U);
+        (void)servers.Await(3U, "role", "learner");
+        std::size_t leader = 0U;
+        auto client = history.Connect(&leader);
+        for (; !client; client = history.Connect(&leader)) pause();
+        const auto leaving = (leader + 1U) % founders.size();
+        const auto staying = (leader + 2U) % founders.size();
+        members = {leader, staying, 3U};
+        const auto replace = "ALTER REPLICATION GROUP REPLACE MEMBER '" + name(leaving) + "' WITH '" + name(3U) + "'";
+        Step(replace + " on server " + std::to_string(leader));
+        client->Line(replace);
+        servers.Cut(leader);
+        client.reset();
+        (void)await("the spare server has the vote", [&](Client& other, const Reply& status) {
+            if (voters_are(status, members)) return true;
+            if (Field(status, "member_id").value == name(leaving))
+                (void)other.Command("ALTER REPLICATION GROUP TRANSFER LEADERSHIP TO '" + name(staying) + "'");
+            else
+                (void)other.Command(replace + " AT CONFIGURATION " + Field(status, "configuration_index").value);
+            return false;
+        });
+        history.Await();
+        servers.Heal(leader);
+        (void)complete(members);
+        (void)servers.Await(leaving, "role", "removed");
+        history.Down(leaving);
+        servers.Stop(leaving);
+    }
+    {
+        const auto leader = complete(members);
+        const auto lost = members.front() == leader ? members.back() : members.front();
+        const auto identity = Field(servers.Connect(lost)->Command("SHOW REPLICATION GROUP"), "identity").value;
+        Step("server " + std::to_string(lost) + " loses its disk");
+        history.Down(lost);
+        servers.Server(lost).Kill();
+        std::filesystem::remove_all(servers.Path(lost));
+        history.Await();
+        history.Rest([&] { servers.Start(lost, flags(servers.Options(lost, false, every))); });
+        up(lost);
+        (void)servers.Await(lost, "reason", "name_in_use");
+        // A repeat after an unknown outcome is refused, so look at the members first.
+        (void)await("the lost server has a new place", [&](Client& client, const Reply& status) {
+            for (const auto* const list : {"learners", "voters"})
+                for (const auto& entry : Field(status, list).items)
+                    if (Field(entry, "member_id").value == name(lost) && Field(entry, "identity").value != identity) return true;
+            (void)client.Command("ALTER REPLICATION GROUP REPLACE MEMBER '" + name(lost) + "'");
+            return false;
+        });
+        // It copies the data and gets the vote by itself. The network fails meanwhile.
+        servers.Cut(lost);
+        history.Await();
+        servers.Heal(lost);
+        (void)complete(members);
+        history.Await();
+    }
+    Step("all servers die at once");
+    for (const auto i : members) history.Down(i);
+    for (const auto i : members) servers.Server(i).Kill();
+    history.Rest([&] {
+        for (const auto i : members) again(i);
+    });
+    for (const auto i : members) up(i);
+    (void)complete(members);
+    history.Await();
+    Step("the clients end");
+    history.End();
+
+    // What a client reads of a member, apart from what belongs to its server.
+    const auto contents = [&](std::size_t i) {
+        Client client(servers.Server(i).port(), true);
+        client.Login();
+        std::vector<Reply> replies;
+        for (const std::string line : {"SHOW TABLES", "SHOW USERS", "SHOW MIGRATIONS", "GET BLOCKS FROM other COLUMNS n WHERE n = 0"})
+            replies.push_back(client.Command(line));
+        const auto tables = replies.front().items;
+        for (const auto& table : tables) {
+            replies.push_back(client.Command("DESCRIBE " + table.value));
+            replies.push_back(client.Command("SCAN CHUNKS FROM " + table.value + " WITH DATA"));
+            const auto slots = client.Command("SHOW SLOTS ON " + table.value);
+            for (const auto& slot : slots.items)
+                for (const auto* const field : {"name", "epoch", "acked", "lost", "owner"}) replies.push_back(Field(slot, field));
+        }
+        return replies;
+    };
+    const auto leader = complete(members);
+    const auto want = contents(leader);
+    for (const auto i : members) {
+        Step("compare server " + std::to_string(i));
+        // The leader can still collect something, so both are read again.
+        while (contents(i) != contents(leader)) pause();
+    }
+    std::vector<std::string> migrations;
+    for (const auto& record : want.at(2U).items) migrations.push_back(Field(record, "name").value);
+    assert(migrations == history.Migrations() && migrations.size() > 2U);
+    {
+        Client client(servers.Server(leader).port(), true);
+        client.Login();
+        const auto count = [&](std::size_t writer, const std::string& table) {
+            const auto row = client.Command("GET BLOCK " + GroupHistory::Block(writer) + " FROM " + table + " COLUMNS n");
+            return Number(row.items.at(0U));
+        };
+        for (std::size_t writer = 0U; writer < GroupHistory::kSingle; ++writer) assert(count(writer, "t") == history.Count(writer));
+        for (const std::string table : {"t", "other"})
+            assert(count(GroupHistory::kTransactions, table) == history.Count(GroupHistory::kTransactions));
+    }
+    history.CheckConsumer();
+
+    for (const auto i : members) {
+        servers.Stop(i);
+        std::ostringstream report;
+        if (VerifyDataDirectory(servers.Path(i), report).errors != 0U)
+            throw std::runtime_error("server " + std::to_string(i) + " left a damaged directory:\n" + report.str());
+    }
+}
 #endif
 
 }  // namespace
@@ -4292,6 +4905,11 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--replication-votes") {
         TestVotesOverTheNetwork(argv[2]);
         std::puts("replication group votes test passed");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-history") {
+        TestAWholeHistory(argv[2]);
+        std::puts("replication group history test passed");
         return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-writes") {

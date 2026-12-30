@@ -141,11 +141,16 @@ void CheckTermVote(const ReplicationTermVote& state) {
     if (state.voted_for != MemberIdentity{} && state.term == 0U) Bad("invalid persisted replication vote");
 }
 
-void RequireSettledCut(const std::filesystem::path& root) {
-    RequireNoPendingTableSwap(root);
+// No interrupted change of the directory manifest or of its owner.
+void RequireSettledManifest(const std::filesystem::path& root) {
     if (ReadFeatureActivationJournal(root) || CommitOwnerBootstrap::ReadPending(root) ||
         std::filesystem::exists(std::filesystem::symlink_status(root / kMigrationPendingFileName)))
-        Bad("resolve pending directory recovery before sealing genesis");
+        Bad("resolve pending directory recovery first");
+}
+
+void RequireSettledCut(const std::filesystem::path& root) {
+    RequireNoPendingTableSwap(root);
+    RequireSettledManifest(root);
 }
 
 void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
@@ -723,7 +728,9 @@ void FinishReplicationJoin(const std::filesystem::path& root) {
 
 void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManifest& expected,
     ReplicationTermVote next) {
-    RequireSettledCut(root);
+    // A member votes while another thread of it moves the tables of a swap. Those
+    // moves change nothing in the manifest.
+    RequireSettledManifest(root);
     auto live = ReadDataDirManifest(root);
     if (!live || live->data_dir_id != expected.data_dir_id || !live->replication_membership ||
             live->replication_membership != expected.replication_membership ||

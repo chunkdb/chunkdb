@@ -411,7 +411,10 @@ void FeedSlots::Start(std::shared_ptr<ChangeFeed> feed) {
     feed_ = std::move(feed);
     // The file can have an older frontier than the reader of a watch that goes on
     // over this reopen.
-    if (managed_) AdvanceFrontier(store_.version_clock_.load(std::memory_order_seq_cst) - 1U);
+    // That of a failed store stays where it is. Its table opens again for the reads
+    // that are left, and whoever opens it cannot take an error.
+    if (managed_ && !store_.durability_poisoned_.load(std::memory_order_acquire))
+        RaiseFrontier(store_.version_clock_.load(std::memory_order_seq_cst) - 1U);
     {
         std::lock_guard lock(worker_mutex_);
         stop_ = false;
@@ -884,6 +887,9 @@ void FeedSlots::MakeProgressDurable() {
 }
 void FeedSlots::AdvanceFrontier(std::uint64_t applied) {
     store_.ThrowIfDurabilityPoisoned();
+    RaiseFrontier(applied);
+}
+void FeedSlots::RaiseFrontier(std::uint64_t applied) {
     {
         std::lock_guard lock(mutex_);
         if (applied <= records_.durable_watermark) return;
