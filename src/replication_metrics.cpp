@@ -92,7 +92,7 @@ constexpr std::array<CopyMetric, 6U> kCopyMetrics{{
         [](const ElectionCopy& copy) { return copy.total_files; }},
     {"copy_failed_tries", "Tries of the copy that failed since the member needs it.",
         [](const ElectionCopy& copy) { return std::optional(copy.failed_tries); }},
-    {"copy_idle_seconds", "Full seconds since the copy got its last bytes.",
+    {"copy_idle_seconds", "Full seconds since the copy last got further than any try before.",
         [](const ElectionCopy& copy) {
             return std::optional(static_cast<std::uint64_t>(std::chrono::floor<std::chrono::seconds>(copy.idle).count()));
         }},

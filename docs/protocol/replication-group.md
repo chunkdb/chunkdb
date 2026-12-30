@@ -75,15 +75,16 @@ A member with the role `joining`, and one that has fallen behind the log of the 
 
 | Field | Meaning |
 |---|---|
-| `state` | `waiting`: the member needs a copy and no try is running, because it has just begun to look for one or pauses after a failure. `preparing`: the leader makes the private copy that it will serve. `copying`: the tables arrive. `installing`: all of them are here, and the member waits for its statements to end and switches. |
+| `state` | `waiting`: the member needs a copy and no try is running, because it has just begun to look for one or pauses after a failed try. `preparing`: the leader makes the private copy that it will serve. `copying`: the tables arrive. `installing`: all of them are here, and the member waits for its statements to end and switches. |
 | `bytes`, `total_bytes` | Unsigned table bytes that are here, and all of them. |
 | `files`, `total_files` | The same in files. |
 | `failed_tries` | Unsigned number of tries that failed since the member began to need this copy. The log of the member has the cause. |
-| `idle_ms` | Unsigned milliseconds since the last bytes, measured with a clock that no change of the time of day moves. Before the first bytes, the time since the member began to need the copy. |
+| `idle_ms` | Unsigned milliseconds since the copy last got further, measured with a clock that no change of the time of day moves. It gets further when a try has more bytes or files than every try before it, and when the leader has finished its private copy. Before that it is the time since the member began to need the copy. |
 
 - `total_bytes` and `total_files` are NULL until the leader has said them. While the state is `waiting` or `preparing`, the numbers are those of the last try.
-- Each try counts from 0 again. Bytes that an earlier try left count as soon as they are checked, so the number then rises fast, and `idle_ms` starts over. A try that begins and gets nothing does not start `idle_ms` over. A file that proves wrong at its end counts no more.
-- A copy that hangs has the same `bytes` in two looks and an `idle_ms` that grows. A copy that fails again and again has a rising `failed_tries`. While the leader prepares a large directory, or the member checks one large file, nothing moves for a while either.
+- Each try counts from 0 again. Bytes that an earlier try left count as soon as they are checked, so `bytes` then rises fast, but `idle_ms` goes on until the try has more than the ones before it. If the leader has made another private copy meanwhile, the tries count for that copy alone. A file that proves wrong at its end counts no more.
+- `failed_tries` and `idle_ms` go on when another member leads, as long as the member still needs a copy.
+- A copy that hangs or that fails again and again at the same place has an `idle_ms` that grows. In the second case `failed_tries` rises too. In the state `installing` it grows while a statement holds up the switch. While the leader prepares a large directory, or the member checks one large file, nothing moves for a while either.
 - The leader has the same map in `progress`, from the last answer of the member to a heartbeat, and counts `idle_ms` on from there. If `connected` is false, it is what the member said last. It is NULL if the member takes no copy or has not said anything to this leader yet. An older program of the member does not report it, and then `needs_snapshot` is all that the leader knows.
 
 ### Digests of the peer secret

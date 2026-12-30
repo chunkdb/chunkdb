@@ -86,7 +86,8 @@ struct ElectionCopy {
     std::optional<std::uint64_t> total_files{};
     // Tries that failed since the member began to need this copy.
     std::uint64_t failed_tries = 0;
-    // Since the last bytes that arrived or were found on the own disk.
+    // Since a try last had more of the tables than every one before it, or since the end
+    // of the preparation if that was later.
     std::chrono::milliseconds idle{0};
 };
 

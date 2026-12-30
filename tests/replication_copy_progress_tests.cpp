@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <optional>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -62,7 +64,7 @@ class Copies {
   public:
     Copies() {
         group.options.retain_bytes = 1U;
-        group.Open(0U);
+        for (const std::size_t i : {0U, 1U}) group.Open(i);
         group.Elect(0U, 1U);
         Session session(group.catalogs[0]);
         for (const auto* const n : {"5", "6"})
@@ -141,6 +143,7 @@ void AFollowerSaysHowFarItsCopyIs() {
     std::string cut;
     std::uint64_t total = 0U;
     std::uint64_t files = 0U;
+    ReplicationTreeProgress reached;
     const auto numbers = [&](const ReplicationTreeProgress& progress) {
         return std::to_string(progress.bytes) + "/" + std::to_string(total) + " " + std::to_string(progress.files) +
             "/" + std::to_string(progress.total_files);
@@ -151,13 +154,11 @@ void AFollowerSaysHowFarItsCopyIs() {
             total = tree.content_bytes;
             files = progress.total_files;
             assert(progress.bytes <= total && progress.files <= files && files != 0U);
-            // To begin is no movement.
-            if (progress.bytes == 0U && progress.files == 0U) {
-                Expect(copies.C(), "copying " + numbers(progress) + " 1 1000");
-                return;
-            }
+            // The leader has prepared its copy, so this one has just begun.
             Expect(copies.C(), "copying " + numbers(progress) + " 1 0");
+            if (progress.bytes == 0U && progress.files == 0U) return;
             cut = numbers(progress);
+            reached = progress;
             throw std::runtime_error("cut");
         });
     } catch (const std::runtime_error& error) {
@@ -169,17 +170,42 @@ void AFollowerSaysHowFarItsCopyIs() {
     copies.Pass(400ms);
     Expect(copies.C(), "waiting " + cut + " 2 400");
 
-    // The next one has everything. While it waits for its turn to switch, both say so.
+    // The next one begins with what the first one left, and that is no movement. It ends
+    // there too.
+    bool again = false;
+    failed = false;
+    try {
+        copies.Try([&](const ReplicationTree&, const ReplicationTreeProgress& progress) {
+            const bool further = progress.bytes > reached.bytes || progress.files > reached.files;
+            if (further) {
+                reached = progress;
+                throw std::runtime_error("cut");
+            }
+            again = again || progress.bytes != 0U || progress.files != 0U;
+            Expect(copies.C(), "copying " + numbers(progress) + " 2 400");
+        });
+    } catch (const std::runtime_error& error) {
+        Expect(error.what(), "cut");
+        failed = true;
+    }
+    assert(failed && again);
+    c.NoteCopyFailed();
+    copies.Pass(300ms);
+
+    // The last one has everything. While it waits for its turn to switch, both say so.
     std::uint64_t last = 0U;
+    bool moved = false;
     const std::string complete = std::to_string(total) + "/" + std::to_string(total) + " " + std::to_string(files) + "/" +
         std::to_string(files);
     copies.Try([&](const ReplicationTree& tree, const ReplicationTreeProgress& progress) {
         assert(tree.content_bytes == total && progress.total_files == files && progress.bytes >= last);
         last = progress.bytes;
+        moved = moved || progress.bytes > reached.bytes || progress.files > reached.files;
     }, [&] {
-        Expect(copies.C(), "copying " + complete + " 2 0");
+        const auto want = "copying " + complete + " 3 " + (moved ? "0" : "300");
+        Expect(copies.C(), want);
         (void)copies.group.Deliver(0U, 2U);
-        Expect(copies.OfC(), "copying " + complete + " 2 0");
+        Expect(copies.OfC(), want);
     });
     Expect(copies.C(), "none");
     (void)copies.group.Deliver(0U, 2U);
@@ -195,6 +221,47 @@ void AFollowerSaysHowFarItsCopyIs() {
     Expect(copies.C(), "waiting 0/? 0/? 0 0");
 }
 
+// A statement on C runs when all the tables are there. The switch waits for it.
+void ARunningStatementHoldsUpTheSwitch() {
+    Copies copies;
+    copies.Offer();
+    std::shared_lock statement(copies.group.Group(2U).publication);
+    auto copied = std::async(std::launch::async, [&] {
+        copies.Try([](const ReplicationTree&, const ReplicationTreeProgress&) {});
+    });
+    // SHOW would wait behind the switch.
+    const auto state = [&] {
+        const auto copy = copies.group[2].Status().copy;
+        return copy ? copy->state : std::string("none");
+    };
+    while (state() != "installing") {
+        assert(copied.wait_for(1ms) == std::future_status::timeout);
+    }
+    const auto copy = copies.group[2].Status().copy.value();
+    assert(copy.bytes == copy.total_bytes && copy.files == copy.total_files);
+    statement.unlock();
+    copied.get();
+    Expect(copies.C(), "none");
+}
+
+// C still needs a copy when B takes over, so its tries and its time go on.
+void AnotherLeaderEndsNoNeed() {
+    Copies copies;
+    copies.Offer();
+    copies.group[2].NoteCopyFailed();
+    copies.Pass(400ms);
+    Expect(copies.C(), "waiting 0/? 0/? 1 400");
+    // B has the same log as A and gives it up as far.
+    copies.group.CatchUp(0U, 1U);
+    copies.group.Writes(1U).MakeAppliedDurable();
+    const auto before = copies.group.now;
+    copies.group.Elect(1U, 0U);
+    for (unsigned int i = 0U; i < 3U; ++i) (void)copies.group.Deliver(1U, 2U);
+    assert(copies.group[2].WantedDirectory().value().leader == Id("b"));
+    const auto passed = std::chrono::duration_cast<std::chrono::milliseconds>(copies.group.now - before) + 400ms;
+    Expect(copies.C(), "waiting 0/? 0/? 1 " + std::to_string(passed.count()));
+}
+
 // The leader keeps what a member said last, and a new run of that member begins anew.
 void TheLeaderForgetsAnotherRun() {
     Copies copies;
@@ -203,6 +270,8 @@ void TheLeaderForgetsAnotherRun() {
     (void)copies.group.Deliver(0U, 2U);
     copies.group[0].SetPeerInstance(Id("c"), {});
     copies.Pass(200ms);
+    Expect(copies.OfC(), "waiting 0/? 0/? 1 200");
+    copies.group[0].SetPeerInstance(Id("c"), copies.group[2].instance);
     Expect(copies.OfC(), "waiting 0/? 0/? 1 200");
     copies.group[0].SetPeerInstance(Id("c"), "another run");
     Expect(copies.OfC(), "none");
@@ -267,6 +336,8 @@ void AReceiptCarriesTheReport() {
 
 int main() {
     AFollowerSaysHowFarItsCopyIs();
+    ARunningStatementHoldsUpTheSwitch();
+    AnotherLeaderEndsNoNeed();
     TheLeaderForgetsAnotherRun();
     AJoiningMemberSaysIt();
     AReceiptCarriesTheReport();

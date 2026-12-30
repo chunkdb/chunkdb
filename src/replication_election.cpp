@@ -78,6 +78,8 @@ struct Peer {
     // How far its copy is, as it said with its last receipt, and when that was.
     std::optional<ElectionCopy> copy{};
     Time copy_heard{};
+    // The run of its server that said so, also after the connection has ended.
+    std::string last_instance{};
     // It granted its vote in the running election.
     bool voted = false;
     // It answered in this round of heartbeats.
@@ -261,10 +263,23 @@ struct ReplicationElection::State {
     // The leader's last offer that appends alone cannot satisfy.
     std::optional<ElectionDirectory> wanted{};
     bool installing = false;
-    // The copy that this member needs or takes. `moved` is the time of its last bytes,
-    // or of the first moment when it was needed.
+    // The copy that this member needs or takes, also from one leader to the next.
     ElectionCopy copy{};
+    // When it last got further, or when it was first needed.
     Time copy_moved{};
+    // The committed index at which it was needed, or nothing if none is. A member that
+    // has committed more since then went on without that copy.
+    std::optional<std::uint64_t> copy_needed_at{};
+    // The most that any try had of each tree. Only more than that is movement, because
+    // every try first finds what the ones before it left.
+    struct CopyReach {
+        std::uint64_t bytes = 0;
+        std::uint64_t files = 0;
+    };
+    std::map<crypto::Sha256Digest, CopyReach> copy_reached{};
+    crypto::Sha256Digest copy_tree{};
+    // The leader has made its private copy for this member, and no try began since.
+    bool copy_prepared = false;
     bool copy_running = false;
     // See CatchUpTarget.
     std::optional<std::uint64_t> catch_up_target{};
@@ -900,9 +915,12 @@ struct ReplicationElection::State {
     }
 
     void Need(const ElectionDirectory& directory) {
-        if (!copy_running && !WantsDirectory()) {
+        if (!copy_running && copy_needed_at != committed) {
             copy = {};
             copy_moved = now();
+            copy_needed_at = committed;
+            copy_reached.clear();
+            copy_prepared = false;
         }
         wanted = directory;
     }
@@ -1404,6 +1422,7 @@ void ReplicationElection::FinishInstall() {
     std::lock_guard lock(s.mutex);
     s.installing = false;
     s.copy_running = false;
+    s.copy_needed_at.reset();
     s.ResetDeadline();
 }
 
@@ -1465,6 +1484,9 @@ void ReplicationElection::InstallDirectory(const ElectionDirectory& source, cons
         s.copy.bytes = s.copy.files = 0U;
         s.copy.total_bytes = snapshot.tree.content_bytes;
         s.copy.total_files.reset();
+        s.copy_tree = snapshot.tree.digest;
+        // The preparation can have taken much longer than any piece will.
+        if (std::exchange(s.copy_prepared, false)) s.copy_moved = s.now();
         s.copy_running = true;
     }
     // Declared before every lock below, so it takes the mutex after they are gone.
@@ -1487,6 +1509,11 @@ void ReplicationElection::InstallDirectory(const ElectionDirectory& source, cons
     check_inventory();
     StageElectionDirectory(s.root, admitted, snapshot, stage);
     check_inventory();
+    {
+        // A statement that runs can hold up the switch for as long as it likes.
+        const std::lock_guard lock(s.mutex);
+        s.copy.state = "installing";
+    }
     admit();
     std::unique_lock lock(s.mutex);
     s.WaitForLog(lock);
@@ -1498,7 +1525,6 @@ void ReplicationElection::InstallDirectory(const ElectionDirectory& source, cons
         s.installing = false;
         s.ResetDeadline();
     };
-    s.copy.state = "installing";
     lock.unlock();
     try {
         pause();
@@ -1531,6 +1557,7 @@ void ReplicationElection::NoteCopyPreparing() {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     s.copy.state = "preparing";
+    s.copy_prepared = true;
 }
 
 void ReplicationElection::NoteCopyFailed() {
@@ -1543,9 +1570,10 @@ void ReplicationElection::NoteCopyFailed() {
 void ReplicationElection::NoteCopied(const ReplicationTreeProgress& progress) {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
-    // The first report of a try has no bytes. It alone is no movement, or a try that
-    // fails again and again would look like one that goes on.
-    if (progress.bytes > s.copy.bytes || progress.files > s.copy.files) s.copy_moved = s.now();
+    auto& reached = s.copy_reached[s.copy_tree];
+    if (progress.bytes > reached.bytes || progress.files > reached.files) s.copy_moved = s.now();
+    reached.bytes = std::max(reached.bytes, progress.bytes);
+    reached.files = std::max(reached.files, progress.files);
     s.copy.bytes = progress.bytes;
     s.copy.files = progress.files;
     s.copy.total_files = progress.total_files;
@@ -1645,10 +1673,12 @@ void ReplicationElection::SetPeerInstance(const MemberIdentity& identity, std::s
     auto& peer = *found;
     if (!instance_id.empty() || !peer.instance.empty()) peer.heard = s.now();
     // A closed connection says nothing about the member's program.
-    if (!instance_id.empty()) peer.versions = versions;
+    if (!instance_id.empty()) {
+        peer.versions = versions;
+        // Another run of the member begins its copy anew. A new connection alone does not.
+        if (std::exchange(peer.last_instance, instance_id) != instance_id) peer.copy.reset();
+    }
     if (peer.instance != instance_id) {
-        // Another run of the member begins its copy anew.
-        if (!instance_id.empty()) peer.copy.reset();
         peer.instance = std::move(instance_id);
         ++peer.sequence;
         peer.matched = peer.confirmed = peer.announced = 0;

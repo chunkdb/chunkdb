@@ -1,2 +1,2 @@
-- `SHOW REPLICATION GROUP` has `copy` on a member that copies the directory of the leader: the state, the bytes and files that are here and in all, the tries that failed, and the milliseconds since the last bytes. The leader has the same for each member in `progress`. (#489)
+- `SHOW REPLICATION GROUP` has `copy` on a member that copies the directory of the leader: the state, the bytes and files that are here and in all, the tries that failed, and the milliseconds since the copy last got further. The leader has the same for each member in `progress`. (#489)
 - The metrics `chunkdb_group_copy_*` and, on the leader, `chunkdb_group_member_copy_*` have the same numbers. (#489)
