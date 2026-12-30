@@ -50,6 +50,7 @@
 #include "cql.hpp"
 #include "expr.hpp"
 #include "feature_flags.hpp"
+#include "read_plan.hpp"
 #include "backup.hpp"
 #include "catalog_feed.hpp"
 #include "crypto.hpp"
@@ -400,8 +401,6 @@ constexpr std::size_t kMaxStatementParameterBytes =
 constexpr std::size_t kBlockLookupRows = 1024U;
 constexpr std::size_t kBlockLookupCandidates = 4096U;
 constexpr std::size_t kBlockLookupReadChunks = 64U;
-constexpr std::size_t kBlockLookupSeekPositions = 16384U;
-constexpr std::size_t kSmallBlockSelectionChunks = 16U;
 
 std::string BlockLookupPlanError(std::string_view reason, const expr::Expression& condition) {
     if (reason == "index_candidate_limit")
@@ -456,17 +455,34 @@ bool MissingIndexFile(const std::error_code& code) {
         code == std::errc::too_many_symbolic_link_levels;
 }
 
+// The layers that serve `plan`, or null while they cannot be trusted. The
+// caller holds the owner's mutex.
+const TableSecondaryIndexes::Index* ServingIndex(const TableSecondaryIndexes& owner, const BlockIndexPlan& plan,
+    bool read_only) {
+    const auto index = std::find_if(owner.indexes.begin(), owner.indexes.end(),
+        [&](const auto& layer) { return layer.id == plan.index_id; });
+    const auto& failed = read_only ? owner.read_only_failed : owner.recovery_required;
+    if (index == owner.indexes.end() || index->layers->failed() || failed.load(std::memory_order_acquire))
+        return nullptr;
+    return &*index;
+}
+
+// What ReadBlockIndexPage finds before it visits the index.
+bool IndexServes(TableSecondaryIndexes* owner, const BlockIndexPlan& plan, bool read_only) {
+    if (owner == nullptr) return false;
+    const std::lock_guard layers(owner->mutex);
+    return ServingIndex(*owner, plan, read_only) != nullptr;
+}
+
 BlockIndexPage ReadBlockIndexPage(TableSecondaryIndexes* owner, const BlockIndexPlan& plan,
     const IndexEntry* after = nullptr, const IndexChunkWindow* window = nullptr,
     const std::function<bool(const IndexEntry&)>& in_page = {},
     const std::vector<ChunkCoord>* snapshot_coords = nullptr, bool read_only = false) {
     if (owner == nullptr) return {};
     const std::lock_guard layers(owner->mutex);
-    const auto index = std::find_if(owner->indexes.begin(), owner->indexes.end(),
-        [&](const auto& layer) { return layer.id == plan.index_id; });
+    const auto* index = ServingIndex(*owner, plan, read_only);
+    if (index == nullptr) return {};
     auto& failed = read_only ? owner->read_only_failed : owner->recovery_required;
-    if (index == owner->indexes.end() || index->layers->failed() || failed.load(std::memory_order_acquire))
-        return {};
 
     BlockIndexPage page{.owner = owner, .published = owner->published};
     if (snapshot_coords && snapshot_coords->empty()) return page;
@@ -1493,25 +1509,26 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::WriteArea>(statement) || std::holds_alternative<cql::CopyArea>(statement);
 }
 
-// The other statements that a leader with synchronous writes puts in the log.
-[[nodiscard]] bool ReplicatedMaintenance(const cql::Statement& statement) {
-    return std::holds_alternative<cql::CompactTombstones>(statement);
-}
-
-// The table definitions that such a leader puts in the log. A follower table
-// and RENAME TO need more than this directory's tables.
-[[nodiscard]] bool ReplicatedDefinitionChange(const cql::Statement& statement) {
+// The other statements that belong to the log of a group with synchronous
+// writes, so that only its leader takes them. TableCatalog::ChangeDirectory
+// refuses those without a replicated form.
+[[nodiscard]] bool ChangesDirectory(const cql::Statement& statement) {
+    // A group has no follower tables.
     if (const auto* create = std::get_if<cql::CreateTable>(&statement))
         return std::ranges::none_of(create->options, [](const cql::Option& option) { return option.name == "follower"; });
-    if (const auto* alter = std::get_if<cql::AlterTable>(&statement))
-        return !std::holds_alternative<cql::RenameTable>(alter->change);
-    return std::holds_alternative<cql::DropTable>(statement);
+    return std::holds_alternative<cql::AlterTable>(statement) || std::holds_alternative<cql::DropTable>(statement) ||
+           std::holds_alternative<cql::CompactTombstones>(statement) || std::holds_alternative<cql::SwapTables>(statement) ||
+           std::holds_alternative<cql::CreateIndex>(statement) || std::holds_alternative<cql::DropIndex>(statement) ||
+           std::holds_alternative<cql::CreateSlot>(statement) || std::holds_alternative<cql::DropSlot>(statement) ||
+           std::holds_alternative<cql::Migrate>(statement) || std::holds_alternative<cql::EnableFeature>(statement) ||
+           std::holds_alternative<cql::CreateUser>(statement) || std::holds_alternative<cql::AlterUser>(statement) ||
+           std::holds_alternative<cql::DropUser>(statement) || std::holds_alternative<cql::GrantRight>(statement);
 }
 
 // What every member of a group with synchronous writes runs besides writes:
 // it reads or copies the member's applied cut, or changes only the connection.
-// The rest changes state that the replication log does not carry yet, or that
-// a new leader would not have.
+// The rest has no place in a group: it needs a follower table, or changes this
+// directory alone.
 [[nodiscard]] bool ManagedMember(const cql::Statement& statement) {
     return (AvailableReadOnly(statement) && !std::holds_alternative<cql::Ack>(statement)) ||
            std::holds_alternative<cql::Begin>(statement) || std::holds_alternative<cql::Watch>(statement) ||
@@ -2729,6 +2746,7 @@ std::string CommandEngine::ExecuteStatement(
         // migrations need recovery is still audited.
         if (info != nullptr) {
             DescribeStatement(parsed.statement, *info);
+            if (parsed.explain) info->verb = "EXPLAIN";
         }
         if (session.transaction != nullptr)
             record_transcript(!SessionControl(parsed.statement) && !std::holds_alternative<cql::Ping>(parsed.statement) &&
@@ -2759,11 +2777,10 @@ std::string CommandEngine::ExecuteStatement(
             }
         }
         if (const auto* writes = ManagedWrites()) {
-            if (WritesBlocks(parsed.statement) || ReplicatedMaintenance(parsed.statement) ||
-                ReplicatedDefinitionChange(parsed.statement))
+            if (WritesBlocks(parsed.statement) || ChangesDirectory(parsed.statement))
                 writes->RequireLeader(session.replication_term);
             else if (!ManagedMember(parsed.statement))
-                return Protocol::Error("INVALID_ARGUMENT", "this statement has no replicated form yet",
+                return Protocol::Error("INVALID_ARGUMENT", "a replication group does not take this statement",
                     {{"reason", "replication_fenced"}});
         }
         if (session.transaction != nullptr && session.transaction->aborted.has_value() && !SessionControl(parsed.statement)) {
@@ -2890,6 +2907,10 @@ std::string CommandEngine::ExecuteStatement(
                 return reply;
             }
         }
+        // EXPLAIN reads no chunk, so it does not count with the reads.
+        const auto read_class = [&parsed](MetricsRegistry::CommandClass read) {
+            return parsed.explain ? MetricsRegistry::CommandClass::kAdmin : read;
+        };
         // Runs `change`, a catalog change that resolves the tables it names
         // itself, within the rights `require` checks. They are confirmed at
         // the change's decision, when its tables are resolved, and, for a
@@ -2912,6 +2933,9 @@ std::string CommandEngine::ExecuteStatement(
                 require();
                 checked = generation;
             };
+            // A replication group can stage more than one entry, and the
+            // statement can wait before each.
+            const StageCheck at_stage(require);
             const ScopedDecisionHook at_decision([&] {
                 recheck();
                 if (catalog_refresh.scope) mark_catalog();
@@ -2924,13 +2948,20 @@ std::string CommandEngine::ExecuteStatement(
             }
             recheck();
         };
-        // As change_catalog, for a table definition: a replication group
-        // takes it through its log.
-        const auto change_definition = [&](std::string_view table, const std::function<void()>& require,
-                                           const std::function<void()>& change) {
-            change_catalog(table, require, [&] {
-                if (auto* writes = ManagedWrites()) writes->ChangeDefinition(session.replication_term, change);
-                else change();
+        // As change_catalog, for a change that a replication group takes
+        // through its log.
+        const auto change_directory = [&](CatalogChange kind, std::string_view table, const std::function<void()>& require,
+                                          const std::function<void()>& change) {
+            change_catalog(table, require, [&] { catalog_->ChangeDirectory(kind, session.replication_term, change); });
+        };
+        // For a change of users. In a group it can wait for others, and one of
+        // them can take the right away, so `require` runs again once no other
+        // change can come before this one.
+        const auto change_users = [&](const std::function<void()>& require, const std::function<void()>& change) {
+            require();
+            catalog_->ChangeDirectory(CatalogChange::kUsers, session.replication_term, [&] {
+                require();
+                change();
             });
         };
         return std::visit(
@@ -3071,7 +3102,7 @@ std::string CommandEngine::ExecuteStatement(
                     };
                     catalog_->RequireDiskRoom();
                     bool applied = false;
-                    change_catalog(request.table, [&] {
+                    change_directory(CatalogChange::kMigration, request.table, [&] {
                         require_step(migration.statement);
                         for (const auto& migration_step : migration.then) require_step(migration_step);
                     }, [&] { applied = catalog_->Migrate(request, config_.users.get()); });
@@ -3250,8 +3281,10 @@ std::string CommandEngine::ExecuteStatement(
                     const auto table = RequireNamedTable(session, create.table, Right::kAdmin);
                     if (create.if_epoch && table->store_id() != *create.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
-                    (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
-                        SlotOwner(create, config_.require_auth, session.user), create.owner.has_value(), create.partitions.value_or(1U));
+                    catalog_->ChangeDirectory(CatalogChange::kSlot, session.replication_term, [&] {
+                        (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
+                            SlotOwner(create, config_.require_auth, session.user), create.owner.has_value(), create.partitions.value_or(1U));
+                    });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropSlot& drop) {
@@ -3262,7 +3295,8 @@ std::string CommandEngine::ExecuteStatement(
                     // that object even if the catalog name is retargeted.
                     if (drop.if_epoch && table->store_id() != *drop.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
-                    table->DropFeedSlot(drop.name, drop.if_exists);
+                    catalog_->ChangeDirectory(CatalogChange::kSlot, session.replication_term,
+                        [&] { table->DropFeedSlot(drop.name, drop.if_exists); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::ShowSlots& show) {
@@ -3419,8 +3453,9 @@ std::string CommandEngine::ExecuteStatement(
                     return reply;
                 },
                 [&](const cql::GetBlockValues& get) {
-                    command_class = MetricsRegistry::CommandClass::kRange;
-                    return GetBlocksByValue(session, get, parameters, reserve_reply);
+                    command_class = read_class(MetricsRegistry::CommandClass::kRange);
+                    return GetBlocksByValue(session, get, parameters, reserve_reply,
+                        parsed.explain ? std::optional(StatementOf(line)) : std::nullopt);
                 },
                 [&](const cql::GetBlockPoints& get) {
                     command_class = MetricsRegistry::CommandClass::kRange;
@@ -3808,7 +3843,7 @@ std::string CommandEngine::ExecuteStatement(
                     return GroupWrite(session, nullptr, &set, nullptr, parameters, info, continuation, reserve_reply);
                 },
                 [&](const cql::GetArea& get) {
-                    command_class = MetricsRegistry::CommandClass::kRange;
+                    command_class = read_class(MetricsRegistry::CommandClass::kRange);
                     RequireRight(session, get.table, Right::kRead);
                     const auto lease = session.transaction != nullptr ? TxnLease(session, get.table)
                                                                       : AcquireNamedTable(session, get.table, Right::kRead);
@@ -3840,15 +3875,18 @@ std::string CommandEngine::ExecuteStatement(
                     std::optional<BlockIndexPage> index_page;
                     std::optional<std::map<ChunkCoord, std::vector<std::uint32_t>>> indexed_blocks;
                     std::function<bool(const ChunkCoord&)> may_match;
-                    const bool indexed_selection = get.blocks && get.where &&
-                        (session.hello_options.block_value_lookup.value_or(false) || get.allow_scan) &&
-                        detail::AreaRequestedExceeds(selector, kSmallBlockSelectionChunks);
+                    const auto coordinate_reason = CoordinateReadReason(get, selector,
+                        session.hello_options.block_value_lookup.value_or(false));
+                    const bool indexed_selection = coordinate_reason.empty();
                     BlockLookupCapture lookup_capture(reserve_reply);
                     if (indexed_selection && reserve_reply)
                         lookup_capture.Add(BlockReplyCaptureBound(layout, {}) + BlockLookupFilterBytes(*get.where, parameters));
                     std::optional<BlockFilter> filter;
                     if (get.where) filter.emplace(WhereFilter(store.geometry(), *get.where, parameters));
-                    if (indexed_selection) {
+                    ReadExplanation explained{.statement = get.blocks ? "GET BLOCKS" : "GET AREA", .table = get.table,
+                        .where = get.where.get(), .scan = {.reason = coordinate_reason}};
+                    // With the option off, EXPLAIN plans what the option would bring.
+                    if (indexed_selection || (parsed.explain && coordinate_reason == kOptionOff)) {
                         const detail::AreaCursor cells(selector);
                         if (get.after && !cells.Contains(*get.after))
                             throw std::invalid_argument("area cursor is outside its selector");
@@ -3870,11 +3908,24 @@ std::string CommandEngine::ExecuteStatement(
                                 ? std::span<const TableIndexDefinition>(*store.index_definitions_)
                                 : std::span<const TableIndexDefinition>{};
                             const auto plan = filter->IndexPlan(definitions,
-                                [&](std::size_t bytes) { lookup_capture.Add(bytes); });
+                                [&](std::size_t bytes) { lookup_capture.Add(bytes); }, &explained.detail);
                             auto* owner = store.secondary_indexes_.get();
                             if (plan && bounded && store.access_mode() == AccessMode::kReadOnly) {
                                 read_only_index = store.OpenReadOnlyIndex(plan->index_id);
                                 owner = read_only_index.owner.get();
+                            }
+                            const auto choose = [&](bool serves, bool over_limit) {
+                                return ChooseScan({.planned = plan.has_value(), .serves = serves,
+                                    .over_limit = over_limit || (plan && !bounded), .allow_scan = get.allow_scan});
+                            };
+                            if (parsed.explain) {
+                                explained.index = plan ? &*plan : nullptr;
+                                const auto choice = choose(plan && bounded &&
+                                    IndexServes(owner, *plan, read_only_index.owner != nullptr), false);
+                                if (indexed_selection) explained.scan = choice;
+                                else explained.detail = OptionOffDetail(choice);
+                                explained.may_exceed_limit = true;
+                                return ExplainReply(StatementOf(line), layout, definitions, explained);
                             }
                             if (plan && bounded && owner) {
                                 if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(true, plan->key_bytes));
@@ -3914,17 +3965,23 @@ std::string CommandEngine::ExecuteStatement(
                                 }
                                 if (!table) indexed_blocks.emplace(std::move(blocks));
                             }
-                            const bool over_budget = (index_page && index_page->more) || (plan && !bounded);
-                            if (!index_page || !index_page->available() || over_budget) {
-                                if (!get.allow_scan)
-                                    return BlockLookupPlanError(over_budget ? "index_candidate_limit"
-                                        : plan ? "index_unavailable" : "no_index", *get.where);
+                            const auto scan = choose(index_page && index_page->available(), index_page && index_page->more);
+                            if (scan.refused) return BlockLookupPlanError(scan.reason, *get.where);
+                            if (!scan.reason.empty()) {
                                 index_page.reset();
                                 indexed_blocks.reset();
                             } else if (indexed_blocks) {
                                 may_match = [&](const ChunkCoord& coord) { return indexed_blocks->contains(coord); };
                             }
+                        } else {
+                            explained.scan.reason = "end_of_area";
                         }
+                    }
+                    if (parsed.explain) {
+                        // The walk makes these checks for the read.
+                        const detail::AreaCursor cells(selector);
+                        if (get.after) (void)cells.Next(*get.after);
+                        return ExplainReply(StatementOf(line), layout, {}, explained);
                     }
                     const auto keep_blocks = [&](const ChunkCoord& coord, std::optional<ChunkRangeEntry>& entry) {
                         if (!entry || (!filter && !selection.blocks)) return;
@@ -4094,7 +4151,7 @@ std::string CommandEngine::ExecuteStatement(
                     return FinishReply(std::move(reply), continuation);
                 },
                 [&](const cql::Aggregate& aggregate) {
-                    command_class = MetricsRegistry::CommandClass::kRange;
+                    command_class = read_class(MetricsRegistry::CommandClass::kRange);
                     RequireRight(session, aggregate.table, Right::kRead);
                     const auto lease = session.transaction != nullptr ? TxnLease(session, aggregate.table)
                                                                       : AcquireNamedTable(session, aggregate.table, Right::kRead);
@@ -4112,6 +4169,9 @@ std::string CommandEngine::ExecuteStatement(
                     if (detail::AreaRequestedExceeds(selector, max_chunks))
                         throw std::invalid_argument("AGGREGATE covers at most " + std::to_string(max_chunks) +
                             " chunks; aggregate smaller areas and combine their results");
+                    if (parsed.explain)
+                        return ExplainReply(StatementOf(line), store.geometry().layout(), {}, {.statement = "AGGREGATE",
+                            .table = aggregate.table, .where = aggregate.where.get(), .scan = {.reason = "statement_scans"}});
                     const auto budget = limits.max_area_response_bytes;
                     const auto too_large = [budget] {
                         return std::out_of_range("aggregate response exceeds the " + std::to_string(budget) +
@@ -4183,7 +4243,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateTable& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_definition(create.table, [&] { RequireCreateRight(session, create.table); }, [&] {
+                    change_directory(CatalogChange::kTable, create.table, [&] { RequireCreateRight(session, create.table); }, [&] {
                         cql::CreateTable plain = create;
                         const auto follower = TakeFollowerOption(plain);
                         if (follower) RequireReplication(session);
@@ -4205,7 +4265,8 @@ std::string CommandEngine::ExecuteStatement(
                         if (const auto* rename = std::get_if<cql::RenameTable>(&alter.change))
                             RequireCreateRight(session, rename->new_name);
                     };
-                    change_definition(alter.table, require, [&] { std::visit(
+                    const auto kind = std::holds_alternative<cql::RenameTable>(alter.change) ? CatalogChange::kRename : CatalogChange::kTable;
+                    change_directory(kind, alter.table, require, [&] { std::visit(
                         Overloaded{
                             [&](const cql::AddColumn& add) {
                                 if (add.chunk_column) {
@@ -4303,7 +4364,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateIndex& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_catalog(create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
+                    change_directory(CatalogChange::kIndex, create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
                         catalog_->CreateIndex(create.table, create.name, create.column, create.if_not_exists,
                             [&](bool uncertain) { catalog_refresh.Publish(uncertain); }, create.prefix);
                     });
@@ -4311,7 +4372,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::DropIndex& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_catalog(drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); }, [&] {
+                    change_directory(CatalogChange::kIndex, drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); }, [&] {
                         catalog_->DropIndex(drop.table, drop.name, drop.if_exists,
                             [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
                     });
@@ -4319,7 +4380,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::DropTable& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_definition(drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
+                    change_directory(CatalogChange::kTable, drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
                         [&] { catalog_->Drop(drop.table, config_.users.get(), drop.if_exists); });
                     return Protocol::SimpleString("OK");
                 },
@@ -4785,7 +4846,7 @@ std::string CommandEngine::ExecuteStatement(
                     std::stop_callback shutdown(session.backup_cancelled, request_stop);
                     std::stop_callback statement(StatementStopToken(), request_stop);
                     // Grants stay with names: each table moves under a name the user administers.
-                    change_catalog(swap.first, [&] {
+                    change_directory(CatalogChange::kSwap, swap.first, [&] {
                         RequireRight(session, swap.first, Right::kAdmin);
                         RequireRight(session, swap.second, Right::kAdmin);
                     }, [&] { catalog_->SwapTables(swap.first, swap.second, cancelled.get_token()); });
@@ -4837,7 +4898,7 @@ std::string CommandEngine::ExecuteStatement(
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::ScanChunks& scan) {
-                    command_class = MetricsRegistry::CommandClass::kScan;
+                    command_class = read_class(MetricsRegistry::CommandClass::kScan);
                     RequireRight(session, scan.table, Right::kRead);
                     const std::uint64_t limit = scan.limit.value_or(kMaxChunkScanLimit);
                     if (limit == 0U || limit > kMaxChunkScanLimit) {
@@ -4860,7 +4921,7 @@ std::string CommandEngine::ExecuteStatement(
                     const ChunkCoord cursor =
                         scan.after.has_value() ? ChunkCoord{scan.after->first, scan.after->second, scan.after_z} : ChunkCoord{};
                     // A page with data retains chunk states up to the response byte limit.
-                    if (reserve_reply && scan.with_data)
+                    if (reserve_reply && scan.with_data && !parsed.explain)
                         (*reserve_reply)(ChunkReplyCaptureBound(geometry.layout(),
                             ChunkReplyStateBytes(geometry, static_cast<std::size_t>(limit), 128U)));
                     // AREA seeks through the index. BLOCKS counts candidates
@@ -4902,6 +4963,12 @@ std::string CommandEngine::ExecuteStatement(
                             DropAbsentBlocks(geometry, state.presence_bitmap, &state.payload, &state.vars);
                             return true;
                         };
+                    }
+                    if (parsed.explain) {
+                        // The scan makes this check for the read.
+                        if (area) (void)detail::AreaCursor(*area);
+                        return ExplainReply(StatementOf(line), geometry.layout(), {}, {.statement = "SCAN CHUNKS",
+                            .table = scan.table, .where = scan.where.get(), .scan = {.reason = "statement_scans"}});
                     }
                     ChunkIdentityScanPage page;
                     try {
@@ -4970,12 +5037,13 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateUser& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireManagesUsers(session);
-                    if (create.if_not_exists)
-                        config_.users->Create(create.user, [&] { return VerifierFrom(create.verifier, parameters); },
-                                              create.manages_users, true, create.requires_channel_binding);
-                    else config_.users->Create(create.user, VerifierFrom(create.verifier, parameters), create.manages_users,
-                                               false, create.requires_channel_binding);
+                    change_users([&] { RequireManagesUsers(session); }, [&] {
+                        if (create.if_not_exists)
+                            config_.users->Create(create.user, [&] { return VerifierFrom(create.verifier, parameters); },
+                                                  create.manages_users, true, create.requires_channel_binding);
+                        else config_.users->Create(create.user, VerifierFrom(create.verifier, parameters), create.manages_users,
+                                                   false, create.requires_channel_binding);
+                    });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::AlterUser& alter) {
@@ -4988,46 +5056,50 @@ std::string CommandEngine::ExecuteStatement(
                         // it logged in as, not a user created again under its name.
                         if (config_.require_auth && alter.user == session.user) {
                             const std::uint64_t incarnation = session.user_incarnation;
-                            const bool current = alter.verifier
-                                ? config_.users->SetOwnVerifier(alter.user, incarnation, verifier())
-                                : alter.added_verifier ? config_.users->AddOwnVerifier(alter.user, incarnation, verifier())
-                                : config_.users->DropOwnOldVerifier(alter.user, incarnation);
-                            if (!current) throw UserDroppedError();
+                            // Of itself it needs no right. The change checks
+                            // that it is still the same user.
+                            change_users([] {}, [&] {
+                                const bool current = alter.verifier
+                                    ? config_.users->SetOwnVerifier(alter.user, incarnation, verifier())
+                                    : alter.added_verifier ? config_.users->AddOwnVerifier(alter.user, incarnation, verifier())
+                                    : config_.users->DropOwnOldVerifier(alter.user, incarnation);
+                                if (!current) throw UserDroppedError();
+                            });
                             return Protocol::SimpleString("OK");
                         }
-                        RequireManagesUsers(session);
-                        if (alter.verifier) config_.users->SetVerifier(alter.user, verifier());
-                        else if (alter.added_verifier) config_.users->AddVerifier(alter.user, verifier());
-                        else config_.users->DropOldVerifier(alter.user);
-                    } else if (alter.max_connections || alter.statements_per_sec) {
-                        RequireManagesUsers(session);
-                        config_.users->SetLimits(alter.user, alter.max_connections, alter.statements_per_sec);
-                    } else if (alter.requires_channel_binding.has_value()) {
-                        RequireManagesUsers(session);
-                        config_.users->SetRequiresChannelBinding(alter.user, *alter.requires_channel_binding);
-                    } else {
-                        RequireManagesUsers(session);
-                        config_.users->SetManagesUsers(alter.user, *alter.manages_users);
+                        change_users([&] { RequireManagesUsers(session); }, [&] {
+                            if (alter.verifier) config_.users->SetVerifier(alter.user, verifier());
+                            else if (alter.added_verifier) config_.users->AddVerifier(alter.user, verifier());
+                            else config_.users->DropOldVerifier(alter.user);
+                        });
+                        return Protocol::SimpleString("OK");
                     }
+                    change_users([&] { RequireManagesUsers(session); }, [&] {
+                        if (alter.max_connections || alter.statements_per_sec)
+                            config_.users->SetLimits(alter.user, alter.max_connections, alter.statements_per_sec);
+                        else if (alter.requires_channel_binding.has_value())
+                            config_.users->SetRequiresChannelBinding(alter.user, *alter.requires_channel_binding);
+                        else config_.users->SetManagesUsers(alter.user, *alter.manages_users);
+                    });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropUser& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireManagesUsers(session);
-                    config_.users->Drop(drop.user, drop.if_exists);
+                    change_users([&] { RequireManagesUsers(session); }, [&] { config_.users->Drop(drop.user, drop.if_exists); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::GrantRight& grant) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireManagesUsers(session);
-                    // Inside catalog admission: a RENAME TO moving the
-                    // table's grants sees this change before or after it.
-                    catalog_->ChangeGrants([&] {
-                        if (grant.revoke) {
-                            config_.users->Revoke(grant.user, grant.table, grant.right, grant.server_rights);
-                        } else {
-                            config_.users->Grant(grant.user, grant.table, grant.right, grant.server_rights);
-                        }
+                    change_users([&] { RequireManagesUsers(session); }, [&] {
+                        // Inside catalog admission: a RENAME TO moving the
+                        // table's grants sees this change before or after it.
+                        catalog_->ChangeGrants([&] {
+                            if (grant.revoke) {
+                                config_.users->Revoke(grant.user, grant.table, grant.right, grant.server_rights);
+                            } else {
+                                config_.users->Grant(grant.user, grant.table, grant.right, grant.server_rights);
+                            }
+                        });
                     });
                     return Protocol::SimpleString("OK");
                 },
@@ -5043,7 +5115,8 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::EnableFeature& enable) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRightOnEveryTable(session, Right::kAdmin);
-                    (void)catalog_->EnableFeature(enable.name);
+                    catalog_->ChangeDirectory(CatalogChange::kFeature, session.replication_term,
+                        [&] { (void)catalog_->EnableFeature(enable.name); });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::ShowReplicationGroup&) {
@@ -5418,14 +5491,28 @@ ReplicationWrites* CommandEngine::ManagedWrites() const noexcept {
     return group ? group->writes.get() : nullptr;
 }
 
-void CommandEngine::CommitEdit(const SessionState& session, ChunkStore& store, const std::string& table,
+std::optional<CommitGroupDecision> CommandEngine::CommitReplicated(SessionState& session, ReplicationWrites& writes,
+    std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining, const CommitRequestBinding* request,
+    const std::string* source) const {
+    std::vector<std::string> written;
+    for (const auto& table : tables)
+        if (table.writer) written.push_back(table.name);
+    const std::function<void()> require = [&] {
+        for (const auto& table : written) RequireRight(session, table, Right::kWrite);
+        if (source) RequireRight(session, *source, Right::kRead);
+    };
+    const StageCheck at_stage(require);
+    return writes.Commit(std::move(tables), remaining, request, session.replication_term);
+}
+
+void CommandEngine::CommitEdit(SessionState& session, ChunkStore& store, const std::string& table,
     const TxnRequestHold* once, bool publishes_message, TxnGroupEdit& edit) {
     std::vector<TxnGroupTable> tables;
     tables.push_back(TxnGroupTable{.store = &store, .snapshot = nullptr, .name = table, .reads = {}, .writer = true,
         .publishes_message = publishes_message, .edit = &edit});
     const auto* request = once ? &once->request() : nullptr;
     if (auto* writes = ManagedWrites())
-        (void)writes->Commit(std::move(tables), config_.txn_max_duration, request, session.replication_term);
+        (void)CommitReplicated(session, *writes, std::move(tables), config_.txn_max_duration, request);
     else (void)catalog_->CommitTxnGroup(std::move(tables), config_.txn_max_duration, request);
 }
 
@@ -5559,7 +5646,8 @@ const ChunkState* CommandEngine::TxnAreaOverlay(SessionTxnTable& table, ChunkSto
 }
 
 std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::GetBlockValues& get,
-    std::span<const std::optional<std::string>> parameters, const std::function<void(std::size_t)>* reserve_reply) {
+    std::span<const std::optional<std::string>> parameters, const std::function<void(std::size_t)>* reserve_reply,
+    std::optional<std::string_view> explain) {
     RequireRight(session, get.table, Right::kRead);
     auto* txn = session.transaction.get();
     const auto lease = txn != nullptr ? TxnLease(session, get.table) : AcquireNamedTable(session, get.table, Right::kRead);
@@ -5583,18 +5671,41 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
 
     const auto definitions = store.index_definitions_
         ? std::span<const TableIndexDefinition>(*store.index_definitions_) : std::span<const TableIndexDefinition>{};
-    const auto plan = filter.IndexPlan(definitions, [&](std::size_t bytes) { lookup_capture.Add(bytes); });
+    std::string_view no_plan;
+    const auto plan = filter.IndexPlan(definitions, [&](std::size_t bytes) { lookup_capture.Add(bytes); }, &no_plan);
     BlockIndexPage index_page;
     ReadOnlyIndexLookup read_only_index;
     const bool scan_cursor = after && after->index_id == 0U;
-    if (after && !scan_cursor) {
-        if (!plan || after->index_id != plan->index_id || after->prefix != plan->prefix ||
-            after->column_id != layout.schema().columns[plan->column].id ||
-            after->position.key.empty() != (table != nullptr))
-            return BlockLookupPlanError("index_unavailable", *get.where);
-        if (!table && (after->position.key.size() != plan->key_bytes ||
-            (plan->prefix != 0U && !IsPrefixIndexKey(after->position.key, plan->prefix))))
-            throw std::invalid_argument("invalid GET BLOCKS lookup cursor key");
+    const bool indexed_cursor = after && !scan_cursor;
+    // An indexed cursor continues only on the index it came from.
+    const bool cursor_fits = !indexed_cursor || (plan && after->index_id == plan->index_id && after->prefix == plan->prefix &&
+        after->column_id == layout.schema().columns[plan->column].id &&
+        after->position.key.empty() == (table != nullptr));
+    if (indexed_cursor && cursor_fits && !table && (after->position.key.size() != plan->key_bytes ||
+        (plan->prefix != 0U && !IsPrefixIndexKey(after->position.key, plan->prefix))))
+        throw std::invalid_argument("invalid GET BLOCKS lookup cursor key");
+    const bool index_fits = plan && !scan_cursor && cursor_fits;
+    TableSecondaryIndexes* owner = nullptr;
+    if (index_fits) {
+        owner = store.secondary_indexes_.get();
+        if (store.access_mode() == AccessMode::kReadOnly) {
+            read_only_index = store.OpenReadOnlyIndex(plan->index_id);
+            owner = read_only_index.owner.get();
+        }
+    }
+    const auto choose = [&](bool serves, bool over_limit) {
+        return ChooseScan({.planned = plan && !scan_cursor, .indexed_cursor = indexed_cursor, .serves = serves,
+            .over_limit = over_limit, .allow_scan = get.allow_scan});
+    };
+    if (explain) {
+        // A current page ends at its limit and returns a cursor. A page of a
+        // transaction cannot.
+        return ExplainReply(*explain, layout, definitions, {.statement = "GET BLOCKS", .table = get.table,
+            .where = get.where.get(), .index = plan ? &*plan : nullptr,
+            .scan = choose(index_fits && IndexServes(owner, *plan, read_only_index.owner != nullptr), false),
+            .detail = scan_cursor ? "AFTER continues a page that was a scan"
+                : cursor_fits ? no_plan : "AFTER continues a page of an index that this read cannot use",
+            .may_exceed_limit = table != nullptr});
     }
 
     const auto* snapshot = table ? table->snapshot.get() : nullptr;
@@ -5625,37 +5736,26 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
         coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
     };
     bool collected = false;
-    if (!scan_cursor && plan) {
-        auto* owner = store.secondary_indexes_.get();
-        if (store.access_mode() == AccessMode::kReadOnly) {
-            read_only_index = store.OpenReadOnlyIndex(plan->index_id);
-            owner = read_only_index.owner.get();
-        }
-        if (owner && table) {
-            if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(true, plan->key_bytes) +
-                SnapshotIndexCaptureBytes(3U * (kBlockLookupReadChunks + 1U) + 1U));
-            collect_coords();
-            collected = true;
-            const auto window = coords.empty() ? IndexChunkWindow{} : IndexChunkWindow{coords.front(), coords.back()};
-            index_page = ReadBlockIndexPage(owner, *plan, nullptr, &window, [&](const IndexEntry& pos) {
-                return (!after || pos.coord != start || pos.block > after->position.block) &&
-                    std::binary_search(coords.begin(), coords.end(), pos.coord);
-            }, &coords);
-        } else if (owner) {
-            if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(false, plan->key_bytes));
-            index_page = ReadBlockIndexPage(owner, *plan, after ? &after->position : nullptr,
-                nullptr, {}, nullptr, read_only_index.owner != nullptr);
-        }
+    if (owner && table) {
+        if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(true, plan->key_bytes) +
+            SnapshotIndexCaptureBytes(3U * (kBlockLookupReadChunks + 1U) + 1U));
+        collect_coords();
+        collected = true;
+        const auto window = coords.empty() ? IndexChunkWindow{} : IndexChunkWindow{coords.front(), coords.back()};
+        index_page = ReadBlockIndexPage(owner, *plan, nullptr, &window, [&](const IndexEntry& pos) {
+            return (!after || pos.coord != start || pos.block > after->position.block) &&
+                std::binary_search(coords.begin(), coords.end(), pos.coord);
+        }, &coords);
+    } else if (owner) {
+        if (reserve_reply) lookup_capture.Add(BlockLookupIndexCaptureBytes(false, plan->key_bytes));
+        index_page = ReadBlockIndexPage(owner, *plan, after ? &after->position : nullptr,
+            nullptr, {}, nullptr, read_only_index.owner != nullptr);
     }
-    const bool snapshot_candidate_limit = table && index_page.more;
-    if (snapshot_candidate_limit) {
-        if (!get.allow_scan) return BlockLookupPlanError("index_candidate_limit", *get.where);
-        // The transaction's indexed continuation already uses scan order.
-        index_page = {};
-    }
-    if (!index_page.available() && (!get.allow_scan || (after && !scan_cursor && !snapshot_candidate_limit)))
-        return BlockLookupPlanError((plan && !scan_cursor) || (after && !scan_cursor) ?
-            "index_unavailable" : "no_index", *get.where);
+    const auto scan = choose(index_page.available(), table && index_page.more);
+    if (scan.refused) return BlockLookupPlanError(scan.reason, *get.where);
+    // A transaction past its limit goes on as a scan. Its indexed pages
+    // already use scan order.
+    if (!scan.reason.empty()) index_page = {};
 
     const auto budget = store.query_limits().max_area_response_bytes;
     const auto response_limit = [] {
@@ -6863,7 +6963,8 @@ std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteAre
                 .writes = std::move(writes), .writer = true, .statement = &group});
             // A group takes its tables in epoch order.
             if (two_tables && store.store_id() < source_store.store_id()) std::swap(tables.front(), tables.back());
-            (void)replicated->Commit(std::move(tables), config_.txn_max_duration, nullptr, session.replication_term);
+            (void)CommitReplicated(session, *replicated, std::move(tables), config_.txn_max_duration, nullptr,
+                two_tables ? &copy->source : nullptr);
         } else if (two_tables) {
             store.CommitStatementGroup(std::move(writes), group, {},
                 {TxnTableReads{.store = &source_store, .snapshot = nullptr, .coords = reads}});
@@ -6871,6 +6972,8 @@ std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteAre
             store.CommitStatementGroup(std::move(writes), group, reads);
         }
     } catch (const ChunkConditionFailure& failure) {
+        // As for a write that changes nothing.
+        if (auto* replicated = ManagedWrites()) replicated->ConfirmLeadership(session.replication_term);
         return failure.what();
     }
     if (continuation) *continuation = std::move(pending);
@@ -7152,7 +7255,7 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
         }
         const auto* request = once ? &once->request() : nullptr;
         if (replicated == nullptr) return catalog_->CommitTxnGroup(std::move(tables), TxnRemaining(*txn), request);
-        const auto decision = replicated->Commit(std::move(tables), TxnRemaining(*txn), request, session.replication_term);
+        const auto decision = CommitReplicated(session, *replicated, std::move(tables), TxnRemaining(*txn), request);
         if (!decision) return NullReply();
         if (txn->multiple_writers || request) return TxnGroupReply(*decision);
         std::string reply;

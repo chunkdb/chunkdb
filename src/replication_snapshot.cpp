@@ -336,12 +336,13 @@ void ReadDirectoryRecords(const Path& root, RetainedCommits* commits) {
 
 Bytes EncodeReplicationSnapshot(const Path& root, const ReplicationMembership& membership,
     const DirectoryLogSnapshot& boundary, const ReplicationInventoryTables& tables) {
-    return EncodeReplicationSnapshot(root, membership, boundary, tables, ReadTableNamespace(root / "tables"), nullptr);
+    const auto users = ReadUsersFileImage(root).value_or(Bytes{});
+    return EncodeReplicationSnapshot(root, membership, boundary, tables, ReadTableNamespace(root / "tables"), users, nullptr);
 }
 
 Bytes EncodeReplicationSnapshot(const Path& root, const ReplicationMembership& membership,
     const DirectoryLogSnapshot& boundary, const ReplicationInventoryTables& tables, const TableNamespace& names,
-    const RetainedCommits* commits) {
+    std::span<const std::uint8_t> users, const RetainedCommits* commits) {
     const auto& entry = boundary.entry;
     if (boundary.covered.has_value() != (commits != nullptr) || (commits && !IsElectionEntry(entry)))
         throw std::logic_error("a snapshot that covers writes needs its members and its retained commits");
@@ -359,11 +360,10 @@ Bytes EncodeReplicationSnapshot(const Path& root, const ReplicationMembership& m
     WriteLe32(bytes, static_cast<std::uint32_t>(names.size()));
     for (const auto& [name, epoch] : names) PutTable(bytes, name, epoch);
     if (IsElectionEntry(entry)) {
-        const auto users = ReadUsersFileImage(root);
         const auto catalog = ReadCatalogRevision(root);
-        if (!users || !catalog || catalog->in_progress) Invalid("source has no settled catalog");
-        WriteLe32(bytes, static_cast<std::uint32_t>(users->size()));
-        Put(bytes, *users);
+        if (users.empty() || !catalog || catalog->in_progress) Invalid("source has no settled catalog");
+        WriteLe32(bytes, static_cast<std::uint32_t>(users.size()));
+        Put(bytes, users);
         Put(bytes, EncodeCatalogRevision(*catalog));
     }
     if (commits) PutCommits(bytes, *commits);

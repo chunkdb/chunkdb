@@ -8,8 +8,8 @@ The server replicates tables asynchronously, promotes a follower table by hand, 
 | `PROMOTE TABLE` | Works on standalone servers |
 | [Managed groups](../reference/server/replication-group.md): bootstrap, directory log, directory transfer, elections, membership | Works |
 | [Application writes with a quorum](#synchronous-writes) | Works with `--replication-sync-writes on`. Without it every member refuses them. |
-| `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` in such a group | Works |
-| Renames, indexes, slots, users and grants in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
+| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, users and grants in such a group | Works |
+| Renames, indexes, slots, migrations and features in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
 
 ## Manual promotion
 
@@ -107,4 +107,4 @@ A client can act on [the exact replies](../protocol/replication-group.md#synchro
 
 ## Changes that a group refuses
 
-A group with synchronous writes answers renames, `SWAP TABLES`, index, slot, user, grant, migration and `RESTORE TABLE` statements with `replication_fenced`. A rename and a grant change the users file, whose digest every election record repeats and every member must match, so they need an entry that moves both together. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group). A `DROP TABLE` of a table with its own grants is refused with `table_grants`, because a later table of the name would inherit them.
+A group with synchronous writes answers renames, `SWAP TABLES`, index, slot and migration statements, `ENABLE FEATURE` and `RESTORE TABLE` with `replication_fenced`. A rename moves a table and its grants, so it needs an entry that has both. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).

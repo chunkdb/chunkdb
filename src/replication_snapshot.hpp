@@ -85,10 +85,13 @@ struct ReceivedSnapshot {
     const ReplicationMembership& membership, const DirectoryLogSnapshot& boundary,
     const ReplicationInventoryTables& tables);
 // The same for a private copy of the tables, whose names are `names`, of a
-// directory with synchronous writes at a boundary that covers them.
+// directory with synchronous writes at a boundary that covers them. The caller
+// read `users`, the bytes of chunkdb.users, at that boundary, because the live
+// file goes on with the log.
 [[nodiscard]] std::vector<std::uint8_t> EncodeReplicationSnapshot(const std::filesystem::path& root,
     const ReplicationMembership& membership, const DirectoryLogSnapshot& boundary,
-    const ReplicationInventoryTables& tables, const TableNamespace& names, const RetainedCommits* commits);
+    const ReplicationInventoryTables& tables, const TableNamespace& names, std::span<const std::uint8_t> users,
+    const RetainedCommits* commits);
 [[nodiscard]] ReceivedSnapshot DecodeReplicationSnapshot(const std::vector<std::uint8_t>& bytes,
     const ReplicationMembership& membership, DirectoryLogPosition expected);
 

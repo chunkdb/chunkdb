@@ -270,7 +270,7 @@ void CommitNeedsAQuorum() {
     }
     // A value that is there already needs no entry.
     const auto last = group[0].Status().last;
-    assert(Revision(leader.Run("SET BLOCK 0 0 IN t n = 5")) == revision && group[0].Status().last == last);
+    assert(Revision(group.Write(0U, 1U, leader, "SET BLOCK 0 0 IN t n = 5")) == revision && group[0].Status().last == last);
 }
 
 void WritersShareOneRound() {
@@ -531,7 +531,7 @@ void DeletedChunksAreCollectedThroughTheLog() {
     assert(raised != 0U && floor(0U) == raised);
     // It would not raise the floor again, so no entry repeats it.
     const auto last = group[0].Status().last;
-    assert(Revision(s.Run("COMPACT TOMBSTONES t BEFORE " + std::to_string(raised))) == raised);
+    assert(Revision(group.Write(0U, 1U, s, "COMPACT TOMBSTONES t BEFORE " + std::to_string(raised))) == raised);
     assert(group[0].Status().last == last);
     const auto written = Revision(group.Write(0U, 1U, s, "SET BLOCK 40 0 IN t n = 3"));
     assert(written > raised);
@@ -1037,7 +1037,7 @@ void TableDefinitionsReachEveryMember() {
     change("CREATE TABLE fresh (n u16) CHUNK 4 x 4");
     ExpectPart(run("CREATE TABLE fresh (n u16) CHUNK 4 x 4"), "TABLE_EXISTS");
     const auto last = group[0].Status().last;
-    Expect(s.Run("CREATE TABLE IF NOT EXISTS fresh (n u16) CHUNK 4 x 4"), "+OK\r\n");
+    Expect(run("CREATE TABLE IF NOT EXISTS fresh (n u16) CHUNK 4 x 4"), "+OK\r\n");
     assert(group[0].Status().last == last);
     (void)Revision(run("SET BLOCK 0 0 IN fresh n = 300"));
 
@@ -1061,7 +1061,6 @@ void TableDefinitionsReachEveryMember() {
     const auto before = group[0].Status().last;
     ExpectPart(s.Run("ALTER TABLE fresh ALTER COLUMN n TYPE u8"), "cannot be narrowed");
     ExpectPart(s.Run("ALTER TABLE fresh ADD CHECK small (n < 100)"), "CHECK_FAILED");
-    ExpectPart(s.Run("DROP TABLE words"), "reason=table_grants");
     assert(group[0].Status().last == before);
     Expect(s.Run("GET BLOCK 0 0 FROM fresh"), "*2\r\n:300\r\n:3\r\n");
     change("ALTER TABLE fresh ALTER COLUMN m TYPE u8");

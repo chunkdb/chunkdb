@@ -94,6 +94,7 @@ class WriteClaims {
     void Discard() noexcept;
 
   private:
+    friend struct ReplicationWritesTestAccess;
     std::map<Key, std::deque<std::shared_ptr<Request>>> queues_{};
 };
 
@@ -182,18 +183,47 @@ struct DirectoryCopy {
     crypto::Sha256Digest digest{};
 };
 
+// What the statement of this thread still needs when it stages an entry or ends
+// without one, above all the rights of its user. It can have waited for chunks,
+// for a table or for its turn since it checked them, and a change of users can
+// have been acknowledged meanwhile. The check throws the answer. It runs under
+// the order mutex, so it takes no lock of a writer.
+class StageCheck {
+  public:
+    // `check` outlives this object.
+    explicit StageCheck(const std::function<void()>& check) noexcept;
+    ~StageCheck();
+    StageCheck(const StageCheck&) = delete;
+    StageCheck& operator=(const StageCheck&) = delete;
+
+  private:
+    const std::function<void()>* previous_;
+};
+
+// The definitions that one entry changes, for those who watch them. Users can
+// change with every entry, also without a table.
+struct ChangedDefinitions {
+    // Every name that a table of the entry had or gets.
+    std::vector<std::string> tables{};
+    // Every table, as after an installation.
+    bool all = false;
+};
+
 // Synchronous writes of a replication group (docs/design/SYNCHRONOUS_WRITES.md). The
 // leader's statements plan, stage an entry and wait. One thread on every
 // member applies committed entries in log order. A change of a whole table
 // runs beside it, one at a time, while entries of other tables go on.
 //
 // Lock order: the catalog's gate for captures, the exclusive gate, the pins of
-// a copy, the durable mutex, the apply gate, the maintenance gates of tables,
+// a copy, the catalog's lock for operations, the lock of the user registry, the
+// durable mutex, the apply gate, the maintenance gates of tables,
 // table leases, claims, chunk locks, the order mutex, this object's mutex, the
 // election's mutex. No disk or network wait holds one of the last four. The
 // applying thread waits under its gate for a change of a table, and that change
 // for the pins, so nobody waits for the apply gate with pins while such a
-// change runs. An installation and Stop first stop a change that only scans.
+// change runs. An installation and Stop first stop a change that only scans. An
+// installation reads the users under the apply gate, because no statement and no
+// change is left then.
 class ReplicationWrites {
   public:
     ReplicationWrites(TableCatalog& catalog, std::shared_ptr<ReplicationElection> election,
@@ -215,6 +245,13 @@ class ReplicationWrites {
     // wait without a decision.
     [[nodiscard]] std::optional<CommitGroupDecision> Commit(std::vector<TxnGroupTable> tables,
         std::chrono::milliseconds remaining, const CommitRequestBinding* request, std::uint64_t session_term);
+    // For a statement that found nothing to do and answers without an entry. A
+    // member that lost the leadership without knowing it can have found that in
+    // an old state. Returns once a quorum has answered this leader in a round
+    // that began after the call, whatever the clocks say, and throws
+    // ReplicationWriteRefused otherwise. Every way of a statement through this
+    // class calls it when nothing was staged.
+    void ConfirmLeadership(std::uint64_t session_term);
     // Waits for the decision of a staged commit with this ID.
     void AwaitRequest(const std::pair<std::string, std::string>& key, std::chrono::steady_clock::time_point deadline);
 
@@ -234,12 +271,12 @@ class ReplicationWrites {
     [[nodiscard]] static ChangeEntry DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry);
     // This thread applies a definition that the leader checked.
     [[nodiscard]] static bool ApplyingDefinition() noexcept;
-    // `observer` runs before (true) and after (false) the applying thread
-    // changes a definition, or all of them for an empty name. An empty
+    // `observer` runs once before (true) and once after (false) the applying
+    // thread makes an entry that changes definitions or users. An empty
     // function removes it and waits for a running call.
-    using DefinitionObserver = std::function<void(const std::string& table, bool before)>;
+    using DefinitionObserver = std::function<void(const ChangedDefinitions& changed, bool before)>;
     void ObserveDefinitions(const void* owner, DefinitionObserver observer);
-    void NotifyDefinitions(const std::string& table, bool before);
+    void NotifyDefinitions(const ChangedDefinitions& changed, bool before);
 
     // Applies what is ready and follows leadership. Whether it did anything.
     bool Step();
@@ -309,6 +346,8 @@ class ReplicationWrites {
     [[nodiscard]] bool Failed() const noexcept { return failed_.load(std::memory_order_acquire); }
     // The entries that are staged and not decided yet.
     [[nodiscard]] std::size_t Pending() const;
+    // The statements that wait in ConfirmLeadership.
+    [[nodiscard]] std::size_t Confirming() const noexcept { return confirming_.load(); }
     // The term this member accepts writes in, 0 while it does not.
     [[nodiscard]] std::uint64_t ServingTerm() const;
 
@@ -377,7 +416,8 @@ class ReplicationWrites {
         ReplicationWrites& owner;
         std::shared_ptr<WriteClaims::Request> request;
         bool active = false;
-        ~ClaimHold();
+        ~ClaimHold() { Release(); }
+        void Release() noexcept;
     };
     void Claim(ClaimHold& hold, std::uint64_t session_term, std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] std::size_t CollectChunks(const std::shared_ptr<Table>& table, std::vector<ChunkCoord> chunks,
@@ -494,6 +534,7 @@ class ReplicationWrites {
     DirectoryLogPosition cursor_{};
     std::atomic<std::uint64_t> applied_{0U};
     std::atomic<bool> failed_{false};
+    std::atomic<std::size_t> confirming_{0U};
 
     std::mutex durable_mutex_;
     std::mutex dirty_mutex_;

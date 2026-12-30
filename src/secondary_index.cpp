@@ -633,6 +633,34 @@ bool IsPrefixIndexKey(std::span<const std::uint8_t> key, std::uint32_t prefix) n
     return false;
 }
 
+ColumnValue IndexKeyValue(const Column& column, std::span<const std::uint8_t> key) {
+    if (!IsFixedWidth(column.type.kind)) {
+        std::vector<std::uint8_t> value;
+        for (std::size_t at = 0U; at < key.size(); ++at) {
+            value.push_back(key[at]);
+            // 0x00 0xFF is a zero byte. Any other 0x00 ends the value.
+            if (key[at] != 0U || (at + 1U < key.size() && key[++at] == 0xFFU)) continue;
+            value.pop_back();
+            break;
+        }
+        if (column.type.kind == ColumnKind::kBytes) return BytesValue{.bytes = std::move(value)};
+        return std::string(value.begin(), value.end());
+    }
+    // The inverse of AppendFixedIndexKey, which stores numbers high byte first.
+    if (column.type.kind == ColumnKind::kBits) return DecodeColumnValue(column, key.data());
+    std::uint64_t bits = 0U;
+    for (const auto byte : key) bits = (bits << 8U) | byte;
+    if (column.type.kind == ColumnKind::kSigned) {
+        bits ^= std::uint64_t{1} << (column.type.size - 1U);
+    } else if (column.type.kind == ColumnKind::kFloat32 || column.type.kind == ColumnKind::kFloat64) {
+        const auto sign = std::uint64_t{1} << (8U * key.size() - 1U);
+        bits = (bits & sign) != 0U ? bits & ~sign : ~bits;
+    }
+    std::array<std::uint8_t, 8> raw{};
+    for (std::size_t i = 0U; i < raw.size(); ++i) raw[i] = static_cast<std::uint8_t>(bits >> (8U * i));
+    return DecodeColumnValue(column, raw.data());
+}
+
 namespace {
 
 void VisitFixedIndexEntries(const ChunkLayout& layout, std::size_t column_index, const ChunkCoord& coord,

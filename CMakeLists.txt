@@ -74,6 +74,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/block_checks.cpp
     src/block_filter.cpp
     src/block_selection.cpp
+    src/read_plan.cpp
     src/block_ops.cpp
     src/checked_shared_mutex.cpp
     src/checkpoint.cpp
@@ -974,6 +975,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME replication_copy COMMAND chunkdb_replication_copy_test)
     set_tests_properties(replication_copy PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_users_test tests/replication_users_tests.cpp)
+    target_link_libraries(chunkdb_replication_users_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_users_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_users COMMAND chunkdb_replication_users_test)
+    chunkdb_add_crash_test(replication_users_crash chunkdb_replication_users_test --crash)
+    set_tests_properties(replication_users replication_users_crash PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -1121,6 +1129,11 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_block_selection_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_block_selection_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME block_selection COMMAND chunkdb_block_selection_test)
+
+    add_executable(chunkdb_read_plan_test tests/read_plan_tests.cpp)
+    target_link_libraries(chunkdb_read_plan_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_read_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME read_plan COMMAND chunkdb_read_plan_test)
 
     add_executable(
         chunkdb_read_only_intent_replay_test
@@ -1671,6 +1684,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_backup_test
         chunkdb_block_coordinates_test
         chunkdb_block_selection_test
+        chunkdb_read_plan_test
         chunkdb_budget_compare_test
         chunkdb_byte_budgets_test
         chunkdb_cache_eviction_test
@@ -1735,6 +1749,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
         chunkdb_replication_copy_test
+        chunkdb_replication_users_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1900,6 +1915,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_changes
         replication_backup
         replication_copy
+        replication_users
         migrations_engine
         feed_slot_records
         feed_archive_reader
@@ -1995,6 +2011,7 @@ if(CHUNKDB_BUILD_TESTS)
         world_ops_regression
         version_clock
         block_selection
+        read_plan
         read_only_intent_replay
         security_regression
         server_integration

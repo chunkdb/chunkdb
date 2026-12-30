@@ -116,6 +116,8 @@ struct Cluster {
     std::vector<std::string> names{};
     test::ScopedTempDir temp{"chunkdb-writes"};
     ElectionClock::time_point now{};
+    // How far the clock of each member is behind `now`.
+    std::vector<ElectionClock::duration> slow{};
     ReplicationWriteOptions options{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U};
     std::vector<std::shared_ptr<TableCatalog>> catalogs{};
 
@@ -124,7 +126,7 @@ struct Cluster {
     // one that a connection could reach.
     explicit Cluster(std::size_t count = 3U, std::size_t learners = 0U, const std::vector<std::string>& seeding = {},
         const std::vector<std::string>& endpoints = {})
-        : members(count), catalogs(count) {
+        : members(count), slow(count), catalogs(count) {
         for (std::size_t i = 0U; i < members; ++i) names.push_back(std::string(1U, static_cast<char>('a' + i)));
         const auto seed = temp.path() / "seed";
         {
@@ -171,7 +173,7 @@ struct Cluster {
             config.replication_member = names[i];
         }
         auto election = std::make_shared<ReplicationElectionOptions>();
-        election->now = [this] { return now; };
+        election->now = [this, i] { return now - slow[i]; };
         election->seed = 10U + i;
         config.replication_elections = std::move(election);
         // Tests start each expiry sweep.
@@ -270,13 +272,15 @@ struct Cluster {
         }
     }
 
-    // Runs `call` while its entries reach one voter and the leader's tables.
+    // Runs `call` while its entries, or the question whether this member still
+    // leads, reach one voter, and the entries the leader's tables.
     template <class Call>
     auto Pump(std::size_t leader, std::size_t voter, Call&& call) const {
         auto result = std::async(std::launch::async, std::forward<Call>(call));
         while (result.wait_for(0s) != std::future_status::ready) {
             (void)(*this)[leader].SyncLog();
-            if ((*this)[leader].Status().last != (*this)[leader].Status().committed) (void)Deliver(leader, voter);
+            if ((*this)[leader].Status().last != (*this)[leader].Status().committed || Writes(leader).Confirming() != 0U)
+                (void)Deliver(leader, voter);
             (void)Writes(leader).Step();
             std::this_thread::yield();
         }
@@ -341,12 +345,11 @@ inline void TakeDirectory(const Cluster& group, std::size_t source, const std::f
     assert(pending);
     group.Writes(source).MakeCopy();
     auto snapshot = receive();
-    UserRegistry users(group.Path(2U), std::nullopt, std::array<std::uint8_t, 32>{}, true);
     group.catalogs[2]->InstallElectionDirectory(wanted, snapshot,
         [&](const ReplicationTree& tree, const TableNamespace& names) {
             StageTreeFromPeer(group.Path(2U), query, tree, names);
             if (staged) staged();
-        }, users);
+        });
 }
 
 }  // namespace chunkdb::replication_test

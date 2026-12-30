@@ -127,11 +127,13 @@ A participating member stores election records in the same checked directory log
 | 3, final | Follows a committed joint record. The incoming members are the voters, and every other old voter leaves the list. Learners stay |
 | 4, learners | Adds or removes learners, or changes what they wait for. Voters stay as they are |
 
+The digest of the users file is that after every entry before the record, whether the member that writes or stores the record has applied them or not. An [entry that changes users](replication-log.md#definition-entries) names the digest before and after it, so the digests of a log form one chain. The catalog revision file never changes on a member with synchronous writes.
+
 The configuration index is the index of the entry that last changed the members, and 1 for the founders. In kinds 2, 3 and 4 it is the index of the record itself, in a term start the earlier value. It stays the same when that entry leaves the log. During a joint change every decision needs a majority of the voters and another one of the incoming voters. Only one change is in flight at a time.
 
 There is no list of removed members. A member that the latest and the committed configuration both lack is removed if the committed log reaches its admitted index. Its identity never returns, because a member that lost its votes could vote twice in one term.
 
-These entries leave both metadata files unchanged. The committed log and checked applied position publish the members without a file-move guard. Recovery checks each record, the step from the preceding one, the metadata digests and the applied-prefix proof, and completes any committed but unapplied entries. A compacted base names all members at its position. `CKMC` and `CKMT` entries cannot follow an election record.
+Election records leave both metadata files unchanged. The committed log and checked applied position publish the members without a file-move guard. Recovery checks each record, the step from the preceding one, the metadata digests and the applied-prefix proof, and completes any committed but unapplied entries. A compacted base names all members at its position. `CKMC` and `CKMT` entries cannot follow an election record.
 
 ## Guarded directory installation
 

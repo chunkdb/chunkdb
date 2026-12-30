@@ -274,15 +274,68 @@ void UserRegistry::SetDecide(Decide decide) {
     decide_ = std::move(decide);
 }
 
-void UserRegistry::Apply(const UsersPatch& patch) {
-    CheckWritable();
+void UserRegistry::Reload() {
     Wakes wakes(this);
     std::lock_guard lock(mutex_);
-    if (migration_health_) migration_health_->Check();
-    ConfirmPublication();
-    auto patched = ApplyUsersPatch(CurrentImage(), patch);
-    if (!patched) return;
-    WriteAndPublish(Plan(std::move(patched->users), std::move(patched->image)), wakes);
+    auto stored = ReadUsersFile(data_dir_);
+    if (!stored) throw std::runtime_error("the installed directory has no users file");
+    // The installation made its file durable.
+    publication_unknown_ = nullptr;
+    if (users_ == *stored) return;
+    auto publication = PreparePublication(std::make_shared<const Users>(*stored), /*installed=*/true);
+    CommitPublication(std::move(*stored), std::move(publication), wakes);
+}
+
+DecidedUsersChange::DecidedUsersChange(std::filesystem::path data_dir, UserRegistry* registry)
+    : data_dir_(std::move(data_dir)), registry_(registry), wakes_(registry) {
+    if (registry_ != nullptr) {
+        registry_->CheckWritable();
+        lock_ = std::unique_lock(registry_->mutex_);
+        if (registry_->migration_health_) registry_->migration_health_->Check();
+        registry_->ConfirmPublication();
+        image_ = registry_->CurrentImage();
+        return;
+    }
+    auto image = ReadUsersFileImage(data_dir_);
+    if (!image) throw std::runtime_error("chunkdb.users disappeared from the data directory");
+    image_ = std::move(*image);
+}
+
+std::optional<UsersPatch> DecidedUsersChange::Plan(const std::function<void(Users&)>& change) {
+    const auto users = DecodeUsers(image_);
+    auto next = users;
+    change(next);
+    if (next == users) return std::nullopt;
+    auto image = EncodeUsers(next);
+    auto patch = MakeUsersPatch(image_, users, image, next);
+    Take(std::move(next), std::move(image));
+    return patch;
+}
+
+void DecidedUsersChange::Plan(const UsersPatch& patch) {
+    if (auto patched = ApplyUsersPatch(image_, patch)) {
+        Take(std::move(patched->users), std::move(patched->image));
+        return;
+    }
+    // A registry knows that its file is durable. A start can find one that was
+    // replaced just before a crash, and the next change declares it finished.
+    if (registry_ == nullptr) SyncDirectoryPath(data_dir_);
+}
+
+void DecidedUsersChange::Take(Users next, std::vector<std::uint8_t> image) {
+    if (registry_ != nullptr) planned_.emplace(registry_->Plan(std::move(next), std::move(image)));
+    else next_image_ = std::move(image);
+}
+
+void DecidedUsersChange::Publish() {
+    if (planned_) {
+        auto planned = std::move(*planned_);
+        planned_.reset();
+        registry_->WriteAndPublish(std::move(planned), wakes_);
+    } else if (next_image_) {
+        WriteUsersFileImage(data_dir_, *next_image_);
+        next_image_.reset();
+    }
 }
 
 template <typename Change>

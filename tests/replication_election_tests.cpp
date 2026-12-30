@@ -676,12 +676,11 @@ void TakeDirectory(const Cluster& group, std::size_t source, const ElectionDirec
     auto snapshot = ReceiveReplicationSnapshot(*group.catalogs[3]->replication_group()->membership, query,
         wanted.term, observed);
     if (damage.snapshot) damage.snapshot(snapshot);
-    UserRegistry users(group.Path(3), std::nullopt, std::array<std::uint8_t, 32>{}, true);
     group.catalogs[3]->InstallElectionDirectory(wanted, snapshot,
         [&](const ReplicationTree& tree, const TableNamespace& names) {
             StageTreeFromPeer(group.Path(3), query, tree, names);
             if (staged) staged();
-        }, users);
+        });
 }
 
 template <class Action>
