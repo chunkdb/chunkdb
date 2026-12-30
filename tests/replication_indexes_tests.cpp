@@ -1216,8 +1216,10 @@ int LeaderChild(const std::filesystem::path& root, bool drop, const char* point)
 bool InPreparation(std::string_view point) { return point == kAfterCapture || point == kAfterBase; }
 
 // B crashes while it builds the offered index, or while it applies the entry
-// with the build that it has. The parent finds its directory in `out`.
-int FollowerChild(const std::filesystem::path& out, bool drop, const char* point) {
+// with the build that it has. The parent finds its directory in `out`. With
+// `known` the entry reaches B after its commit, and the log of B says so. Else B
+// is a part of the quorum, and nothing on its disk says that the entry committed.
+int FollowerChild(const std::filesystem::path& out, bool drop, bool known, const char* point) {
     Cluster group(3U, 0U, kSeed);
     std::ofstream(out) << group.Path(1U).string();
     group.Elect(0U, 1U);
@@ -1231,8 +1233,9 @@ int FollowerChild(const std::filesystem::path& out, bool drop, const char* point
     }
     group.Writes(1U).MakeAppliedDurable();
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 7"));
+    // An offered build begins once a member has applied this write.
     group.CatchUp(0U, 1U);
-    links.front()->applies = false;
+    group.CatchUp(0U, 2U);
     auto reply = Start(s, drop ? "DROP INDEX idx ON t" : kCreate);
     if (InPreparation(point)) {
         // The failpoint belongs to B alone once A has its build.
@@ -1242,7 +1245,12 @@ int FollowerChild(const std::filesystem::path& out, bool drop, const char* point
         // The statement would wait for C.
         std::_Exit(3);
     }
-    Expect(Finish(group, 0U, links, reply), "+OK\r\n");
+    Until([&] {
+        for (const auto& link : links) (void)link->Ask();
+        return group.Writes(0U).Pending() == 1U;
+    });
+    group.Commit(0U, known ? 2U : 1U);
+    Expect(reply.get(), "+OK\r\n");
     group.CatchUp(0U, 2U);
     while (group[1].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 1U);
     const txn_test::ScopedEnv failpoint(point, "1");
@@ -1323,25 +1331,32 @@ void FollowerCrashBoundaries(const std::string& executable) {
                  kAfterSync}) {
             const bool begun = !InPreparation(point) && point != kBeforeDecision && point != kBeforeMarker;
             if (drop && (InPreparation(point) || point == kBeforeDecision)) continue;
-            ExpectCrash(executable, {"--follower-child", out.string(), drop ? "drop" : "create", point});
-            std::string line;
-            {
-                std::ifstream input(out);
-                std::getline(input, line);
-            }
-            const std::filesystem::path root(line);
-            if (!drop && point == kAfterMarker) {
-                // The start scans by itself, and it can stop at each step too.
-                const auto again = temp.path() / "again";
-                for (const char* const later : {kAfterCapture, kAfterBase, kBeforeDecision, kBeforeSync, kAfterSync}) {
-                    std::filesystem::remove_all(again);
-                    CopyDirectory(root, again);
-                    ExpectCrash(executable, {"--open-child", again.string(), later});
-                    expect(again, true);
+            for (const bool known : {false, true}) {
+                // After the marker the start finishes the change in any case.
+                if (known && (begun || InPreparation(point))) continue;
+                ExpectCrash(executable, {"--follower-child", out.string(), drop ? "drop" : "create",
+                    known ? "known" : "unknown", point});
+                std::string line;
+                {
+                    std::ifstream input(out);
+                    std::getline(input, line);
                 }
+                const std::filesystem::path root(line);
+                if (!drop && point == kAfterMarker) {
+                    // The start scans by itself, and it can stop at each step too.
+                    const auto again = temp.path() / "again";
+                    for (const char* const later : {kAfterCapture, kAfterBase, kBeforeDecision, kBeforeSync, kAfterSync}) {
+                        std::filesystem::remove_all(again);
+                        CopyDirectory(root, again);
+                        ExpectCrash(executable, {"--open-child", again.string(), later});
+                        expect(again, true);
+                    }
+                }
+                // A start applies what its log knows as committed, also a change
+                // that never began here.
+                expect(root, (begun || known) != drop);
+                std::filesystem::remove_all(root.parent_path());
             }
-            expect(root, begun != drop);
-            std::filesystem::remove_all(root.parent_path());
         }
     }
 }
@@ -1351,8 +1366,8 @@ void FollowerCrashBoundaries(const std::string& executable) {
 int main(int argc, char** argv) {
     if (argc == 5 && std::string_view(argv[1]) == "--leader-child")
         return LeaderChild(argv[2], std::string_view(argv[3]) == "drop", argv[4]);
-    if (argc == 5 && std::string_view(argv[1]) == "--follower-child")
-        return FollowerChild(argv[2], std::string_view(argv[3]) == "drop", argv[4]);
+    if (argc == 6 && std::string_view(argv[1]) == "--follower-child")
+        return FollowerChild(argv[2], std::string_view(argv[3]) == "drop", std::string_view(argv[4]) == "known", argv[5]);
     if (argc == 4 && std::string_view(argv[1]) == "--open-child") return OpenChild(argv[2], argv[3]);
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         LeaderCrashBoundaries(argv[0]);
