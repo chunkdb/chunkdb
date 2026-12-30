@@ -34,7 +34,7 @@ chunkdb_verify --data-dir /backups/monday
 chunkdb_restore /backups/monday ./check
 ```
 
-`chunkdb_verify` reads every file and ends with `errors=0`. It also prints `replication_origin` with the group, term and index. A stream file has no check of its own, so restore it. `chunkdb_restore` checks both forms completely, refuses a damaged or incomplete one before it writes to the destination, and prints one line on success:
+`chunkdb_verify` reads every file and ends with `errors=0`. It also prints `replication_origin` with the group, term and index. For a stream file run `chunkdb_restore --check monday.ckst`, which writes no destination. A restore checks both forms completely too, refuses a damaged or incomplete one before it writes to the destination, and prints one line on success:
 
 ```text
 replication origin: copied from group=3a78d434c7124ad8a8baa1b094e8b041 term=4 index=18211
@@ -105,7 +105,7 @@ If a lost member can come back with its disk, bring it back instead. With a majo
 
 1. Make sure that the lost servers are off and cannot start by themselves. Two old members of three are a majority, which would take writes beside the new group.
 2. Back up every member that is left, with `BACKUP TO` or `backup --stream`.
-3. Find the newest backup: the highest `term`, then the highest `index`. `BACKUP TO` has them in `replication` of its reply. A stream has no such reply, so restore each file into a directory of its own and compare the `replication origin:` lines. [Check](#check-a-backup) the backup that you take.
+3. Find the newest backup: the highest `term`, then the highest `index`. `BACKUP TO` has them in `replication` of its reply. A stream has no such reply, so compare the `replication origin:` lines that `chunkdb_restore --check` prints for each file. [Check](#check-a-backup) the backup that you take.
 4. Stop all members of the old group and keep them stopped. A restored server that finds an old member in its list creates no group.
 5. Follow [All members are lost](#all-members-are-lost) from its step 1 on with this backup.
 

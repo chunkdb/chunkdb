@@ -294,6 +294,12 @@ void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::p
     std::optional<ReplicationOrigin>* origin = nullptr);
 // Extract into an empty private directory owned by the offline restore.
 void ExtractBackupStream(const std::filesystem::path& stream, const std::filesystem::path& unpacked);
+// Checks everything that a restore checks before it writes, and returns what the
+// backup holds. The backup stays as it is. A stream is unpacked into a private
+// directory below the system's temporary directory, which is removed again.
+// `origin`, when set, receives the replication group that the data was copied
+// from, if any.
+[[nodiscard]] BackupRecord CheckBackup(const std::filesystem::path& backup, std::optional<ReplicationOrigin>* origin = nullptr);
 // The source is a private, validated copy with exactly this inventory.
 std::unique_ptr<BackupStreamSource> OpenBackupStream(std::filesystem::path root, BackupRecord record,
     BackupCancel cancelled, BackupCopyProgress progress);

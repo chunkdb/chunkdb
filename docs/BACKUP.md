@@ -2,7 +2,7 @@
 
 Use BACKUP or MANAGES USERS to copy a running server. Set `--backup-dir` for BACKUP TO and online table restore. BACKUP STREAM needs no `--backup-dir`. The example uses the first administrator `admin` on a fresh server with default table settings. Counts and bytes depend on the files captured.
 
-- [Create a backup](#1-create-the-backup), [download it](#download-a-backup), [verify and restore it](#2-verify-and-restore), or [serve it read-only](#3-inspect-a-backup)
+- [Create a backup](#1-create-the-backup), [download it](#download-a-backup), [verify and restore it](#2-verify-and-restore), [check it without a restore](#check-a-backup-without-a-restore), or [serve it read-only](#3-inspect-a-backup)
 - <a name="4-restore-one-table-into-a-running-server"></a><a name="5-restore-one-table-offline"></a><a name="split-transactions"></a>[Restore one table](backup/one-table.md), online or offline, whole or by area
 - [Back up and restore a replication group](backup/replication-group.md), also after the loss of all its members
 - <a name="restore-to-a-wal-archive-seal"></a><a name="incremental-backup-and-point-in-time-restore-by-revision"></a><a name="restore-an-incremental-backup-by-commit-time"></a>[Incremental backup and point-in-time restore](backup/point-in-time.md) with the WAL archive
@@ -65,6 +65,23 @@ Saved slot names start at their restored table cuts, without previous history, s
 If the data was copied from a member of a [replication group](backup/replication-group.md), `chunkdb_restore` prints `replication origin: copied from group=<id> term=<term> index=<index>` with the last log entry of that copy. The restored directory is a standalone one and keeps this origin, and so do its own later backups. The line then does not say how new their data is.
 
 Every restore requires `table_lineage` on the backed-up table. Fresh directories enable it by default. If it is missing, enable it on the source and take another backup.
+
+### Check a backup without a restore
+
+`chunkdb_restore --check` runs the checks that a restore runs before it writes, on a directory or a stream file. It restores nothing and leaves the backup as it is.
+
+```sh
+chunkdb_restore --check snapshot.ckst
+```
+
+```output
+table world: epoch <epoch> at revision 1
+backup checked: tables=1 files=9 bytes=1232 skipped_chunks=0 created_at_ms=1798000000000
+```
+
+If the data was copied from a member of a replication group, the first line is `replication origin: copied from group=<id> term=<term> index=<index>`, with the last log entry of that copy. This line orders only backups that were taken from members of one group. It does not order backups of different groups, or of a standalone server: a server that was restored from a member keeps the line of that copy, also when its data is newer. `bytes` is the size of the files in the backup and `created_at_ms` is the time of the backup in Unix milliseconds. `skipped_chunks` counts the chunks that `SKIP DAMAGED` left out.
+
+The exit status is 0 for a sound backup and 1 for one that is damaged, incomplete or not restorable by this version. A stream is unpacked into the system's temporary directory, so allow space for its whole size there. Set `TMPDIR` (`TMP` on Windows) to choose another place. The copy is removed at the end. If the tool is killed, remove `chunkdb-backup-check.*` there yourself.
 
 ## 3. Inspect a backup
 
