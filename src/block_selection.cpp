@@ -31,9 +31,10 @@ Located Locate(const Geometry& geometry, const ChunkCoord& point) {
 }  // namespace
 
 AreaSelection SelectArea(const Geometry& geometry, bool around, bool blocks, std::uint8_t dims,
-    const ChunkCoord& first, const ChunkCoord& last, std::int64_t radius) {
+    const ChunkCoord& first, const ChunkCoord& last, std::int64_t radius, const ChunkAreaClip& within) {
     if (!blocks)
-        return {.chunks = {.dims = dims, .first = first, .last = last, .around = around, .radius = radius}};
+        return {.chunks = {.dims = dims, .first = first, .last = last, .around = around, .radius = radius,
+            .within = within}};
     if (dims == 2U && (first.z != 0 || last.z != 0))
         throw std::invalid_argument("two-dimensional area has an inactive coordinate");
     if (first.x > last.x || first.y > last.y || first.z > last.z)

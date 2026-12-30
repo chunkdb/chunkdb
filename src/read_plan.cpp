@@ -21,7 +21,7 @@ std::string_view ReasonInWords(std::string_view reason) {
     if (reason == "statement_scans") return "this statement always reads by coordinate";
     if (reason == "no_condition") return "without WHERE the read returns every block of the rectangle";
     if (reason == "small_selection") return "a rectangle of at most 16 chunks is read by coordinate";
-    if (reason == "end_of_area") return "AFTER names the last chunk of the selection";
+    if (reason == "end_of_area") return "AFTER leaves no chunk of the selection";
     if (reason == "index_unavailable") return "the index cannot be read now";
     if (reason == "index_candidate_limit") return "the page covers more than 16384 chunks";
     throw std::logic_error("a scan without a known reason");

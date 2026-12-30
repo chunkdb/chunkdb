@@ -10,7 +10,9 @@ The page visits at most LIMIT requested cells, including empty cells, and return
 An omitted LIMIT uses `max_area_chunks`. The parser accepts an unsigned 64-bit integer for LIMIT and returns `SYNTAX` for a malformed value such as `-1`.
 A parsed LIMIT of zero or above `max_area_chunks` returns `INVALID_ARGUMENT` with the configured maximum.
 When `more` is true, resume the same selector strictly AFTER the returned coordinate; when it is false, `after` is null.
-AFTER must have the table's exact coordinate arity and lie inside the requested range or Euclidean ball.
+AFTER must have the table's exact coordinate arity. It may lie outside the area: the page starts at the first cell of the area after it, and is empty with `more` false if there is none.
+So one coordinate can continue several areas. To read an area in parts, ask for a page of each part AFTER the same coordinate. Of the parts with `more` true take the lowest `after`, keep the chunks up to it, and use it as the next AFTER for every part. WITHIN divides a round area into such parts.
+With WITHIN only the chunks inside it are requested cells.
 An empty page can advance across an empty region, and the response-byte bound can end a page before its requested cell count.
 If the next empty cell needs a wider cursor than the response can hold, the page ends at the last cell that fits. If even the first cursor cannot fit, the request returns `OUT_OF_RANGE`.
 A populated chunk that cannot fit an otherwise empty page ends the page before it, so the next page starts at that chunk.

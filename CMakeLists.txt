@@ -543,6 +543,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     foreach(format IN ITEMS
         archive_base_format
+        area_clip
         area_copy
         area_cursor
         atomic_stream
@@ -601,7 +602,7 @@ if(CHUNKDB_BUILD_TESTS)
         set_tests_properties(${format} PROPERTIES TIMEOUT 60 LABELS "smoke")
     endforeach()
     # Many commits, each with its syncs.
-    set_tests_properties(area_copy PROPERTIES TIMEOUT 180)
+    set_tests_properties(area_clip area_copy PROPERTIES TIMEOUT 180)
     # Several archives and restores beside the format checks.
     set_tests_properties(txn_requests PROPERTIES TIMEOUT 180)
 
@@ -1029,6 +1030,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME replication_backup COMMAND chunkdb_replication_backup_test)
     set_tests_properties(replication_backup PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_restore_test tests/replication_restore_tests.cpp)
+    target_link_libraries(chunkdb_replication_restore_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_restore_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_dependencies(chunkdb_replication_restore_test chunkdb_restore)
+    add_test(NAME replication_restore COMMAND chunkdb_replication_restore_test $<TARGET_FILE:chunkdb_restore>)
+    set_tests_properties(replication_restore PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_group_monitoring_test tests/group_monitoring_tests.cpp
         src/exporter_client.cpp src/chunk_connection.cpp src/replication_receiver.cpp src/server_socket.cpp)
     target_link_libraries(chunkdb_group_monitoring_test PRIVATE chunkdb_core)
@@ -1182,6 +1190,10 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_join_process COMMAND chunkdb_server_process_test --replication-join
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_join_process PROPERTIES TIMEOUT 240)
+            # Each part makes two groups of real servers, one after the other.
+            add_test(NAME replication_restore_process COMMAND chunkdb_server_process_test --replication-restore
+                $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
+            set_tests_properties(replication_restore_process PROPERTIES TIMEOUT 480)
             add_test(NAME replication_votes_process COMMAND chunkdb_server_process_test --replication-votes
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_votes_process PROPERTIES TIMEOUT 420)
@@ -1792,6 +1804,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_alter_column_test
         chunkdb_archive_base_format_test
         chunkdb_archive_txn_cuts_test
+        chunkdb_area_clip_test
         chunkdb_area_copy_test
         chunkdb_area_cursor_test
         chunkdb_area_paging_test
@@ -1877,6 +1890,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_writes_test
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
+        chunkdb_replication_restore_test
         chunkdb_replication_copy_test
         chunkdb_group_monitoring_test
         chunkdb_server_phase_test
@@ -2056,6 +2070,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_writes
         replication_changes
         replication_backup
+        replication_restore
         replication_copy
         group_monitoring
         server_phase

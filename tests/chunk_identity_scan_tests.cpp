@@ -146,6 +146,11 @@ void AreaPagesListOnlyTheirCells() {
             {.dims = dims, .first = {1, -1, depth}, .around = true, .radius = 3},
             {.dims = dims, .first = {2, -span, -depth}, .last = {2, span, depth}},
             {.dims = dims, .first = {100, 100, 0}, .last = {101, 101, 0}},
+            {.dims = dims, .first = {1, -1, depth}, .around = true, .radius = 3,
+                .within = {.given = true, .first = {-9, 0, -depth}, .last = {2, 9, depth}}},
+            // The ball does not reach this corner of its box.
+            {.dims = dims, .first = {1, -1, depth}, .around = true, .radius = 3,
+                .within = {.given = true, .first = {4, 2, -depth}, .last = {9, 9, depth}}},
         };
         const auto inside = [](const ChunkAreaSelector& area, const std::set<ChunkCoord>& coords) {
             const detail::AreaCursor cells(area);
@@ -247,6 +252,8 @@ void AreaPagesAcrossRuns() {
         {.dims = 2U, .first = {0, 37, 0}, .last = {0, 251, 0}},
         {.dims = 2U, .first = {-1, 64, 0}, .last = {1, 130, 0}},
         {.dims = 2U, .first = {0, 150, 0}, .around = true, .radius = 90},
+        {.dims = 2U, .first = {0, 150, 0}, .around = true, .radius = 90,
+            .within = {.given = true, .first = {0, 0, 0}, .last = {5, 170, 0}}},
     };
     const auto inside = [](const ChunkAreaSelector& area, const std::set<ChunkCoord>& coords) {
         const detail::AreaCursor cells(area);

@@ -52,7 +52,8 @@ struct AxisRange {
 }
 
 // AREA AROUND would lose the part of its box outside int64, and with it the
-// corner that AT places.
+// corner that AT places. WITHIN changes neither, so that the parts of a divided
+// copy land where the whole one does.
 void RequireWholeBall(const ChunkAreaSelector& area) {
     if (!area.around) return;
     const auto radius = static_cast<std::uint64_t>(area.radius);
@@ -64,7 +65,7 @@ void RequireWholeBall(const ChunkAreaSelector& area) {
             OutsideCoordinates();
 }
 
-// The lowest corner of the selection's box in block coordinates.
+// The lowest corner of the selection's box in block coordinates, before WITHIN.
 [[nodiscard]] ChunkCoord LowestBlock(const Geometry& geometry, const AreaSelection& selection) {
     if (selection.blocks) return selection.blocks->first;
     auto chunk = selection.chunks.first;
@@ -150,7 +151,7 @@ AreaCopy::AreaCopy(const Geometry& source, const Geometry& target, const AreaSel
     const auto at = Axes(options.at);
     const auto widths = Sides(source);
     const auto target_widths = Sides(target);
-    for (auto coord = std::optional{cells.First()}; coord; coord = cells.Next(*coord)) {
+    for (auto coord = cells.First(); coord; coord = cells.Next(*coord)) {
         CheckStatementCancellation();
         sources_.push_back(*coord);
         const auto chunk = Axes(*coord);
