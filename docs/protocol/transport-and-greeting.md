@@ -26,7 +26,7 @@ AUTH $1
 
 Parameter 1 carries the client-first SCRAM message in HELLO and the client-final message in AUTH.
 
-Spaces and horizontal tabs can separate the tokens in HELLO and AUTH. The user name and its following parameter require a separator.
+Spaces and horizontal tabs can separate the tokens in HELLO and AUTH. The user name and its following parameter require a separator. The name `chunkdb.peer` belongs to the members of a [replication group](replication-group.md#peer-sessions) and to no user.
 Terminal framing errors and handshake timeouts after a recognized login line are queued when [login auditing](../SERVER_FLAGS.md#logs) is enabled.
 The first reply is `+SCRAM <server-first>`; AUTH success is the HELLO map below.
 SCRAM-SHA-256 uses a GS2 header, nonce/salt/iteration fields and a client proof; messages are at most 1024 bytes.

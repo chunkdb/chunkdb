@@ -66,6 +66,7 @@ struct CatalogState;
 struct User;
 class ReadRightCheck;
 struct PendingLogin;
+class PeerSecret;
 struct MemberRecord;
 struct ReplicationSnapshotStream;
 struct ReplicationPushValue;
@@ -113,6 +114,9 @@ struct EngineConfig {
     // BACKUP TO destinations are relative to this directory; empty disables BACKUP TO.
     std::filesystem::path backup_dir{};
     std::shared_ptr<UserRegistry> users{};
+    // Admits the other members of the replication group, which are no users.
+    // Null outside a group with elections.
+    std::shared_ptr<const PeerSecret> peer_secret{};
     // Failed logins that close a connection; failed logins from one source
     // address that ban it (0: no bans), and for how long.
     std::size_t max_auth_failures = 5;
@@ -368,10 +372,13 @@ struct SessionState {
     std::string_view refused_write;
     // HELLO succeeded; every other command needs it.
     bool greeted = false;
-    // The logged-in user; empty when logins need no user.
+    // The logged-in user, or the login name of a member of the replication
+    // group; empty when logins need no user.
     std::string user;
+    // The login proved the peer secret on a bound connection. It belongs to no
+    // user, so the session has no rights and runs only peer statements.
+    bool peer_login = false;
     ChannelBindings channel_bindings;
-    bool channel_bound_login = false;
     std::shared_ptr<const MemberRecord> replication_peer{};
     std::uint64_t replication_term = 0U;
     std::shared_ptr<const ReplicationSnapshotStream> replication_snapshot{};
@@ -414,9 +421,8 @@ class CommandEngine {
     CommandEngine& operator=(const CommandEngine&) = delete;
 
     // Whether the session belongs to a member of this server's replication
-    // group with elections: an admitted peer, or a login of its user.
-    [[nodiscard]] bool PeerConnection(const SessionState& session) const;
-    [[nodiscard]] bool HasReplicationPeers() const;
+    // group: an admitted peer, or a login with the peer secret.
+    [[nodiscard]] static bool PeerConnection(const SessionState& session) noexcept;
 
     // One admission for a complete post-HELLO request, including a drained rejection.
     [[nodiscard]] std::optional<std::string> AdmitUserStatement(SessionState& session, std::string_view line) const;

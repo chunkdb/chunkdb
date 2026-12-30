@@ -14,6 +14,7 @@
 #include <set>
 #include <utility>
 
+#include "archive_base_format.hpp"
 #include "checkpoint.hpp"
 #include "chunk_check.hpp"
 #include "chunk_file_header.hpp"
@@ -56,6 +57,24 @@ struct PinnedFile {
     std::filesystem::path relative;
     std::uint64_t required, observed;
 };
+// A segment of a chunk's archived history, named by the chunk and the first
+// revision, or the base before a segment. A live WAL has such a base after a
+// checkpoint that did not finish.
+using ArchivedPart = std::pair<ChunkCoord, std::uint64_t>;
+struct PinnedArchiveFile {
+    std::string table;
+    ArchivedPart part;
+    PinnedFile file;
+};
+// The part that an image or a descriptor in a feed archive belongs to. Nothing
+// for other names, such as a file that an atomic write left behind.
+std::optional<ArchivedPart> ParseArchivedBaseName(std::string name, std::uint8_t dims) {
+    constexpr std::string_view image = ".chk";
+    if (name.ends_with(image)) name.replace(name.size() - image.size(), image.size(), ".base");
+    ArchivedPart part;
+    if (!ParseArchiveBaseFileName(name, dims, &part.first, &part.second)) return std::nullopt;
+    return part;
+}
 
 void CopyPinnedRange(SharedFileHandle& input, std::uint64_t begin, std::uint64_t end, const AtomicFileSink& sink) {
     std::array<std::uint8_t, 65536U> buffer;
@@ -292,6 +311,8 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         throw std::invalid_argument("backup requires a single-process catalog");
     BackupAdmission admission(options.private_copy ? nullptr : &backup_active_);
     CheckCancelled(options.cancelled);
+    if (options.feed_archive && (!options.private_copy || !options.cut || options.skip_damaged))
+        throw std::logic_error("only a whole private copy at the cut of a member has the feed archive");
     const auto hook = [&](BackupTestHook::Point point, std::string_view table = {}, std::uint64_t revision = 0) {
         if (auto* current = backup_hook_.load(std::memory_order_acquire)) current->Run(point, table, revision);
         CheckCancelled(options.cancelled);
@@ -337,6 +358,9 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     const auto capture = stream ? staging.path / "capture" : staging.path;
     std::vector<PinnedFile> files;
     std::vector<PinnedFile> materialized_cut_files;
+    // By table, the segments in the copy and the live WALs, whose bases it needs.
+    std::map<std::string, std::set<ArchivedPart>> archived_parts;
+    std::vector<PinnedArchiveFile> archive_files;
     std::map<std::string, StoreManifest> streamed_shared_tables;
     BackupRecord record;
     record.created_at_ms = UnixMillisNow();
@@ -348,7 +372,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
     };
     const auto link = [&](const backup_detail::OpenedDirectory& parent, const std::filesystem::path& source,
                           const std::filesystem::path& relative, std::optional<std::uint64_t> required = {},
-                          bool missing_ok = false) -> std::uint64_t {
+                          bool missing_ok = false, bool listed = true) -> std::uint64_t {
         const auto target_path = capture / relative;
 #ifdef _WIN32
         (void)parent;
@@ -374,7 +398,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         if (::lstat(target_path.c_str(), &after) != 0 || before.st_dev != after.st_dev || before.st_ino != after.st_ino)
             throw std::runtime_error("backup source changed while linking: " + source.string());
 #endif
-        files.push_back({relative, required.value_or(observed), observed});
+        if (listed) files.push_back({relative, required.value_or(observed), observed});
         return observed;
     };
     std::optional<CommitOwnerScope> commit_owner;
@@ -407,6 +431,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             std::optional<Table::BackupPin> pin{};
             std::unique_lock<BackupMaintenanceGate> maintenance{};
             std::uint64_t cut = 0U;
+            std::optional<FeedSlots::Capture> slots{};
         };
         const auto inventory = [&] {
             migration_health_->Check();
@@ -538,6 +563,8 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         } else {
             for (auto& entry : tables) {
                 entry.cut = entry.pin->store().version_clock_.load(std::memory_order_seq_cst) - 1U;
+                // The log changes the slots too. Their file can be older.
+                if (log_cut) entry.slots = entry.pin->store().feed_slots_->CaptureRecords(options.feed_archive);
             }
             sample_requests();
         }
@@ -735,10 +762,44 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             const auto initialized = LoadFile(store.data_dir_ / ".chunkdb.initialized", kInitializedMarkerRecordSize);
             if (!IsValidInitializedStoreMarker(initialized)) throw std::runtime_error("backup initialized marker is damaged");
             save(table_root / ".chunkdb.initialized", initialized);
-            if (auto slots = ReadFeedSlotRecords(store.data_dir_, store.store_id_, store.geometry_.dims())) {
+            std::optional<FeedSlotRecords> slots;
+            if (!entry.slots) slots = ReadFeedSlotRecords(store.data_dir_, store.store_id_, store.geometry_.dims());
+            else if (!entry.slots->records.slots.empty()) slots = std::move(entry.slots->records);
+            if (slots) {
                 slots->durable_watermark = std::min(slots->durable_watermark, cut);
                 for (auto& slot : slots->slots) LowerFeedSlotRecordPositions(slot, slots->durable_watermark);
                 save(table_root / kFeedSlotsFileName, SerializeFeedSlotRecords(*slots));
+            }
+            if (const auto archive = entry.slots ? std::move(entry.slots->archive) : nullptr) {
+                // Retention waits for `archive`, and the maintenance hold keeps
+                // checkpoints from adding a segment with later changes.
+                auto needed_after = std::numeric_limits<std::uint64_t>::max();
+                for (const auto& slot : slots.value().slots)
+                    if (!slot.lost) needed_after = std::min(needed_after, slot.written);
+                auto& parts = archived_parts[table->name()];
+                const auto directory = store.data_dir_ / kFeedArchiveDirName;
+                if (std::filesystem::symlink_status(directory).type() != std::filesystem::file_type::not_found) {
+#ifdef _WIN32
+                    const auto source_archive = backup_detail::OpenDirectory(directory, true);
+#else
+                    const backup_detail::OpenedDirectory source_archive(directory, true, source_table.fd());
+#endif
+                    for (const auto& item : source_archive) {
+                        CheckCancelled(options.cancelled);
+                        const auto name = item.path().filename().string();
+                        auto part = ParseArchivedBaseName(name, store.geometry_.dims());
+                        if (const auto segment = ParseFeedArchiveWalName(name, store.geometry_.dims())) {
+                            if (segment->last > cut) throw std::runtime_error("a feed archive segment exceeds its revision cut: " + name);
+                            if (segment->last <= needed_after) continue;
+                            part = ArchivedPart{segment->coord, segment->first};
+                            parts.insert(*part);
+                        }
+                        if (!part) continue;
+                        const auto relative = table_root / kFeedArchiveDirName / name;
+                        const auto bytes = link(source_archive, item.path(), relative, {}, /*missing_ok=*/false, /*listed=*/false);
+                        archive_files.push_back({table->name(), *part, {relative, bytes, bytes}});
+                    }
+                }
             }
             record.tables.push_back({table->name(), store.store_id_, cut});
             if (time_certified_anchor)
@@ -905,6 +966,8 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
                 for (const auto& boundary : boundaries) if (boundary.revision <= table_cut->revision) file.required = boundary.end;
                 if (file.required == 0U) continue;
             }
+            if (const auto parts = archived_parts.find(table_name); parts != archived_parts.end() && !boundaries.empty())
+                parts->second.emplace(coord, boundaries.front().revision);
             if (shared != streamed_shared_tables.end()) {
                 if (replay.torn_creation) continue;
                 file.required = std::min<std::uint64_t>(file.required, replay.valid_end);
@@ -918,6 +981,13 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         if (file.required > file.observed) throw std::logic_error("backup prefix exceeds its captured bound");
         record.files.push_back(CopyBackupFile(capture / file.relative, copy_target, file.relative, file.required,
             options.cancelled, backup_hook_.load(std::memory_order_acquire), produce));
+    }
+    for (const auto& [table_name, part, file] : archive_files) {
+        CheckCancelled(options.cancelled);
+        // The rest of a segment that retention removed.
+        if (!archived_parts.at(table_name).contains(part)) continue;
+        record.files.push_back(CopyBackupFile(capture / file.relative, copy_target, file.relative, file.required,
+            options.cancelled, backup_hook_.load(std::memory_order_acquire)));
     }
     hook(BackupTestHook::Point::kAfterCopy);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_BACKUP_AFTER_COPY_ONCE");

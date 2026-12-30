@@ -61,7 +61,6 @@ struct Cluster {
             TableCatalog initial(config);
             const auto verifier = scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations);
             UserRegistry users(seed, std::make_pair(std::string("admin"), verifier), std::array<std::uint8_t, 32>{});
-            for (const auto* name : names) users.Create("peer_" + std::string(name), verifier, false);
         }
         const auto prepared = temp.path() / "prepared";
         if (advanced) Write(seed, {"CREATE TABLE blocks (n u8) CHUNK 2 x 2", "SET BLOCK 0 0 IN blocks n = 42"});
@@ -69,7 +68,7 @@ struct Cluster {
         roster << "group a0123456789abcdef0123456789abcde\ngenesis " << PrintReplicationGenesis(seed) << '\n';
         for (const auto* name : names)
             roster << (std::string_view(name) == "d" ? "learner " : "voter ") << name <<
-                " chunks://" << name << ".example:4242/ peer_" << name << '\n';
+                " chunks://" << name << ".example:4242/\n";
         roster.close();
         assert(roster);
         if (advanced) {
@@ -449,10 +448,13 @@ void PeersFollowTheLog() {
     group.CatchUp(2, 1);
     assert(!group[1].Member(joiner.identity) && group[1].Peers().members.size() == 3U);
     assert(*group[1].Status().members == founders);
+    // This log has committed the index of its admission without it.
+    using Introduction = ReplicationElection::Introduction;
+    assert(group[1].Status().committed.index == 2U && group[1].Introduce(joiner) == Introduction::kRemoved);
     // One that names a later entry than this log has committed is not removed.
     // The log may still be on its way.
     joiner.admitted = 3U;
-    assert(group[1].Status().committed.index == 2U && !group[1].Removed(joiner));
+    assert(group[1].Introduce(joiner) == Introduction::kMember);
 
     // It comes back under the same identity. A caller that saw neither change
     // can still tell that the connection to it has to begin again, and only
@@ -1105,7 +1107,7 @@ void PeerReconnectsPastADeadSession() {
     const auto& membership = receiver.membership.value();
     const auto own = group[1].Self();
     const auto admit = [&](const MemberRecord& sender, std::shared_ptr<const MemberRecord>& ticket) {
-        return receiver.AdmitPeer("peer_b", true, StoreIdHex(membership.group), StoreIdHex(sender.identity),
+        return receiver.AdmitPeer(StoreIdHex(membership.group), StoreIdHex(sender.identity),
             ReplicationDigestHex(membership.genesis), EncodeMemberRecord(sender), ticket);
     };
     std::shared_ptr<const MemberRecord> partitioned;
@@ -1114,7 +1116,10 @@ void PeerReconnectsPastADeadSession() {
     auto moved = own;
     moved.endpoint = "chunks://elsewhere.example:4242/";
     assert(admit(moved, partitioned) == ReplicationGroup::Admission::kMismatch && !partitioned);
-    assert(admit(group[2].Self(), partitioned) == ReplicationGroup::Admission::kMismatch);
+    // Only a request to join has no admitted index.
+    auto joining = own;
+    joining.admitted = 0U;
+    assert(admit(joining, partitioned) == ReplicationGroup::Admission::kMismatch);
     assert(admit(own, partitioned) == ReplicationGroup::Admission::kAccepted && *partitioned == own);
     assert(admit(own, healed) == ReplicationGroup::Admission::kAccepted);
     assert(admit(own, healed) == ReplicationGroup::Admission::kDuplicate);

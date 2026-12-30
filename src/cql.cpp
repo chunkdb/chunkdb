@@ -403,8 +403,8 @@ class Parser {
             while (at_ < line_.size() && !IsHorizontalSpace(line_[at_])) ++at_;
             const auto field = line_.substr(start, at_ - start);
             if (parsed_user != nullptr) *parsed_user = field;
-            if (field.empty() || !IsWordStart(field.front()) ||
-                !std::all_of(field.begin() + 1, field.end(), IsWordPart))
+            if (field != kPeerLogin && (field.empty() || !IsWordStart(field.front()) ||
+                !std::all_of(field.begin() + 1, field.end(), IsWordPart)))
                 Fail(start + 1U, "expected a user name followed by whitespace and $1");
             result.user.emplace(field);
             const auto first = Value(true);

@@ -35,6 +35,7 @@
 #include "secret_file.hpp"
 #include "replication_group.hpp"
 #include "replication_election.hpp"
+#include "replication_peer_secret.hpp"
 #include "replication_receiver.hpp"
 #include "replication_writes.hpp"
 #include "user_registry.hpp"
@@ -139,8 +140,8 @@ void PrintUsage() {
         << "  --replication-bootstrap <path> --replication-member <id>\n"
         << "      Bootstrap fenced group membership from a checked offline copy.\n"
         << "  --replication-elections <off|on>\n"
-        << "  --replication-peer-password-file <path> [--replication-peer-ca-file <path>]\n"
-        << "      Elect a leader. The password file logs this member in to the others.\n"
+        << "  --replication-peer-secret-file <path> [--replication-peer-ca-file <path>]\n"
+        << "      Elect a leader. The members of a group share the secret in the first line.\n"
         << "  --replication-sync-writes <off|on>\n"
         << "      Take writes on the elected leader and acknowledge them once a majority has them durable. Permanent.\n"
         << "  --replication-quorum-timeout-ms <ms>\n"
@@ -201,6 +202,7 @@ int main(int argc, char** argv) {
         std::filesystem::path replication_bootstrap;
         std::string replication_member;
         chunkdb::ReplicationPeerCredentials peer_credentials;
+        std::string peer_secret_file;
         bool elections = false;
         bool sync_writes = false;
         chunkdb::ReplicationWriteOptions write_options;
@@ -383,10 +385,10 @@ int main(int argc, char** argv) {
                 write_options.quorum_timeout = std::chrono::milliseconds(number(100U, 60000U));
             } else if (arg == "--replication-log-retain-bytes") {
                 write_options.retain_bytes = number(1024U * 1024U);
-            } else if (arg == "--replication-peer-password-file") {
-                peer_credentials.password_file = require_value("--replication-peer-password-file");
-                if (peer_credentials.password_file.empty())
-                    throw std::invalid_argument("--replication-peer-password-file must not be empty");
+            } else if (arg == "--replication-peer-secret-file") {
+                peer_secret_file = require_value("--replication-peer-secret-file");
+                if (peer_secret_file.empty())
+                    throw std::invalid_argument("--replication-peer-secret-file must not be empty");
             } else if (arg == "--replication-peer-ca-file") {
                 peer_credentials.ca_file = require_value("--replication-peer-ca-file");
                 if (peer_credentials.ca_file.empty()) throw std::invalid_argument("--replication-peer-ca-file must not be empty");
@@ -476,12 +478,14 @@ int main(int argc, char** argv) {
         if (sync_writes && !elections)
             throw std::invalid_argument("--replication-sync-writes on requires --replication-elections on");
         if (elections) {
-            if (print_replication_genesis || peer_credentials.password_file.empty())
-                throw std::invalid_argument("elections require a peer password file and exclude --print-replication-genesis");
-            (void)chunkdb::ReadFirstLineSecret(peer_credentials.password_file, "the peer password", true);
-        } else if (!peer_credentials.password_file.empty() || !peer_credentials.ca_file.empty()) {
+            if (print_replication_genesis || peer_secret_file.empty())
+                throw std::invalid_argument(
+                    "elections require --replication-peer-secret-file and exclude --print-replication-genesis");
+            peer_credentials.secret = std::make_shared<const chunkdb::PeerSecret>(peer_secret_file);
+            engine_config.peer_secret = peer_credentials.secret;
+        } else if (!peer_secret_file.empty() || !peer_credentials.ca_file.empty()) {
             throw std::invalid_argument(
-                "--replication-peer-password-file and --replication-peer-ca-file require --replication-elections on");
+                "--replication-peer-secret-file and --replication-peer-ca-file require --replication-elections on");
         }
         if (convert_shared_logs && !print_replication_genesis)
             throw std::invalid_argument("--convert-shared-durability-log requires --print-replication-genesis");

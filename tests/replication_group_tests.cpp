@@ -38,11 +38,13 @@
 #include "feature_activation_records.hpp"
 #include "feed_slot_records.hpp"
 #include "checkpoint.hpp"
+#include "cql.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
+#include "replication_peer_secret.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_test_members.hpp"
 #include "replication_tree.hpp"
@@ -61,9 +63,9 @@ using chunkdb::replication_test::Id;
 using Parameters = std::vector<std::optional<std::string>>;
 
 constexpr std::string_view kGroup = chunkdb::replication_test::kTestGroup;
-constexpr std::string_view kRoster = "voter a chunks://a.example:4242/ peer_a\n"
-    "voter b chunks://b.example:4242/ peer_b\n"
-    "voter c chunks://c.example:4242/ peer_c\n";
+constexpr std::string_view kRoster = "voter a chunks://a.example:4242/\n"
+    "voter b chunks://b.example:4242/\n"
+    "voter c chunks://c.example:4242/\n";
 
 template <class Action>
 void Reject(Action action, std::string_view detail) {
@@ -79,17 +81,27 @@ std::string Run(CommandEngine& engine, SessionState& session, const std::string&
     return engine.Execute(session, line + "\r\n", parameters);
 }
 
-std::string Login(CommandEngine& engine, SessionState& session, const std::string& user, bool bound) {
+constexpr std::string_view kPeerSecret = "a-secret-of-this-group";
+
+std::string Login(CommandEngine& engine, SessionState& session, const std::string& user, bool bound,
+    std::string_view password) {
     session.channel_bindings.tls = bound;
     if (bound) session.channel_bindings.tls_exporter.assign(32U, 0x42U);
     const auto login = scram::StartClientLogin(user, scram::NewNonce(), bound ? "tls-exporter" : "");
     const auto first = Run(engine, session, "HELLO 3 USER " + user + " $1", {login.first});
     assert(first.starts_with("+SCRAM "));
-    const auto final = scram::FinishClientLogin(login, user, first.substr(7U, first.size() - 9U),
+    const auto final = scram::FinishClientLogin(login, password, first.substr(7U, first.size() - 9U),
         session.channel_bindings.tls_exporter);
     const auto reply = Run(engine, session, "AUTH $1", {final.message});
     assert(session.greeted && session.user == user && reply.find(final.server_signature) != std::string::npos);
     return reply;
+}
+std::string Login(CommandEngine& engine, SessionState& session, const std::string& user, bool bound) {
+    return Login(engine, session, user, bound, user);
+}
+void LoginPeer(CommandEngine& engine, SessionState& session) {
+    (void)Login(engine, session, std::string(cql::kPeerLogin), true, kPeerSecret);
+    assert(session.peer_login && !session.user_ticket);
 }
 
 scram::Verifier Verifier(const std::string& user) {
@@ -118,8 +130,7 @@ struct Fixture {
             auto catalog = std::make_shared<TableCatalog>(config);
             auto users = std::make_shared<UserRegistry>(root, std::make_pair(std::string("admin"), Verifier("admin")),
                 std::array<std::uint8_t, 32>{});
-            for (const auto& user : {"peer_a", "peer_b", "peer_c", "observer"})
-                users->Create(user, Verifier(user), false);
+            users->Create("observer", Verifier("observer"), false);
             users->Grant("observer", "*", std::nullopt, static_cast<std::uint8_t>(ServerRight::kMonitor));
             CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
             SessionState session;
@@ -209,7 +220,7 @@ DataDirManifest WriteDecision(const std::filesystem::path& root, const Replicati
 void AssertFenced(CommandEngine& engine, SessionState& session) {
     for (const auto* statement : {"SET BLOCK 0 0 IN blocks n = 43", "DROP TABLE blocks",
             "CREATE TABLE other (n u8) CHUNK 2 x 2", "PROMOTE TABLE blocks", "BEGIN", "FLUSH WAL",
-            "DROP USER peer_c", "CREATE SLOT 'test' ON blocks", "ENABLE FEATURE 'wal_archive'"}) {
+            "DROP USER observer", "CREATE SLOT 'test' ON blocks", "ENABLE FEATURE 'wal_archive'"}) {
         assert(Run(engine, session, statement).find("replication_fenced") != std::string::npos);
     }
     assert(Run(engine, session, "APPLY CATALOG $1", {std::string("invalid payload")}).find("replication_fenced") !=
@@ -249,7 +260,7 @@ void PeerDecision(CommandEngine& engine, const PeerHello& peer) {
     static StatementControl::Clock::time_point now;
     const auto clock = []() noexcept { return now; };
     SessionState refused;
-    (void)Login(engine, refused, "peer_b", true);
+    LoginPeer(engine, refused);
     for (const auto reason : {StatementStopReason::kCancelled, StatementStopReason::kTimeout}) {
         now = {};
         StatementControl stopped(now, 1U, clock);
@@ -266,7 +277,7 @@ void PeerDecision(CommandEngine& engine, const PeerHello& peer) {
         assert(stopped.Complete() == reason);
     }
     SessionState accepted;
-    (void)Login(engine, accepted, "peer_b", true);
+    LoginPeer(engine, accepted);
     now = {};
     StatementControl submitted(now, 1U, clock);
     assert(submitted.Start());
@@ -274,7 +285,7 @@ void PeerDecision(CommandEngine& engine, const PeerHello& peer) {
         bool entered = false;
         ScopedStatementControl control(&submitted);
         ScopedDecisionHook decision({}, entered);
-        assert(Run(engine, accepted, peer).starts_with("%8\r\n"));
+        assert(Run(engine, accepted, peer).starts_with("%10\r\n"));
         assert(entered && submitted.decision_entered() && accepted.replication_peer);
         now += std::chrono::milliseconds(1);
         assert(!submitted.RequestStop(StatementStopReason::kCancelled));
@@ -301,7 +312,12 @@ void BootstrapAndPeerAdmission() {
         assert(FoundingMembers(*group->membership) == FoundingMembers(*second->replication_group()->membership));
         assert(group->membership->genesis == second->replication_group()->membership->genesis);
         auto users = std::make_shared<UserRegistry>(fixture.root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
-        CommandEngine engine(EngineConfig{.require_auth = true, .users = users}, catalog);
+        const auto secret = fixture.temp.path() / "secret";
+        std::ofstream(secret) << kPeerSecret << '\n';
+        std::filesystem::permissions(secret,
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+        CommandEngine engine(EngineConfig{.require_auth = true, .users = users,
+            .peer_secret = std::make_shared<const PeerSecret>(secret.string())}, catalog);
         SessionState admin;
         const auto hello = Login(engine, admin, "admin", false);
         assert(hello.find("quorum_failover") != std::string::npos);
@@ -322,20 +338,17 @@ void BootstrapAndPeerAdmission() {
         assert(Run(engine, admin, "GET BLOCK 0 0 FROM blocks").find(":42\r\n") != std::string::npos);
         Reject([&] { (void)catalog->Create("new", {1U, 1U, 2U, 2U, 8U}, {}); }, "read-only");
 
-        SessionState unbound;
-        (void)Login(engine, unbound, "peer_b", false);
         const auto peer = Hello("b", fixture.genesis);
-        assert(Run(engine, unbound, peer).find("peer_mismatch") != std::string::npos);
         SessionState foreign;
         (void)Login(engine, foreign, "observer", true);
         assert(Run(engine, foreign, "SHOW REPLICATION GROUP") == show);
-        assert(Run(engine, foreign, peer).find("peer_mismatch") != std::string::npos);
+        assert(Run(engine, foreign, peer).find("peer_required") != std::string::npos);
         SessionState duplicate;
-        (void)Login(engine, duplicate, "peer_b", true);
-        assert(Run(engine, duplicate, "SHOW REPLICATION GROUP").find("PERMISSION_DENIED") != std::string::npos);
+        LoginPeer(engine, duplicate);
+        assert(Run(engine, duplicate, "SHOW REPLICATION GROUP").find("peer_connection") != std::string::npos);
         {
             SessionState live;
-            (void)Login(engine, live, "peer_b", true);
+            LoginPeer(engine, live);
             // The group dials the endpoint that it knows.
             auto moved = Founder("b");
             moved.endpoint = "chunks://elsewhere.example:4242/";
@@ -345,12 +358,12 @@ void BootstrapAndPeerAdmission() {
             cut.parameters.front()->pop_back();
             const std::vector<PeerHello> refusals{
                 Hello("b", fixture.genesis, std::string(32U, 'f')), Hello("b", std::string(64U, 'f')),
-                Hello(moved, fixture.genesis), borrowed, cut, Hello("c", fixture.genesis),
-                Hello("missing", fixture.genesis), Hello("a", fixture.genesis)};
+                Hello(moved, fixture.genesis), borrowed, cut, Hello("missing", fixture.genesis),
+                Hello("a", fixture.genesis)};
             for (const auto& refused : refusals)
                 assert(Run(engine, live, refused).find("peer_mismatch") != std::string::npos);
             const auto reply = Run(engine, live, peer);
-            assert(reply.starts_with("%8\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
+            assert(reply.starts_with("%10\r\n") && reply.find("$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
             assert(reply.find("log_fetch") == std::string::npos);
             // The log has no statement of its own, and only an election has a
             // leader that serves its directory.
@@ -363,7 +376,7 @@ void BootstrapAndPeerAdmission() {
             assert(Run(engine, live, "SHOW REPLICATION GROUP").find("peer_connection") != std::string::npos);
             assert(Run(engine, duplicate, peer).find("duplicate_peer") != std::string::npos);
         }
-        assert(Run(engine, duplicate, peer).starts_with("%8\r\n"));
+        assert(Run(engine, duplicate, peer).starts_with("%10\r\n"));
         duplicate.replication_peer.reset();
         PeerDecision(engine, peer);
     }
@@ -588,11 +601,13 @@ void OrphanedLogFencesWrites() {
 
 void BootstrapRefusals() {
     Fixture fixture(false);
-    for (const auto& extra : {"voter b chunks://new.example:4242 peer_extra\n",
-            "voter d chunks://new.example:4242 peer_b\n", "voter d chunks://B.example.:4242 peer_extra\n"}) {
+    for (const auto& extra : {"voter b chunks://new.example:4242\n", "voter d chunks://B.example.:4242\n"}) {
         fixture.SaveBootstrap(kGroup, fixture.genesis, std::string(kRoster) + extra);
         Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate");
     }
+    // A member has no user of its own.
+    fixture.SaveBootstrap(kGroup, fixture.genesis, std::string(kRoster) + "voter d chunks://d.example:4242/ peer_d\n");
+    Reject([&] { TableCatalog named(fixture.Config(fixture.root, "a")); }, "expected voter MEMBER ENDPOINT line");
     fixture.SaveBootstrap(kGroup, fixture.genesis, kRoster);
     Reject([&] { TableCatalog missing(fixture.Config(fixture.root, "missing")); }, "missing from the voter roster");
     fixture.SaveBootstrap(kGroup, std::string(64U, 'f'), kRoster);
@@ -600,10 +615,10 @@ void BootstrapRefusals() {
     assert((ReadDataDirManifest(fixture.root)->features.incompat & kFeatureQuorumFailover) == 0U);
     assert(!ReadFeatureActivationJournal(fixture.root));
     fixture.SaveBootstrap(kGroup, fixture.genesis,
-        "voter a chunks://[::1]:4242/ peer_a\nvoter b chunks://[0:0:0:0:0:0:0:1]:4242/ peer_b\n");
+        "voter a chunks://[::1]:4242/\nvoter b chunks://[0:0:0:0:0:0:0:1]:4242/\n");
     Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate endpoint");
     fixture.SaveBootstrap(kGroup, fixture.genesis,
-        "voter a chunks://[::ffff:10.0.0.1]:4242/ peer_a\nvoter b chunks://10.0.0.1:4242/ peer_b\n");
+        "voter a chunks://[::ffff:10.0.0.1]:4242/\nvoter b chunks://10.0.0.1:4242/\n");
     Reject([&] { TableCatalog duplicate(fixture.Config(fixture.root, "a")); }, "duplicate endpoint");
 }
 
@@ -1331,11 +1346,6 @@ void StartupRefusesInvalidCatalogHistory() {
         {"catalog epoch or revision would regress or change lineage", [](History& history) {
             history.front().after_catalog.revision = history.front().before_catalog.revision;
         }},
-        {"users image removes a peer identity", [](History& history) {
-            auto users = DecodeUsers(history.front().after_users);
-            assert(users.users.erase("peer_b") == 1U);
-            history.front().after_users = EncodeUsers(users);
-        }},
         {"users image removes the last user manager", [](History& history) {
             auto users = DecodeUsers(history.front().after_users);
             users.users.at("admin").manages_users = false;
@@ -1801,7 +1811,7 @@ void CrashBoundaries(const std::filesystem::path& executable) {
             assert(status.find("$16\r\nelections_fenced\r\n#t\r\n") != std::string::npos);
             AssertFenced(engine, monitor);
             assert(Run(engine, monitor, Hello("b", fixture.genesis))
-                .find(bootstrapped ? "peer_mismatch" : "replication_fenced") != std::string::npos);
+                .find(bootstrapped ? "peer_required" : "replication_fenced") != std::string::npos);
         }
         const auto after = *ReadDataDirManifest(fixture.root);
         assert(!ReadReplicationDecision(fixture.root, after));

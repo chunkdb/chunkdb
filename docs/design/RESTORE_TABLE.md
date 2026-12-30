@@ -24,7 +24,6 @@ Under catalog admission just before publication, the copy raises its name floor 
 Each chunk keeps its committed revision, commit time and deletion floor and reports the higher of its revision and the name floor to clients with a versioned read.
 Retained slots get the new epoch at the cut, with no archived history, exactly as the offline restore does.
 The table must have `table_lineage` and match the directory's table-owned feature bits, with three exceptions. `commit_groups` follows the destination owner, `shared_durability_log` stays as the backup has it, and a missing `write_tags` is added.
-A table with `shared_durability_log` needs WAL archiving off.
 SWAP keeps each table's epoch: identity travels with the data, and only the name that reaches it changes.
 New epochs would rewrite every file of both tables and end the exact-fork resume of a restored table. A name that reaches another epoch already makes its consumers resume by lineage or resync.
 

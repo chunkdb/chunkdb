@@ -31,23 +31,18 @@ bool InCatalogTables(const std::filesystem::path& path) {
     return parent.filename() == "tables";
 }
 // Names the table as opening it does, so a refusal says which table it is.
-void RequireTableFeatures(const std::string& name, const StoreManifest& manifest, AccessMode access_mode,
-    bool wal_archive = false) {
+void RequireTableFeatures(const std::string& name, const StoreManifest& manifest, AccessMode access_mode) {
     try {
         RequireOpenableFeatures(manifest.features, access_mode, kKnownFeatures);
-        if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U) {
-            if (manifest.follower)
-                Bad("follower tables cannot use shared_durability_log; APPLY requires native WAL durability");
-            if (wal_archive)
-                Bad("WAL archiving cannot open tables with shared_durability_log; archive seals require native WAL ranges");
-        }
+        if ((manifest.features.incompat & kFeatureSharedDurabilityLog) != 0U && manifest.follower)
+            Bad("follower tables cannot use shared_durability_log; APPLY requires native WAL durability");
     } catch (const std::runtime_error& error) {
         throw std::runtime_error("table '" + name + "': " + error.what());
     }
 }
 
 void ValidateUngroupedTables(const std::filesystem::path& directory, AccessMode access_mode,
-    std::string_view parked_swap_table = {}, bool wal_archive = false) {
+    std::string_view parked_swap_table = {}) {
     if (std::filesystem::symlink_status(directory / "chunkdb.groups.owner").type() != std::filesystem::file_type::not_found)
         Bad("unclaimed canonical owner exists");
     // An ungrouped catalog keeps the pathname rules it had before owners:
@@ -68,7 +63,7 @@ void ValidateUngroupedTables(const std::filesystem::path& directory, AccessMode 
         if (!read) return;
         if (Grouped(read->features)) Bad("table claims an owner absent from its directory");
         if (!epochs.insert(read->store_id).second) Bad("duplicate table epoch in catalog inventory");
-        RequireTableFeatures(dir.filename().string(), *read, access_mode, wal_archive);
+        RequireTableFeatures(dir.filename().string(), *read, access_mode);
     };
     const auto tables = directory / "tables";
     std::error_code listed;
@@ -185,15 +180,14 @@ void CommitOwnerBootstrap::ValidateManagedDirectories(const std::filesystem::pat
     (void)view->CatalogTableNames();
 }
 
-void CommitOwnerBootstrap::ValidateDirectoryScopes(const std::filesystem::path& directory, AccessMode access_mode,
-    bool wal_archive) {
+void CommitOwnerBootstrap::ValidateDirectoryScopes(const std::filesystem::path& directory, AccessMode access_mode) {
     const auto initial = ReadDataDirManifest(directory);
     if (!initial) Bad("catalog manifest is missing");
     RequireOpenableFeatures(initial->features, access_mode);
     std::string parked_swap_table;
     (void)ValidatePendingTableSwap(directory, &parked_swap_table);
     if (!Grouped(initial->features)) {
-        ValidateUngroupedTables(CommitOwnerPath(directory), access_mode, parked_swap_table, wal_archive);
+        ValidateUngroupedTables(CommitOwnerPath(directory), access_mode, parked_swap_table);
         return;
     }
     auto root = std::make_shared<CommitOwnerArtifactIo>(directory, *initial->commit_owner);
@@ -209,7 +203,7 @@ void CommitOwnerBootstrap::ValidateDirectoryScopes(const std::filesystem::path& 
         const auto bytes = table->ReadManifestBytes(false);
         if (!bytes) Bad("managed table manifest is missing");
         const auto manifest = ParseStoreManifest(*bytes);
-        RequireTableFeatures(name, manifest, access_mode, wal_archive);
+        RequireTableFeatures(name, manifest, access_mode);
         RequireTableScope(manifest, *initial->commit_owner, manifest.store_id);
         if (!epochs.insert(manifest.store_id).second) Bad("duplicate table epoch in catalog inventory");
     }

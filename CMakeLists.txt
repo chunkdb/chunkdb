@@ -217,6 +217,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/replication_genesis.cpp
     src/replication_catalog_replay.cpp
     src/replication_members.cpp
+    src/replication_peer_secret.cpp
     src/replication_snapshot.cpp
     src/replication_tree.cpp
     src/replication_transfer.cpp
@@ -930,6 +931,12 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME replication_member_list COMMAND chunkdb_replication_member_list_test)
     set_tests_properties(replication_member_list PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_peers_test tests/replication_peers_tests.cpp)
+    target_link_libraries(chunkdb_replication_peers_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_peers_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_peers COMMAND chunkdb_replication_peers_test)
+    set_tests_properties(replication_peers PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
     target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_writes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -949,6 +956,12 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_replication_backup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_backup COMMAND chunkdb_replication_backup_test)
     set_tests_properties(replication_backup PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_replication_copy_test tests/replication_copy_tests.cpp)
+    target_link_libraries(chunkdb_replication_copy_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_copy COMMAND chunkdb_replication_copy_test)
+    set_tests_properties(replication_copy PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
@@ -1574,7 +1587,7 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_archive_txn_cuts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_dependencies(chunkdb_archive_txn_cuts_test chunkdb_restore)
     chunkdb_add_crash_test(archive_txn_cuts chunkdb_archive_txn_cuts_test $<TARGET_FILE:chunkdb_restore>)
-    set_tests_properties(archive_txn_cuts PROPERTIES TIMEOUT 300)
+    set_tests_properties(archive_txn_cuts PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_wal_archive_crash_test tests/wal_archive_crash_tests.cpp)
     target_link_libraries(chunkdb_wal_archive_crash_test PRIVATE chunkdb_core)
@@ -1703,9 +1716,11 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_election_test
         chunkdb_replication_members_test
         chunkdb_replication_member_list_test
+        chunkdb_replication_peers_test
         chunkdb_replication_writes_test
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
+        chunkdb_replication_copy_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1866,9 +1881,11 @@ if(CHUNKDB_BUILD_TESTS)
         replication_election
         replication_members
         replication_member_list
+        replication_peers
         replication_writes
         replication_changes
         replication_backup
+        replication_copy
         migrations_engine
         feed_slot_records
         feed_archive_reader

@@ -51,7 +51,7 @@ struct Change {
     Bytes catalog{};
 };
 
-Change Decode(const DirectoryLogEntry& entry, const ReplicationMembership& membership) {
+Change Decode(const DirectoryLogEntry& entry) {
     Change change;
     if (IsElectionEntry(entry)) {
         auto record = DecodeMembersEntry(entry);
@@ -86,9 +86,6 @@ Change Decode(const DirectoryLogEntry& entry, const ReplicationMembership& membe
     change.users = input.subspan(kUsersOffset);
     if (change.users.size() > kMaxUsersFileBytes) BadReplay("users image is too large");
     const auto users = DecodeUsers(Bytes(change.users.begin(), change.users.end()));
-    for (const auto& founder : membership.founders) {
-        if (!users.users.contains(founder.user)) BadReplay("users image removes a peer identity");
-    }
     if (std::ranges::none_of(users.users, [](const auto& user) { return user.second.manages_users; }))
         BadReplay("users image removes the last user manager");
     change.after_users = crypto::Sha256Of(change.users);
@@ -144,7 +141,7 @@ ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manife
         previous = position;
     };
     if (base != 0U) {
-        compacted = Decode(snapshot.entry, *manifest.replication_membership);
+        compacted = Decode(snapshot.entry);
         check_transition(*compacted, snapshot.entry.position, true);
         if (compacted->tables) {
             plan.applied_tables = compacted->tables->tree.digest;
@@ -157,7 +154,7 @@ ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manife
     auto tables = plan.applied_tables;
     auto version_floor = plan.version_floor.value_or(0U);
     for (const auto& entry : log.entries().first(static_cast<std::size_t>(log.committed() - base))) {
-        auto change = Decode(entry, *manifest.replication_membership);
+        auto change = Decode(entry);
         check_transition(change, entry.position, false);
         if (change.tables) {
             if (tables && *tables != change.tables->before) BadReplay("table history is discontinuous");
@@ -382,9 +379,7 @@ void CheckSnapshot(const std::filesystem::path& root, const DataDirManifest& man
         BadReplay("snapshot requires membership and catalog_revision");
     if (!IsElectionEntry(snapshot.boundary.entry)) BadReplay("election snapshot requires an election record");
     const auto record = DecodeMembersEntry(snapshot.boundary.entry);
-    const auto users = DecodeUsers(snapshot.users);
-    for (const auto& founder : manifest.replication_membership->founders)
-        if (!users.users.contains(founder.user)) BadReplay("users image removes a peer identity");
+    (void)DecodeUsers(snapshot.users);  // checks them
     if (crypto::Sha256Of(snapshot.users) != record.users || crypto::Sha256Of(snapshot.catalog) != record.catalog)
         BadReplay("snapshot metadata differs from its election record");
     const auto prior = ReadCatalogRevision(root);

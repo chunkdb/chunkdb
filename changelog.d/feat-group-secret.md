@@ -1,0 +1,2 @@
+- Log the members of a replication group in to each other with one shared secret of at least 16 bytes from `--replication-peer-secret-file` in place of a user for each member. A second line in the file is accepted too, so the secret can change without a restart. The bootstrap file names no users any more, the flag `--replication-peer-password-file` is gone, and group directories of earlier development builds must be created again. (#485)
+- A member of a replication group can vote for and follow a member whose admission its own log does not have yet. (#485)

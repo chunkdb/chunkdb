@@ -23,7 +23,7 @@ These events are recorded:
 
 | `event` | When |
 |---|---|
-| `login` | A login succeeds or fails. |
+| `login` | A login succeeds or fails. The user `chunkdb.peer` is another member of the replication group. |
 | `create_table`, `alter_table`, `drop_table`, `recover_table` | Schema statements and RECOVER TABLE; ALTER TABLE ... RENAME TO names both tables as `a,b`. |
 | `create_index`, `drop_index` | Secondary index definition changes. |
 | `promote_table`, `compact_tombstones` | PROMOTE TABLE and COMPACT TOMBSTONES. |
@@ -49,7 +49,7 @@ A failure adds `error_code`. A failed login also adds `reason`:
 | `banned` | The source address is banned. |
 | `no_user` | HELLO names no user. |
 | `invalid_user_name` | The user field is not a valid name. |
-| `invalid_login` | The login line, its options or its frames are invalid. |
+| `invalid_login` | The login line, its options or its frames are invalid, or a member of a replication group dials a server that runs without elections or cannot read its peer secret. |
 | `channel_binding` | The login is bound to another TLS connection, or is not bound on a server that requires binding. |
 | `channel_binding_required` | The login is not bound and its user requires binding. |
 | `stale_login` | The proof is right, but the user was dropped or its login settings changed before the login finished. |

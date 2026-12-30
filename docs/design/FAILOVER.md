@@ -45,7 +45,7 @@ Go, JS and the CLI support ordered endpoint lists, authenticated HELLO and table
 
 All members start from byte-identical copies of one stopped directory. The genesis digest covers that copy.
 The first start stores the digest, the group ID, the local member ID and the roster in a synced decision before it publishes the membership. The directory then has the feature `quorum_failover` and never serves standalone writes again.
-A roster entry binds a member ID to an endpoint and a SCRAM user. It is the list of members before the first election. From then on every election record in the log names all members with their identities and endpoints, and the newest one counts. No statement adds a member yet, so a learner that joins later must already be in the roster.
+A roster entry binds a member ID to an endpoint. The roster is the list of members before the first election. From then on every election record in the log names all members with their identities and endpoints, and the newest one counts. No statement adds a member yet, so a learner that joins later must already be in the roster.
 An interrupted bootstrap keeps the directory fenced and resumes from its decision.
 
 ### Directory log
