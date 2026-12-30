@@ -639,7 +639,8 @@ void MembersStoreOnlySlotsTheyRead() {
     assert(refuses([](ChangeEntry& e) { e.slots[0].epoch = Epoch(5U); }));
     assert(refuses([](ChangeEntry& e) { e.slots[0].record.back() ^= 1U; }));
     assert(refuses([](ChangeEntry& e) { e.features = kFeatureMessages; }));
-    // A statement on a sharded table makes the same slot in each of its parts.
+    // Only a statement on a sharded table changes the slots of several tables, and its
+    // entry has the range records too.
     const auto with_second = [&](const std::string& name, ChangeSlot::Action action) {
         auto entry = create;
         auto second = record;
@@ -652,7 +653,7 @@ void MembersStoreOnlySlotsTheyRead() {
         }
         return stores(entry);
     };
-    assert(with_second("s", ChangeSlot::Action::kCreate));
+    assert(!with_second("s", ChangeSlot::Action::kCreate));
     assert(!with_second("other", ChangeSlot::Action::kCreate));
     assert(!with_second("s", ChangeSlot::Action::kDrop));
     FeedSlotRecords records;

@@ -739,12 +739,9 @@ void TheTableIsShownAsOne() {
     ExpectPart(whole, Pair("table", Bulk("world")) + Pair("map", Bulk("terrain")));
     ExpectPart(whole, Pair("table", Bulk("t")));
 
-    // No statement makes a slot in a range yet.
-    const auto part = f.group.catalogs[0]->FindPart("world", kFirst);
-    f.leader.pump([&] {
-        f.group.catalogs[0]->ChangeDirectory(CatalogChange::kSlot, f.group.Writes(0U).ServingTerm(),
-            [&] { f.group.catalogs[0]->CreateFeedSlot(part, "s", false, {}, std::nullopt, false, 1U); });
-    });
+    f.Fine({"CREATE SLOT 's' ON world"});
+    f.group.CatchUp(0U, 1U);
+    ExpectPart(frames(), Bulk("world"));
     for (const std::string line : {"SHOW SLOTS", "SHOW SLOTS ON world"}) {
         const auto slots = f.Run(line);
         ExpectPart(slots, "*1\r\n");
