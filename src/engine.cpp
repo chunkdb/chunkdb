@@ -1679,6 +1679,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         {"area_copy"},
         {"area_paging", 10},
         {"area_scale", 11},
+        {"area_within"},
         {"area_writes"},
         {"block_selection", 18},
         {"block_value_lookup"},

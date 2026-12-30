@@ -361,6 +361,7 @@ void TestHello() {
         "block_batches",
         "secondary_indexes",
         "area_copy",
+        "area_within",
         "area_writes",
         "block_value_lookup",
         "explain",

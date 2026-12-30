@@ -1,7 +1,11 @@
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "area_cursor.hpp"
@@ -20,7 +24,7 @@ static_assert(AreaSquareRoot({umaximum, umaximum}, umaximum) == umaximum);
 
 std::vector<ChunkCoord> Collect(const AreaCursor& cursor) {
     std::vector<ChunkCoord> values;
-    for (auto next = std::optional{cursor.First()}; next; next = cursor.Next(*next)) {
+    for (auto next = cursor.First(); next; next = cursor.Next(*next)) {
         assert(cursor.Contains(*next));
         assert(values.empty() || values.back() < *next);
         assert(values.size() < 100000U);
@@ -80,7 +84,7 @@ void ExtremeProgress() {
         for (auto center : {ChunkCoord{}, ChunkCoord{minimum, minimum, minimum}, ChunkCoord{maximum, maximum, maximum}}) {
             if (dims == 2U) center.z = 0;
             const AreaCursor ball({.dims = dims, .first = center, .around = true, .radius = maximum});
-            auto current = ball.First();
+            auto current = *ball.First();
             for (unsigned count = 0U; count < 128U; ++count) {
                 assert(ball.Contains(current));
                 const auto following = ball.Next(current);
@@ -106,6 +110,11 @@ void InvalidSelectors() {
     reject({.dims = 2U, .first = {0, 0, 1}});
     reject({.dims = 3U, .first = {0, 0, 1}, .last = {0, 0, 0}});
     reject({.around = true, .radius = -1});
+    reject({.around = true, .radius = 1, .within = {.given = true, .first = {1, 0}, .last = {0, 0}}});
+    reject({.around = true, .radius = 1, .within = {.given = true, .first = {0, 1}, .last = {0, 0}}});
+    reject({.around = true, .radius = 1, .within = {.given = true, .first = {0, 0, 0}, .last = {0, 0, 1}}});
+    reject({.dims = 3U, .around = true, .radius = 1, .within = {.given = true, .first = {0, 0, 1}, .last = {0, 0, 0}}});
+    reject({.first = {}, .last = {1, 1}, .within = {.given = true, .first = {}, .last = {1, 1}}});
     const AreaCursor ball({.around = true, .radius = 1});
     bool refused = false;
     try { (void)ball.Next({1, 1}); }
@@ -202,6 +211,98 @@ void SeeksMatchEnumeration() {
     }
 }
 
+// WITHIN keeps the cells of the ball inside its box, and the cursor knows the
+// first, the next and the last of them without a search.
+void CheckClip(const ChunkAreaSelector& area) {
+    std::vector<ChunkCoord> cells;
+    for (const auto& cell : BallOracle(area.dims, area.first, area.radius)) {
+        const auto& [given, low, high] = area.within;
+        if (given && cell.x >= low.x && cell.x <= high.x && cell.y >= low.y && cell.y <= high.y && cell.z >= low.z &&
+            cell.z <= high.z) cells.push_back(cell);
+    }
+    const AreaCursor cursor(area);
+    const auto collected = Collect(cursor);
+    assert(collected == cells);
+    assert(!AreaRequestedExceeds(area, cells.size()));
+    if (cells.empty()) {
+        assert(!cursor.First() && !cursor.Bounds() && !cursor.Contains(area.first) && !cursor.After(area.first));
+        assert(!AreaRequestedExceeds(area, 0U));
+        return;
+    }
+    assert(AreaRequestedExceeds(area, cells.size() - 1U));
+    ChunkCoord low = cells.front(), high = cells.front();
+    for (const auto& cell : cells) {
+        low = {std::min(low.x, cell.x), std::min(low.y, cell.y), std::min(low.z, cell.z)};
+        high = {std::max(high.x, cell.x), std::max(high.y, cell.y), std::max(high.z, cell.z)};
+    }
+    const auto bounds = cursor.Bounds();
+    assert(bounds && bounds->first == low && bounds->second == high);
+    // From every cell of the ball, also from those that WITHIN takes away.
+    for (const auto& key : BallOracle(area.dims, area.first, area.radius)) {
+        const auto next = std::upper_bound(cells.begin(), cells.end(), key);
+        const auto found = cursor.After(key);
+        assert(found.has_value() == (next != cells.end()) && (!found || *found == *next));
+        assert(cursor.Contains(key) == std::binary_search(cells.begin(), cells.end(), key));
+    }
+    for (std::size_t at = 0U; at < cells.size(); ++at) {
+        auto last = at;
+        while (last + 1U < cells.size() && cells[last + 1U].x == cells[at].x &&
+               (area.dims == 2U || cells[last + 1U].y == cells[at].y))
+            ++last;
+        assert(cursor.SegmentEnd(cells[at]) == cells[last]);
+    }
+}
+
+void ClippedBalls() {
+    const std::vector<std::pair<std::int64_t, std::int64_t>> sides{{minimum, maximum}, {minimum, -1}, {0, maximum}, {-2, 1}, {2, 2}, {3, 9}};
+    for (std::int64_t radius = 0; radius <= 4; ++radius)
+        for (const auto& x : sides)
+            for (const auto& y : sides) {
+                CheckClip({.dims = 2U, .first = {}, .around = true, .radius = radius,
+                    .within = {.given = true, .first = {x.first, y.first}, .last = {x.second, y.second}}});
+                for (const auto& z : sides)
+                    CheckClip({.dims = 3U, .first = {}, .around = true, .radius = radius,
+                        .within = {.given = true, .first = {x.first, y.first, z.first}, .last = {x.second, y.second, z.second}}});
+            }
+    // The same at both ends of the coordinates.
+    const std::vector<std::pair<std::int64_t, std::int64_t>> low_sides{{minimum, maximum}, {minimum, minimum}, {minimum + 1, minimum + 2}, {maximum, maximum}};
+    const std::vector<std::pair<std::int64_t, std::int64_t>> high_sides{{minimum, maximum}, {maximum, maximum}, {maximum - 2, maximum - 1}, {minimum, minimum}};
+    for (std::int64_t radius = 0; radius <= 3; ++radius)
+        for (const auto& x : low_sides)
+            for (const auto& y : high_sides) {
+                CheckClip({.dims = 2U, .first = {minimum + 1, maximum}, .around = true, .radius = radius,
+                    .within = {.given = true, .first = {x.first, y.first}, .last = {x.second, y.second}}});
+                for (const auto& z : low_sides)
+                    CheckClip({.dims = 3U, .first = {minimum + 1, maximum, minimum}, .around = true, .radius = radius,
+                        .within = {.given = true, .first = {x.first, y.first, z.first}, .last = {x.second, y.second, z.second}}});
+            }
+}
+
+void ClipsOfTheLargestBall() {
+    const auto cells = [](ChunkCoord center, ChunkCoord first, ChunkCoord last) {
+        const ChunkAreaSelector area{.dims = 3U, .first = center, .around = true, .radius = maximum,
+            .within = {.given = true, .first = first, .last = last}};
+        auto found = Collect(AreaCursor(area));
+        assert(!AreaRequestedExceeds(area, found.size()));
+        return found;
+    };
+    // The surface touches this side of the space in one cell.
+    auto found = cells({}, {maximum, -5, -5}, {maximum, 5, 5});
+    assert(found.size() == 1U && found.front() == (ChunkCoord{maximum, 0, 0}));
+    found = cells({}, {maximum, 1, -5}, {maximum, 5, 5});
+    assert(found.empty());
+    found = cells({minimum, minimum, minimum}, {-2, minimum, minimum}, {maximum, minimum, minimum});
+    assert(found.size() == 2U && found.front() == (ChunkCoord{-2, minimum, minimum}) && found.back() == (ChunkCoord{-1, minimum, minimum}));
+    found = cells({minimum, minimum, minimum}, {0, minimum, minimum}, {maximum, maximum, maximum});
+    assert(found.empty());
+    // No two cells are further apart.
+    found = cells({minimum, minimum, minimum}, {maximum, maximum, maximum}, {maximum, maximum, maximum});
+    assert(found.empty());
+    // One corner deep inside, far below the limit of what a walk could visit.
+    found = cells({}, {7, 7, 7}, {8, 8, 8});
+    assert(found.size() == 8U);
+}
+
 }  // namespace
 
 int main() {
@@ -210,4 +311,6 @@ int main() {
     InvalidSelectors();
     ExactCountAdmission();
     SeeksMatchEnumeration();
+    ClippedBalls();
+    ClipsOfTheLargestBall();
 }

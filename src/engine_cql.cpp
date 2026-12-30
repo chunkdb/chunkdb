@@ -765,6 +765,13 @@ using detail::RespUnsignedBytes;
     if (!selector.around) {
         count = times(extent(selector.first.x, selector.last.x), extent(selector.first.y, selector.last.y));
         if (selector.dims == 3U) count = times(count, extent(selector.first.z, selector.last.z));
+    } else if (selector.within.given) {
+        const auto bounds = detail::AreaCursor(selector).Bounds();
+        // The bound is positive, also of an empty selection.
+        if (!bounds) return 1U;
+        const auto& [first, last] = *bounds;
+        count = times(extent(first.x, last.x), extent(first.y, last.y));
+        if (selector.dims == 3U) count = times(count, extent(first.z, last.z));
     } else if (selector.radius >= 0 && static_cast<std::uint64_t>(selector.radius) < bound / 2U) {
         const auto diameter = static_cast<std::size_t>(selector.radius) * 2U + 1U;
         count = times(diameter, diameter);
@@ -3916,7 +3923,7 @@ std::string CommandEngine::ExecuteStatement(
                     const Geometry& form_geometry = scaled ? *scaled : store.geometry();
                     const ChunkFormScale* scale = get.scale ? &*get.scale : nullptr;
                     const AreaSelection selection = SelectArea(store.geometry(), get.around, get.blocks, get.dims,
-                        {get.x0, get.y0, get.z0}, {get.x1, get.y1, get.z1}, get.radius);
+                        {get.x0, get.y0, get.z0}, {get.x1, get.y1, get.z1}, get.radius, get.within);
                     const ChunkAreaSelector& selector = selection.chunks;
                     // WHERE and BLOCKS keep only some blocks of each chunk, and
                     // leave out a chunk where none stays.
@@ -3947,9 +3954,7 @@ std::string CommandEngine::ExecuteStatement(
                     // With the option off, EXPLAIN plans what the option would bring.
                     if (indexed_selection || (parsed.explain && coordinate_reason == kOptionOff)) {
                         const detail::AreaCursor cells(selector);
-                        if (get.after && !cells.Contains(*get.after))
-                            throw std::invalid_argument("area cursor is outside its selector");
-                        const auto first = get.after ? cells.Next(*get.after) : std::optional(cells.First());
+                        const auto first = cells.After(get.after);
                         if (first) {
                             IndexChunkWindow window{.first = *first, .last = *first};
                             bool bounded = true;
@@ -4037,9 +4042,8 @@ std::string CommandEngine::ExecuteStatement(
                         }
                     }
                     if (parsed.explain) {
-                        // The walk makes these checks for the read.
-                        const detail::AreaCursor cells(selector);
-                        if (get.after) (void)cells.Next(*get.after);
+                        // The walk makes this check for the read.
+                        (void)detail::AreaCursor(selector);
                         return ExplainReply(StatementOf(line), layout, {}, explained);
                     }
                     const auto keep_blocks = [&](const ChunkCoord& coord, std::optional<ChunkRangeEntry>& entry) {
@@ -4221,7 +4225,7 @@ std::string CommandEngine::ExecuteStatement(
                     if (aggregate.where) filter.emplace(WhereFilter(store.geometry(), *aggregate.where, parameters));
                     const AreaSelection selection = SelectArea(store.geometry(), aggregate.around, aggregate.blocks,
                         aggregate.dims, {aggregate.x0, aggregate.y0, aggregate.z0},
-                        {aggregate.x1, aggregate.y1, aggregate.z1}, aggregate.radius);
+                        {aggregate.x1, aggregate.y1, aggregate.z1}, aggregate.radius, aggregate.within);
                     const ChunkAreaSelector& selector = selection.chunks;
                     const auto& limits = store.query_limits();
                     const auto max_chunks = limits.max_area_chunks;
@@ -4997,7 +5001,7 @@ std::string CommandEngine::ExecuteStatement(
                         if (scan.blocks) {
                             const auto& blocks = *scan.blocks;
                             RequireDimensions(geometry, blocks.dims);
-                            block_selection = SelectArea(geometry, false, true, blocks.dims, blocks.first, blocks.last, 0);
+                            block_selection = SelectArea(geometry, false, true, blocks.dims, blocks.first, blocks.last, 0, {});
                             const auto& chunks = block_selection->chunks;
                             block_cells.emplace(chunks);
                             scan_filter->x_range = std::make_pair(chunks.first.x, chunks.last.x);
@@ -6698,7 +6702,7 @@ std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteAre
     const auto budget = limits.max_area_response_bytes;
     const auto select = [&](const auto& from, const Geometry& shape) {
         selection = SelectArea(shape, from.around, from.blocks, from.dims,
-            {from.x0, from.y0, from.z0}, {from.x1, from.y1, from.z1}, from.radius);
+            {from.x0, from.y0, from.z0}, {from.x1, from.y1, from.z1}, from.radius, from.within);
         if (detail::AreaRequestedExceeds(selection.chunks, limits.max_area_chunks))
             throw std::invalid_argument("area exceeds its limit of " + std::to_string(limits.max_area_chunks) + " requested chunks");
     };
@@ -6740,7 +6744,7 @@ std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteAre
     } else {
         select(*area, geometry);
         const detail::AreaCursor cells(selection.chunks);
-        for (auto coord = std::optional{cells.First()}; coord; coord = cells.Next(*coord)) {
+        for (auto coord = cells.First(); coord; coord = cells.Next(*coord)) {
             CheckStatementCancellation();
             if (writes.size() == limits.txn_max_written_chunks) throw TxnWrittenChunksError(limits.txn_max_written_chunks);
             // Admit the fixed footprint before pinning the entire selection.

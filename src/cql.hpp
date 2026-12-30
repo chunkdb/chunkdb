@@ -208,6 +208,8 @@ struct WriteArea {
     std::int64_t x0 = 0, y0 = 0, z0 = 0;
     std::int64_t x1 = 0, y1 = 0, z1 = 0;
     std::int64_t radius = 0;
+    // WITHIN: only with `around`, as in the other area statements.
+    ChunkAreaClip within{};
     std::string table;
     // The condition, when present, is WHERE.
     std::shared_ptr<const expr::WriteExpressions> expressions;
@@ -224,6 +226,7 @@ struct CopyArea {
     std::int64_t x0 = 0, y0 = 0, z0 = 0;
     std::int64_t x1 = 0, y1 = 0, z1 = 0;
     std::int64_t radius = 0;
+    ChunkAreaClip within{};
     std::string source;
     std::string target;
     // The block that takes the lowest corner of the selection's box.
@@ -259,6 +262,7 @@ struct GetArea {
     // WHERE (expr.hpp): only the present blocks for which it is TRUE.
     std::shared_ptr<const expr::Expression> where;
     bool allow_scan = false;
+    ChunkAreaClip within{};
 };
 
 // Table-wide value lookup; the cursor is the one returned by the last page.
@@ -296,6 +300,7 @@ struct Aggregate {
     std::shared_ptr<const expr::Expression> where;
     // BLOCKS x0 y0 TO x1 y1: x0 to z1 are block coordinates.
     bool blocks = false;
+    ChunkAreaClip within{};
 };
 
 // CHECK [name] (expr): the condition's text as written, trimmed.
@@ -639,7 +644,7 @@ struct ScanChunks {
     std::vector<std::string> columns;
     // WHERE (expr.hpp): only the present blocks for which it is TRUE.
     std::shared_ptr<const expr::Expression> where;
-    // AREA a TO b or AREA AROUND c RADIUS r: only the chunks inside it.
+    // AREA a TO b or AREA AROUND c RADIUS r [WITHIN a TO b]: only the chunks inside it.
     bool has_area = false;
     ChunkAreaSelector area{};
     // BLOCKS a TO b: clip the blocks in each intersecting chunk.
