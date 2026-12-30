@@ -54,6 +54,10 @@ void Records() {
         Reject([&] { RequireValidFeedSlotName(name); });
     RequireValidFeedSlotName("_valid_123");
     Reject([&] { RequireValidFeedSlotName(std::string(64U, 'a')); });
+    RequireValidFeedSlotName("chunkdb_import");
+    for (const auto name : {"chunkdb_import", "chunkdb_", "a-b"})
+        Reject([&] { RequireUserFeedSlotName(name); });
+    for (const auto name : {"chunkdb", "chunkdbx", "_chunkdb_"}) RequireUserFeedSlotName(name);
 
     chunkdb::test::ScopedTempDir dir("chunkdb-feed-slot-records");
     assert(!ReadFeedSlotRecords(dir.path(), epoch));

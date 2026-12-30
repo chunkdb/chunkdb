@@ -30,7 +30,7 @@ curl -s http://127.0.0.1:14242/metrics | tail -n 1
 chunkdb_up 1
 ```
 
-Point Prometheus at it:
+Point Prometheus at it. [Monitor a server or a replication group](MONITORING.md) has dashboards, alerts and health checks.
 
 ```yaml
 scrape_configs:
@@ -45,6 +45,7 @@ scrape_configs:
 |---|---|---|
 | `--uri` | required | `chunk://user@host:port/`, or `chunks://` for TLS. A password in the URI is refused. Omit the user and password file when the server uses `--auth none`. |
 | `--password-file` | required with a user | The first line is the user's password. On Linux and macOS this must be a regular file with no group or other permissions, such as mode 0600. If root owns the file, its group may also read it, as with mode 0440. The exporter reads it again at each login. |
+| `--check` | off | `read` or `write`: log in once, print whether the server serves reads or takes writes, and exit with status 0 or 1. The user needs no right. Not together with `--listen` or `--allow-remote`. See [Check what a server can do](MONITORING.md#check-what-a-server-can-do). |
 | `--listen` | `127.0.0.1:14242` | `host:port` of the HTTP listener, with an IPv6 host in brackets such as `[::1]:14242`; port 0 picks a free port, which the `port` field of the INFO line `serving metrics` names. |
 | `--allow-remote` | off | Allow `--listen` on an address that is not loopback. |
 | `--tls-ca-file` | system certificates | Certificates that verify a `chunks://` server; the certificate must name the URI's host. |
@@ -84,6 +85,8 @@ Metric names, types and label names are fixed for 2.x: a 2.x release may add a m
 - Table stats gauges by `table` are `chunkdb_table_present_blocks`, `chunkdb_table_image_bytes`, `chunkdb_table_wal_bytes`, `chunkdb_table_archive_bytes`, `chunkdb_table_index_bytes`, `chunkdb_table_wal_archive_bytes`, `chunkdb_table_cache_bytes`, `chunkdb_table_feed_bytes`, and `chunkdb_table_open_transactions`. `chunkdb_txn_history_bytes` reports the table's history charge. File gauges use the latest complete background sample. The continuous WAL archive gauge uses the archiver's observations. A read-only server's present-block gauge uses the latest generation-validated coordinate count.
 - Table counters by `table`: `chunkdb_checkpoints_total`, `chunkdb_background_checkpoints_total`, `chunkdb_background_checkpoint_failures_total`, `chunkdb_background_queue_full_inline_total`, `chunkdb_compressed_checkpoint_images_total`, `chunkdb_wal_batch_flushes_total`, `chunkdb_wal_barriers_total`, `chunkdb_wal_barrier_full_syncs_total`, `chunkdb_evictions_total`, `chunkdb_eviction_recency_skips_total`, `chunkdb_eviction_snapshot_builds_total`, `chunkdb_eviction_probes_total`, `chunkdb_eviction_no_progress_cycles_total`, `chunkdb_eviction_forced_wal_flushes_with_data_total`, `chunkdb_eviction_forced_wal_flushes_empty_batch_total`, `chunkdb_empty_chunk_gcs_total`, `chunkdb_unique_loaded_chunks_total`, `chunkdb_txn_history_copies_total`, `chunkdb_txn_history_copied_bytes_total`.
 - By `table`, for each primary table with an `expire_column`: the gauge `chunkdb_expiry_lag_seconds` and the counters `chunkdb_expired_blocks_total` and `chunkdb_expiry_failed_passes_total`.
+- On a member of a replication group: the gauges `chunkdb_group_info` by `group_id`, `member_id` and `identity`, `chunkdb_group_role` by `role` (`follower`, `candidate`, `leader`, `learner`, `removed`, `fenced`), `chunkdb_group_members` by `kind` (`voter`, `incoming_voter`, `learner`), `chunkdb_group_term`, `chunkdb_group_writes_fenced`, `chunkdb_group_elections_fenced`, `chunkdb_group_commit_index`, `chunkdb_group_applied_index`, `chunkdb_group_last_index`, `chunkdb_group_durable_index`, `chunkdb_group_applied_durable_index`, `chunkdb_group_undecided_writes` and `chunkdb_group_snapshot_needed`, and the counters `chunkdb_group_leader_changes_total` and `chunkdb_group_snapshot_transfers_total` by `outcome` (`installed`, `failed`).
+- On the leader of a replication group: the gauge `chunkdb_group_failures_tolerated`, and by `member_id` and `identity` of each other member the gauges `chunkdb_group_member_connected`, `chunkdb_group_member_matched_index`, `chunkdb_group_member_applied_index`, `chunkdb_group_member_lag_entries` and `chunkdb_group_member_needs_snapshot`. [Replication group](reference/server/metrics.md#replication-group) says what the group metrics count.
 - From the exporter: the gauge `chunkdb_up`.
 
 ## Security

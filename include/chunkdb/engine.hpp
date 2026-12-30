@@ -514,7 +514,16 @@ class CommandEngine {
 
     [[nodiscard]] PayloadRequest PlanPayloadWithSyntaxCache(SessionState& session, std::string_view line,
         const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
+    // These two are for the I/O thread, which must not wait. Nothing while a
+    // replication group installs a directory, or waits to do so, and the
+    // request needs what the installation replaces. The caller tries again.
+    [[nodiscard]] std::optional<PayloadRequest> TryPlanPayload(SessionState& session, std::string_view line,
+        const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
+    [[nodiscard]] std::optional<std::string> TryExecute(SessionState& session, std::string_view line,
+        std::span<const std::optional<std::string>> parameters);
 
+    // With `held_back` the call sets it in place of such a wait, and changes
+    // nothing. Otherwise the wait ends with the statement.
     [[nodiscard]] std::string ExecutePlanned(
         SessionState& session,
         std::string_view line,
@@ -522,7 +531,8 @@ class CommandEngine {
         std::unique_ptr<ReplyContinuation>* continuation,
         const std::function<void(std::size_t)>* reserve_reply,
         BackupStreamTransport* backup_stream,
-        const cql::Parsed* planned);
+        const cql::Parsed* planned,
+        bool* held_back = nullptr);
 
     struct IpAuthFailureState {
         std::size_t failures = 0;

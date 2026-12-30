@@ -213,6 +213,7 @@ bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users)
                         throw FeedSlotFiltersError("feed slot owner differs from existing slot");
                     no_op = request.kind == MigrationRequest::Kind::kCreateSlot ? exists : !exists;
                 }
+                if (!no_op && request.kind == MigrationRequest::Kind::kCreateSlot) RequireUserFeedSlotName(request.slot);
                 if (!no_op && request.kind == MigrationRequest::Kind::kAlter && request.add_check) {
                     // An ADD CHECK evaluates every stored block first.
                     operations.lock();
@@ -1133,6 +1134,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                             throw FeedSlotFiltersError("feed slot owner differs from existing slot");
                         break;
                     }
+                    RequireUserFeedSlotName(step.slot);
                     if (step.slot_owner) RequireValidFeedSlotOwner(*step.slot_owner);
                     FeedSlotRecord created_slot{step.slot, 0U, false, filters, false, step.slot_owner};
                     (void)SerializeFeedSlotRecords(FeedSlotRecords{.epoch = member.manifest.store_id, .durable_watermark = 0U,
