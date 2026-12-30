@@ -36,6 +36,7 @@
 #include "store_manifest.hpp"
 #include "table_swap_guard.hpp"
 #include "users.hpp"
+#include "verify.hpp"
 
 namespace chunkdb {
 namespace {
@@ -500,6 +501,26 @@ void RequireGroupTables(const std::filesystem::path& root, bool complete) {
     }
 }
 
+void CheckGroupDirectory(const std::filesystem::path& root) {
+    const ProcessLock writer(root);
+    RequireGroupTables(root, false);
+    ReplicationGenesis::CheckFiles(root);
+    const auto tables = root / "tables";
+    if (std::filesystem::symlink_status(tables).type() == std::filesystem::file_type::not_found) return;
+    for (const auto& entry : std::filesystem::directory_iterator(tables)) {
+        const auto name = entry.path().filename().string();
+        if (!IsValidTableName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
+        std::ostringstream report;
+        if (VerifyTableDirectory(entry.path(), report).errors == 0U) continue;
+        // The first error is enough here. The tool lists all of them.
+        std::istringstream findings(report.str());
+        std::string finding;
+        while (std::getline(findings, finding) && !finding.starts_with("VERIFY error")) {}
+        throw std::runtime_error("table '" + name + "' is damaged, so its directory cannot become a group; check it with "
+            "chunkdb_verify: " + finding);
+    }
+}
+
 void SealReplicationGroup(const std::filesystem::path& root, const std::string& member, const std::string& endpoint) {
     RequireNotBackupDirectory(root, AccessMode::kReadWrite);
     const ProcessLock writer(root);
@@ -522,10 +543,11 @@ void SealReplicationGroup(const std::filesystem::path& root, const std::string& 
             manifest = read_directory();
         }
         // What can refuse the directory comes before the activation, which has no
-        // way back.
+        // way back. The tables were read before, by CheckGroupDirectory.
         RequireSettledCut(root);
         if (!manifest.commit_owner) Bad("a group requires commit_groups");
         RequireGroupTables(root, true);
+        ReplicationGenesis::CheckFiles(root);
         SettleCatalogBaseline(root);
         // Until the decision nothing keeps these random values, so a start after
         // a crash draws new ones. No other directory has them.

@@ -33,9 +33,9 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 
 ## A server without a group
 
-A server that looks for its group has the state `waiting`. It advertises `quorum_failover`, and the map `replication.group` of its final HELLO has the same fields as SHOW, so a client or a readiness check can tell it from a standalone server there. `replication.role` is `unknown` and `read_only` is true. Every statement except `PING` and `SHOW REPLICATION GROUP` receives `INVALID_ARGUMENT reason=replication_fenced`. The connection ends when the server starts to serve.
+A server that looks for its group has the state `waiting`. It advertises `quorum_failover`, and the map `replication.group` of its final HELLO has the fields of SHOW without `detail`, so a client or a readiness check can tell it from a standalone server there. `replication.role` is `unknown` and `read_only` is true. Every statement except `PING` and `SHOW REPLICATION GROUP` receives `INVALID_ARGUMENT reason=replication_fenced`. The connection ends when the server starts to serve.
 
-`reason` is one of the words below. `detail` is a text for people and can change.
+`reason` is one of the words below. `detail` is a text for people and can change. Only SHOW has it, because it can name the other servers.
 
 | `reason` | Meaning |
 |---|---|
@@ -46,6 +46,7 @@ A server that looks for its group has the state `waiting`. It advertises `quorum
 | `peer_endpoint` | A listed server has another endpoint than the list says. |
 | `equal_names` | Two servers have the same member ID. |
 | `several_with_tables` | More than one directory has tables. |
+| `group_known` | This server or a listed one has seen a group since its start, and no listed server is in it now. |
 | `other_creator` | Another server creates the group. |
 | `creating` | This server creates the group. |
 | `group_found` | A listed server is in a group. |
@@ -116,7 +117,7 @@ Before a server has a group, it asks others with a statement that needs only thi
 REPLICATION PROBE
 ```
 
-The reply is a map. `state` is `waiting`, `creating` or `member`, and `member_id` and `endpoint` are those of the server that answers. A server without a group adds the booleans `create` and `tables`, which say whether it may create the group and whether its directory has tables, and `peers`. That is SHA-256 in hex over the ASCII domain `chunkdb replication peer list v1` and, for each endpoint of its list and its own, sorted and without repeats, the length in decimal digits, a colon and the endpoint in its compared form. A server that says `creating` has decided to create the group and asks everyone once more before it does. A member adds `group_id`, `genesis`, `leader_id` and `leader_endpoint`, both empty while unknown, and the unsigned `features` of its directory. The session of a user receives `AUTH_FAILED reason=peer_required`.
+The reply is a map. `state` is `waiting`, `creating` or `member`, and `member_id` and `endpoint` are those of the server that answers. A server without a group adds the booleans `create` and `tables`, which say whether it may create the group and whether its directory has tables, `known_group` and `peers`. `create` is false for a server that accepts only a named group. `known_group` is the ID of the last group that a listed server reported to it since its start, or empty. `peers` is SHA-256 in hex over the ASCII domain `chunkdb replication peer list v1` and, for each endpoint of its list and its own, sorted and without repeats, the length in decimal digits, a colon and the endpoint in its compared form. A server that says `creating` has decided to create the group and asks everyone once more before it does. A member adds `group_id`, `genesis`, `leader_id` and `leader_endpoint`, both empty while unknown, and the unsigned `features` of its directory. The session of a user receives `AUTH_FAILED reason=peer_required`.
 
 The peer then opens a control session with the statement below. The first three arguments are quoted CQL text literals.
 

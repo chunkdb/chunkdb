@@ -1609,9 +1609,9 @@ class CreatedServers {
     }
     ServerProcess& Server(std::size_t i) { return *servers_.at(i); }
     // The flags without a listener of the harness.
-    std::string Refusal(std::size_t i, std::vector<std::string> options) const {
+    std::string Refusal(std::size_t i, std::vector<std::string> options, int exit_code = 1) const {
         options.insert(options.end(), {"--data-dir", Path(i).string()});
-        return RunToExit(binary_, temp_.path() / "refused.log", std::move(options));
+        return RunToExit(binary_, temp_.path() / "refused.log", std::move(options), exit_code);
     }
 
     // The server made its own verifier, so no key is prepared for it.
@@ -1682,6 +1682,13 @@ void TestCreateAlone(const std::string& binary) {
     std::ranges::replace(plain, std::string("chunks://127.0.0.1:0/"), std::string("chunk://127.0.0.1:0/"));
     assert(servers.Refusal(0U, plain).find("requires SCRAM authentication and a TLS listener") != std::string::npos);
     assert(!ReadDataDirManifest(servers.Path(0U)));
+
+    {
+        // A signal between two servers ends the start, and nothing was created.
+        const txn_test::ScopedEnv signal("CHUNKDB_FAILPOINT_TERMINATE_BEFORE_REPLICATION_CREATE_ONCE", "1");
+        (void)servers.Refusal(0U, servers.Options(0U, true, {}), 0);
+        assert(!ReadDataDirManifest(servers.Path(0U)));
+    }
 
     servers.Start(0U, servers.Options(0U, true, {}));
     const auto first = servers.Await(0U, "role", "leader");

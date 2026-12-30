@@ -90,6 +90,12 @@ void RequireStandaloneMutation(const std::filesystem::path& root);
 // feature that every group needs.
 void RequireGroupTables(const std::filesystem::path& root, bool complete);
 
+// Reads a stopped directory without a change and throws std::invalid_argument if
+// it cannot become a group: for its tables as above, for a name or a file that no
+// genesis can hold, and for damage in a table, whose chunks it reads. The last two
+// throw std::runtime_error. Takes the writer lock.
+void CheckGroupDirectory(const std::filesystem::path& root);
+
 // Makes a stopped standalone directory the only member of a new group with a
 // random ID, or finishes an earlier call that a crash ended. A member stays as
 // it is. Takes both exclusive locks. A crash before the activation of

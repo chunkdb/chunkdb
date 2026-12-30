@@ -10,6 +10,8 @@ A server that waits for its [replication group](../reference/server/replication-
 
 A writer refreshes a heartbeat file in its data directory. The log reports the first failed refresh at WARN, a heartbeat older than five seconds at ERROR, again every 30 seconds while it stays old, and its recovery at WARN.
 
+A field value with a space, a quote, a backslash or a control character is quoted. A control character appears as `\x` and two hexadecimal digits, so a value never starts a new line.
+
 `--slow-statement-ms` logs a WARN line for each statement that took at least that long.
 The line names the statement verb, table, user, peer address, duration in milliseconds and, where the server knows it, the number of chunks read or written; it never contains values.
 Slow-statement lines are WARN lines, so `--log-level error` leaves them out.

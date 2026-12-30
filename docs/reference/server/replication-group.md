@@ -16,7 +16,9 @@ chunkdb_server --data-dir ./member-a --replication-create --replication-member a
 
 The server gives the group a random ID, elects itself and takes writes. A group of one has one copy of the data, and `SHOW REPLICATION GROUP` reports `failures_tolerated` 0. The same command serves every later start and changes nothing then. The administrator is needed only for a directory without users.
 
-The first start enables the features `feature_activation`, `commit_groups`, `catalog_revision` and `table_lineage` where they are missing, and moves tables with the [shared durability log](../../storage-format/shared-durability-log.md) to native WAL. It reads all data twice. Drop feed slots, and drop or promote follower tables before, because a directory with one of them is refused unchanged. If the start is interrupted, run the same command again. Until the server logs `replication group created`, the directory can already be closed to a standalone server.
+The first start enables the features `feature_activation`, `commit_groups`, `catalog_revision` and `table_lineage` where they are missing, and moves tables with the [shared durability log](../../storage-format/shared-durability-log.md) to native WAL. It first checks the directory and reads every table completely, and it refuses one with a feed slot, a follower table, a damaged table or a file that it cannot read. The directory then stays a standalone one, so correct the cause and start again. After that it reads all data twice more. Files at the top of the directory that chunkdb did not create, such as `lost+found` on a volume, are ignored. If the start is interrupted, run the same command again. Until the server logs `replication group created`, the directory can already be closed to a standalone server.
+
+The port is closed while the directory is converted. For large tables that takes as long as three complete reads, and an interrupted conversion reads the data again. So turn off a liveness check with a short limit for this start, or it stops the server again and again. A termination signal takes effect when the conversion is done.
 
 ### Look for the group first
 
@@ -31,11 +33,12 @@ chunkdb_server --data-dir ./member-a --replication-create --replication-member a
 ```
 
 - If a listed server is in a group, this one creates none. It stops with an error if its directory has tables. Without tables it goes on waiting, because a server cannot join a group over the network yet.
-- If a listed server does not answer, this one waits. So a server that starts again on an empty disk never makes a second group beside the first one.
+- If a listed server does not answer, this one waits.
+- If a listed server without a group has seen one since its start, this one waits too. So a member that comes back without its volume makes no second group, as long as one listed server is still in the group or has seen it and was not restarted since. If that group is gone for good, restart the waiting servers.
 - If all of them answer and none has a group, one of those with `--replication-create` creates it: the one with tables, else the lowest member ID. Two servers with tables create nothing.
 - Without `--replication-create` a server without tables only waits.
 
-While a server waits, it takes the logins of the users in its directory, or of the first administrator if there are none. It answers `PING` and `SHOW REPLICATION GROUP` and refuses every other statement, `BACKUP` included, with `replication_fenced`. `reason` and `detail` say what it waits for. [All reasons](../../protocol/replication-group.md#a-server-without-a-group)
+While a server waits, it takes the logins of the users in its directory, or of the first administrator if there are none. It answers `PING` and `SHOW REPLICATION GROUP` and refuses every other statement, `BACKUP` included, with `replication_fenced`. `reason` and `detail` say what it waits for. It asks the others every second, and less often while the answers stay the same, down to every 16 seconds. [All reasons](../../protocol/replication-group.md#a-server-without-a-group)
 
 `--replication-group` with the ID of an existing group protects a server from every other one. Such a server never creates a group.
 
