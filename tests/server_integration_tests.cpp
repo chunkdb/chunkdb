@@ -9836,6 +9836,8 @@ template <typename Client> void TestWatchSlowReader(bool tls) {
         std::uint64_t last = 0;
         for (std::size_t i = 0; i < writes; ++i) {
             auto entry = ReadFeedReply(fast);
+            // A slow machine gives the server time for one between two changes.
+            while (entry.items[0].value == "progress") entry = ReadFeedReply(fast);
             assert(entry.items[0].value == "change");
             const auto revision = std::stoull(entry.items[2].value);
             assert(revision > last); last = revision;
