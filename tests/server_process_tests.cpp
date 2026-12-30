@@ -2314,12 +2314,43 @@ void TestHandoverOverTheNetwork(const std::string& binary) {
         writers.clear();
     };
 
-    auto [at, term] = complete();
-    std::uint64_t moves = 0U;
+    // The term of whoever leads now.
+    const auto term_now = [&] {
+        for (;; pause()) {
+            const auto client = connect().second;
+            if (!client) continue;
+            try {
+                return Number(Field(client->Command("SHOW REPLICATION GROUP"), "term"));
+            } catch (const std::runtime_error&) {
+                // The leader left. Another one has the answer.
+            }
+        }
+    };
+    // Every write has a definite outcome while one handover is the only election. A busy
+    // machine can add another one, so each handover is looked at by itself.
+    std::size_t clean = 0U;
+    std::size_t disturbed = 0U;
+    const auto check = [&](std::uint64_t term, std::size_t seen) {
+        const auto more_unknown = unknown.load() - seen;
+        const auto terms = term_now() - term;
+        if (terms == 1U) {
+            ++clean;
+            assert(more_unknown == 0U && "a handover left a write without an outcome");
+            return;
+        }
+        ++disturbed;
+        std::printf("another election came between: %llu terms and %zu writes without an outcome\n",
+            static_cast<unsigned long long>(terms), more_unknown);
+        std::fflush(stdout);
+    };
+
+    (void)complete();
     load();
     go_on();
     for (unsigned int round = 0U; round < 3U; ++round) {
-        const auto target = (complete().first + 1U) % all.size();
+        const auto [from, term] = complete();
+        const auto seen = unknown.load();
+        const auto target = (from + 1U) % all.size();
         Step("transfer to server " + std::to_string(target));
         report("before the transfer");
         // A repeat is harmless, also after a lost connection.
@@ -2334,12 +2365,13 @@ void TestHandoverOverTheNetwork(const std::string& binary) {
                 // Ask whoever leads now.
             }
         }
-        ++moves;
         go_on();
+        check(term, seen);
         report("transfer");
     }
     for (unsigned int round = 0U; round < 2U; ++round) {
-        const auto leader = complete().first;
+        const auto [leader, term] = complete();
+        const auto seen = unknown.load();
         Step("stop the leader, server " + std::to_string(leader));
         report("before the stop");
         auto& server = servers.Server(leader);
@@ -2351,8 +2383,8 @@ void TestHandoverOverTheNetwork(const std::string& binary) {
         if (!WIFEXITED(ended) || WEXITSTATUS(ended) != 0 ||
                 output.find("another member leads, so this one can stop") == std::string::npos)
             throw std::runtime_error("the leader did not hand over before it stopped:\n" + output);
-        ++moves;
         go_on();
+        check(term, seen);
         report("planned stop");
         rest();
         start(leader, servers.Tls());
@@ -2360,11 +2392,11 @@ void TestHandoverOverTheNetwork(const std::string& binary) {
         load();
     }
     go_on();
-    std::tie(at, std::ignore) = complete();
     rest();
+    const auto at = complete().first;
     const auto status = servers.Connect(at)->Command("SHOW REPLICATION GROUP");
-    // If no other election came between, then every write had a definite outcome.
-    if (Number(Field(status, "term")) == term + moves) assert(unknown.load() == 0U);
+    std::printf("%zu handovers without another election, %zu with one\n", clean, disturbed);
+    if (clean == 0U) throw std::runtime_error("every handover met another election, so none was checked");
     const auto end = Number(Field(status, "commit_index"));
     for (const auto i : all) {
         while (Number(Field(servers.Connect(i)->Command("SHOW REPLICATION GROUP"), "applied_index")) < end) pause();
@@ -2372,6 +2404,57 @@ void TestHandoverOverTheNetwork(const std::string& binary) {
             ExpectSameReply(servers.Connect(i)->Command("GET BLOCK " + place(writer) + " FROM t"),
                 {'*', "1", {{':', std::to_string(made.at(writer)), {}}}});
     }
+}
+
+// A leader whose peers do not answer waits for its whole limit, unless a second signal
+// comes. With the limit 0 it does not begin to hand over at all.
+void TestStopsWithoutAHandover(const std::string& binary) {
+    using Clock = std::chrono::steady_clock;
+    constexpr std::string_view kBegins = "this leader hands over before it stops";
+    const auto until = Clock::now() + std::chrono::seconds(120);
+    const auto pause = [&] {
+        assert(Clock::now() < until);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    };
+    const auto ends = [&](ServerProcess& server) {
+        while (server.Alive()) pause();
+        const int ended = server.exit_status();
+        if (!WIFEXITED(ended) || WEXITSTATUS(ended) != 0)
+            throw std::runtime_error("a server did not stop cleanly:\n" + server.Output());
+        return server.Output();
+    };
+    {
+        CreatedServers servers(binary);
+        auto flags = servers.Options(0U, true, {});
+        flags.insert(flags.end(), {"--replication-handover-ms", "0"});
+        servers.Start(0U, flags);
+        (void)servers.Await(0U, "writes_fenced", "f");
+        servers.Server(0U).Signal(SIGTERM);
+        assert(ends(servers.Server(0U)).find(kBegins) == std::string::npos);
+    }
+    CreatedServers servers(binary);
+    const std::vector<std::size_t> all{0U, 1U, 2U};
+    for (const auto i : all) {
+        auto flags = servers.Options(i, i == 0U, i == 0U ? std::vector<std::size_t>{} : all);
+        flags.insert(flags.end(), {"--replication-handover-ms", "60000"});
+        servers.Start(i, flags);
+        if (i == 0U) (void)servers.Await(0U, "writes_fenced", "f");
+    }
+    // Another election is possible on a busy machine, but the first server leads long
+    // before the others have a vote.
+    (void)servers.Await(0U, "failures_tolerated", "1");
+    (void)servers.Await(0U, "role", "leader");
+    auto& leader = servers.Server(0U);
+    Step("freeze the followers and stop the leader twice");
+    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) servers.Server(i).Signal(SIGSTOP);
+    const auto began = Clock::now();
+    leader.Signal(SIGTERM);
+    while (leader.Output().find(kBegins) == std::string::npos) pause();
+    assert(leader.Alive());
+    leader.Signal(SIGTERM);
+    const auto output = ends(leader);
+    if (output.find("stops without a handover") == std::string::npos || Clock::now() - began >= std::chrono::seconds(50))
+        throw std::runtime_error("the second signal did not end the handover:\n" + output);
 }
 
 // A server stops between its admission and its first copy, and another one with the
@@ -3658,6 +3741,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-handover") {
         TestHandoverOverTheNetwork(argv[2]);
+        TestStopsWithoutAHandover(argv[2]);
         std::puts("replication group handover test passed");
         return 0;
     }

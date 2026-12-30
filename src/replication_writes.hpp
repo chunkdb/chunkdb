@@ -52,7 +52,8 @@ struct ReplicationWriteOptions {
     std::chrono::milliseconds index_idle{10000};
     // The longest handover that a statement asks for.
     std::chrono::milliseconds handover_time{5000};
-    // The longest part of a handover in which new writes wait.
+    // How long new writes wait in a handover until another member is asked to lead.
+    // Then they wait for its answer too, or for the end of the connection to it.
     std::chrono::milliseconds handover_pause{2000};
 };
 
@@ -65,6 +66,8 @@ struct HandoverRequest {
     std::optional<std::chrono::milliseconds> time{};
     // This leader loses its vote with the change of the members that is under way.
     bool leaves = false;
+    // This server stops at the end of the time, so nothing may take longer.
+    bool stops = false;
 };
 
 struct HandoverResult {
@@ -553,11 +556,13 @@ class ReplicationWrites {
     // the deadline.
     [[nodiscard]] bool StageSlots(bool check_limits,
         std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
-    // One successor. Nothing if this member leads on and another one can be asked;
-    // `detail` then has the reason.
-    [[nodiscard]] std::optional<HandoverResult> TrySuccessor(std::uint64_t term, std::uint64_t settled,
-        std::chrono::steady_clock::time_point deadline, const std::stop_token& ended, const std::stop_token& stop,
-        std::string_view& detail);
+    // One successor, which has to be ready at `part`. Nothing if this member leads on
+    // and another one can be asked; `detail` then has the reason.
+    [[nodiscard]] std::optional<HandoverResult> TrySuccessor(const HandoverRequest& request, std::uint64_t settled,
+        std::chrono::steady_clock::time_point part, std::chrono::steady_clock::time_point deadline,
+        const std::stop_token& ended, const std::stop_token& stop, std::string_view& detail);
+    // Whether a later term than this one has begun under another member.
+    [[nodiscard]] bool LeadershipMoved(std::uint64_t term) const;
     [[nodiscard]] std::size_t CollectChunks(const std::shared_ptr<Table>& table, std::vector<ChunkCoord> chunks,
         std::uint64_t term);
     [[nodiscard]] std::size_t SweepTable(const std::shared_ptr<Table>& table, std::uint64_t term);

@@ -92,7 +92,8 @@ class JoinedGroup {
         Elect("a");
     }
     // The servers of a group that was saved, led by the first one.
-    JoinedGroup(const Path& saved, const Labels& labels, std::uint64_t written) : written_(written) {
+    JoinedGroup(const Path& saved, const Labels& labels, std::uint64_t written,
+        std::chrono::milliseconds handover_pause = 60s) : written_(written), handover_pause_(handover_pause) {
         for (const auto& label : labels) CopyDirectory(saved / label, Root(label));
         for (const auto& label : labels) Start(label);
         Elect(labels.front());
@@ -122,7 +123,7 @@ class JoinedGroup {
         config.replication_elections = std::move(election);
         config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(
             ReplicationWriteOptions{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U, .handover_time = 60s,
-                .handover_pause = 60s});
+                .handover_pause = handover_pause_});
         servers_[label] = std::make_unique<JoinedServer>(std::move(config));
         labels_[servers_.at(label)->Identity()] = label;
         Link();
@@ -426,6 +427,7 @@ class JoinedGroup {
     std::set<std::string> cut_{};
     std::map<std::uint64_t, MemberIdentity> leaders_{};
     std::uint64_t written_ = 0U;
+    std::chrono::milliseconds handover_pause_ = 60s;
 };
 
 }  // namespace chunkdb::replication_test

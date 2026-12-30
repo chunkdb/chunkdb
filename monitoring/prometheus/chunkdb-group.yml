@@ -77,7 +77,7 @@ groups:
           severity: warning
         annotations:
           summary: "Member {{ $labels.member_id }} is {{ $value }} entries behind"
-          description: "Its reads are old. Set the limit to what your readers accept, and check its disk."
+          description: "Its reads are old, or it makes a long change of a table, such as an index. Set the limit to what your readers accept, and check its disk."
 
       - alert: ChunkdbGroupCopiesFail
         expr: increase(chunkdb_group_snapshot_transfers_total{outcome="failed"}[15m]) > 2

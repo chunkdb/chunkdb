@@ -207,6 +207,8 @@ struct ReplicationElection::State {
     std::optional<Handover> handover{};
     // Since when this leader could lose its vote, if another voter led instead.
     std::optional<Time> leaving{};
+    // Who led when another member said that the group took this one out.
+    MemberIdentity last_leader{};
     // The term of the last known leader, and how often it changed.
     std::uint64_t led_term = 0;
     std::uint64_t leader_changes = 0;
@@ -398,34 +400,52 @@ struct ReplicationElection::State {
     bool CanSucceed(const Peer& peer) const {
         return synchronous && Follows(peer) && peer.applied != 0U && peer.applied + kLearnerLag >= committed;
     }
+    // Whether a learner is to take the vote of this member.
+    bool Replaced(const MemberIdentity& identity) const {
+        return std::ranges::any_of(Latest().members,
+            [&](const MemberRecord& member) { return member.wants_vote && member.replaces == identity; });
+    }
     // The voter that has the most, so that it leads soonest. Whoever leaves with the
-    // change under way would only have to hand over again.
-    const MemberRecord* BestSuccessor(const std::optional<std::string>& name,
-        const std::vector<MemberIdentity>& tried) const {
+    // change under way would only have to hand over again. So would one that is to be
+    // replaced later: it comes last, and never from a leader that loses its own vote
+    // and does not stop. `others` gets the number of further ones.
+    const MemberRecord* BestSuccessor(const std::optional<std::string>& name, const std::vector<MemberIdentity>& tried,
+        std::uint64_t settled = 0, std::size_t* others = nullptr) const {
         const MemberRecord* best = nullptr;
-        std::pair<std::uint64_t, std::uint64_t> most{};
+        std::tuple<bool, bool, std::uint64_t, std::uint64_t> most{};
+        const bool lasting = !name && !stopping && (Replaced(local) || LeavesWithJoint());
+        std::size_t count = 0;
         for (const auto& member : Latest().members) {
             if (!member.voter || member.identity == local || (Latest().joint() && !member.incoming) ||
                     (name && member.name != *name) || std::ranges::find(tried, member.identity) != tried.end())
                 continue;
             const auto peer = FindPeer(member.identity);
             if (!peer || !CanSucceed(*peer)) continue;
-            const std::pair has(peer->matched, peer->applied);
+            const bool replaced = Replaced(member.identity);
+            if (replaced && lasting) continue;
+            ++count;
+            const std::tuple has(peer->applied >= settled, !replaced, peer->matched, peer->applied);
             if (best != nullptr && has <= most) continue;
             best = &member;
             most = has;
         }
+        if (others != nullptr && count != 0U) *others = count - 1U;
         return best;
     }
     // Whether the successor can be asked now. Everything that this leader has is
     // committed then, and the successor has all of it.
     bool AsksToLead(const MemberIdentity& identity, const Peer& peer) const {
-        return HandsOver() && handover->ready && !handover->asked && handover->target == identity &&
+        return HandsOver() && handover->ready && !handover->asked && !handover->refused && handover->target == identity &&
             committed == Last().index && peer.matched == Last().index;
     }
     ElectionHandover::State HandoverState() const {
         using State = ElectionHandover::State;
-        if (HandsOver()) return handover->refused ? State::kRefused : handover->silent ? State::kSilent : State::kWaiting;
+        if (HandsOver()) {
+            if (handover->refused) return State::kRefused;
+            const auto peer = FindPeer(handover->target);
+            const bool gone = !handover->asked && (!peer || !CanSucceed(*peer));
+            return handover->silent || gone ? State::kSilent : State::kWaiting;
+        }
         if (role == Role::kLeader) return State::kKept;
         // The next leader can take this member out before it says that its term began.
         return removed || (leader != MemberIdentity{} && At(committed).position.term == Hard().term) ? State::kMoved : State::kOpen;
@@ -442,7 +462,7 @@ struct ReplicationElection::State {
         return Latest().joint() && (self == nullptr || !self->incoming);
     }
     ElectionSuccessor ChooseSuccessor(std::uint64_t session_term, const std::optional<std::string>& name,
-        const std::vector<MemberIdentity>& tried, bool leaves) const {
+        const std::vector<MemberIdentity>& tried, bool leaves, std::uint64_t settled) const {
         ElectionSuccessor chosen;
         const auto refuse = [&](std::string_view reason) {
             chosen.refusal = reason;
@@ -470,7 +490,7 @@ struct ReplicationElection::State {
         }
         if (members.index > committed || (members.joint() && !(leaves && LeavesWithJoint())))
             return refuse("membership_pending");
-        const auto* const best = BestSuccessor(name, tried);
+        const auto* const best = BestSuccessor(name, tried, settled, &chosen.others);
         if (best == nullptr) return refuse("transfer_failed");
         fill(*best);
         return chosen;
@@ -1053,7 +1073,8 @@ struct ReplicationElection::State {
             SyncPeers();
             if (!settled) continue;
             if (!Eligible(local)) Follow();
-            else if (Latest().joint() && !(LeavesWithJoint() && Lingers())) StageFinal();
+            // EndLinger stages it after a handover that failed.
+            else if (Latest().joint() && !HandsOver() && !(LeavesWithJoint() && Lingers())) StageFinal();
         }
     }
     // The final entry that AdvanceSegmented held back, because no other voter took the
@@ -1220,6 +1241,7 @@ bool ReplicationElection::NoteRemoved() {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     if (std::exchange(s.removed, true)) return false;
+    s.last_leader = s.leader;
     s.Follow();
     return true;
 }
@@ -1579,24 +1601,25 @@ void ReplicationElection::StopCampaigning() {
 }
 
 ElectionSuccessor ReplicationElection::ChooseSuccessor(std::uint64_t session_term, const std::optional<std::string>& name,
-    const std::vector<MemberIdentity>& tried, bool leaves) const {
+    const std::vector<MemberIdentity>& tried, bool leaves, std::uint64_t settled) const {
     const auto& s = *state_;
     std::lock_guard lock(s.mutex);
-    return s.ChooseSuccessor(session_term, name, tried, leaves);
+    return s.ChooseSuccessor(session_term, name, tried, leaves, settled);
 }
 
 ElectionSuccessor ReplicationElection::BeginHandover(std::uint64_t session_term, const std::optional<std::string>& name,
-    const std::vector<MemberIdentity>& tried, bool leaves) {
+    const std::vector<MemberIdentity>& tried, bool leaves, std::uint64_t settled) {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     s.handover.reset();
-    auto chosen = s.ChooseSuccessor(session_term, name, tried, leaves);
+    auto chosen = s.ChooseSuccessor(session_term, name, tried, leaves, settled);
     if (chosen.self || !chosen.refusal.empty()) return chosen;
     s.handover = Handover{};
     s.handover->target = chosen.identity;
     s.handover->term = session_term;
     return chosen;
 }
+
 bool ReplicationElection::AwaitSuccessor(std::uint64_t applied, ElectionClock::time_point deadline, std::stop_token stop) {
     auto& s = *state_;
     const std::stop_callback wake(stop, [&s] {
@@ -1636,7 +1659,7 @@ ElectionHandover ReplicationElection::AwaitHandover(ElectionHandover::State seen
     seen_now.asked = s.handover && s.handover->asked;
     if (seen_now.state != ElectionHandover::State::kMoved) return seen_now;
     seen_now.term = s.Hard().term;
-    if (const auto* const leader = s.Reachable(s.leader)) {
+    if (const auto* const leader = s.Reachable(s.leader != MemberIdentity{} ? s.leader : s.last_leader)) {
         seen_now.leader = leader->name;
         seen_now.leader_endpoint = leader->endpoint;
     }
@@ -1859,8 +1882,10 @@ void ReplicationElection::Observe(const MemberIdentity& identity, const Election
         return;
     }
     if (request.transfer) {
-        // A successor that campaigns answers with its new term.
-        if (s.HandsOver() && request.term == s.handover->term && !reply.accepted) {
+        // A successor that campaigns answers with its new term. A late answer of the
+        // one before says nothing about this one.
+        if (s.HandsOver() && request.term == s.handover->term && s.handover->target == identity && s.handover->asked &&
+                !reply.accepted) {
             s.handover->refused = true;
             s.changed.notify_all();
         }
@@ -1892,6 +1917,7 @@ void ReplicationElection::Observe(const MemberIdentity& identity, const Election
         if (s.synchronous) peer.matched = 0U;
         peer.steady.reset();
         peer.stalled = false;
+        if (s.HandsOver()) s.changed.notify_all();
         return;
     }
     // A receiver with a full backlog takes a part of the batch.
