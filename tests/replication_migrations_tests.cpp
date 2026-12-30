@@ -908,8 +908,12 @@ void AReadWaitsForAWriteBehindAMigration() {
 
 // The leader cannot begin a change that the group has. It never gets to a later
 // position, so it says that at once. The others have the change.
-void AFailedChangeEndsTheWaits() {
+// Its applied position stays before the change, whether the statement or the applying
+// thread is done with the entry first.
+void AFailedChangeEndsTheWaits(bool statement_first) {
     Cluster group;
+    if (statement_first)
+        group.Writes(0U).SetTableChangeBegunHookForTests([&] { (void)group.Writes(0U).AwaitTableChange(); });
     group.Elect(0U, 1U);
     group.CatchUp(0U, 1U);
     Session s(group.catalogs[0]);
@@ -923,7 +927,8 @@ void AFailedChangeEndsTheWaits() {
         const txn_test::ScopedEnv fail("CHUNKDB_FAILPOINT_REPLICATION_CHANGE_MARKER_FAIL_ONCE", "1");
         ExpectPart(group.Write(0U, 1U, s, "MIGRATE 'm' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "OUTCOME_UNKNOWN");
     }
-    assert(group.Writes(0U).Failed() && group.Writes(0U).Applied() == last.index);
+    assert(group.Writes(0U).Failed());
+    assert(group.Writes(0U).Applied() == last.index);
     ExpectPart(waiting.get(), "INVALID_ARGUMENT reason=replication_fenced ");
     for (const auto& line : {read, std::string("AFTER LATEST WITHIN 60000 PING")})
         ExpectPart(reader.Run(line), "INVALID_ARGUMENT reason=replication_fenced ");
@@ -1302,7 +1307,7 @@ int main(int argc, char** argv) {
     AFailedMemberFinishesAtItsStart();
     NoWriteFollowsAFailedChange();
     AReadWaitsForAWriteBehindAMigration();
-    AFailedChangeEndsTheWaits();
+    for (const bool statement_first : {false, true}) AFailedChangeEndsTheWaits(statement_first);
     TheLogTakesLargeMigrations();
     CopiesAndBackupsHaveTheLedger();
     MigrationsUnderWrites();
