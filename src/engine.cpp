@@ -37,6 +37,7 @@
 #include "replication_group.hpp"
 #include "replication_metrics.hpp"
 #include "replication_peer_secret.hpp"
+#include "replication_startup.hpp"
 #include "replication_writes.hpp"
 #include "txn_requests.hpp"
 
@@ -303,7 +304,7 @@ CommandEngine::CommandEngine(
     if (config_.require_auth && config_.users == nullptr) {
         throw std::invalid_argument("logins with users need the users of the data directory");
     }
-    if (config_.users) {
+    if (config_.users && !config_.waiting) {
         if (!std::filesystem::equivalent(config_.users->data_dir(), catalog_->data_dir()))
             throw std::invalid_argument("users belong to another data directory");
         catalog_->AttachUsers(config_.users);
@@ -1283,7 +1284,7 @@ std::string CommandEngine::HandleHello(
     // That is no failed login, or their address would be banned here.
     if (peer && config_.peer_secret == nullptr) {
         return Protocol::Error("INVALID_ARGUMENT",
-            "this server takes no login of a group member, because it runs without --replication-elections on",
+            "this server takes no login of a group member, because it runs without replication elections",
             {{"reason", "replication_fenced"}});
     }
     if (peer && !bound) {
@@ -1501,9 +1502,12 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         return features[0].name == "middle" && features[1].name == "alpha" && features[2].name == "zulu";
     }(), "unnumbered HELLO features must follow the frozen prefix in name order");
     const bool synchronous = group && group->writes;
-    Protocol::AppendArrayHeader(reply, kFeatures.size() + (group ? 1U : 0U) + (synchronous ? 1U : 0U));
+    // A client of the group must not take a server without one for a standalone
+    // server.
+    const bool managed = group || config_.waiting;
+    Protocol::AppendArrayHeader(reply, kFeatures.size() + (managed ? 1U : 0U) + (synchronous ? 1U : 0U));
     for (const auto& feature : kFeatures) Protocol::AppendBulk(reply, feature.name);
-    if (group) Protocol::AppendBulk(reply, "quorum_failover");
+    if (managed) Protocol::AppendBulk(reply, "quorum_failover");
     if (synchronous) Protocol::AppendBulk(reply, "sync_replication");
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, 1U + (session.hello_options.client_name ? 1U : 0U) +
@@ -1549,13 +1553,20 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     entry("request_id_window_ms", static_cast<std::uint64_t>(catalog_->request_id_window().count()));
     entry("request_id_max_bytes", catalog_->request_id_max_bytes());
     Protocol::AppendBulk(reply, "replication");
-    Protocol::AppendMapHeader(reply, group ? 3U : 2U);
+    Protocol::AppendMapHeader(reply, managed ? 3U : 2U);
     Protocol::AppendBulk(reply, "role");
     const bool leads = synchronous && group->writes->ServingTerm() != 0U;
-    Protocol::AppendBulk(reply, synchronous ? std::string_view(leads ? "primary" : "follower") : catalog_->ReplicationRole());
+    Protocol::AppendBulk(reply, synchronous ? std::string_view(leads ? "primary" : "follower")
+        : config_.waiting ? std::string_view("unknown") : catalog_->ReplicationRole());
     Protocol::AppendBulk(reply, "read_only");
-    Protocol::AppendBoolean(reply, synchronous ? !leads : catalog_->access_mode() == AccessMode::kReadOnly);
-    if (group) {
+    Protocol::AppendBoolean(reply, synchronous ? !leads
+        : config_.waiting || catalog_->access_mode() == AccessMode::kReadOnly);
+    if (config_.waiting) {
+        // A readiness check reads the state here. It has to tell a server without
+        // its group, or one that still joins it, from a ready standalone one.
+        Protocol::AppendBulk(reply, "group");
+        config_.waiting->AppendStatus(reply, /*detailed=*/false);
+    } else if (group) {
         Protocol::AppendBulk(reply, "group");
         session.replication_term = AppendReplicationGroup(reply, group, ReplicationGroupReply::kHello);
     }

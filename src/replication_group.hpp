@@ -86,6 +86,25 @@ void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirMan
     const std::filesystem::path& root, const DataDirManifest& directory);
 void RequireStandaloneMutation(const std::filesystem::path& root);
 
+// Throws std::invalid_argument for a directory with a follower table or a feed
+// slot, which no group takes, and with `complete` for a table that lacks a
+// feature that every group needs.
+void RequireGroupTables(const std::filesystem::path& root, bool complete);
+
+// Reads a stopped directory without a change and throws std::invalid_argument if
+// it cannot become a group: for its tables as above, for a name or a file that no
+// genesis can hold, and for damage in a table, whose chunks it reads. The last two
+// throw std::runtime_error. Takes the writer lock.
+void CheckGroupDirectory(const std::filesystem::path& root);
+
+// Makes a stopped standalone directory the only member of a new group with a
+// random ID, or finishes an earlier call that a crash ended. A member stays as
+// it is. Takes both exclusive locks. A crash before the activation of
+// quorum_failover leaves a standalone directory. After it no standalone server
+// opens the directory, and the next call goes on. From the decision on the group
+// keeps its ID, and `member` and `endpoint` are ignored.
+void SealReplicationGroup(const std::filesystem::path& root, const std::string& member, const std::string& endpoint);
+
 // Startup alone calls this, under the exclusive catalog lock, before serving
 // sessions or opening writable table stores.
 void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirManifest& manifest,
@@ -161,6 +180,9 @@ class ReplicationGroup {
 enum class ReplicationGroupReply { kShow, kHello, kPeerHello };
 // Returns the session term from the very same snapshot as the greeting.
 std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind);
+// The answer of a member to REPLICATION PROBE. `features` are the incompatible
+// feature bits of its directory.
+void AppendReplicationProbe(std::string& reply, const ReplicationGroup& group, std::uint32_t features);
 // A statement of a peer session and the value of its parameter $1.
 struct ReplicationStatement {
     std::string line{};

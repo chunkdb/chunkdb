@@ -12,6 +12,7 @@
 #include "backup.hpp"
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunk_store_internal.hpp"
@@ -19,6 +20,7 @@
 #include "cql.hpp"
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
+#include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
@@ -35,6 +37,7 @@
 #include "store_manifest.hpp"
 #include "table_swap_guard.hpp"
 #include "users.hpp"
+#include "verify.hpp"
 
 namespace chunkdb {
 namespace {
@@ -43,6 +46,10 @@ constexpr std::size_t kMaxBootstrapBytes = 32768U;
 // A bootstrap file of that size and the fixed fields of its records.
 constexpr std::size_t kMaxMembershipBytes = 40960U;
 constexpr std::array<std::uint8_t, 4> kDecisionMagic{'C', 'K', 'R', 'G'};
+constexpr std::uint16_t kDecisionVersion = 2U;
+// The directory founds its group. Its stage is zero. The next kind belongs to a
+// server that joins one.
+constexpr std::uint8_t kCreateDecision = 1U;
 constexpr std::uint8_t kMembershipVersion = 6U;
 constexpr std::uint8_t kFounderOrigin = 1U;
 constexpr std::uint8_t kJoinedOrigin = 2U;
@@ -152,15 +159,52 @@ void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
     }
 }
 
+// What a member starts with. A bootstrap file leaves elections and synchronous
+// writes to later starts.
+ReplicationTermVote InitialTermVote(const ReplicationMembership& membership) {
+    const bool created = membership.founders.empty();
+    return {.term = 0U, .voted_for = {}, .participating = created, .synchronous = created};
+}
+
 std::vector<std::uint8_t> EncodeDecision(const StoreId& directory, const ReplicationMembership& membership) {
     std::vector<std::uint8_t> bytes(kDecisionMagic.begin(), kDecisionMagic.end());
-    WriteLe16(bytes, 1U);
-    WriteLe16(bytes, 0U);
+    WriteLe16(bytes, kDecisionVersion);
+    bytes.push_back(kCreateDecision);
+    bytes.push_back(0U);
     bytes.insert(bytes.end(), directory.begin(), directory.end());
-    const auto payload = EncodeReplicationMembership(membership);
+    const auto payload = EncodeReplicationMembership(membership, InitialTermVote(membership));
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     WriteLe32(bytes, Crc32(bytes));
     return bytes;
+}
+
+bool HasSettledCatalog(const std::optional<CatalogRevisionRecord>& catalog) {
+    return catalog && !catalog->in_progress && catalog->revision != std::numeric_limits<std::uint64_t>::max();
+}
+
+// A genesis needs a finished catalog revision that can still grow.
+void SettleCatalogBaseline(const std::filesystem::path& root) {
+    const auto before = ReadCatalogRevision(root);
+    if (HasSettledCatalog(before)) return;
+    const auto baseline = before && before->revision < std::numeric_limits<std::uint64_t>::max()
+        ? CatalogRevisionRecord{.epoch = before->epoch, .revision = before->revision + 1U, .digest = before->digest}
+        : CatalogRevisionRecord{.epoch = NewStoreId()};
+    AtomicWrite(root / kCatalogRevisionFileName, EncodeCatalogRevision(baseline), true, true);
+}
+
+// Everything that a genesis needs besides the digest of its files.
+void CheckReplicationSeed(const std::filesystem::path& root, const DataDirManifest& manifest,
+    const ReplicationMembership& requested) {
+    RequireSettledCut(root);
+    (void)ReplicationDirectoryLog::Read(root, manifest, std::nullopt);
+    auto prospective = manifest;
+    prospective.features.incompat |= kFeatureQuorumFailover;
+    prospective.replication_membership = requested;
+    prospective.replication_term_vote = InitialTermVote(requested);
+    (void)SerializeDataDirManifest(prospective);
+    if ((manifest.features.incompat & kFeatureCatalogRevision) == 0U || !HasSettledCatalog(ReadCatalogRevision(root)))
+        Bad("settle the catalog baseline with --print-replication-genesis before bootstrapping");
+    if (!ReadUsersFile(root)) Bad("the genesis needs a users file");
 }
 
 }  // namespace
@@ -362,34 +406,17 @@ std::string PrintReplicationGenesis(const std::filesystem::path& root, bool conv
     RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
     if ((manifest->features.incompat & kFeatureCatalogRevision) == 0U)
         Bad("new replication seeds require catalog_revision");
-    const auto before = ReadCatalogRevision(root);
     std::optional<ProcessLock> serving;
-    if (convert_shared_logs || !before || before->in_progress || before->revision == std::numeric_limits<std::uint64_t>::max())
+    if (convert_shared_logs || !HasSettledCatalog(ReadCatalogRevision(root)))
         serving.emplace(root, ProcessLock::Mode::kServingManaged);
     if (convert_shared_logs) ReplicationGenesis::ConvertSharedLogs(root, lock);
-    if (!before || before->in_progress || before->revision == std::numeric_limits<std::uint64_t>::max()) {
-        const auto baseline = before && before->revision < std::numeric_limits<std::uint64_t>::max()
-            ? CatalogRevisionRecord{.epoch = before->epoch, .revision = before->revision + 1U, .digest = before->digest}
-            : CatalogRevisionRecord{.epoch = NewStoreId()};
-        AtomicWrite(root / kCatalogRevisionFileName, EncodeCatalogRevision(baseline), true, true);
-    }
+    SettleCatalogBaseline(root);
     return ReplicationDigestHex(ReplicationGenesis::Digest(root, *manifest, false));
 }
 
 void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReplicationMembership& requested) {
-    RequireSettledCut(root);
-    (void)ReplicationDirectoryLog::Read(root, manifest, std::nullopt);
-    auto prospective = manifest;
-    prospective.features.incompat |= kFeatureQuorumFailover;
-    prospective.replication_membership = requested;
-    prospective.replication_term_vote = ReplicationTermVote{};
-    (void)SerializeDataDirManifest(prospective);
-    const auto catalog = ReadCatalogRevision(root);
-    if ((manifest.features.incompat & kFeatureCatalogRevision) == 0U || !catalog || catalog->in_progress ||
-            catalog->revision == std::numeric_limits<std::uint64_t>::max())
-        Bad("settle the catalog baseline with --print-replication-genesis before bootstrapping");
-    if (!ReadUsersFile(root)) Bad("the genesis needs a users file");
+    CheckReplicationSeed(root, manifest, requested);
     if (ReplicationGenesis::Digest(root, manifest, false) != requested.genesis)
         Bad("directory differs from the requested genesis cut");
 }
@@ -408,7 +435,7 @@ std::optional<ReplicationMembership> ReadReplicationDecision(
         return std::nullopt;
     }
     if (bytes->size() < 28U || !std::ranges::equal(kDecisionMagic, std::span(*bytes).first(4U)) ||
-        ReadLe16(*bytes, 4U) != 1U || ReadLe16(*bytes, 6U) != 0U)
+        ReadLe16(*bytes, 4U) != kDecisionVersion || (*bytes)[6U] != kCreateDecision || (*bytes)[7U] != 0U)
         Bad("invalid bootstrap decision header");
     const auto end = bytes->size() - 4U;
     if (ReadLe32(*bytes, end) != Crc32(bytes->data(), end)) Bad("bootstrap decision checksum");
@@ -420,7 +447,8 @@ std::optional<ReplicationMembership> ReadReplicationDecision(
     auto membership = DecodeReplicationMembership(std::span(*bytes).subspan(24U, end - 24U), &state);
     if (directory.replication_membership && *directory.replication_membership != membership)
         Bad("bootstrap decision differs from published membership");
-    if (state != ReplicationTermVote{} || directory.replication_term_vote.value_or(ReplicationTermVote{}) != state)
+    const auto initial = InitialTermVote(membership);
+    if (state != initial || directory.replication_term_vote.value_or(initial) != initial)
         Bad("term and vote require a retired bootstrap decision");
     return membership;
 }
@@ -452,6 +480,100 @@ void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirMa
     std::ranges::sort(journal.tables, {}, &FeatureActivationTarget::name);
     WriteFeatureActivationJournal(root, journal);
     CompleteFeatureActivationJournal(root, journal, &lock);
+}
+
+void RequireGroupTables(const std::filesystem::path& root, bool complete) {
+    const auto tables = root / "tables";
+    if (std::filesystem::symlink_status(tables).type() == std::filesystem::file_type::not_found) return;
+    for (const auto& entry : std::filesystem::directory_iterator(tables)) {
+        const auto name = entry.path().filename().string();
+        if (!IsValidTableName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
+        const auto table = ReadStoreManifest(entry.path());
+        if (!table) Bad("table '" + name + "' has no manifest");
+        if (table->follower)
+            Bad("table '" + name + "' is a follower, and a group has none; promote or drop it first");
+        // The position and the archive of a slot are local, so a new leader
+        // would not have them.
+        const auto slots = ReadFeedSlotRecords(entry.path(), table->store_id, table->geometry.dims);
+        if (slots && !slots->slots.empty()) Bad("drop the feed slots of table '" + name + "' first");
+        constexpr auto needed = kFeatureCommitGroups | kFeatureTableLineage;
+        if (complete && (table->features.incompat & needed) != needed)
+            Bad("table '" + name + "' lacks commit_groups or table_lineage");
+    }
+}
+
+void CheckGroupDirectory(const std::filesystem::path& root) {
+    const ProcessLock writer(root);
+    RequireGroupTables(root, false);
+    ReplicationGenesis::CheckFiles(root);
+    const auto tables = root / "tables";
+    if (std::filesystem::symlink_status(tables).type() == std::filesystem::file_type::not_found) return;
+    for (const auto& entry : std::filesystem::directory_iterator(tables)) {
+        const auto name = entry.path().filename().string();
+        if (!IsValidTableName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
+        std::ostringstream report;
+        if (VerifyTableDirectory(entry.path(), report).errors == 0U) continue;
+        // The first error is enough here. The tool lists all of them.
+        std::istringstream findings(report.str());
+        std::string finding;
+        while (std::getline(findings, finding) && !finding.starts_with("VERIFY error")) {}
+        throw std::runtime_error("table '" + name + "' is damaged, so its directory cannot become a group; check it with "
+            "chunkdb_verify: " + finding);
+    }
+}
+
+void SealReplicationGroup(const std::filesystem::path& root, const std::string& member, const std::string& endpoint) {
+    RequireNotBackupDirectory(root, AccessMode::kReadWrite);
+    const ProcessLock writer(root);
+    const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
+    const auto read_directory = [&] {
+        auto manifest = ReadDataDirManifest(root);
+        if (!manifest) Bad("a group needs an initialized directory");
+        RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
+        return std::move(*manifest);
+    };
+    auto manifest = read_directory();
+    const auto pending = ReadReplicationDecision(root, manifest);
+    if (!pending && manifest.replication_membership) return;
+    std::optional<ReplicationMembership> created;
+    if (!pending) {
+        if (const auto activation = ReadFeatureActivationJournal(root)) {
+            // A standalone start finishes every other one.
+            if (activation->feature != kFeatureQuorumFailover) Bad("finish the feature activation of this directory first");
+            CompleteFeatureActivationJournal(root, *activation, &writer);
+            manifest = read_directory();
+        }
+        // What can refuse the directory comes before the activation, which has no
+        // way back. The tables were read before, by CheckGroupDirectory.
+        RequireSettledCut(root);
+        if (!manifest.commit_owner) Bad("a group requires commit_groups");
+        RequireGroupTables(root, true);
+        ReplicationGenesis::CheckFiles(root);
+        SettleCatalogBaseline(root);
+        // Until the decision nothing keeps these random values, so a start after
+        // a crash draws new ones. No other directory has them.
+        created.emplace();
+        created->group = NewStoreId();
+        created->genesis = crypto::Sha256Of(created->group);  // Takes the room of the real one.
+        created->identity = NewStoreId();
+        created->local_member = member;
+        created->endpoint = endpoint;
+        CheckReplicationSeed(root, manifest, *created);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_CREATE_BEFORE_ACTIVATION_ONCE");
+        if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U) {
+            ActivateReplicationGroup(root, manifest, writer);
+            manifest = read_directory();
+        }
+        // A standalone server does not open a table in the middle of this. So it
+        // comes after the activation, from where only the next call goes on.
+        ReplicationGenesis::ConvertSharedLogs(root, writer);
+        created->genesis = ReplicationGenesis::Digest(root, manifest, false);
+    }
+    (void)AdmitReplicationMembership(root, manifest, created, pending);
+    const auto& membership = manifest.replication_membership.value();
+    LogMessage(LogLevel::kInfo, LogComponent::kStore, "replication group created",
+        {{"group_id", StoreIdHex(membership.group)}, {"member", membership.local_member},
+            {"endpoint", membership.endpoint}, {"genesis", ReplicationDigestHex(membership.genesis)}});
 }
 
 void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManifest& expected,
@@ -532,7 +654,7 @@ AdmittedReplicationMembership AdmitReplicationMembership(
     if (publish) {
         auto replacement = manifest;
         replacement.replication_membership = selected;
-        replacement.replication_term_vote = ReplicationTermVote{};
+        replacement.replication_term_vote = InitialTermVote(*selected);
         const auto manifest_bytes = SerializeDataDirManifest(replacement);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE");
         AtomicWrite(DataDirManifestPath(root), manifest_bytes, true, true, nullptr, nullptr, false, {},
@@ -947,6 +1069,21 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
     }
     map.AppendTo(reply);
     return term;
+}
+
+void AppendReplicationProbe(std::string& reply, const ReplicationGroup& group, std::uint32_t features) {
+    const auto& membership = group.membership.value();
+    const auto status = group.election ? std::optional{group.election->Status()} : std::nullopt;
+    ReplyMap map;
+    map.Text("state", "member");
+    map.Text("member_id", membership.local_member);
+    map.Text("endpoint", membership.endpoint);
+    map.Text("group_id", StoreIdHex(membership.group));
+    map.Text("genesis", ReplicationDigestHex(membership.genesis));
+    map.Text("leader_id", status ? status->leader : std::string{});
+    map.Text("leader_endpoint", status ? status->leader_endpoint : std::string{});
+    map.Number("features", features);
+    map.AppendTo(reply);
 }
 
 }  // namespace chunkdb

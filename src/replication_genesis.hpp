@@ -41,6 +41,9 @@ struct ReplicationMetadataCut {
 class ReplicationGenesis {
   public:
     static void ConvertSharedLogs(const std::filesystem::path& root, const ProcessLock& writer);
+    // Throws for an entry that no genesis can hold, or that this process cannot
+    // open. A table may still have its shared log.
+    static void CheckFiles(const std::filesystem::path& root);
     [[nodiscard]] static crypto::Sha256Digest Digest(const std::filesystem::path& root,
         const DataDirManifest& manifest, bool sync);
     // Stream the per-file checks from the same pass as the bootstrap digest.

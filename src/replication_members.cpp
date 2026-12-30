@@ -282,6 +282,11 @@ GroupMembers GroupMembers::Final(std::uint64_t at) const {
     return result;
 }
 
+std::string EndpointKey(const std::string& endpoint) {
+    const auto [host, port] = CheckEndpoint(endpoint);
+    return host + ':' + std::to_string(port);
+}
+
 void CheckGroupMembers(const GroupMembers& group) { Check(group); }
 
 Bytes EncodeMemberRecord(const MemberRecord& member) {

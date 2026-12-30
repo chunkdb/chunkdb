@@ -79,6 +79,9 @@ struct GroupMembers {
     friend bool operator==(const GroupMembers&, const GroupMembers&) = default;
 };
 
+// An endpoint in the form in which two of them are compared. Throws
+// std::invalid_argument for one that no member can have.
+[[nodiscard]] std::string EndpointKey(const std::string& endpoint);
 // Throws std::invalid_argument unless the members can form a group.
 void CheckGroupMembers(const GroupMembers& group);
 

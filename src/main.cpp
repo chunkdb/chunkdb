@@ -6,14 +6,18 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -29,6 +33,7 @@
 #include "server_socket.hpp"
 #include "server_tls.hpp"
 #include "audit_log.hpp"
+#include "chunk_store_internal.hpp"
 #include "crypto.hpp"
 #include "decimal.hpp"
 #include "scram.hpp"
@@ -36,9 +41,12 @@
 #include "replication_group.hpp"
 #include "replication_election.hpp"
 #include "replication_peer_secret.hpp"
+#include "replication_push.hpp"
 #include "replication_receiver.hpp"
+#include "replication_startup.hpp"
 #include "replication_writes.hpp"
 #include "user_registry.hpp"
+#include "users.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "chunkdb/uri.hpp"
 
@@ -65,6 +73,116 @@ void OnHangup(int) {
 }
 #endif
 
+// With `hangups`, SIGHUP reloads the TLS certificate and reopens the audit log.
+// Without either it keeps its default action, ending the server as before.
+void HandleSignals([[maybe_unused]] bool hangups) {
+    std::signal(SIGINT, OnSignal);
+    std::signal(SIGTERM, OnSignal);
+#ifndef _WIN32
+    // A write to a connection the peer has reset raises SIGPIPE, whose
+    // default action ends the process. Errors are handled per connection.
+    std::signal(SIGPIPE, SIG_IGN);
+    if (hangups) std::signal(SIGHUP, OnHangup);
+#endif
+}
+
+// Serves until a signal, or until `ended` says so.
+void Serve(chunkdb::ChunkServer& server, const std::shared_ptr<chunkdb::AuditLog>& audit, bool tls_enabled,
+    const std::function<bool()>& ended) {
+    const std::jthread signal_watcher([&](std::stop_token served) {
+        std::uint64_t hangups = 0;
+        while (!served.stop_requested() && !g_shutdown_requested.load() && !ended()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (const auto seen = g_hangups.load(); seen != hangups) {
+                hangups = seen;
+                if (tls_enabled) {
+                    try {
+                        server.ReloadTls();
+                    } catch (const std::exception&) {
+                        // ReloadTls logged why; the current certificate stays.
+                    }
+                }
+                if (audit != nullptr) {
+                    try {
+                        audit->Reopen();
+                        chunkdb::LogMessage(chunkdb::LogLevel::kInfo, chunkdb::LogComponent::kServer,
+                                            "audit log reopened", {{"path", audit->path().string()}});
+                    } catch (const std::exception& error) {
+                        chunkdb::LogMessage(chunkdb::LogLevel::kError, chunkdb::LogComponent::kServer,
+                                            "failed to reopen the audit log; writing to the previous file",
+                                            {{"path", audit->path().string()}, {"error", error.what()}});
+                    }
+                }
+            }
+        }
+        server.Stop();
+    });
+    server.Run();
+}
+
+// Answers the listed peers and the first administrator while there is no group.
+// True once this server may create it, and false after a signal. `config` then has
+// the port that --port 0 found, because the peers know it.
+bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, const std::filesystem::path& root,
+    chunkdb::ServerConfig& config, chunkdb::EngineConfig engine_config,
+    const std::optional<chunkdb::FirstAdministrator>& administrator,
+    const chunkdb::ReplicationPeerCredentials& credentials, const std::shared_ptr<ssl_ctx_st>& tls) {
+    const chunkdb::ReplicationWaitingRoom room(root);
+    // Another process could have used the directory until now.
+    const auto directory = chunkdb::InspectReplicationDirectory(root);
+    if (directory.membership) throw std::runtime_error("this directory became a member of a group during the start");
+    chunkdb::CheckReplicationStartup(request, directory);
+    const auto waiting = std::make_shared<chunkdb::ReplicationWaiting>(request, directory.tables);
+    std::array<std::uint8_t, 32> secret{};
+    std::ranges::copy(chunkdb::crypto::RandomBytes(secret.size()), secret.begin());
+    auto users = chunkdb::ReadUsersFile(root);
+    if (!users && administrator) users = chunkdb::FirstUsers(administrator->first, administrator->second, secret);
+    if (!users) {
+        users.emplace();
+        users->secret = secret;
+    }
+    engine_config.users = std::make_shared<chunkdb::UserRegistry>(std::move(*users));
+    engine_config.waiting = waiting;
+    engine_config.backup_dir.clear();
+    chunkdb::CatalogConfig empty;
+    empty.data_dir = room.path();
+    empty.maintenance_workers = 1U;
+    const auto audit = engine_config.audit;
+    const auto engine = std::make_shared<chunkdb::CommandEngine>(std::move(engine_config),
+        std::make_shared<chunkdb::TableCatalog>(std::move(empty)));
+    chunkdb::ChunkServer server(config, engine, tls);
+    bool create = false;
+    std::exception_ptr failure;
+    std::atomic<bool> chosen{false};
+    {
+        const std::jthread chooser([&](std::stop_token stop) {
+            try {
+                create = waiting->AwaitCreate([&](const std::string& endpoint, std::stop_token asked) {
+                    return chunkdb::ProbeReplicationPeer(endpoint, credentials, std::move(asked));
+                }, stop);
+            } catch (const std::exception&) {
+                failure = std::current_exception();
+            }
+            chosen.store(true);
+        });
+        Serve(server, audit, config.tls_enabled, [&] { return chosen.load(); });
+    }
+    if (g_shutdown_requested.load()) return false;
+    if (failure) std::rethrow_exception(failure);
+    config.port = server.port();
+    return create;
+}
+
+std::vector<std::string> SplitList(const std::string& text) {
+    std::vector<std::string> items;
+    for (std::size_t start = 0U; start <= text.size();) {
+        const auto end = std::min(text.find(',', start), text.size());
+        if (end == start) throw std::invalid_argument("--replication-peers has an empty endpoint");
+        items.push_back(text.substr(start, end - start));
+        start = end + 1U;
+    }
+    return items;
+}
 
 void PrintUsage() {
     std::cout
@@ -137,11 +255,21 @@ void PrintUsage() {
         << "  --data-dir <path>\n"
         << "  --print-replication-genesis\n"
         << "      Settle the catalog baseline, print the stopped directory's genesis SHA-256 and exit.\n"
+        << "  --replication-member <id> --replication-endpoint <chunks://host:port/>\n"
+        << "      This server in its replication group, and where the others and clients reach it.\n"
+        << "  --replication-create\n"
+        << "      Make the data directory a new group with this server as its only member. With\n"
+        << "      --replication-peers only if no listed server has a group and all of them answer.\n"
+        << "  --replication-peers <uri,uri,...>\n"
+        << "      Where to look for the group; this server can be in the list.\n"
+        << "  --replication-group <id>\n"
+        << "      Accept no other group, and create none.\n"
+        << "  --replication-peer-secret-file <path> [--replication-peer-ca-file <path>]\n"
+        << "      The members of a group share the secret in the first line.\n"
         << "  --replication-bootstrap <path> --replication-member <id>\n"
         << "      Bootstrap fenced group membership from a checked offline copy.\n"
         << "  --replication-elections <off|on>\n"
-        << "  --replication-peer-secret-file <path> [--replication-peer-ca-file <path>]\n"
-        << "      Elect a leader. The members of a group share the secret in the first line.\n"
+        << "      Elect a leader in a bootstrapped group.\n"
         << "  --replication-sync-writes <off|on>\n"
         << "      Take writes on the elected leader and acknowledge them once a majority has them durable. Permanent.\n"
         << "  --replication-quorum-timeout-ms <ms>\n"
@@ -200,7 +328,7 @@ int main(int argc, char** argv) {
         chunkdb::StoreConfig store_config;
         chunkdb::WalArchiveConfig wal_archive;
         std::filesystem::path replication_bootstrap;
-        std::string replication_member;
+        chunkdb::ReplicationStartupRequest replication;
         chunkdb::ReplicationPeerCredentials peer_credentials;
         std::string peer_secret_file;
         bool elections = false;
@@ -369,8 +497,19 @@ int main(int argc, char** argv) {
                 replication_bootstrap = require_value("--replication-bootstrap");
                 if (replication_bootstrap.empty()) throw std::invalid_argument("--replication-bootstrap must not be empty");
             } else if (arg == "--replication-member") {
-                replication_member = require_value("--replication-member");
-                if (replication_member.empty()) throw std::invalid_argument("--replication-member must not be empty");
+                replication.member = require_value("--replication-member");
+                if (replication.member.empty()) throw std::invalid_argument("--replication-member must not be empty");
+            } else if (arg == "--replication-endpoint") {
+                replication.endpoint = require_value("--replication-endpoint");
+                if (replication.endpoint.empty()) throw std::invalid_argument("--replication-endpoint must not be empty");
+            } else if (arg == "--replication-peers") {
+                replication.peers = SplitList(require_value("--replication-peers"));
+            } else if (arg == "--replication-create") {
+                replication.create = true;
+            } else if (arg == "--replication-group") {
+                replication.group = chunkdb::ParseEpochHex(require_value("--replication-group"));
+                if (!replication.group || *replication.group == chunkdb::StoreId{})
+                    throw std::invalid_argument("--replication-group takes a group ID of 32 lowercase hexadecimal digits");
             } else if (arg == "--replication-elections") {
                 const auto mode = require_value("--replication-elections");
                 if (mode != "on" && mode != "off")
@@ -477,22 +616,15 @@ int main(int argc, char** argv) {
         engine_config.require_auth = auth_mode == "scram";
         if (sync_writes && !elections)
             throw std::invalid_argument("--replication-sync-writes on requires --replication-elections on");
-        if (elections) {
-            if (print_replication_genesis || peer_secret_file.empty())
-                throw std::invalid_argument(
-                    "elections require --replication-peer-secret-file and exclude --print-replication-genesis");
-            peer_credentials.secret = std::make_shared<const chunkdb::PeerSecret>(peer_secret_file);
-            engine_config.peer_secret = peer_credentials.secret;
-        } else if (!peer_secret_file.empty() || !peer_credentials.ca_file.empty()) {
+        if (elections && print_replication_genesis)
             throw std::invalid_argument(
-                "--replication-peer-secret-file and --replication-peer-ca-file require --replication-elections on");
-        }
+                "elections require --replication-peer-secret-file and exclude --print-replication-genesis");
         if (convert_shared_logs && !print_replication_genesis)
             throw std::invalid_argument("--convert-shared-durability-log requires --print-replication-genesis");
         if (convert_shared_logs && store_config.access_mode == chunkdb::AccessMode::kReadOnly)
             throw std::invalid_argument("--convert-shared-durability-log requires write access");
         if (print_replication_genesis) {
-            if (!replication_bootstrap.empty() || !replication_member.empty())
+            if (!replication_bootstrap.empty() || replication.given())
                 throw std::invalid_argument("print the replication genesis before specifying bootstrap flags");
             chunkdb::SetLogSink([](const std::string& line) { std::cerr << line << '\n'; });
             const auto digest = chunkdb::PrintReplicationGenesis(store_config.data_dir, convert_shared_logs);
@@ -501,7 +633,7 @@ int main(int argc, char** argv) {
         }
         // The first administrator, used only when the data directory has no
         // users yet.
-        std::optional<std::pair<std::string, chunkdb::scram::Verifier>> first_admin;
+        std::optional<chunkdb::FirstAdministrator> first_admin;
         const bool read_only = store_config.access_mode == chunkdb::AccessMode::kReadOnly;
         if (read_only && engine_config.require_auth &&
             !std::filesystem::exists(store_config.data_dir / chunkdb::kUsersFileName)) {
@@ -578,6 +710,56 @@ int main(int argc, char** argv) {
             (server_config.tls_cert_path.empty() || server_config.tls_key_path.empty())) {
             throw std::invalid_argument(
                 "TLS is enabled (chunks://) but --tls-cert/--tls-key are missing; set both flags to readable PEM certificate and private key files");
+        }
+
+        const auto with_directory_hint = [&](const auto& open) {
+            try {
+                return open();
+            } catch (const std::exception& error) {
+                const std::string detail(error.what());
+                const auto hint = read_only
+                    ? "; --read-only opens an initialized data directory or a completed backup, and a directory that "
+                      "needs recovery only after a start without --read-only"
+                    : "; check --data-dir and its mount/permissions; new data needs a writable empty directory, and existing data must use this storage format";
+                throw std::runtime_error(detail + hint);
+            }
+        };
+        // Without a bootstrap file the directory itself says that it is a member,
+        // and then it has elections and synchronous writes.
+        chunkdb::ReplicationDirectoryState group_directory;
+        if (!replication_bootstrap.empty()) {
+            if (!replication.endpoint.empty() || !replication.peers.empty() || replication.create || replication.group)
+                throw std::invalid_argument("--replication-bootstrap takes only --replication-member beside it");
+        } else if (read_only) {
+            if (replication.given()) throw std::invalid_argument("a member of a replication group needs write access");
+        } else {
+            group_directory = with_directory_hint(
+                [&] { return chunkdb::InspectReplicationDirectory(store_config.data_dir); });
+            chunkdb::CheckReplicationStartup(replication, group_directory);
+        }
+        const bool enter_group = !group_directory.membership && replication_bootstrap.empty() && replication.given();
+        if (enter_group || group_directory.created()) {
+            if (peer_secret_file.empty())
+                throw std::invalid_argument("a member of a replication group needs --replication-peer-secret-file");
+            if (wal_archive.enabled())
+                throw std::invalid_argument("a member of a replication group cannot archive its WAL; start it without "
+                    "--archive-dir and --archive-command");
+            elections = true;
+            sync_writes = true;
+        }
+        if (enter_group && replication.create && !group_directory.users && !first_admin)
+            throw std::invalid_argument("--replication-create needs the first administrator, because this directory has "
+                "no users: set --admin-user and --admin-password-file, or CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD");
+        if (elections) {
+            if (peer_secret_file.empty())
+                throw std::invalid_argument(
+                    "elections require --replication-peer-secret-file and exclude --print-replication-genesis");
+            peer_credentials.secret = std::make_shared<const chunkdb::PeerSecret>(peer_secret_file);
+            engine_config.peer_secret = peer_credentials.secret;
+        } else if (!peer_secret_file.empty() || !peer_credentials.ca_file.empty()) {
+            throw std::invalid_argument(
+                "--replication-peer-secret-file and --replication-peer-ca-file require --replication-elections on, or a "
+                "server that is or becomes a member of a replication group");
         }
 
         std::string build_type = "unknown";
@@ -667,8 +849,10 @@ int main(int argc, char** argv) {
         catalog_config.request_id_window = std::chrono::milliseconds(request_id_window_ms);
         catalog_config.request_id_max_bytes = request_id_max_bytes;
         catalog_config.wal_archive = wal_archive;
-        catalog_config.replication_bootstrap = std::move(replication_bootstrap);
-        catalog_config.replication_member = std::move(replication_member);
+        if (!replication_bootstrap.empty()) {
+            catalog_config.replication_bootstrap = std::move(replication_bootstrap);
+            catalog_config.replication_member = replication.member;
+        }
         if (elections) catalog_config.replication_elections = std::make_shared<chunkdb::ReplicationElectionOptions>();
         if (sync_writes)
             catalog_config.replication_sync_writes = std::make_shared<const chunkdb::ReplicationWriteOptions>(write_options);
@@ -682,19 +866,32 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("managed replication requires a server built with TLS");
 #endif
         };
-        std::shared_ptr<chunkdb::TableCatalog> catalog;
-        try {
-            catalog = std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config));
-        } catch (const std::exception& error) {
-            const std::string detail(error.what());
-            const auto hint = read_only
-                ? "; --read-only opens an initialized data directory or a completed backup, and a directory that "
-                  "needs recovery only after a start without --read-only"
-                : "; check --data-dir and its mount/permissions; new data needs a writable empty directory, and existing data must use this storage format";
-            throw std::runtime_error(detail + hint);
-        }
         engine_config.server_version = version;
         engine_config.max_line_bytes = server_config.max_line_bytes;
+        if (enter_group || group_directory.unfinished) {
+            // Before the directory changes, as for every other member.
+            catalog_config.replication_transport_check();
+            // From here to the end one set of handlers. The default action would
+            // miss a signal between two servers as the first process of a container.
+            HandleSignals(true);
+            if (enter_group && !chunkdb::OtherReplicationPeers(replication).empty()) {
+                if (audit_log_path.has_value()) engine_config.audit = std::make_shared<chunkdb::AuditLog>(*audit_log_path);
+                if (!AwaitReplicationGroup(replication, store_config.data_dir, server_config, engine_config, first_admin,
+                        peer_credentials, prepared_tls))
+                    return 0;
+            }
+#ifndef _WIN32
+            if (chunkdb::ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TERMINATE_BEFORE_REPLICATION_CREATE_ONCE"))
+                (void)std::raise(SIGTERM);
+#endif
+            if (g_shutdown_requested.load()) return 0;
+            // It runs to its end or a crash, and either leaves a directory that the
+            // next start takes.
+            chunkdb::CreateReplicationGroup(catalog_config, first_admin, replication);
+            if (g_shutdown_requested.load()) return 0;
+        }
+        const auto catalog = with_directory_hint(
+            [&] { return std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config)); });
         if (engine_config.require_auth) {
             const auto secret_bytes = chunkdb::crypto::RandomBytes(32);
             std::array<std::uint8_t, 32> secret{};
@@ -703,30 +900,15 @@ int main(int argc, char** argv) {
                 std::make_shared<chunkdb::UserRegistry>(store_config.data_dir, std::move(first_admin), secret,
                     catalog->access_mode() == chunkdb::AccessMode::kReadOnly);
         }
-        if (audit_log_path.has_value()) {
+        if (audit_log_path.has_value() && !engine_config.audit) {
             engine_config.audit = std::make_shared<chunkdb::AuditLog>(*audit_log_path);
         }
         const auto audit = engine_config.audit;
         auto engine = std::make_shared<chunkdb::CommandEngine>(engine_config, catalog);
         chunkdb::ChunkServer server(server_config, engine, std::move(prepared_tls));
 
-        std::signal(SIGINT, OnSignal);
-        std::signal(SIGTERM, OnSignal);
-#ifndef _WIN32
-        // A write to a connection the peer has reset raises SIGPIPE, whose
-        // default action ends the process. Errors are handled per connection.
-        std::signal(SIGPIPE, SIG_IGN);
-#endif
-
         const bool tls_enabled = server_config.tls_enabled;
-#ifndef _WIN32
-        // SIGHUP reloads the TLS certificate and reopens the audit log.
-        // Without either it keeps its default action, ending the server as
-        // before.
-        if (tls_enabled || audit != nullptr) {
-            std::signal(SIGHUP, OnHangup);
-        }
-#endif
+        HandleSignals(tls_enabled || audit != nullptr);
         std::atomic<bool> install_failed{false};
         std::vector<std::jthread> election_workers;
         auto* const replicated_writes = elections ? catalog->replication_group()->writes.get() : nullptr;
@@ -745,46 +927,9 @@ int main(int argc, char** argv) {
                         throw;
                     }
                 });
-        std::thread signal_watcher([&server, audit, tls_enabled, replicated_writes]() {
-            std::uint64_t hangups = 0;
-            // A member that cannot store or apply a committed write is out of
-            // the group. A restart applies its log again.
-            while (!g_shutdown_requested.load() && !(replicated_writes && replicated_writes->Failed())) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                if (const auto seen = g_hangups.load(); seen != hangups) {
-                    hangups = seen;
-                    if (tls_enabled) {
-                        try {
-                            server.ReloadTls();
-                        } catch (const std::exception&) {
-                            // ReloadTls logged why; the current certificate stays.
-                        }
-                    }
-                    if (audit != nullptr) {
-                        try {
-                            audit->Reopen();
-                            chunkdb::LogMessage(chunkdb::LogLevel::kInfo, chunkdb::LogComponent::kServer,
-                                                "audit log reopened", {{"path", audit->path().string()}});
-                        } catch (const std::exception& error) {
-                            chunkdb::LogMessage(chunkdb::LogLevel::kError, chunkdb::LogComponent::kServer,
-                                                "failed to reopen the audit log; writing to the previous file",
-                                                {{"path", audit->path().string()}, {"error", error.what()}});
-                        }
-                    }
-                }
-            }
-            server.Stop();
-        });
-
-        try {
-            server.Run();
-        } catch (...) {
-            g_shutdown_requested.store(true);
-            signal_watcher.join();
-            throw;
-        }
-        g_shutdown_requested.store(true);
-        signal_watcher.join();
+        // A member that cannot store or apply a committed write is out of the group. A
+        // restart applies its log again.
+        Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); });
         for (auto& worker : election_workers) worker.request_stop();
         election_workers.clear();
         return install_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;

@@ -1,0 +1,3 @@
+- Create a replication group with one start: `--replication-create` turns a new, used or restored data directory into a group of one with elections and synchronous writes, without a genesis digest or a bootstrap file. With `--replication-peers` it first asks the listed servers, so no second group appears beside an existing one. (#485)
+- Write control characters in server log values as `\x` and two hexadecimal digits, so that a value cannot start a new log line. (#485)
+- A server that waits for its replication group reports the state `waiting` with a reason in `SHOW REPLICATION GROUP` and in the HELLO reply. (#485)
