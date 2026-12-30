@@ -374,7 +374,7 @@ ReplicationJoin::Step ReplicationJoin::Ask(std::span<const ReplicationProbeAnswe
         const auto answer = ask_(endpoint, request, stop);
         switch (answer.state) {
             case Join::kAdmitted: {
-                Admit(request, answer);
+                Admit(request, answer, endpoint);
                 Step result;
                 result.admitted = true;
                 return result;
@@ -401,7 +401,8 @@ ReplicationJoin::Step ReplicationJoin::Ask(std::span<const ReplicationProbeAnswe
     return step("no_leader", "the replication group " + found.group + " has no leader that answers");
 }
 
-void ReplicationJoin::Admit(const ReplicationJoinRequest& request, const ReplicationJoinAnswer& answer) {
+void ReplicationJoin::Admit(const ReplicationJoinRequest& request, const ReplicationJoinAnswer& answer,
+    const std::string& endpoint) {
     const auto group = ParseEpochHex(answer.group);
     const auto genesis = std::string_view(answer.genesis);
     const auto first = ParseEpochHex(genesis.substr(0U, 32U));
@@ -418,6 +419,7 @@ void ReplicationJoin::Admit(const ReplicationJoinRequest& request, const Replica
     membership.endpoint = next.self.endpoint;
     membership.joined = true;
     membership.admitted = answer.admitted;
+    membership.admitted_by = endpoint;
     auto manifest = ParseDataDirManifest(answer.manifest);
     RequireOpenableFeatures(manifest.features, AccessMode::kReadWrite);
     constexpr auto kNeeded = kFeatureCommitGroups | kFeatureCatalogRevision;
@@ -563,6 +565,7 @@ ReplicationWaitingRoom::ReplicationWaitingRoom(const std::filesystem::path& root
     RequirePlainPath(path_.parent_path(), true);
     // Left by a crash. A removal does not follow a link.
     std::filesystem::remove_all(path_);
+    RemoveUnpublishedDecision(root_);
     std::filesystem::create_directory(path_);
 }
 
@@ -577,6 +580,11 @@ ReplicationWaitingRoom::~ReplicationWaitingRoom() {
 void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstAdministrator>& administrator,
     const ReplicationStartupRequest& request) {
     const auto root = standalone.data_dir;
+    if (std::filesystem::is_directory(root)) {
+        RequireNotBackupDirectory(root, AccessMode::kReadWrite);
+        const ProcessLock writer(root);
+        RemoveUnpublishedDecision(root);
+    }
     if (!Activated(root)) {
         standalone.replication_bootstrap.clear();
         standalone.replication_member.clear();
