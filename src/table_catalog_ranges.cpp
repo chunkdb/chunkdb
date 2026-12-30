@@ -25,6 +25,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "cluster_report.hpp"
 #include "commit_owner_bootstrap.hpp"
 #include "durability_io.hpp"
 #include "feature_flags.hpp"
@@ -36,7 +37,6 @@
 #include "range_route.hpp"
 #include "range_store.hpp"
 #include "replication_group.hpp"
-#include "replication_metrics.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "statement_control.hpp"
@@ -152,10 +152,7 @@ void TableCatalog::CreateCluster(const std::string& name, bool if_not_exists) {
     if (!IsValidTableName(name)) throw std::invalid_argument("a group has a name with the syntax of a table name");
     GroupRecord own;
     own.name = name;
-    // The voters first, because a client begins with the first one.
-    for (const bool voter : {true, false})
-        for (const auto& member : ViewReplicationGroup(*replication_group_).members.members)
-            if (member.voter == voter) own.endpoints.push_back(member.endpoint);
+    own.endpoints = MemberEndpoints(*replication_group_);
     const auto id = NewStoreId();
     (void)ChangeParts([&](const RangeRecords& records) {
         return MakeCluster(records, id, replication_group_->membership.group, own, if_not_exists);
@@ -169,6 +166,32 @@ void TableCatalog::CreateRangeMap(const std::string& map, std::uint8_t dims, boo
         if (records.cluster) RequireOwnRanges(records);
         return AddRangeMap(records, map, dims, if_not_exists);
     });
+}
+
+bool TableCatalog::RefreshOwnEndpoints() {
+    if (!replication_group_ || !managed_writes_) return false;
+    // As every statement, so that no directory is installed meanwhile.
+    const std::shared_lock publication(replication_group_->publication, std::try_to_lock);
+    const auto term = publication && !replication_group_->recovery_required ? replication_group_->writes->ServingTerm() : 0U;
+    if (term == 0U) return false;
+    const auto group = replication_group_->membership.group;
+    const auto endpoints = MemberEndpoints(*replication_group_);
+    const auto stale = [&](const RangeRecords& records) {
+        const auto own = records.groups.find(group);
+        return own != records.groups.end() && own->second.endpoints != endpoints;
+    };
+    // Mostly there is nothing to do, and then no statement waits for this one.
+    if (const auto records = OwnCluster(); !records || !stale(*records)) return false;
+    bool changed = false;
+    ChangeDirectory(CatalogChange::kParts, term, [&] {
+        changed = ChangeParts([&](const RangeRecords& records) -> std::optional<RangeRecords> {
+            if (!records.cluster || records.cluster->group != group || !stale(records)) return std::nullopt;
+            auto next = records;
+            next.groups.at(group).endpoints = endpoints;
+            return next;
+        });
+    });
+    return changed;
 }
 
 std::shared_ptr<const RangeRecords> TableCatalog::OwnCluster() const {

@@ -404,7 +404,7 @@ class Parser {
             while (at_ < line_.size() && !IsHorizontalSpace(line_[at_])) ++at_;
             const auto field = line_.substr(start, at_ - start);
             if (parsed_user != nullptr) *parsed_user = field;
-            if (field != kPeerLogin && (field.empty() || !IsWordStart(field.front()) ||
+            if (field != kPeerLogin && field != kClusterLogin && (field.empty() || !IsWordStart(field.front()) ||
                 !std::all_of(field.begin() + 1, field.end(), IsWordPart)))
                 Fail(start + 1U, "expected a user name followed by whitespace and $1");
             result.user.emplace(field);
@@ -1927,6 +1927,10 @@ class Parser {
             if (Peek().kind != TokenKind::kWord && Peek().kind != TokenKind::kText)
                 Fail(Peek().column, "expected a feature name");
             return EnableFeature{.name = Take().text};
+        }
+        if (Accept("cluster")) {
+            Expect("probe");
+            return ClusterProbe{};
         }
         if (Accept("replication")) {
             constexpr auto limit = std::numeric_limits<std::uint64_t>::max();

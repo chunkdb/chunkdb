@@ -100,7 +100,7 @@ std::string_view ErrorFieldOf(std::string_view response, std::string_view key) {
 
 // Whether a login of this name can succeed somewhere.
 bool NamesALogin(std::string_view name) noexcept {
-    return IsValidUserName(name) || name == cql::kPeerLogin;
+    return IsValidUserName(name) || name == cql::kPeerLogin || name == cql::kClusterLogin;
 }
 
 void CloseAtAuthFailureLimit(SessionState& session, std::string& response) {
@@ -373,9 +373,11 @@ struct PendingLogin {
     // The user takes only bound logins and this one is not: it fails like a
     // wrong password, so the reply does not tell that the user exists.
     bool unbound_refused = false;
-    // A member of the replication group, against the peer secret. It has no
-    // `identity`.
+    // A member of the replication group, against the peer secret, or another group of
+    // the cluster. It has no `identity`.
     bool peer = false;
+    // Against the cluster secret.
+    bool cluster = false;
     // It began on a server without the users of its group. Such a login fails with one
     // reply, whatever the name and the password are, and shows nothing of a limit.
     bool early = false;
@@ -636,7 +638,7 @@ std::string CommandEngine::ExecutePlanned(
     if (continuation) continuation->reset();
     // Before the gate below: an installation can bring what the statement
     // waits for, and it waits for every holder.
-    if (BeginsWithAfter(line) && session.greeted && !PeerConnection(session)) [[unlikely]]
+    if (BeginsWithAfter(line) && session.greeted && !PeerConnection(session) && !ClusterConnection(session)) [[unlikely]]
         return ExecuteAfter(session, line, parameters, continuation, reserve_reply, backup_stream);
     std::shared_lock<BackupMaintenanceGate> publication;
     // An install that waits for a long statement holds new ones back. Behind
@@ -851,7 +853,7 @@ std::string CommandEngine::LostReplicationWatchReply(bool user_dropped) {
 }
 
 std::string CommandEngine::LostUserReply(SessionState& session) const {
-    if (!config_.require_auth || !session.greeted || session.peer_login) return {};
+    if (!config_.require_auth || !session.greeted || session.peer_login || session.cluster_login) return {};
     // One atomic load while the users are unchanged; after a change, the
     // published view, never the registry lock a change holds while it syncs.
     const std::uint64_t generation = config_.users->Generation();
@@ -1007,7 +1009,7 @@ std::string CommandEngine::AuthFailureKey(
     if (session.remote_address.empty() || config_.max_auth_failures_per_ip == 0) return {};
     auto key = SourceAddressKey(session.remote_address);
     // No address has a space, and no user has this name of a member.
-    if (early) key.append(" ").append(user == cql::kPeerLogin ? user : known ? "users" : "others");
+    if (early) key.append(" ").append(user == cql::kPeerLogin || user == cql::kClusterLogin ? user : known ? "users" : "others");
     return key;
 }
 
@@ -1138,6 +1140,9 @@ std::string CommandEngine::RecordAuthFailure(SessionState& session, const Pendin
             "the login is bound to another TLS connection than the one this server sees: something between the "
             "client and the server ends TLS",
             {{"reason", "channel_binding"}})
+        : login.cluster
+        ? Protocol::Error("AUTH_FAILED", "this server does not accept the cluster secret; compare the files that "
+            "--cluster-secret-file names on both servers")
         : login.peer
         ? Protocol::Error("AUTH_FAILED", "this server does not accept the peer secret; compare the files that "
             "--replication-peer-secret-file names on both servers")
@@ -1216,7 +1221,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanPayloadWithSyntaxCache(
                 .reject_response = ExpectedHelloReply(), .frame_count = 0U};
         return PayloadRequest{};
     }
-    const bool after = Protocol::CommandEquals(name, "AFTER") && !PeerConnection(session);
+    const bool after = Protocol::CommandEquals(name, "AFTER") && !PeerConnection(session) && !ClusterConnection(session);
     auto request = after ? PlanAfter(session, line, block_syntax_budget)
                          : PlanParameters(session, line, block_syntax_budget);
     if (session.transaction != nullptr && session.transaction->request) [[unlikely]] {
@@ -1304,7 +1309,7 @@ std::optional<CommandEngine::PayloadRequest> CommandEngine::TryPlanPayload(Sessi
     // member of the group sends nothing that names a table.
     std::shared_lock<BackupMaintenanceGate> publication;
     if (const auto* group = catalog_->replication_group();
-            group && session.greeted && !PeerConnection(session) && cql::MayHaveParameters(line)) {
+            group && session.greeted && !PeerConnection(session) && !ClusterConnection(session) && cql::MayHaveParameters(line)) {
         publication = std::shared_lock(group->publication, std::try_to_lock);
         if (!publication) return std::nullopt;
     }
@@ -1518,7 +1523,9 @@ std::string CommandEngine::HandleHello(
     if (parameters.size() != hello.parameters || parameters.empty() || !parameters[0].has_value())
         return Protocol::Error("PROTOCOL", "HELLO 3 USER is followed by the SCRAM client-first message as $1");
     const std::string user(*hello.user);
-    const bool peer = user == cql::kPeerLogin;
+    const bool cluster = user == cql::kClusterLogin;
+    // Another server, which is no user.
+    const bool peer = cluster || user == cql::kPeerLogin;
     // Before the look at the users, which a first copy replaces before it ends this.
     const bool early = WithoutGroupUsers();
     // A reply about a ban would tell which names this server has, so the login of a user
@@ -1541,7 +1548,12 @@ std::string CommandEngine::HandleHello(
     }
     // The members of a group dial a server that left it for another directory again
     // and again. That is no failed login, or their address would be banned here.
-    if (peer && config_.peer_secret == nullptr) {
+    if (cluster && config_.cluster_secret == nullptr) {
+        return Protocol::Error("INVALID_ARGUMENT",
+            "this server takes no login of another group, because it runs without --cluster-secret-file",
+            {{"reason", "no_cluster_secret"}});
+    }
+    if (peer && !cluster && config_.peer_secret == nullptr) {
         return Protocol::Error("INVALID_ARGUMENT",
             "this server takes no login of a group member, because it is in no replication group",
             {{"reason", "replication_fenced"}});
@@ -1549,14 +1561,17 @@ std::string CommandEngine::HandleHello(
     if (peer && !bound) {
         return Protocol::Error(
             "AUTH_REQUIRED",
-            "a member of a replication group binds its login to the TLS connection; nothing between the members may "
-            "end TLS",
+            "a server of the group or the cluster binds its login to the TLS connection; nothing between the servers "
+            "may end TLS",
             {{"reason", "channel_binding"}});
     }
     std::optional<UserAuthenticationSnapshot> found;
     std::vector<scram::Verifier> verifiers;
     if (peer) {
-        verifiers = config_.peer_secret->Accepted();
+        verifiers = (cluster ? config_.cluster_secret : config_.peer_secret)->Accepted();
+        if (verifiers.empty() && cluster)
+            return Protocol::Error("INTERNAL", "this server cannot read its cluster secret; its log has the cause",
+                {{"reason", "cluster_secret"}});
         if (verifiers.empty())
             return Protocol::Error("INTERNAL", "this server cannot read its peer secret; its log has the cause",
                 {{"reason", "peer_secret"}});
@@ -1576,6 +1591,7 @@ std::string CommandEngine::HandleHello(
         .options = std::move(options),
         .unbound_refused = !bound && found.has_value() && found->requires_channel_binding,
         .peer = peer,
+        .cluster = cluster,
         .early = early,
         .failure_key = AuthFailureKey(session, user, known, early),
     });
@@ -1623,7 +1639,8 @@ std::string CommandEngine::HandleAuth(
         auto reply = HelloReply(session, *server_final);
         RecordAuthSuccess(session, pending->user, pending->failure_key);
         session.user = pending->user;
-        session.peer_login = true;
+        session.peer_login = !pending->cluster;
+        session.cluster_login = pending->cluster;
         session.greeted = true;
         return reply;
     }
@@ -1660,7 +1677,7 @@ std::string CommandEngine::HandleAuth(
 
 std::optional<std::string> CommandEngine::AdmitUserStatement(SessionState& session, std::string_view line) const {
     // A member of the group is no user and has no limits.
-    if (!session.greeted || !config_.require_auth || session.peer_login) return std::nullopt;
+    if (!session.greeted || !config_.require_auth || session.peer_login || session.cluster_login) return std::nullopt;
     const auto verb = TakeRequestWord(line);
     if (Protocol::CommandEquals(verb, "CANCEL") || Protocol::CommandEquals(verb, "KILL") ||
         Protocol::CommandEquals(verb, "ROLLBACK")) return std::nullopt;
@@ -1846,7 +1863,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     }
     if (cluster) {
         Protocol::AppendBulk(reply, "cluster");
-        AppendClusterHello(reply, *cluster);
+        AppendClusterHello(reply, *cluster, *catalog_->replication_group());
     }
     return reply;
 }

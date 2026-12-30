@@ -45,6 +45,7 @@
 #include "replication_group.hpp"
 #include "replication_election.hpp"
 #include "replication_peer_secret.hpp"
+#include "cluster_link.hpp"
 #include "replication_push.hpp"
 #include "replication_receiver.hpp"
 #include "replication_startup.hpp"
@@ -346,6 +347,9 @@ void PrintUsage() {
         << "      Accept no other group, and create none.\n"
         << "  --replication-peer-secret-file <path> [--replication-peer-ca-file <path>]\n"
         << "      The members of a group share the secret in the first line.\n"
+        << "  --cluster-secret-file <path> [--cluster-ca-file <path>]\n"
+        << "      The groups of a cluster share the secret in the first line. It is another one than\n"
+        << "      that of the group.\n"
         << "  --replication-quorum-timeout-ms <ms>\n"
         << "      The longest wait of a write for its chunks, and then for the majority (default 5000).\n"
         << "  --replication-handover-ms <ms>\n"
@@ -405,6 +409,8 @@ int main(int argc, char** argv) {
         chunkdb::ReplicationStartupRequest replication;
         chunkdb::ReplicationPeerCredentials peer_credentials;
         std::string peer_secret_file;
+        std::string cluster_secret_file;
+        std::string cluster_ca_file;
         chunkdb::ReplicationOptions replication_options;
         std::chrono::milliseconds handover{5000};
         std::optional<bool> shared_durability_log_for_new_tables;
@@ -594,6 +600,12 @@ int main(int argc, char** argv) {
             } else if (arg == "--replication-peer-ca-file") {
                 peer_credentials.ca_file = require_value("--replication-peer-ca-file");
                 if (peer_credentials.ca_file.empty()) throw std::invalid_argument("--replication-peer-ca-file must not be empty");
+            } else if (arg == "--cluster-secret-file") {
+                cluster_secret_file = require_value("--cluster-secret-file");
+                if (cluster_secret_file.empty()) throw std::invalid_argument("--cluster-secret-file must not be empty");
+            } else if (arg == "--cluster-ca-file") {
+                cluster_ca_file = require_value("--cluster-ca-file");
+                if (cluster_ca_file.empty()) throw std::invalid_argument("--cluster-ca-file must not be empty");
             } else if (arg == "--read-only") {
                 store_config.access_mode = chunkdb::AccessMode::kReadOnly;
             } else if (arg == "--shared-durability-log") {
@@ -802,12 +814,25 @@ int main(int argc, char** argv) {
                     "--archive-dir and --archive-command");
             peer_credentials.secret = std::make_shared<const chunkdb::PeerSecret>(peer_secret_file);
             engine_config.peer_secret = peer_credentials.secret;
+            if (!cluster_secret_file.empty()) {
+                const auto secret = std::make_shared<const chunkdb::PeerSecret>(cluster_secret_file, chunkdb::PeerSecret::Kind::kCluster);
+                // Whoever has the secret of the group can join it and read all of its data.
+                if (secret->SharesLineWith(*peer_credentials.secret))
+                    throw std::invalid_argument("--cluster-secret-file and --replication-peer-secret-file have the same "
+                        "secret; the groups of a cluster need one of their own");
+                engine_config.cluster_secret = secret;
+            } else if (!cluster_ca_file.empty()) {
+                throw std::invalid_argument("--cluster-ca-file needs --cluster-secret-file");
+            }
         } else if (!peer_secret_file.empty() || !peer_credentials.ca_file.empty()) {
             throw std::invalid_argument(
                 "--replication-peer-secret-file and --replication-peer-ca-file belong to a member of a replication group, "
                 "and this directory is none; a new member also needs --replication-member and --replication-endpoint, with "
                 "--replication-create or --replication-peers");
         }
+        if (!grouped && (!cluster_secret_file.empty() || !cluster_ca_file.empty()))
+            throw std::invalid_argument("--cluster-secret-file and --cluster-ca-file belong to a member of a replication "
+                "group, and this server is none");
         if (enter_group && replication.create && !group_directory.users && !first_admin)
             throw std::invalid_argument("--replication-create needs the first administrator, because this directory has "
                 "no users: set --admin-user and --admin-password-file, or CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD");
@@ -984,6 +1009,7 @@ int main(int argc, char** argv) {
         HandleSignals(tls_enabled || audit != nullptr);
         std::atomic<bool> install_failed{false};
         std::vector<std::jthread> election_workers;
+        std::jthread cluster_worker;
         auto* const replicated_writes = grouped ? catalog->replication_group()->writes.get() : nullptr;
         if (replicated_writes) {
             replicated_writes->Start();
@@ -1000,6 +1026,7 @@ int main(int argc, char** argv) {
                         throw;
                     }
                 }, replication.peers);
+            cluster_worker = chunkdb::StartClusterWorker(*catalog);
         }
         const auto* const group = catalog->replication_group();
         const auto report = [&] {
@@ -1018,6 +1045,8 @@ int main(int argc, char** argv) {
             before_stop.run = [&](std::stop_token stop) { replicated_writes->LeaveLeadership(handover, std::move(stop)); };
         }
         Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); }, report, before_stop);
+        // First, because a change that it began still needs the other members.
+        cluster_worker = {};
         for (auto& worker : election_workers) worker.request_stop();
         election_workers.clear();
         return install_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;

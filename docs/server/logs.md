@@ -26,7 +26,7 @@ These events are recorded:
 
 | `event` | When |
 |---|---|
-| `login` | A login succeeds or fails. The user `chunkdb.peer` is another member of the replication group. |
+| `login` | A login succeeds or fails. The user `chunkdb.peer` is another member of the replication group, and `chunkdb.cluster` is another group of the cluster. |
 | `create_table`, `alter_table`, `drop_table`, `recover_table` | Schema statements and RECOVER TABLE; ALTER TABLE ... RENAME TO names both tables as `a,b`. |
 | `create_index`, `drop_index` | Secondary index definition changes. |
 | `promote_table`, `compact_tombstones` | PROMOTE TABLE and COMPACT TOMBSTONES. |

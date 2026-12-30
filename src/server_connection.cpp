@@ -585,8 +585,10 @@ void ChunkServer::DispatchClient(std::shared_ptr<ServerConnection>& connection) 
             // members of a replication group would then take this one for
             // dead, so they have their own workers from their login on. Each
             // has few connections with one request at a time, and the bound is
-            // not theirs.
-            if (engine_->PeerConnection(connection->session) && DispatchPeerLocked(connection)) {
+            // not theirs. The same holds for the other groups of a cluster.
+            auto* const link = engine_->PeerConnection(connection->session) ? &peer_workers_
+                : engine_->ClusterConnection(connection->session) ? &cluster_workers_ : nullptr;
+            if (link && DispatchLinkLocked(*link, connection)) {
                 connection.reset();
                 return;
             }

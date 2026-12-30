@@ -210,6 +210,58 @@ void AMemberIsNoUser() {
     assert(events.find("invalid_user_name") == std::string::npos && events.find("unknown_user") == std::string::npos);
 }
 
+// The leader of another group of the cluster has a secret and a name of its own.
+void AnotherGroupIsNoUser() {
+    Cluster group;
+    const auto path = group.temp.path() / "secret";
+    const auto cluster = group.temp.path() / "cluster-secret";
+    WriteSecret(path, Lines(kSecret));
+    WriteSecret(cluster, Lines(kNext));
+    EngineConfig config;
+    config.users = std::make_shared<UserRegistry>(group.Path(0U), std::nullopt, std::array<std::uint8_t, 32>{}, true);
+    config.peer_secret = std::make_shared<const PeerSecret>(path.string());
+    config.cluster_secret = std::make_shared<const PeerSecret>(cluster.string(), PeerSecret::Kind::kCluster);
+    config.auth_failure_delay_ms = 0U;
+    assert(!config.cluster_secret->SharesLineWith(*config.peer_secret));
+    WriteSecret(cluster, Lines("one-more-secret-of-it", kSecret));
+    assert(config.cluster_secret->SharesLineWith(*config.peer_secret));
+    WriteSecret(cluster, Lines(kNext));
+
+    const std::string name(cql::kClusterLogin);
+    CommandEngine engine(config, group.catalogs[0]);
+    SessionState other;
+    assert(LogIn(engine, other, name, kNext).starts_with('%'));
+    assert(other.cluster_login && !other.peer_login && CommandEngine::ClusterConnection(other) && !CommandEngine::PeerConnection(other));
+    assert(engine.Execute(other, "PING\r\n") == "+PONG\r\n");
+    const auto probe = engine.Execute(other, "CLUSTER PROBE\r\n");
+    ExpectPart(probe, "$8\r\ngroup_id\r\n$32\r\n" + StoreIdHex(group.Group(0U).membership.group) + "\r\n");
+    ExpectPart(probe, "$5\r\nleads\r\n#f\r\n");
+    for (const auto* line : {"SHOW TABLES", "SHOW CLUSTER", "SHOW REPLICATION GROUP", "GET BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = 5",
+             "REPLICATION PROBE", "BACKUP TO 'copy'"})
+        ExpectPart(engine.Execute(other, std::string(line) + "\r\n"), "reason=peer_connection");
+
+    // Neither a member nor a user takes the place of another group.
+    SessionState member;
+    assert(LogIn(engine, member, std::string(cql::kPeerLogin), kSecret).starts_with('%'));
+    ExpectPart(engine.Execute(member, "CLUSTER PROBE\r\n"), "reason=peer_connection");
+    SessionState admin;
+    assert(LogIn(engine, admin, "admin", "secret").starts_with('%'));
+    ExpectPart(engine.Execute(admin, "CLUSTER PROBE\r\n"), "AUTH_FAILED reason=cluster_required");
+    const auto refused = [&](CommandEngine& at, const std::string& user, std::string_view secret, bool bound, std::string_view part) {
+        SessionState session;
+        ExpectPart(LogIn(at, session, user, secret, bound), part);
+        assert(!session.greeted && !session.cluster_login && !session.peer_login);
+    };
+    refused(engine, name, kSecret, true, "does not accept the cluster secret");
+    refused(engine, std::string(cql::kPeerLogin), kNext, true, "does not accept the peer secret");
+    refused(engine, name, kNext, false, "reason=channel_binding");
+    std::filesystem::remove(cluster);
+    refused(engine, name, kNext, true, "INTERNAL reason=cluster_secret");
+    config.cluster_secret.reset();
+    CommandEngine without(config, group.catalogs[1]);
+    refused(without, name, kNext, true, "INVALID_ARGUMENT reason=no_cluster_secret");
+}
+
 // A member of the group that only its later log entries name.
 MemberRecord Newcomer(std::uint8_t last, std::uint64_t admitted) {
     MemberRecord member;
@@ -472,6 +524,7 @@ void EveryVoterReportsItsVersion() {
 int main() {
     TheSecretIsReadAtEachLogin();
     AMemberIsNoUser();
+    AnotherGroupIsNoUser();
     AVoterElectsAMemberItsLogDoesNotName();
     AnIntroductionCountsInNoQuorum();
     AnIntroductionEndsWithTheCommittedLog();

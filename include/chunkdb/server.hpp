@@ -172,11 +172,19 @@ class ChunkServer {
     std::thread index_build_worker_;
     // Requests of the other members of a replication group. Writers that wait
     // for a quorum can hold every ordinary worker, and those requests are what
-    // the quorum needs. They start with the first such request, and
-    // admission shares the pending client mutex.
-    std::condition_variable peers_cv_;
-    std::deque<PendingClient> pending_peers_{};
-    std::vector<std::thread> peer_workers_;
+    // the quorum needs. Those of other groups of the cluster have workers of their own,
+    // so that no group holds up the quorum of another one. The workers start with the
+    // first such request, and admission shares the pending client mutex.
+    struct LinkWorkers {
+        std::size_t limit = 0U;
+        std::condition_variable ready{};
+        std::deque<PendingClient> pending{};
+        std::vector<std::thread> threads{};
+    };
+    // A large append, the heartbeats beside it, and pieces of a directory
+    // copy with their metadata can be on their way at once.
+    LinkWorkers peer_workers_{.limit = 4U};
+    LinkWorkers cluster_workers_{.limit = 2U};
     // Under pending_clients_mutex_: workers holding no connection, and
     // whether a dispatch was refused since the last pop.
     std::size_t free_workers_ = 0U;
@@ -209,9 +217,9 @@ class ChunkServer {
     void WorkerLoop(std::size_t worker_index);
     template <bool Measure, bool Spin> void RunWorker(std::size_t worker_index);
     void IndexBuildWorkerLoop(WorkerState& worker);
-    void PeerWorkerLoop(WorkerState& worker);
-    // Hands the request to a peer worker; under pending_clients_mutex_.
-    [[nodiscard]] bool DispatchPeerLocked(const std::shared_ptr<ServerConnection>& connection);
+    void LinkWorkerLoop(LinkWorkers& workers, WorkerState& worker);
+    // Hands the request to one of these workers; under pending_clients_mutex_.
+    [[nodiscard]] bool DispatchLinkLocked(LinkWorkers& workers, const std::shared_ptr<ServerConnection>& connection);
 
     template <bool Measure = false, bool Spin = false>
     bool HandleClient(const std::shared_ptr<ServerConnection>& connection, WorkerState& worker,

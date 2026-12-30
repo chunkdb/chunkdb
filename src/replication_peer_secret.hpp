@@ -11,9 +11,10 @@
 
 namespace chunkdb {
 
-// The secret that all members of a replication group share. A member logs in at
-// another one with it, under the name cql::kPeerLogin, which is no user. So a
-// member can prove itself to one whose log does not name it yet.
+// A secret by which servers know each other. The members of a replication group share
+// one: a member logs in at another one with it, under the name cql::kPeerLogin, which is
+// no user, so it can prove itself to one whose log does not name it yet. The groups of a
+// cluster share another one for the name cql::kClusterLogin.
 //
 // The first line of the file is sent and accepted, the second one only
 // accepted. The file is read again at each login, so a new secret needs no
@@ -22,11 +23,12 @@ namespace chunkdb {
 class PeerSecret {
   public:
     static constexpr std::size_t kMinBytes = 16U;
+    enum class Kind : std::uint8_t { kGroup, kCluster };
 
     // Reads the file once, so that a bad one stops the start. Throws
     // std::invalid_argument for a file that is missing, open to others or has
     // a short line.
-    explicit PeerSecret(std::string path);
+    explicit PeerSecret(std::string path, Kind kind = Kind::kGroup);
     PeerSecret(const PeerSecret&) = delete;
     PeerSecret& operator=(const PeerSecret&) = delete;
 
@@ -41,11 +43,14 @@ class PeerSecret {
     // from member to member. The text says nothing about the line to whoever lacks
     // `key`. With the key guesses can be tested, so it must be a secret itself.
     [[nodiscard]] std::vector<std::string> Digests(std::span<const std::uint8_t> key) const;
+    // Whether the files have a line in common now. Throws like the constructor.
+    [[nodiscard]] bool SharesLineWith(const PeerSecret& other) const;
 
   private:
     [[nodiscard]] std::vector<std::string> Lines() const;
 
     const std::string path_;
+    const Kind kind_;
     // The verifiers of the lines that the last login found. Deriving one takes
     // thousands of hashes.
     mutable std::mutex mutex_;

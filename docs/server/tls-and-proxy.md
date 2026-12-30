@@ -18,7 +18,7 @@ To load the files at once, run [RELOAD TLS](../reference/server/tls.md) or, on L
 - The server watches regular files only. For a pipe or another special file, and on Windows for a path that is not UTF-8, it logs one warning, and only RELOAD TLS or a restart takes a renewed pair.
 - A file system that hangs, such as a network mount without its server, holds up only the watching. The server goes on with its certificate and stops as usual, at most one second later. RELOAD TLS and SIGHUP read the files themselves, so one of them that is waiting for such a mount delays the stop until the mount answers.
 - `--tls-min-version` and the paths themselves change only with a restart.
-- A member of a replication group reads its `--replication-peer-secret-file` at each login of a member and its `--replication-peer-ca-file` for each new connection to one. Both need no reload.
+- A member of a replication group reads its `--replication-peer-secret-file` at each login of a member and its `--replication-peer-ca-file` for each new connection to one. The same holds for `--cluster-secret-file`, `--cluster-ca-file` and the other groups of a cluster. None of them needs a reload.
 
 ## PROXY protocol
 

@@ -243,8 +243,10 @@ void ChunkServer::JoinWorkers() {
     if (auto io = FeedIoHandle()) io->Stop();
     if (auto io = IdleIoHandle()) io->Stop();
     if (index_build_worker_.joinable()) index_build_worker_.join();
-    for (auto& worker : peer_workers_) worker.join();
-    peer_workers_.clear();
+    for (auto* const workers : {&peer_workers_, &cluster_workers_}) {
+        for (auto& thread : workers->threads) thread.join();
+        workers->threads.clear();
+    }
     for (std::size_t index = 0U; index < workers_.size(); ++index) {
         auto& worker = workers_[index];
         if (worker.joinable()) {
@@ -588,7 +590,8 @@ bool ChunkServer::StopRunning() {
         hook->Run(FeedDeliveryTestHook::Point::kAfterRunningStopPublication, was_running ? 1U : 0U);
     pending_clients_cv_.notify_all();
     index_build_cv_.notify_one();
-    peers_cv_.notify_all();
+    peer_workers_.ready.notify_all();
+    cluster_workers_.ready.notify_all();
     std::vector<std::shared_ptr<StatementControl>> statements;
     {
         std::lock_guard lock(connections_mutex_);
@@ -647,7 +650,8 @@ void ChunkServer::Stop() {
         // Tracked statements retain their connection until the transport
         // claims queued cancellation or the running worker returns it.
         pending_clients_.clear();
-        pending_peers_.clear();
+        peer_workers_.pending.clear();
+        cluster_workers_.pending.clear();
         PublishWorkerAvailabilityLocked();
     }
 
@@ -698,33 +702,31 @@ void ChunkServer::IndexBuildWorkerLoop(WorkerState& worker) {
     }
 }
 
-bool ChunkServer::DispatchPeerLocked(const std::shared_ptr<ServerConnection>& connection) {
-    // A large append, the heartbeats beside it, and pieces of a directory
-    // copy with their metadata can be on their way at once.
-    constexpr std::size_t kPeerWorkers = 4U;
+bool ChunkServer::DispatchLinkLocked(LinkWorkers& workers, const std::shared_ptr<ServerConnection>& connection) {
     try {
-        while (peer_workers_.size() < kPeerWorkers)
-            peer_workers_.emplace_back([this, worker = std::make_shared<WorkerState>()] { PeerWorkerLoop(*worker); });
+        while (workers.threads.size() < workers.limit)
+            workers.threads.emplace_back(
+                [this, &workers, worker = std::make_shared<WorkerState>()] { LinkWorkerLoop(workers, *worker); });
     } catch (const std::system_error& error) {
-        LogMessage(LogLevel::kWarn, LogComponent::kServer, "a worker for replication peers did not start",
+        LogMessage(LogLevel::kWarn, LogComponent::kServer, "a worker for requests of other servers did not start",
             {{"error", error.what()}});
-        if (peer_workers_.empty()) return false;
+        if (workers.threads.empty()) return false;
     }
-    pending_peers_.push_back({.resumed = connection, .statement = connection->record->statement});
+    workers.pending.push_back({.resumed = connection, .statement = connection->record->statement});
     connection->worker_queued = true;
-    peers_cv_.notify_one();
+    workers.ready.notify_one();
     return true;
 }
 
-void ChunkServer::PeerWorkerLoop(WorkerState& worker) {
+void ChunkServer::LinkWorkerLoop(LinkWorkers& workers, WorkerState& worker) {
     for (;;) {
         PendingClient client;
         {
             std::unique_lock lock(pending_clients_mutex_);
-            peers_cv_.wait(lock, [&] { return !running_.load() || !pending_peers_.empty(); });
-            if (pending_peers_.empty()) return;
-            client = std::move(pending_peers_.front());
-            pending_peers_.pop_front();
+            workers.ready.wait(lock, [&] { return !running_.load() || !workers.pending.empty(); });
+            if (workers.pending.empty()) return;
+            client = std::move(workers.pending.front());
+            workers.pending.pop_front();
         }
         // A queued stop belongs to the I/O thread, as for ordinary workers.
         if (client.statement->Start() && !HandleClient(client.resumed, worker, /*keep_connection=*/false))

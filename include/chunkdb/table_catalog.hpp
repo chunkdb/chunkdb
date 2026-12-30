@@ -991,6 +991,9 @@ class TableCatalog {
     // CREATE CLUSTER and CREATE RANGE MAP, inside ChangeDirectory with kParts on the leader.
     void CreateCluster(const std::string& name, bool if_not_exists);
     void CreateRangeMap(const std::string& map, std::uint8_t dims, bool if_not_exists);
+    // On the leader: brings the endpoints in the group's own record up to date after a
+    // change of its members. Whether there was something to do. For a thread of its own.
+    bool RefreshOwnEndpoints();
     // The records of the cluster that this group belongs to. Null without one, and for a
     // restored group, which has those of the group that it is a copy of.
     [[nodiscard]] std::shared_ptr<const RangeRecords> OwnCluster() const;

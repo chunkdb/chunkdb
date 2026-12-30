@@ -272,6 +272,7 @@ endif()
 add_executable(chunkdb_server
     src/main.cpp
     src/chunk_connection.cpp
+    src/cluster_link.cpp
     src/replication_receiver.cpp
     src/server.cpp
     src/server_socket.cpp
@@ -1565,6 +1566,23 @@ if(CHUNKDB_BUILD_TESTS)
         add_test(NAME replication_reads_server COMMAND chunkdb_replication_reads_server_test)
         set_tests_properties(replication_reads_server PROPERTIES TIMEOUT 300)
 
+        add_executable(chunkdb_cluster_link_test
+            tests/cluster_link_tests.cpp
+            src/cluster_link.cpp src/chunk_connection.cpp
+            src/server.cpp src/server_socket.cpp src/server_tls.cpp
+            src/server_poller.cpp
+            src/server_idle.cpp src/server_feed.cpp src/server_connection.cpp src/proxy_protocol.cpp
+        )
+        target_link_libraries(chunkdb_cluster_link_test PRIVATE chunkdb_core)
+        target_include_directories(chunkdb_cluster_link_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(WIN32)
+            target_link_libraries(chunkdb_cluster_link_test PRIVATE ws2_32)
+        endif()
+        target_link_libraries(chunkdb_cluster_link_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+        target_compile_definitions(chunkdb_cluster_link_test PRIVATE CHUNKDB_WITH_OPENSSL=1)
+        add_test(NAME cluster_link COMMAND chunkdb_cluster_link_test)
+        set_tests_properties(cluster_link PROPERTIES TIMEOUT 300 LABELS "smoke")
+
         add_executable(chunkdb_group_server_test
             tests/group_server_tests.cpp
             src/server.cpp src/server_socket.cpp src/server_tls.cpp
@@ -2138,7 +2156,7 @@ if(CHUNKDB_BUILD_TESTS)
     )
     if(TARGET chunkdb_server_tls_error_queue_test)
         list(APPEND CHUNKDB_TEST_TARGETS chunkdb_server_tls_error_queue_test chunkdb_server_channel_binding_test
-            chunkdb_replication_reads_server_test chunkdb_group_server_test)
+            chunkdb_replication_reads_server_test chunkdb_cluster_link_test chunkdb_group_server_test)
     endif()
     list(SORT CHUNKDB_TEST_TARGETS)
     if(MSVC)

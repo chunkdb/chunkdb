@@ -12,7 +12,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 
 | Code | Meaning | Specific `reason` values and fields |
 | --- | --- | --- |
-| AUTH_FAILED | A login or peer admission failed. | `channel_binding`, `stale_login`, `no_group_users`, `auth_failure_limit`, `peer_mismatch`, `peer_required`, `member_removed` |
+| AUTH_FAILED | A login or peer admission failed. | `channel_binding`, `stale_login`, `no_group_users`, `auth_failure_limit`, `peer_mismatch`, `peer_required`, `cluster_required`, `member_removed` |
 | AUTH_REQUIRED | The connection has no valid login. | `channel_binding`, `user_dropped`, `auth_failure_limit` |
 | BUSY | A shared resource is full or in use. | `reply_budget`, `closing_reply_budget`, `input_budget`, `request_line_budget`, `handshake_limit`, `index_build_capacity`, `index_changed`, `index_resource`, `large_chunk_cache_full`, `peer_introductions`, `range_frozen` with `range`, `read_wait_budget`, `replication_install`, `slot_worker_limit` with `table`, `user_admission_memory` |
 | CANCELLED | The statement was stopped before it applied. | `connection_killed`; always `applied=false` |
@@ -67,7 +67,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | [Restore](../reference/server/backup-and-restore.md) and [backup stream](backup-stream.md) | `backup_invalid`, `split_transactions`, `backup_stream_pipeline` |
 | [Replication group](replication-group.md) | `replication_fenced`, `replication_offset`, `peer_connection`, `duplicate_peer`, `peer_introductions`, `not_leader`, `stale_term`, `no_quorum`, `membership_pending`, `configuration_changed`, `unknown_member`, `invalid_membership`, `would_lose_quorum`, `leader_removal`, `transfer_failed`, `member_alive`, `no_replacement`, `ambiguous_replacement`, `learner_behind`, `member_feature`, `log_exhausted`, `entry_too_large`, `index_build_in_progress`, and `index_build_failed` with `member` |
 | [Sharded tables](../reference/tables/range-statements.md#refusals) | `cross_range`, `range_not_here`, `range_required`, `range_busy`, `range_limit`, `table_id_required`, `other_table`, `unknown_map`, `other_map`, `sharded_table`, `not_sharded`, `table_dropped`, `owner_required`, `definition_required` and `other_definition` with `definition` and `key`, and `range_moved` with `range`, `next` and, after a split, `axis` and `at` |
-| [Clusters](../reference/server/cluster.md#refusals) | `cluster_exists`, `no_cluster`, `map_exists`, `unknown_map`, and `not_map_group` with `map_group` and `endpoints` |
+| [Clusters](../reference/server/cluster.md#refusals) | `cluster_exists`, `no_cluster`, `map_exists`, `unknown_map`, `no_cluster_secret`, and `not_map_group` with `map_group` and `endpoints` |
 | [Read positions](read-positions.md) | `position_group`, `position_version`, `position_unknown`, `position_invalid`, `position_in_transaction` |
 | [Parameters](parameters.md) | `statement_parameter_limit` |
 

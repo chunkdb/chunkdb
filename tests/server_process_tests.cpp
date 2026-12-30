@@ -1125,6 +1125,7 @@ void TestReplicationPeerAdmission(const std::string& binary) {
     const std::string_view no_member = "belong to a member of a replication group, and this directory is none";
     refuse_start({"--replication-peer-secret-file", secret.string()}, no_member);
     refuse_start({"--replication-peer-ca-file", cert.string()}, no_member);
+    refuse_start({"--cluster-secret-file", secret.string()}, "belong to a member of a replication group, and this server is none");
     // B never starts, so A leads nothing.
     const auto genesis = replication_test::SettleTestSeed(data);
     const auto a = replication_test::TestMember("a", true, "chunks://127.0.0.1:1/");
@@ -1137,6 +1138,8 @@ void TestReplicationPeerAdmission(const std::string& binary) {
     (void)WritePeerSecret(dir.path(), "too-short\n");
     refuse_start({}, "has a line of fewer than 16 bytes");
     (void)WritePeerSecret(dir.path());
+    refuse_start({"--cluster-secret-file", secret.string()}, "have the same secret");
+    refuse_start({"--cluster-ca-file", cert.string()}, "--cluster-ca-file needs --cluster-secret-file");
     const auto admit_as = [&](Client& peer, const ReplicationMembership& sender, const MemberRecord& self) {
         const auto hello = PeerHelloStatement(sender, self);
         const auto& record = hello.parameter.value();

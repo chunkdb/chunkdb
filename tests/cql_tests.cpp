@@ -1331,6 +1331,8 @@ void TestClusterStatements() {
     ExpectError("CREATE RANGE MAP terrain DIMENSIONS 1", "a map has 2 or 3 dimensions");
     ExpectError("CREATE RANGE MAP terrain DIMENSIONS 4", "a number of dimensions");
     (void)Get<cql::ShowCluster>("SHOW CLUSTER");
+    (void)Get<cql::ClusterProbe>("CLUSTER PROBE");
+    ExpectError("CLUSTER", "PROBE");
     const auto named = Get<cql::ShowRangeMap>("SHOW RANGE MAP terrain");
     assert(named.map == "terrain" && named.table.empty());
     const auto table = Get<cql::ShowRangeMap>("SHOW RANGE MAP FOR world");
@@ -1347,10 +1349,11 @@ void TestHelloOptions() {
     assert(hello.options.size() == 4U && hello.options[0].name == "client_name");
     assert(std::get<Text>(hello.options[0].value).value == "a b");
     assert(std::get<Integer>(hello.options[1].value).magnitude == 0U);
-    // A member of a replication group has the only name with a dot.
+    // Only other servers have a name with a dot.
+    assert(ParseHello("HELLO 3 USER chunkdb.cluster $1").user == kClusterLogin);
     assert(ParseHello("HELLO 3 USER chunkdb.peer $1").user == kPeerLogin);
     for (const auto line : {"HELLO 3 WITH x=$2", "HELLO 3 WITH x=$1,y=$1", "HELLO 3 USER admin $2", "HELLO 3 WITH x=",
-             "HELLO 3 USER chunkdb.peers $1", "HELLO 3 USER chunkdb.peer$1", "HELLO 3 USER a.b $1"}) {
+             "HELLO 3 USER chunkdb.peers $1", "HELLO 3 USER chunkdb.clusters $1", "HELLO 3 USER chunkdb.peer$1", "HELLO 3 USER a.b $1"}) {
         bool rejected = false;
         try { (void)ParseHello(line); } catch (const ParseError&) { rejected = true; }
         assert(rejected);

@@ -1541,6 +1541,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ShowStatus>(statement) ||
            std::holds_alternative<cql::ShowReplicationGroup>(statement) ||
            std::holds_alternative<cql::ShowCluster>(statement) || std::holds_alternative<cql::ShowRangeMap>(statement) ||
+           std::holds_alternative<cql::ClusterProbe>(statement) ||
            std::holds_alternative<cql::AlterReplicationGroup>(statement) ||
            std::holds_alternative<cql::ReplicationRpc>(statement) ||
            std::holds_alternative<cql::ReplicationHello>(statement) ||
@@ -1560,6 +1561,17 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ReplicationProbe>(statement) || std::holds_alternative<cql::ReplicationJoin>(statement) ||
            std::holds_alternative<cql::ReplicationRpc>(statement) || std::holds_alternative<cql::ReplicationPrepare>(statement) ||
            std::holds_alternative<cql::ReplicationFetch>(statement);
+}
+
+// What the leader of another group runs.
+[[nodiscard]] bool ClusterStatement(const cql::Statement& statement) {
+    return std::holds_alternative<cql::Ping>(statement) || std::holds_alternative<cql::ClusterProbe>(statement);
+}
+
+// A connection between servers runs only its own statements.
+[[nodiscard]] bool Reserved(const SessionState& session, const cql::Statement& statement) {
+    return (CommandEngine::PeerConnection(session) && !PeerStatement(statement)) ||
+           (CommandEngine::ClusterConnection(session) && !ClusterStatement(statement));
 }
 
 // What a server runs that has no replication group yet, and what a user can run on
@@ -2070,6 +2082,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::ShowStatus&) { info.verb = "SHOW STATUS"; },
             [&](const cql::ShowReplicationGroup&) { info.verb = "SHOW REPLICATION GROUP"; },
             [&](const cql::ShowCluster&) { info.verb = "SHOW CLUSTER"; },
+            [&](const cql::ClusterProbe&) { info.verb = "CLUSTER PROBE"; },
             [&](const cql::ShowRangeMap& show) { info.verb = "SHOW RANGE MAP"; info.table = show.table; },
             [&](const cql::CreateCluster&) { info.verb = "CREATE CLUSTER"; info.audit_event = "create_cluster"; },
             [&](const cql::CreateRangeMap&) { info.verb = "CREATE RANGE MAP"; info.audit_event = "create_range_map"; },
@@ -2598,6 +2611,7 @@ std::string CommandEngine::DescribeSharded(SessionState& session, const std::str
 std::string CommandEngine::RangeMapReply(SessionState& session, std::string map, const std::string& table) const {
     const auto records = catalog_->Ranges();
     const bool every = HasServerRight(session, ServerRight::kMonitor) || HasAdminOnEveryTable(CurrentUser(session));
+    const auto readable = [&](const std::string& name) { return every || RightOnTable(session, name, /*read=*/true).has_value(); };
     if (!table.empty()) {
         if (!every) RequireRight(session, table, Right::kRead);
         const auto found = records->tables.find(table);
@@ -2607,7 +2621,7 @@ std::string CommandEngine::RangeMapReply(SessionState& session, std::string map,
         }
         map = found->second.map;
     } else if (!every && std::ranges::none_of(records->tables, [&](const auto& item) {
-                   return item.second.map == map && RightOnTable(session, item.first, /*read=*/true).has_value();
+                   return item.second.map == map && readable(item.first);
                })) {
         // As for a map that does not exist: names do not leak.
         throw TableArgumentError("unknown_map", "this group does not know the map '" + map + "'");
@@ -2619,7 +2633,8 @@ std::string CommandEngine::RangeMapReply(SessionState& session, std::string map,
     if (!records->maps.contains(map))
         throw TableArgumentError("unknown_map", "the cluster has no map '" + map + "'");
     std::string reply;
-    AppendRangeMap(reply, *records, map);
+    // Only a member of the map group comes here.
+    AppendRangeMap(reply, *records, map, *catalog_->replication_group(), readable);
     return reply;
 }
 
@@ -2753,7 +2768,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     if (parsed.parameters == 0) {
         return request;
     }
-    if (PeerConnection(session) && !PeerStatement(parsed.statement)) return reject(ReservedForPeers());
+    if (Reserved(session, parsed.statement)) return reject(ReservedForPeers());
     if (config_.waiting && !WaitingStatement(parsed.statement)) return reject(RefusedWhileWaiting());
     if (RefusedWhileJoining(catalog_->replication_group(), session, parsed.statement)) return reject(NoCopyYet());
     // The table as it is now: the one the session last used may have been
@@ -3177,7 +3192,7 @@ std::string CommandEngine::ExecuteStatement(
                 "the statement takes " + std::to_string(parsed.parameters) + " parameters, got " +
                     std::to_string(parameters.size()));
         }
-        if (PeerConnection(session) && !PeerStatement(parsed.statement)) return ReservedForPeers();
+        if (Reserved(session, parsed.statement)) return ReservedForPeers();
         if (config_.waiting && !WaitingStatement(parsed.statement)) return RefusedWhileWaiting();
         if (RefusedWhileJoining(catalog_->replication_group(), session, parsed.statement)) return NoCopyYet();
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
@@ -5679,9 +5694,21 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::ShowCluster&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireMonitor(session);
-                    const auto* const group = catalog_->replication_group();
                     std::string reply;
-                    AppendCluster(reply, *catalog_->Ranges(), group ? group->membership.group : StoreId{});
+                    AppendCluster(reply, *catalog_->Ranges(), catalog_->replication_group());
+                    return reply;
+                },
+                [&](const cql::ClusterProbe&) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!session.cluster_login)
+                        return Protocol::Error("AUTH_FAILED", "a probe of the cluster requires a login with the cluster secret",
+                            {{"reason", "cluster_required"}});
+                    const auto* const group = catalog_->replication_group();
+                    if (!group)
+                        return Protocol::Error("INVALID_ARGUMENT", "this server is in no replication group",
+                            {{"reason", "replication_fenced"}});
+                    std::string reply;
+                    AppendClusterProbe(reply, *group, *catalog_->Ranges());
                     return reply;
                 },
                 [&](const cql::ShowRangeMap& show) {

@@ -499,6 +499,8 @@ struct CreateRangeMap {
     bool if_not_exists = false;
 };
 struct ShowCluster {};
+// Asks a server of another group for its group and its leader.
+struct ClusterProbe {};
 struct ShowRangeMap {
     std::string map{};
     // FOR: the map of this table, and no name of a map.
@@ -754,6 +756,7 @@ using Statement = std::variant<
     CreateCluster,
     CreateRangeMap,
     ShowCluster,
+    ClusterProbe,
     ShowRangeMap,
     AlterReplicationGroup,
     ReplicationRpc,
@@ -827,6 +830,8 @@ struct Parsed {
 // The USER field of a member of the server's replication group. The dot keeps it
 // apart from every user, whose name is one word.
 inline constexpr std::string_view kPeerLogin = "chunkdb.peer";
+// The same for another group of the server's cluster.
+inline constexpr std::string_view kClusterLogin = "chunkdb.cluster";
 // If supplied, parsed_user receives the complete USER field for audit
 // validation, even if that field or a later part of HELLO fails to parse.
 [[nodiscard]] HelloRequest ParseHello(std::string_view line, std::string* parsed_user = nullptr);

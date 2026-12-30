@@ -31,9 +31,17 @@ SHOW RANGE MAP map
 SHOW RANGE MAP FOR table
 ```
 
-SHOW CLUSTER lists the groups, the maps and the sharded tables that this group knows, with the key of each table's [definition](../tables/range-statements.md#several-groups). It needs MONITOR, or ADMIN on `*`. SHOW RANGE MAP returns one map for clients, by its name or by one of its tables. It needs READ on a table of the map, MONITOR, or ADMIN on `*`. Every member answers both from what it has applied. [Cluster protocol](../../protocol/cluster.md) lists the fields.
+SHOW CLUSTER lists the groups, the maps and the sharded tables that this group knows, with the key of each table's [definition](../tables/range-statements.md#several-groups). It needs MONITOR, or ADMIN on `*`. SHOW RANGE MAP returns one map for clients, by its name or by one of its tables. It needs READ on a table of the map, MONITOR, or ADMIN on `*`. With READ alone the reply names only the tables that you may read. Every member answers both from what it has applied. [Cluster protocol](../../protocol/cluster.md) lists the fields.
 
 A group that was restored from a backup is a copy: SHOW CLUSTER shows `detached`. It owns no range, refuses statements on sharded tables and does not answer SHOW RANGE MAP, because the original can still run.
+
+## Connections between groups
+
+The groups of a cluster know each other by a secret, which every member of every group reads from `--cluster-secret-file`. It is another one than the [peer secret](replication-group.md#change-the-peer-secret) of a group. Whoever has it can ask a server which group it belongs to and which member leads. It gives no access to data. A server checks the certificates of other groups with `--cluster-ca-file` and connects to their `chunks://` endpoints.
+
+To change the secret, use the three steps for the peer secret, each on all members of all groups.
+
+If the members of a group change, its leader brings the endpoints in the records of the cluster up to date by itself. This raises the version of the maps.
 
 ## Refusals
 

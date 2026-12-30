@@ -121,6 +121,8 @@ struct EngineConfig {
     // Admits the other members of the replication group, which are no users.
     // Null outside a group with elections.
     std::shared_ptr<const PeerSecret> peer_secret{};
+    // Admits the other groups of the cluster. Null without --cluster-secret-file.
+    std::shared_ptr<const PeerSecret> cluster_secret{};
     // Set while the server has no replication group yet. The catalog is then an
     // empty stand-in, `users` need not belong to it, and the engine takes only the
     // statements about the group.
@@ -394,6 +396,8 @@ struct SessionState {
     // The login proved the peer secret on a bound connection. It belongs to no
     // user, so the session has no rights and runs only peer statements.
     bool peer_login = false;
+    // The same with the cluster secret, for the leader of another group.
+    bool cluster_login = false;
     ChannelBindings channel_bindings;
     std::shared_ptr<const MemberRecord> replication_peer{};
     std::uint64_t replication_term = 0U;
@@ -465,6 +469,8 @@ class CommandEngine {
     // Whether the session belongs to a member of this server's replication
     // group: an admitted peer, or a login with the peer secret.
     [[nodiscard]] static bool PeerConnection(const SessionState& session) noexcept;
+    // Whether it belongs to another group of the cluster.
+    [[nodiscard]] static bool ClusterConnection(const SessionState& session) noexcept { return session.cluster_login; }
 
     // One admission for a complete post-HELLO request, including a drained rejection.
     [[nodiscard]] std::optional<std::string> AdmitUserStatement(SessionState& session, std::string_view line) const;

@@ -211,6 +211,40 @@ void ACopyIsNoMemberOfTheCluster() {
     assert(f.session->engine->Execute(state, "HELLO 3\r\n").starts_with("%15\r\n"));
 }
 
+// The record of the group can have the endpoints of before a change of its members.
+void EndpointsAreThoseOfNow() {
+    Fixture f;
+    f.MakeWest();
+    f.Makes(1U, "CREATE RANGE MAP terrain DIMENSIONS 2");
+    const auto own = [&] { return f.Records()->groups.begin()->second.endpoints.front(); };
+    SessionState before;
+    const auto hello = f.session->engine->Execute(before, "HELLO 3\r\n");
+    const auto endpoint = own();
+    ExpectPart(hello, Bulk(endpoint));
+    const bool changed = Of(f.group, 0U, 1U).Records([&](const RangeRecords& records) {
+        auto next = records;
+        next.groups.begin()->second.endpoints = {"chunks://old.example:4242/"};
+        return next;
+    });
+    assert(changed && own() != endpoint);
+    for (const std::string line : {"SHOW RANGE MAP terrain", "SHOW CLUSTER"}) {
+        const auto reply = f.Run(line);
+        ExpectPart(reply, Bulk(endpoint));
+        assert(reply.find("old.example") == std::string::npos);
+    }
+    SessionState after;
+    const auto now = f.session->engine->Execute(after, "HELLO 3\r\n");
+    ExpectPart(now, Bulk(endpoint));
+    assert(now.find("old.example") == std::string::npos);
+
+    // The leader brings the record up to date, once and with a new version of the maps.
+    const auto version = f.Version();
+    const auto refresh = [&] { return f.group.catalogs[0]->RefreshOwnEndpoints(); };
+    assert(f.group.Pump(0U, 1U, refresh) && own() == endpoint && f.Version() == version + 1U);
+    const auto last = f.Last();
+    assert(!refresh() && !f.group.catalogs[1]->RefreshOwnEndpoints() && f.Last() == last);
+}
+
 // Another group knows where the maps are.
 void AnotherGroupHasTheMaps() {
     Fixture f;
@@ -265,6 +299,12 @@ void RightsOfTheStatements() {
     Expect(run(*admin, "GRANT READ ON world TO reader"), "+OK\r\n");
     ExpectPart(run(*reader, "SHOW RANGE MAP terrain"), Field("map", "terrain"));
     ExpectPart(run(*reader, "SHOW RANGE MAP FOR world"), Field("map", "terrain"));
+    // It names only the tables that the user may read.
+    Expect(run(*admin, "CREATE TABLE hidden (n u16) CHUNK 4 x 4 IN MAP terrain"), "+OK\r\n");
+    for (const std::string line : {"SHOW RANGE MAP terrain", "SHOW RANGE MAP FOR world"}) {
+        ExpectPart(run(*reader, line), Pair("tables", "*1\r\n" + Bulk("world")));
+        ExpectPart(run(*admin, line), Pair("tables", "*2\r\n" + Bulk("hidden") + Bulk("world")));
+    }
     Expect(run(*admin, "CREATE RANGE MAP caves DIMENSIONS 3"), "+OK\r\n");
     ExpectPart(run(*reader, "SHOW RANGE MAP caves"), "reason=unknown_map");
     ExpectPart(run(*admin, "SHOW RANGE MAP caves"), Field("map", "caves"));
@@ -289,6 +329,7 @@ int main() {
     ASplitRaisesTheVersionOnce();
     ANewLeaderGoesOn();
     ACopyIsNoMemberOfTheCluster();
+    EndpointsAreThoseOfNow();
     AnotherGroupHasTheMaps();
     RightsOfTheStatements();
     AServerWithoutAGroup();

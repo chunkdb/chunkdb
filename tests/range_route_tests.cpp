@@ -93,7 +93,7 @@ void EveryStatementIsDecided() {
         check(refused, Kind::kRefused);
     for (const std::string none : {"SHOW TABLES", "PING", "BEGIN", "COMMIT", "CREATE TABLE world (n u16)", "WATCH CATALOG",
              "WATCH AREA 0 0 TO 1 1", "GRANT READ ON world TO reader", "FLUSH WAL", "CREATE CLUSTER GROUP 'a'",
-             "CREATE RANGE MAP world DIMENSIONS 2", "SHOW CLUSTER", "SHOW RANGE MAP world", "SHOW RANGE MAP FOR world"})
+             "CREATE RANGE MAP world DIMENSIONS 2", "SHOW CLUSTER", "CLUSTER PROBE", "SHOW RANGE MAP world", "SHOW RANGE MAP FOR world"})
         check(none, Kind::kNone);
 
     // Both tables count, and every step of a migration.

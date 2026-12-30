@@ -23,6 +23,7 @@
 #include "replication_push.hpp"
 #include "replication_tree.hpp"
 #include "replication_writes.hpp"
+#include "server_session.hpp"
 #include "server_socket.hpp"
 #include "store_manifest.hpp"
 
@@ -61,17 +62,6 @@ ChunkReplyMap QueryPeer(ChunkConnection& peer, const ReplicationStatement& state
     return peer.QueryMap(statement.line, deadline, std::move(stop),
         statement.parameter ? &*statement.parameter : nullptr);
 }
-
-#ifdef _WIN32
-class WinsockSession {
-  public:
-    WinsockSession() {
-        WSADATA data{};
-        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) Refuse("WSAStartup failed");
-    }
-    ~WinsockSession() { WSACleanup(); }
-};
-#endif
 
 ElectionReply ParseReceipt(const ChunkReplyMap& fields, const ElectionRequest& request) {
     const auto& accepted = Field(fields, request.vote ? "granted" : request.transfer ? "accepted" : "matched", '#');
@@ -254,16 +244,6 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const MemberRe
     }
 }
 
-struct PeerSession {
-#ifdef _WIN32
-    WinsockSession sockets;
-#endif
-    ChunkConnection connection;
-
-    PeerSession(const ChunkConnectionOptions& options, Clock::time_point deadline, std::stop_token stop)
-        : connection(options, deadline, stop) {}
-};
-
 // One authenticated source. The time limit covers the connection and the
 // snapshot metadata together. Table pieces are independent of a connection,
 // so each one gets it anew and can move to another connection.
@@ -304,7 +284,7 @@ class PeerSource {
         session_.reset();
         answered_ = false;
         deadline_ = Clock::now() + kSourceTimeout;
-        session_ = std::make_unique<PeerSession>(options_, deadline_, stop_);
+        session_ = std::make_unique<ServerSession>(options_, deadline_, stop_);
         check_(QueryPeer(session_->connection, hello_, deadline_, stop_));
     }
 
@@ -312,7 +292,7 @@ class PeerSource {
     const ReplicationStatement hello_;
     const std::function<void(const ChunkReplyMap&)> check_;
     const std::stop_token stop_;
-    std::unique_ptr<PeerSession> session_{};
+    std::unique_ptr<ServerSession> session_{};
     Clock::time_point deadline_{};
     bool pieces_ = false;
     bool answered_ = false;
@@ -475,7 +455,7 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
 
 struct ReplicationPeerClient::Line {
     std::mutex mutex{};
-    std::unique_ptr<PeerSession> session{};
+    std::unique_ptr<ServerSession> session{};
     // Of the last refused login.
     std::string refusal{};
     std::chrono::milliseconds pause{0};
@@ -517,7 +497,7 @@ ChunkReplyMap ReplicationPeerClient::Query(Line& line, const std::string& endpoi
     try {
         // An admission has the directory manifest, which can be larger than any
         // other control reply.
-        line.session = std::make_unique<PeerSession>(
+        line.session = std::make_unique<ServerSession>(
             PeerOptions(endpoint, credentials_, kReplicationPieceBytes + kMaxControlReplyBytes), deadline, stop);
     } catch (const ServerReplyError& error) {
         line.pause = std::clamp(2 * line.pause, kFirstPause, kLongestPause);
