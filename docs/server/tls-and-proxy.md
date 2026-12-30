@@ -15,6 +15,8 @@ To load the files at once, run [RELOAD TLS](../reference/server/tls.md) or, on L
 
 - The server loads the certificate and the key together and checks that they match. Connections that start afterwards use the new certificate; open connections keep their session.
 - If the files are unreadable or do not match, the previous certificate stays in use. The server log gives the reason once, and the server tries again until the files are right. RELOAD TLS returns INVALID_ARGUMENT with the reason.
+- The server watches regular files only. For a pipe or another special file, and on Windows for a path that is not UTF-8, it logs one warning, and only RELOAD TLS or a restart takes a renewed pair.
+- A file system that hangs, such as a network mount without its server, holds up only the watching. The server goes on with its certificate and stops as usual, at most one second later. RELOAD TLS and SIGHUP read the files themselves, so one of them that is waiting for such a mount delays the stop until the mount answers.
 - `--tls-min-version` and the paths themselves change only with a restart.
 - A member of a replication group reads its `--replication-peer-secret-file` at each login of a member and its `--replication-peer-ca-file` for each new connection to one. Both need no reload.
 

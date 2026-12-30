@@ -82,7 +82,12 @@ void AFailedWriteIsTriedAgain() {
         if (line.find("phase file cannot be written") != std::string::npos) ++errors;
     });
     ServerPhaseFile file(temp.path());
-    for (unsigned int i = 0U; i < 3U; ++i) assert(!file.Set(ServerPhase::kServing, true));
+    for (unsigned int i = 0U; i < 3U; ++i) {
+        assert(!file.Set(ServerPhase::kServing, true));
+        // Until then a call only repeats the answer. After it each one tries.
+        std::this_thread::sleep_until(std::chrono::steady_clock::now() + 1s);
+    }
+    assert(errors == 1U);
     std::filesystem::remove_all(path);
     while (!file.Set(ServerPhase::kServing, true)) std::this_thread::yield();
     ExpectPart(Text(path), "phase=serving\nstarted=1\n");

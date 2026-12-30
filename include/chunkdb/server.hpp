@@ -32,6 +32,7 @@ struct FeedDeliveryTestHook;
 namespace server_detail {
 class ReceiveSpinCounter;
 class SocketPoller;
+class TlsReloader;
 }
 
 // The lowest TLS version a chunks:// listener accepts.
@@ -92,11 +93,15 @@ class ChunkServer {
     // already open keep their session. Throws std::invalid_argument, keeping
     // the current context, when TLS is off or the files are refused.
     void ReloadTls();
-    // The same if the files are others than those in use, for a caller that asks from
-    // time to time. A change counts when two calls in a row see it, because whoever
-    // replaces a file in place can still be writing. Files that cannot be used are
-    // tried at each call and logged once for each cause. Throws nothing for them.
+    // One look of WatchTls. A change counts when two looks in a row see it, because
+    // whoever replaces a file in place can still be writing. Files that cannot be used
+    // are tried at each look and logged once for each cause. Throws nothing for them.
     void ReloadChangedTls();
+    // Takes a renewed certificate and key by itself: looks at their files in this
+    // interval until the server ends. A look has its own thread and holds nothing that
+    // others need, so one that hangs with its file system stops neither ReloadTls nor
+    // the server. Called once at most. Does nothing without TLS.
+    void WatchTls(std::chrono::milliseconds interval);
 
     // Connections from `source` (a SourceAddressKey) admitted
     // before HELLO, counted while max_handshakes_per_ip is set.
@@ -132,19 +137,10 @@ class ChunkServer {
     std::atomic<FeedDeliveryTestHook*> delivery_test_hook_{nullptr};
     std::stop_source backup_stop_;
 
-    // Null unless the server was built with TLS support and TLS is enabled.
-    // Replaced by ReloadTls under tls_context_mutex_; a session takes its
-    // own reference when it is created.
-    std::shared_ptr<ssl_ctx_st> tls_context_{};
-    std::mutex tls_context_mutex_;
-    // One reload at a time, so an older pair never replaces a newer one. Taken before
-    // tls_context_mutex_ and held with what follows.
-    std::mutex tls_reload_mutex_;
-    // TlsFiles before the current context was loaded, and at the last ReloadChangedTls.
-    std::string tls_files_{};
-    std::string tls_files_seen_{};
-    // Why the last reload failed, or nothing.
-    std::string tls_refusal_{};
+    // Null unless the server was built with TLS support and TLS is enabled. Shared with
+    // the thread that watches the files, which can outlive the server.
+    std::shared_ptr<server_detail::TlsReloader> tls_{};
+    std::thread tls_watch_;
 
 #ifdef _WIN32
     std::deque<PendingClient> pending_clients_;
@@ -205,8 +201,6 @@ class ChunkServer {
     [[nodiscard]] bool TryAcquireHandshake(const std::string& source);
     void ReleaseHandshake(const std::string& source) noexcept;
 
-    // Under tls_reload_mutex_. With `once` a failure for the same cause is not logged again.
-    void LoadTls(bool once);
     void RequestBackupStop();
     bool StopRunning();
     std::size_t ShutdownActiveClients();

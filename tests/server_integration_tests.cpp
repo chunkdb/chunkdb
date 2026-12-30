@@ -46,6 +46,7 @@
 #include "../src/slot_watch.hpp"
 #include "../src/server_socket.hpp"
 #include "../src/server_idle.hpp"
+#include "../src/server_tls.hpp"
 #include "../src/statement_control.hpp"
 #include "../src/table_indexes.hpp"
 #include "../src/replication_group.hpp"
@@ -63,6 +64,7 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 #if defined(__linux__)
@@ -7120,8 +7122,61 @@ void TestTlsFilesAreWatched() {
     swap("v2");
     look(3);
     assert(reloads() == 5 && failures() == 2 && served() == "chunkdb-v2");
+
+    // A look never opens a pipe, which would wait for a writer.
+    for (const auto& path : {cert, key}) std::filesystem::remove(path);
+    WriteTestCertificate(cert, key, "chunkdb-first", first.key, first.key);
+    std::filesystem::remove(key);
+    assert(::mkfifo(key.c_str(), 0600) == 0);
+    look(5);
+    assert(reloads() == 5 && failures() == 2 && served() == "chunkdb-v2");
+    assert(logs.CountContains("the TLS files cannot be watched") == 1);
 #endif
 }
+
+// The file system of the certificate hangs during a look. A statement still loads the
+// files, and the server ends.
+void TestHungTlsLookHoldsNothing() {
+    auto engine_cfg = chunkdb::EngineConfig{.require_auth = true, .max_auth_failures = 5};
+    auto server_cfg = BaseServerConfig();
+    server_cfg.tls_enabled = true;
+    // The thread of the look can still return from them when the test ends.
+    static std::promise<void> entered;
+    static std::promise<void> release;
+    static std::promise<void> left;
+    static const std::function<void()> hang = [released = release.get_future().share()] {
+        entered.set_value();
+        released.wait();
+        left.set_value();
+    };
+    {
+        ServerHarness harness("tls-hang", BaseStoreConfig(), engine_cfg, server_cfg);
+        chunkdb::server_detail::SetTlsLookHookForTests(&hang);
+        harness.server->WatchTls(std::chrono::milliseconds(1));
+        entered.get_future().wait();
+        const TestKey renewed;
+        WriteTestCertificate(harness.saved_server_config.tls_cert_path, harness.saved_server_config.tls_key_path,
+            "chunkdb-renewed", renewed.key, renewed.key);
+        harness.server->ReloadTls();
+        TlsClient client("127.0.0.1", harness.port);
+        assert(client.PeerCommonName() == "chunkdb-renewed");
+    }
+    // The server is gone, and the look is still there.
+    chunkdb::server_detail::SetTlsLookHookForTests(nullptr);
+    release.set_value();
+    left.get_future().wait();
+}
+
+#ifdef _WIN32
+// OpenSSL opens a path in the code page of the system, and the file functions of the
+// look refuse it. That must not stop a start.
+void TestTlsPathInAnotherEncoding() {
+    chunkdb::ServerConfig config;
+    config.tls_cert_path = "\xff\xfe.pem";
+    config.tls_key_path = "\xff\xfe.key";
+    (void)chunkdb::server_detail::TlsFiles(config);
+}
+#endif
 
 // --tls-min-version 1.3 refuses a client that offers at most TLS 1.2; the
 // default accepts it.
@@ -11935,6 +11990,10 @@ int main(int argc, char** argv) {
         run("TestChunkPutOverTls", TestChunkPutOverTls);
         run("TestTlsReload", TestTlsReload);
         run("TestTlsFilesAreWatched", TestTlsFilesAreWatched);
+        run("TestHungTlsLookHoldsNothing", TestHungTlsLookHoldsNothing);
+#ifdef _WIN32
+        run("TestTlsPathInAnotherEncoding", TestTlsPathInAnotherEncoding);
+#endif
         run("TestTlsMinimumVersion", TestTlsMinimumVersion);
         run("TestTls12CipherList", TestTls12CipherList);
 #endif

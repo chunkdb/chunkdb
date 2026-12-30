@@ -95,17 +95,13 @@ constexpr std::chrono::seconds kTlsFilesInterval{5};
 // server and is called until it says that nothing can change any more.
 void Serve(chunkdb::ChunkServer& server, const std::shared_ptr<chunkdb::AuditLog>& audit, bool tls_enabled,
     const std::function<bool()>& ended, const std::function<bool()>& report) {
+    if (tls_enabled) server.WatchTls(kTlsFilesInterval);
     const std::jthread signal_watcher([&](std::stop_token served) {
         std::uint64_t hangups = 0;
         bool reported = false;
-        auto look_at_tls = std::chrono::steady_clock::now() + kTlsFilesInterval;
         while (!served.stop_requested() && !g_shutdown_requested.load() && !ended()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             if (!reported) reported = report();
-            if (tls_enabled && std::chrono::steady_clock::now() >= look_at_tls) {
-                server.ReloadChangedTls();
-                look_at_tls = std::chrono::steady_clock::now() + kTlsFilesInterval;
-            }
             if (const auto seen = g_hangups.load(); seen != hangups) {
                 hangups = seen;
                 if (tls_enabled) {
