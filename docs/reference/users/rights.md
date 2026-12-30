@@ -7,7 +7,8 @@ Read [Users and rights](../../USERS.md#rights) first for how grants combine.
 | GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, SCAN CHUNKS, AGGREGATE, DESCRIBE, WATCH table | READ on the table |
 | SHOW TABLE STATS | READ on the table, or MONITOR |
 | WATCH SLOT on a slot another user owns | READ on the table and ADMIN on `*` |
-| SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, SET or DELETE over AREA or BLOCKS | WRITE on the table |
+| SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, SET or DELETE over AREA or BLOCKS, MOVE | WRITE on the table |
+| COPY | READ on the source table and WRITE on the target table |
 | FLUSH WAL | WRITE or ADMIN on a table, a prefix or `*` |
 | ALTER TABLE, DROP TABLE, RECOVER TABLE, PROMOTE TABLE, COMPACT TOMBSTONES, CREATE SLOT, DROP SLOT, CREATE INDEX, DROP INDEX | ADMIN on the table |
 | CHECK TABLE | ADMIN on the table, or MONITOR |
