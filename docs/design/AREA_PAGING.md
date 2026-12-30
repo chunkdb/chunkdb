@@ -11,9 +11,12 @@ GET AREA without LIMIT or AFTER returns an array and rejects a selector exceedin
 LIMIT or AFTER selects a page map containing `chunks`, `more` and `after`.
 Each entry holds the coordinates and the form, with complete chunk metadata under projection.
 The page limit defaults to `max_area_chunks` and an explicit limit must be positive and no greater than that bound.
-AFTER has exactly the table's two or three axes and names a cell inside the selector; zero in the third axis remains explicitly three-dimensional.
-Enumeration follows ascending x, y and z chunk coordinates and resumes strictly after that cell.
+AFTER has exactly the table's two or three axes; zero in the third axis remains explicitly three-dimensional.
+It names a position in coordinate order and may lie outside the selector, so that one cursor can continue the parts of a divided area.
+Enumeration follows ascending x, y and z chunk coordinates and resumes at the first cell strictly after that position.
 Range and Euclidean-ball selectors use checked coordinates and clipping at signed endpoints without enumerating an unbounded bounding box.
+WITHIN intersects a ball with a box. Every plane between the bounds of the result holds a cell, so the next cell, the bounds and an empty result follow from the distances alone, also at the ends of the coordinates.
+A clipped ball counts only its own cells toward the limits.
 
 Each page bounds visited requested cells, including empty cells, separately from returned populated chunks.
 When more cells remain, `after` names the last completely admitted visited cell; a completed page sets it to null.

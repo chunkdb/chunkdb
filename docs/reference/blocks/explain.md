@@ -66,7 +66,7 @@ EXPLAIN reports a refusal instead of returning it as an error, so the reply alwa
 | `option_off` | The connection leaves `block_value_lookup` off and the read has no ALLOW SCAN. `index` and `detail` tell whether an index fits, or whether the read would need ALLOW SCAN with the option on. |
 | `no_condition` | The rectangle has no WHERE. |
 | `statement_scans` | GET AREA, SCAN CHUNKS and AGGREGATE never use an index. |
-| `end_of_area` | AFTER names the last chunk of the rectangle, so the page is empty. |
+| `end_of_area` | AFTER leaves no chunk of the rectangle, so the page is empty. |
 
 [Find blocks by value](block-value-lookups.md) describes which conditions select an index.
 

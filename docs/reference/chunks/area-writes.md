@@ -10,11 +10,11 @@ DELETE selection FROM table [WHERE condition] [RETURNING [OLD] (* | column, ...)
 
 selection:
     AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1]
-    AREA AROUND cx cy [cz] RADIUS radius
+    AREA AROUND cx cy [cz] RADIUS radius [WITHIN cx0 cy0 [cz0] TO cx1 cy1 [cz1]]
     BLOCKS x0 y0 [z0] TO x1 y1 [z1]
 ```
 
-AREA selects whole chunks by inclusive corners. AREA AROUND selects chunks within the Euclidean radius, including its boundary. BLOCKS clips to inclusive block coordinates even when a corner falls inside a chunk. Supply z on a 3D table. [GET](chunk-statements.md) accepts the same selections.
+AREA selects whole chunks by inclusive corners. AREA AROUND selects chunks within the Euclidean radius, including its boundary, and WITHIN keeps only those inside a box of chunks. BLOCKS clips to inclusive block coordinates even when a corner falls inside a chunk. Supply z on a 3D table. [GET](chunk-statements.md) accepts the same selections.
 
 ```cql
 CREATE TABLE terrain (height u16, wet bool DEFAULT false) CHUNK 4 x 4
@@ -50,7 +50,7 @@ The [reply](../../protocol/area-writes.md) counts changed chunks and blocks and 
 
 All changed chunks share a revision and commit time. A watch receives the matching changes together. The server [syncs the whole commit](../../durability/write-acknowledgements.md) before success even on a relaxed table. This can take longer than an ordinary relaxed write.
 
-HELLO reports the effective limits. Area selectors must fit `limits.max_area_chunks`, 4096 by default. Each write locks all targeted chunks, including those later skipped by WHERE. The number of targets must fit `limits.txn_max_written_chunks`, 1024 by default. The [transaction memory limits](../../SERVER_FLAGS.md#transactions-and-change-feed) cover the fixed payload and presence bitmap of each target before filtering, plus variable data, pending text and bytes changes, and metadata for private copies. `var_max_chunk_bytes` applies to each chunk as the statement leaves it, whatever order its blocks change in.
+HELLO reports the effective limits. Area selectors must fit `limits.max_area_chunks`, 4096 by default. With WITHIN only the chunks inside it count. Each write locks all targeted chunks, including those later skipped by WHERE. The number of targets must fit `limits.txn_max_written_chunks`, 1024 by default. The [transaction memory limits](../../SERVER_FLAGS.md#transactions-and-change-feed) cover the fixed payload and presence bitmap of each target before filtering, plus variable data, pending text and bytes changes, and metadata for private copies. `var_max_chunk_bytes` applies to each chunk as the statement leaves it, whatever order its blocks change in.
 
 The complete reply must fit `limits.max_area_response_bytes`, and RETURNING can emit at most `limits.max_returning_rows` rows, which is 65536. Writes have no LIMIT or AFTER.
 

@@ -1,0 +1,3 @@
+- Restore a replication group from the backup of one member: `chunkdb_restore` makes a standalone directory of it, and `--replication-create` turns that into a new group with a new ID, which other servers join. The guide `docs/backup/replication-group.md` covers the loss of all members and of a majority. (#484)
+- `chunkdb_restore` prints `replication origin: copied from` with the group ID, term and index if the data was copied from a member of a replication group. (#484)
+- `chunkdb_restore --archive` refuses a backup without an archive position before it writes to the destination. (#484)

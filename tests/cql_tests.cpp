@@ -126,7 +126,7 @@ void TestChunkModelCoordinates() {
     const auto box = Get<cql::GetArea>("GET AREA -1 -2 -3 TO 4 5 6 FROM t WITH SCHEMA");
     assert(box.dims == 3U && box.z0 == -3 && box.z1 == 6 && box.with_schema);
     const auto ball = Get<cql::GetArea>("GET AREA AROUND 1 2 3 RADIUS 4 FROM t");
-    assert(ball.dims == 3U && ball.around && ball.z0 == 3 && ball.radius == 4);
+    assert(ball.dims == 3U && ball.around && ball.z0 == 3 && ball.radius == 4 && !ball.within.given);
     const auto watch = Get<cql::Watch>("WATCH t AREA -1 -2 -3 TO 4 5 6");
     assert(watch.areas.size() == 1U && watch.areas[0].dims == 3U && watch.areas[0].first.z == -3 && watch.areas[0].last.z == 6);
     const auto slot = Get<cql::CreateSlot>("CREATE SLOT 's' ON t AREA 1 2 0 TO 3 4 0");
@@ -460,6 +460,41 @@ void TestChunkAndAreaStatements() {
     ExpectError("GET AREA 0 0 TO 2 2 FROM t AFTER 0 0 0", "cursor has different dimensions");
     ExpectError("GET AREA 0 0 0 TO 2 2 0 FROM t AFTER 0 0", "cursor has different dimensions");
     ExpectError("GET AREA 0 0 TO 2 2 FROM t LIMIT -1", "a limit must be between 0");
+}
+
+// WITHIN follows RADIUS in every statement that takes a round area.
+void TestRoundAreas() {
+    using chunkdb::ChunkCoord;
+    const auto is = [](const chunkdb::ChunkAreaClip& within, const ChunkCoord& first, const ChunkCoord& last) {
+        return within.given && within.first == first && within.last == last;
+    };
+    constexpr auto lowest = std::numeric_limits<std::int64_t>::min();
+    constexpr auto highest = std::numeric_limits<std::int64_t>::max();
+    const auto get = Get<cql::GetArea>("get area around 1 2 radius 3 within -9223372036854775808 0 to 9223372036854775807 5 from t after 7 7 limit 2");
+    assert(get.around && get.radius == 3 && is(get.within, {lowest, 0}, {highest, 5}) && get.after == (ChunkCoord{7, 7}));
+    const auto aggregate = Get<cql::Aggregate>("AGGREGATE AREA AROUND 1 2 3 RADIUS 4 WITHIN 0 0 -1 TO 1 1 1 FROM t COUNT(*)");
+    assert(aggregate.dims == 3U && is(aggregate.within, {0, 0, -1}, {1, 1, 1}));
+    const auto set = Get<cql::WriteArea>("SET AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 TO 1 1 IN t v = 1");
+    assert(!set.remove && is(set.within, {0, 0}, {1, 1}));
+    const auto remove = Get<cql::WriteArea>("DELETE AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 TO 1 1 FROM t");
+    assert(remove.remove && is(remove.within, {0, 0}, {1, 1}));
+    const auto copy = Get<cql::CopyArea>("COPY AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 TO 1 1 FROM t INTO u AT 4 5");
+    assert(is(copy.within, {0, 0}, {1, 1}) && copy.at.x == 4);
+    assert(is(Get<cql::CopyArea>("MOVE AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 TO 1 1 IN t AT 4 5").within, {0, 0}, {1, 1}));
+    const auto scan = Get<cql::ScanChunks>("SCAN CHUNKS FROM t AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 TO 1 1 LIMIT 3");
+    assert(is(scan.area.within, {0, 0}, {1, 1}) && scan.limit == 3U);
+    const auto check = Get<cql::CheckTable>("CHECK TABLE t AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 TO 1 1").area;
+    assert(check && is(check->within, {0, 0}, {1, 1}));
+    // Reversed corners parse, as in AREA; the engine refuses them.
+    assert(is(Get<cql::GetArea>("GET AREA AROUND 0 0 RADIUS 1 WITHIN 2 0 TO 1 1 FROM t").within, {2, 0}, {1, 1}));
+    assert(Get<cql::GetArea>("GET AREA AROUND 0 0 RADIUS 1 FROM within").table == "within");
+    ExpectError("GET AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 0 TO 1 1 1 FROM t", "WITHIN and the center have different dimensions");
+    ExpectError("GET AREA AROUND 0 0 0 RADIUS 1 WITHIN 0 0 0 TO 1 1 FROM t", "WITHIN and the center have different dimensions");
+    ExpectError("GET AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 FROM t", "expected TO");
+    ExpectError("GET AREA AROUND 0 0 WITHIN 0 0 TO 1 1 RADIUS 1 FROM t", "expected RADIUS");
+    ExpectError("GET AREA 0 0 TO 1 1 WITHIN 0 0 TO 1 1 FROM t", "expected FROM");
+    ExpectError("GET AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 TO 1 1 WITHIN 0 0 TO 1 1 FROM t", "expected FROM");
+    ExpectError("WATCH t AREA AROUND 0 0 RADIUS 1", "expected");
 }
 
 // Float literals read '.' whatever the process locale.
@@ -1391,6 +1426,7 @@ int main() {
     TestBlockReturning();
     TestChunkAndAreaStatements();
     TestAggregate();
+    TestRoundAreas();
     TestSelections();
     TestExplain();
     TestLiterals();

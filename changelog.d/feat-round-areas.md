@@ -1,0 +1,3 @@
+- Add WITHIN to AREA AROUND in GET AREA, SCAN CHUNKS, AGGREGATE, SET, DELETE, COPY, MOVE, CHECK TABLE and EXPLAIN: `AREA AROUND 0 0 RADIUS 8 WITHIN 0 0 TO 99 99` keeps only the chunks inside the box, in two and three dimensions. Limits and transaction reads count only these chunks. An area without chunks selects nothing. (#490)
+- Accept an AFTER outside the area in GET AREA and GET BLOCKS with TO, as SCAN CHUNKS does. The page starts at the first chunk of the area after it. Such a cursor was refused with INVALID_ARGUMENT. (#490)
+- Advertise `area_within` in HELLO. (#490)

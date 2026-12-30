@@ -633,7 +633,13 @@ int main(int argc, char** argv) {
              "MIGRATE 'label' ALTER TABLE world ADD COLUMN label text(16) NULL", "SET CHUNK 0 0 IN world $1",
              "BACKUP TO 'copy'", "COPY BLOCKS -1 0 TO 4 5 FROM world INTO copy AT 7 -8 CLEAR ABSENT WHERE kind > 1 RETURNING OLD kind TAG $1",
              "MOVE AREA AROUND 0 0 RADIUS 1 IN world AT 3 0",
-             "EXPLAIN GET BLOCKS FROM world WHERE kind = 1 AND light > 2 ALLOW SCAN"})
+             "EXPLAIN GET BLOCKS FROM world WHERE kind = 1 AND light > 2 ALLOW SCAN",
+             "GET AREA AROUND 0 0 RADIUS 3 WITHIN -9223372036854775808 -9223372036854775808 TO 9223372036854775807 -1 FROM world AFTER 5 5 LIMIT 10",
+             "SCAN CHUNKS FROM world AREA AROUND 1 2 3 RADIUS 4 WITHIN 0 0 0 TO 2 2 2 AFTER -1 0 0 WITH DATA",
+             "AGGREGATE AREA AROUND 0 0 RADIUS 3 WITHIN 0 0 TO 3 3 FROM world COUNT(*) BY CHUNK",
+             "SET AREA AROUND 0 0 RADIUS 3 WITHIN 0 0 TO 3 3 IN world kind = kind + 1 WHERE EXISTS",
+             "COPY AREA AROUND 0 0 RADIUS 3 WITHIN 0 0 TO 3 3 FROM world INTO copy AT 0 0",
+             "CHECK TABLE world AREA AROUND 0 0 RADIUS 3 WITHIN 0 0 TO 3 3"})
         Fixture("cql", "statement-" + std::to_string(index++), Text(statement));
     Fixture("request", "ping", Text("PING\r\n"));
     Fixture("request", "pipeline", Text("BEGIN\r\nPING\r\nROLLBACK\r\n"));
