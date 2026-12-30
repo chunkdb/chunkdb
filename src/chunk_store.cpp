@@ -760,6 +760,7 @@ StoreManifest ChunkStore::InitializeStoreManifest(const ProcessLock* bootstrap_o
     follower_base_ = manifest->follower;
     managed_ = config.managed;
     name_floor_ = follower() ? 0U : manifest->name_floor;
+    if (manifest->part) part_ = std::make_shared<const TablePart>(*manifest->part);
     features_ = manifest->features;
     return std::move(*manifest);
 }

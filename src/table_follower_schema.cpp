@@ -144,6 +144,10 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         RaiseVersionFloor(entry.version_floor);
     }
     if (entry.features != 0U) return ChangeFeatures(entry, /*decided=*/true);
+    if (entry.ranges) {
+        MakePartsChange(entry);
+        return true;
+    }
     if (entry.migration && (entry.tables.empty() || entry.tables.front().action != Action::kDrop)) {
         ApplyReplicatedMigration(entry);
         return true;
@@ -169,6 +173,7 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         if (FindByEpoch(change.epoch)) return true;
         const auto image = std::make_shared<const StoreManifest>(ParseStoreManifest(change.manifest));
         if (image->store_id != change.epoch) throw std::runtime_error("a replicated table has another epoch");
+        if (image->part) throw std::runtime_error("a replicated part of a table comes without its range");
         (void)Create(change.name, [&] {
             return TableDefinition{.geometry = image->geometry, .options = DecodeTableOptions(image->options),
                 .schema = image->schema, .chunk_schema = image->chunk_schema, .replicated = image};

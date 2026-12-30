@@ -43,6 +43,7 @@
 #include "txn_requests.hpp"
 #include "wal_replay.hpp"
 #include "chunk_coordinate_index.hpp"
+#include "range_store.hpp"
 #include "shared_file_input.hpp"
 
 namespace chunkdb {
@@ -155,7 +156,7 @@ void ValidateRecord(const BackupRecord& record) {
         throw std::runtime_error("invalid backup archive capture time");
     std::set<std::string> names;
     for (const auto& table : record.tables) {
-        if (!IsValidTableName(table.name) || !names.insert(table.name).second ||
+        if (!IsTableDirectoryName(table.name) || !names.insert(table.name).second ||
             std::all_of(table.epoch.begin(), table.epoch.end(), [](auto b) { return b == 0U; }))
             throw std::runtime_error("invalid or repeated backup table cut");
     }
@@ -718,7 +719,8 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
     if (!completing && (Present(root / kRestoreIncompleteName) || Present(root / kBackupIncompleteName)))
         throw std::runtime_error("backup publication is incomplete");
     std::set<std::string> expected_files, expected_dirs{"tables"};
-    std::set<std::string> allowed{"chunkdb.manifest", "chunkdb.users", std::string(kMigrationsFileName)};
+    std::set<std::string> allowed{"chunkdb.manifest", "chunkdb.users", std::string(kMigrationsFileName),
+        std::string(kRangesFileName)};
     for (const auto& table : record.tables) expected_dirs.insert("tables/" + table.name);
     for (const auto& file : record.files) {
         const auto relative = file.relative_path.generic_string();
@@ -775,6 +777,7 @@ void ValidateInventory(const std::filesystem::path& root, const BackupRecord& re
     }
     if (const auto users = ReadUsersFileImage(root)) ValidateUsersImage(*users);
     (void)ReadMigrationRecords(root);
+    CheckRangeDirectory(root, *directory_manifest);
     for (const auto& cut : record.tables) {
         Cancelled(cancelled);
         const auto prefix = std::filesystem::path("tables") / cut.name;
@@ -1541,7 +1544,8 @@ std::vector<std::uint8_t> ReadStreamDescriptor(SharedFileInput& input, std::size
 std::filesystem::path StreamInventoryPath(const std::string& spelling, const std::set<std::string>& tables) {
     const auto path = ParseInventoryPath(spelling);
     if (spelling == "chunkdb.manifest" || spelling == kUsersFileName ||
-        spelling == kMigrationsFileName || spelling == "chunkdb.groups.owner" || IsTxnGroupFile(spelling)) return path;
+        spelling == kMigrationsFileName || spelling == kRangesFileName || spelling == "chunkdb.groups.owner" ||
+        IsTxnGroupFile(spelling)) return path;
     auto it = path.begin();
     if (*it++ == "tables" && it != path.end() && tables.contains((it++)->string()) && it != path.end()) {
         const auto part = *it++;
@@ -1585,7 +1589,7 @@ void UnpackBackupStream(SharedFileInput& input, const std::filesystem::path& roo
         const auto length = ReadLe32(descriptor, 0U);
         BackupTableCut cut;
         cut.name.assign(reinterpret_cast<const char*>(descriptor.data() + 4U), length);
-        if (!IsValidTableName(cut.name) || !tables.insert(cut.name).second)
+        if (!IsTableDirectoryName(cut.name) || !tables.insert(cut.name).second)
             throw std::runtime_error("invalid or repeated backup stream table");
         std::copy_n(descriptor.data() + 4U + length, cut.epoch.size(), cut.epoch.begin());
         cut.revision = ReadLe64(descriptor, descriptor.size() - 8U);

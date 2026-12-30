@@ -7,6 +7,7 @@ data_dir/
   chunkdb.follow                      upstream epoch and revision of APPLY CATALOG, with catalog_apply
   chunkdb.users                       user verifiers and grants, when authentication is configured
   chunkdb.migrations                  completed named migration records, when present
+  chunkdb.ranges                      ranges of a cluster, with range_parts
   chunkdb.migration.pending           decided migration, or DROP TABLE or RENAME TO grant change, awaiting completion, when present
   chunkdb.groups.owner                commit owner root, initially INACTIVE
   chunkdb.transactions                transaction slot, from the first cross-table COMMIT or commit with an ID

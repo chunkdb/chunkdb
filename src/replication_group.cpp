@@ -23,6 +23,7 @@
 #include "feature_flags.hpp"
 #include "migrations_records.hpp"
 #include "process_lock.hpp"
+#include "range_store.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_election.hpp"
@@ -458,7 +459,7 @@ void ActivateReplicationGroup(const std::filesystem::path& root, const DataDirMa
     FeatureActivationJournal journal{manifest.data_dir_id, kFeatureQuorumFailover, {}};
     for (const auto& entry : std::filesystem::directory_iterator(root / "tables")) {
         const auto name = entry.path().filename().string();
-        if (!IsValidTableName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
+        if (!IsTableDirectoryName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
         const auto table = ReadStoreManifest(entry.path());
         if (!table) Bad("table manifest is missing");
         journal.tables.push_back({name, table->store_id});
@@ -473,7 +474,7 @@ void RequireGroupTables(const std::filesystem::path& root, bool complete) {
     if (std::filesystem::symlink_status(tables).type() == std::filesystem::file_type::not_found) return;
     for (const auto& entry : std::filesystem::directory_iterator(tables)) {
         const auto name = entry.path().filename().string();
-        if (!IsValidTableName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
+        if (!IsTableDirectoryName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
         const auto table = ReadStoreManifest(entry.path());
         if (!table) Bad("table '" + name + "' has no manifest");
         if (table->follower)
@@ -492,7 +493,7 @@ void CheckGroupDirectory(const std::filesystem::path& root) {
     if (std::filesystem::symlink_status(tables).type() == std::filesystem::file_type::not_found) return;
     for (const auto& entry : std::filesystem::directory_iterator(tables)) {
         const auto name = entry.path().filename().string();
-        if (!IsValidTableName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
+        if (!IsTableDirectoryName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
         std::ostringstream report;
         if (VerifyTableDirectory(entry.path(), report).errors == 0U) continue;
         // The first error is enough here. The tool lists all of them.
@@ -601,6 +602,9 @@ void SealReplicationGroup(const std::filesystem::path& root, const std::string& 
         if (!manifest.commit_owner) Bad("a group requires commit_groups");
         RequireGroupTables(root, true);
         ReplicationGenesis::CheckFiles(root);
+        CheckRangeDirectory(root, manifest);
+        if (const auto ranges = ReadRangeFile(root, manifest.data_dir_id); ranges && ranges->applied != DirectoryLogPosition{})
+            Bad("the ranges of this directory follow the log of another group; restore it from a backup");
         SettleCatalogBaseline(root);
         // Until the decision nothing keeps these random values, so a start after
         // a crash draws new ones. No other directory has them.

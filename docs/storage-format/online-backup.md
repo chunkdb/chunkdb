@@ -21,7 +21,7 @@ Inventory paths use canonical `/` separators; absolute roots, drive names, backs
 Backup file reads pin regular files and refuse symlink or reparse-point leaves. Hard-linked staging files remain valid inputs.
 RESTORE TABLE opens each copied source file relative to its pinned directory and checks the inventoried length and CRC on that handle.
 A backup of a replication group member rewrites the root manifest: it clears `quorum_failover`, the membership, the log flag, the term and the vote, and writes the [replication origin](data-directory-manifest.md) of the cut. A backup whose manifest has `quorum_failover` is invalid. The inventory never holds files of the replication log or applied positions.
-The inventory includes root metadata, users/ledger when present, table definitions/history, and clocks above cuts.
+The inventory includes root metadata, users/ledger/[ranges](ranges.md) when present, table definitions/history, and clocks above cuts.
 It also includes initialized markers, stable snapshot generations, slots, images, and bounded WAL copies.
 When commits within the cuts have [retained request IDs](request-ids.md#backup), it includes their inventory and an idle transaction slot with its owner marker.
 For each marked table in a directory backup, two inventory entries carry the empty shared durability segment and its settled record. These certify the materialized native WAL cut, and restore rewrites both records with the new table epoch. BACKUP STREAM encodes the cut as native WAL for the existing stream inventory. [Materialized backup cut](shared-durability-log.md#materialized-backup-cut)
@@ -51,6 +51,8 @@ A failed removal is logged as a warning and retried by the next backup or writer
 Restore validates the complete inventory before publication and gives the root and every table fresh identities.
 
 It rewrites image/WAL header identities/checksums and re-encodes the ledger for the new root without changing its records.
+The ranges keep their records, also the group that owns them. Their file gets the new directory ID, no log position and the new epochs of the parts that ended.
+A backup is valid only if its parts are exactly those that its ranges ask for.
 Retained slots start at their table’s cut in the fresh epoch, with a new baseline and no historical archive transfer, marked to resync.
 Recoverable WAL tails are normalized before rewriting.
 Restore removes the backup marker and publishes the destination with its incomplete guard held until final durable completion.

@@ -14,6 +14,8 @@
 #include "feed_slot_partitions.hpp"
 #include "migrations_records.hpp"
 #include "replication_directory_log.hpp"
+#include "store_manifest.hpp"
+#include "table_part.hpp"
 #include "users.hpp"
 
 namespace chunkdb {
@@ -41,6 +43,7 @@ enum class ChangeSection : std::uint16_t {
     kUsers = 5U,
     kMigration = 6U,
     kFeatures = 7U,
+    kRanges = 8U,
 };
 
 [[noreturn]] void Refuse(const char* detail) {
@@ -387,7 +390,7 @@ void Check(const ChangeSlot& slot) {
 void Check(const ChangeEntry& entry) {
     if (entry.user.size() > kMaxTextBytes) Refuse("user is too long");
     if (entry.tables.empty() && entry.names.empty() && entry.slots.empty() && !entry.users && !entry.migration &&
-            entry.features == 0U)
+            entry.features == 0U && !entry.ranges)
         Refuse("the entry changes nothing");
     if (entry.tables.size() > kMaxChangeTables) Refuse("too many tables");
     if (entry.slots.size() > kMaxChangeSlots) Refuse("too many slots");
@@ -445,6 +448,8 @@ std::size_t VariableBytes(const ChangeEntry& entry) {
     if (entry.users)
         for (const auto& user : entry.users->users) bytes += user.name.size() + (user.record ? user.record->size() : 0U);
     if (entry.migration) bytes += entry.migration->statement.size();
+    if (entry.ranges)
+        for (const auto& record : entry.ranges->records) bytes += record.key.size() + (record.body ? record.body->size() : 0U);
     return bytes;
 }
 }  // namespace
@@ -508,6 +513,11 @@ std::vector<std::uint8_t> EncodeChangeEntry(const ChangeEntry& entry) {
             PutBlock(out, crypto::Bytes(entry.migration->statement));
         });
     if (entry.features != 0U) AddSection(out, ChangeSection::kFeatures, [&] { WriteLe32(out, entry.features); });
+    if (entry.ranges)
+        AddSection(out, ChangeSection::kRanges, [&] {
+            const auto ranges = EncodeRangeEntry(*entry.ranges);
+            out.insert(out.end(), ranges.begin(), ranges.end());
+        });
     if (out.size() > kMaxWriteEntryBytes) Refuse("entry is too large");
     return out;
 }
@@ -529,7 +539,7 @@ ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload) {
         if ((previous == 0U) != (section == ChangeSection::kHeader) || type < previous)
             Damaged("sections are out of order");
         const bool repeated = type == std::exchange(previous, type);
-        if (type > static_cast<std::uint16_t>(ChangeSection::kFeatures)) {
+        if (type > static_cast<std::uint16_t>(ChangeSection::kRanges)) {
             // A newer writer marks what an older member may ignore.
             if (flags == kRequired) Damaged("unknown required section");
             continue;
@@ -604,6 +614,9 @@ ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload) {
                 entry.features = static_cast<std::uint32_t>(body.U32());
                 if (entry.features == 0U) Damaged("no feature bits");
                 break;
+            case ChangeSection::kRanges:
+                entry.ranges = DecodeRangeEntry(body.Take(body.left()));
+                break;
         }
         body.End();
     }
@@ -674,6 +687,25 @@ void FollowUsers(const DirectoryLogEntry& entry, crypto::Sha256Digest* users) {
     *users = digests->after;
 }
 
+std::optional<RangesDigests> RangesDigestsOf(const DirectoryLogEntry& entry) {
+    if (IsRangeEntry(entry)) {
+        const auto change = DecodeRangeEntry(entry.payload);
+        return RangesDigests{.before = change.before, .after = change.after};
+    }
+    if (!IsDefinitionEntry(entry)) return std::nullopt;
+    const auto change = DecodeChangeEntry(entry.payload);
+    if (!change.ranges) return std::nullopt;
+    return RangesDigests{.before = change.ranges->before, .after = change.ranges->after};
+}
+
+void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, crypto::Sha256Digest* ranges) {
+    const auto digests = RangesDigestsOf(entry);
+    if (!digests) return;
+    if ((features & kFeatureRangeParts) == 0U) Damaged("a change of ranges comes before the feature range_parts");
+    if (digests->before != *ranges) Damaged("a change of ranges does not follow the ranges before it");
+    *ranges = digests->after;
+}
+
 std::uint32_t FeaturesOf(const DirectoryLogEntry& entry) {
     return IsDefinitionEntry(entry) ? DecodeChangeEntry(entry.payload).features : 0U;
 }
@@ -735,6 +767,35 @@ void RequireApplicableMigration(const ChangeEntry& entry) {
     }
 }
 
+// Parts that come or go with their ranges, and the rights on a table that goes.
+void RequireApplicableParts(const ChangeEntry& entry) {
+    using Action = ChangeTable::Action;
+    if (!entry.names.empty() || !entry.slots.empty() || entry.features != 0U || entry.migration)
+        Damaged("this version changes ranges only with their parts and with users");
+    if (entry.users && RemovedTables(*entry.ranges).empty())
+        Damaged("this version changes users with ranges only for a table that goes");
+    for (const auto& table : entry.tables) {
+        const auto name = ParsePartName(table.name);
+        if (table.action == Action::kAlter || !name) Damaged("this version changes ranges only with new and dropped parts");
+        if (table.action == Action::kDrop) continue;
+        const auto image = ParseStoreManifest(table.manifest);
+        if (image.store_id != table.epoch || !image.part || image.part->range != name->second)
+            Damaged("the manifest of a new part belongs to another one");
+    }
+}
+
+// Without a range record no part comes or goes, or the directories would differ
+// from the records.
+void RequireNoParts(const ChangeEntry& entry) {
+    using Action = ChangeTable::Action;
+    for (const auto& table : entry.tables)
+        if (table.action != Action::kAlter && ParsePartName(table.name))
+            Damaged("a part of a sharded table comes and goes only with its range");
+    for (const auto& name : entry.names)
+        if (ParsePartName(name.old_name) || ParsePartName(name.new_name))
+            Damaged("a part of a sharded table keeps its name");
+}
+
 // Without a migration one statement changes one of these.
 void RequireApplicableStatement(const ChangeEntry& entry) {
     if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) + entry.slots.size() > 1U)
@@ -763,8 +824,13 @@ void RequireApplicableStatement(const ChangeEntry& entry) {
 }  // namespace
 
 void RequireApplicable(const ChangeEntry& entry) {
-    if (entry.migration) RequireApplicableMigration(entry);
-    else RequireApplicableStatement(entry);
+    if (entry.ranges) {
+        RequireApplicableParts(entry);
+    } else {
+        RequireNoParts(entry);
+        if (entry.migration) RequireApplicableMigration(entry);
+        else RequireApplicableStatement(entry);
+    }
     for (const auto& slot : entry.slots) (void)DecodeSlotRecord(slot);
     if (!entry.users) return;
     // A later version can give a user more than this one knows. A member that
@@ -891,6 +957,11 @@ void CheckTableEntry(const DirectoryLogEntry& entry) {
     if (IsSlotProgressEntry(entry)) (void)DecodeSlotProgressEntry(entry.payload);
     else if (IsMaintenanceEntry(entry)) (void)DecodeMaintenanceEntry(entry.payload);
     else if (IsDefinitionEntry(entry)) RequireApplicable(DecodeChangeEntry(entry.payload));
+    else if (IsRangeEntry(entry)) {
+        if (ChangesTables(DecodeRangeEntry(entry.payload)))
+            Damaged("a sharded table comes and goes only together with its parts");
+    }
+    else if (IsRangeImportEntry(entry)) Damaged("this version cannot apply a copied piece of a range; upgrade this member");
     else (void)DecodeWriteEntry(entry.payload);
 }
 

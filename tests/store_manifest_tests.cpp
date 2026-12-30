@@ -1377,10 +1377,44 @@ void TestSecondaryIndexesRequireTheirFeature() {
     RequireOpenableFeatures(ParseStoreManifest(SerializeStoreManifest(unbound)).features, AccessMode::kReadWrite, older);
 }
 
+void TestPartOfAShardedTable() {
+    using namespace chunkdb;
+    ScopedTempDir dir("chunkdb-part-manifest");
+    auto manifest = *chunkdb::ReadStoreManifest(CreateDataDir(dir.path()));
+    chunkdb::TablePart part;
+    part.map = "terrain";
+    part.range = 7U;
+    part.box.last.x = -1;
+    part.parent_epoch = chunkdb::NewStoreId();
+    manifest.part = part;
+    assert(Contains(ExpectRefused([&] { (void)SerializeStoreManifest(manifest); }), "both be present or absent"));
+    manifest.features.incompat |= chunkdb::kFeatureRangeParts;
+    const auto bytes = SerializeStoreManifest(manifest);
+    auto decoded = ParseStoreManifest(bytes);
+    assert(decoded.part == part && SerializeStoreManifest(decoded) == bytes);
+    // An ALTER keeps the range, and a build without the feature refuses the table.
+    chunkdb::ReplaceTableOptions(&decoded, chunkdb::TableOptions{.checkpoint_update_interval = 99U});
+    assert(ParseStoreManifest(SerializeStoreManifest(decoded)).part == part);
+    const chunkdb::FeatureFlags older{.incompat = chunkdb::kKnownFeatures.incompat & ~chunkdb::kFeatureRangeParts};
+    for (const auto mode : {chunkdb::AccessMode::kReadOnly, chunkdb::AccessMode::kReadWrite})
+        assert(Contains(ExpectRefused([&] { chunkdb::RequireOpenableFeatures(decoded.features, mode, older); }),
+            "unknown incompat=0x20000"));
+    decoded.part.reset();
+    assert(Contains(ExpectRefused([&] { (void)SerializeStoreManifest(decoded); }), "both be present or absent"));
+    decoded.features.incompat &= ~chunkdb::kFeatureRangeParts;
+    assert(!ParseStoreManifest(SerializeStoreManifest(decoded)).part);
+    auto follower = manifest;
+    follower.follower = 1U;
+    assert(Contains(ExpectRefused([&] { (void)SerializeStoreManifest(follower); }), "is no follower"));
+    auto flat = manifest;
+    flat.part->dims = 3U;
+    assert(Contains(ExpectRefused([&] { (void)SerializeStoreManifest(flat); }), "lacks an axis"));
+}
+
 void TestNamedFeatureRegistry() {
     constexpr auto shared_log = chunkdb::kFeatureSharedDurabilityLog;
     constexpr auto opt_in = chunkdb::kFeatureWalArchive | chunkdb::kFeatureSecondaryIndexes |
-        chunkdb::kFeatureWalArchiveTime | chunkdb::kFeatureQuorumFailover | shared_log;
+        chunkdb::kFeatureWalArchiveTime | chunkdb::kFeatureQuorumFailover | chunkdb::kFeatureRangeParts | shared_log;
     const auto catalog_apply = chunkdb::FindFeature("catalog_apply")->incompat;
     assert(catalog_apply == 0x2000U);
     const auto without_catalog_apply = chunkdb::RegisteredFeatures([](const auto& feature) {
@@ -1470,6 +1504,7 @@ int main(int argc, char** argv) {
     }
     TestNewStoreRecordsGeometryAndId();
     TestLineageManifestCodec();
+    TestPartOfAShardedTable();
     TestNamedFeatureRegistry();
     TestSecondaryIndexesRequireTheirFeature();
     TestLineageSurvivesTableMetadataChanges();

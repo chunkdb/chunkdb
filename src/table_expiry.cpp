@@ -67,8 +67,9 @@ bool Table::ExpiryJob::Step() noexcept {
     if (column == 0U || Table::StoreFenceReason(lease->store()) != nullptr) return end();
     const std::uint64_t now = UnixMillisNow();
     // Followers of a replication group receive the leader's deletions, so
-    // they have no sweep of their own to lag behind.
-    if (const auto& hooks = lease->store().resources_->managed_hooks_; hooks && !hooks->leading()) {
+    // they have no sweep of their own to lag behind. A range that takes no
+    // writes has none either.
+    if (const auto& hooks = lease->store().resources_->managed_hooks_; hooks && !hooks->leading(lease->store())) {
         has_cursor = false;
         table->expiry_frontier_ms_.store(now, std::memory_order_relaxed);
         return end();

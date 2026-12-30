@@ -875,6 +875,19 @@ RangeEntry DecodeRangeEntry(std::span<const std::uint8_t> payload) {
 
 bool IsRangeEntry(const DirectoryLogEntry& entry) noexcept { return HasMagic(entry, kEntryMagic); }
 
+bool ChangesTables(const RangeEntry& entry) noexcept {
+    return std::ranges::any_of(entry.records,
+        [](const RangeRecordImage& image) { return image.type == static_cast<std::uint16_t>(Record::kTable); });
+}
+
+std::vector<std::string> RemovedTables(const RangeEntry& entry) {
+    std::vector<std::string> names;
+    for (const auto& image : entry.records)
+        if (image.type == static_cast<std::uint16_t>(Record::kTable) && !image.body)
+            names.emplace_back(image.key.begin(), image.key.end());
+    return names;
+}
+
 std::vector<std::uint8_t> EncodeRangeImportEntry(const RangeImportEntry& entry) {
     CheckImport(entry);
     auto out = Header(kImportMagic);

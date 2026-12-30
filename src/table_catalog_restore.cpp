@@ -131,6 +131,7 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         migration_health_->Check();
         ThrowIfFenced(request.name);
         if (Find(request.name) != nullptr) throw TableExistsError("table '" + request.name + "' already exists");
+        RequireUnshardedName(request.name);
     };
     // Build the table under a private name, as Create does: a crash leaves
     // the staging directory, which the next writer start removes. While the
@@ -182,6 +183,8 @@ TableRestoreResult TableCatalog::RestoreTable(const TableRestoreRequest& request
         const auto copied = ReadStoreManifest(staging);
         if (!copied) throw std::runtime_error("restored table manifest is missing");
         manifest = *copied;
+        if (manifest.part)
+            throw TableArgumentError("part_of_table", "'" + request.table + "' is a part of a sharded table and cannot be restored alone");
         if ((manifest.features.incompat & kFeatureTableLineage) == 0U)
             throw FeatureAdmissionError("feature_disabled", "table_lineage",
                 "restore requires table_lineage on the backed-up table; enable it on the source and create another backup");
@@ -895,6 +898,7 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     RequireWritable("ALTER TABLE ... RENAME TO");
     RequireValidTableName(name);
     RequireNewTableName(new_name);
+    RequireUnshardedName(new_name);
     const std::string from(name), to(new_name);
     if (from == to) throw std::invalid_argument("table '" + from + "' already has the name " + to);
     // As SwapTables: feature activation and backup metadata capture and

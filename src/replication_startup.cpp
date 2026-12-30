@@ -41,7 +41,7 @@ bool HasTables(const std::filesystem::path& root) {
     const auto tables = root / "tables";
     if (std::filesystem::status(tables).type() != std::filesystem::file_type::directory) return false;
     for (const auto& entry : std::filesystem::directory_iterator(tables))
-        if (IsValidTableName(entry.path().filename().string()) &&
+        if (IsTableDirectoryName(entry.path().filename().string()) &&
             entry.symlink_status().type() == std::filesystem::file_type::directory) return true;
     return false;
 }
@@ -590,6 +590,8 @@ void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstA
     if (!Activated(root)) {
         standalone.replication_transport_check = {};
         standalone.replication.reset();
+        // A restored directory can have ranges, which only a group keeps.
+        standalone.precedes_group = true;
         // A start finishes what a crash left, and refuses a damaged chunk, because it
         // reads all of them. It changes nothing else before the check, so a refused
         // directory stays a standalone one.

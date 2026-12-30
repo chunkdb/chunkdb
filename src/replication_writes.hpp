@@ -42,6 +42,7 @@ class TableCatalog;
 struct IndexOffer;
 struct IndexReport;
 struct PreparedIndex;
+struct TablePart;
 
 struct ReplicationWriteOptions {
     // The longest wait for a claim, and then for the quorum.
@@ -343,6 +344,24 @@ class ReplicationWrites {
     // every new slot has the next revisions of its store in `stores`. After an
     // exception nothing may change here.
     [[nodiscard]] static ChangeEntry DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry);
+    // The position of the definition that this thread makes, once it is decided.
+    // On an applying thread also before that.
+    [[nodiscard]] static DirectoryLogPosition DecidedPosition();
+    // A change of range records that leaves every part and every sharded table in
+    // place, as one entry of the log (docs/storage-format/ranges.md). `step` gets
+    // the records after the last entry of the log, applied here or not, and
+    // returns the next ones, or nothing if there is nothing to do. It runs under
+    // the order mutex, so nothing else enters the log meanwhile, and it must not
+    // wait. Returns once this member applied the entry, false without one. Throws
+    // ReplicationWriteRefused, the unknown outcome after a wait, or what `step`
+    // throws, and then nothing changed.
+    using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
+    [[nodiscard]] bool ChangeRanges(std::uint64_t session_term, const RangeStep& step);
+    // On the leader: the records after the last entry of its log.
+    [[nodiscard]] std::shared_ptr<const RangeRecords> StagedRanges();
+    // Whether this member leads and gives the table new revisions. A part gets
+    // them only while this group serves its range.
+    [[nodiscard]] bool GivesRevisions(const ChunkStore& store) const;
     // Ends a long scan of a statement that would decide a definition: throws the
     // refusal once the term of that statement is over. Does nothing elsewhere.
     static void RequireDecidingLeader();
@@ -496,9 +515,13 @@ class ReplicationWrites {
     // The identity of the next commit. The order mutex is held from the first
     // of these until Stage, so log order is revision order in each table.
     [[nodiscard]] std::uint64_t NextTxn() noexcept { return next_txn_++; }
-    // The first of `count` consecutive revisions.
+    // The first of `count` consecutive revisions. Refuses a part whose range does
+    // not serve here: a copy has only the revisions of its source, and a range
+    // that ends has its last one in the log.
     [[nodiscard]] std::uint64_t NextRevision(const ChunkStore& store, std::uint64_t count = 1U);
     void Stage(ManagedCommit& commit, const WriteEntry& entry);
+    // Whether the group of these records takes writes in the range.
+    [[nodiscard]] bool TakesWrites(const RangeRecords& records, const TablePart& part) const;
     // Puts a payload into the log, under the order mutex.
     [[nodiscard]] std::shared_ptr<PendingWrite> StagePayload(std::vector<std::uint8_t> payload,
         std::shared_ptr<WriteClaims::Request> claims, const std::optional<CommitRequestBinding>& request,
@@ -520,8 +543,12 @@ class ReplicationWrites {
         // Stages the entry that `encode` makes under the order mutex, waits
         // for its turn and marks it as begun. `scope` has the tables that the
         // statement holds closed. After an exception nothing may change here. If
-        // the entry is committed by then, this member has failed already.
-        void Take(const ChangeScope& scope, const std::function<std::vector<std::uint8_t>()>& encode);
+        // the entry is committed by then, this member has failed already. `staged`
+        // runs once the entry has its place, still under the order mutex.
+        void Take(const ChangeScope& scope, const std::function<std::vector<std::uint8_t>()>& encode,
+            const std::function<void()>& staged = {});
+        // Of its entry, once it was taken.
+        [[nodiscard]] DirectoryLogPosition position() const noexcept { return pending_->position; }
         [[nodiscard]] ReplicationWrites& owner() const noexcept { return owner_; }
         [[nodiscard]] bool taken() const noexcept { return pending_ != nullptr; }
         // The change is made, or this member failed as the statement did.
@@ -610,7 +637,9 @@ class ReplicationWrites {
     void MarkOwnChange() const;
     // Makes a change of whole tables beside the applying thread: its statement
     // here, or a thread that does the same work. `name` is for messages.
-    void BeginTableChange(const DirectoryLogEntry& entry, ChangeScope scope, std::string name, ChangeWork work);
+    // `ranges` says that the entry also changes range records.
+    void BeginTableChange(const DirectoryLogEntry& entry, ChangeScope scope, std::string name, ChangeWork work,
+        bool ranges = false);
     void EndTableChange(std::exception_ptr failure) noexcept;
     // An installation and Stop need the threads that wait for a change, and a
     // change can scan a whole table before its first effect. From here on such
@@ -629,8 +658,11 @@ class ReplicationWrites {
     static void ApplySlotProgress(TableCatalog& catalog, const SlotProgressEntry& entry);
     // Also after a restart: they change nothing where their effect is there.
     static void ApplyCompaction(TableCatalog& catalog, const MaintenanceEntry& entry, const Mark& mark);
-    [[nodiscard]] static bool ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry, const Mark& mark,
-        std::stop_token stop = {});
+    [[nodiscard]] static bool ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry,
+        DirectoryLogPosition position, const Mark& mark, std::stop_token stop = {});
+    // Replaces the range records, durably. A restart leaves them alone where they
+    // are further already.
+    static void ApplyRanges(TableCatalog& catalog, const DirectoryLogEntry& entry);
     // So much is applied and not durable that the applying thread waits.
     [[nodiscard]] bool TablesFallBehind();
     static void MakeTablesDurable(TableCatalog& catalog, const std::set<StoreId>& tables);
@@ -659,6 +691,8 @@ class ReplicationWrites {
     std::mutex order_mutex_;
     std::uint64_t next_txn_ = 1U;
     std::map<StoreId, std::uint64_t> next_revision_{};
+    // The range records after the last entry of this leader's log. Never null.
+    std::shared_ptr<const RangeRecords> ranges_ = std::make_shared<const RangeRecords>();
 
     mutable std::mutex mutex_;
     WriteClaims claims_{};
@@ -691,6 +725,8 @@ class ReplicationWrites {
         ChangeScope scope{};
         std::string name{};
         std::size_t bytes = 0U;
+        // A later change of the range records waits for it.
+        bool ranges = false;
         std::stop_source stop{};
         // It has no effect yet, and its thread waits to repeat or drop it.
         bool stopped = false;

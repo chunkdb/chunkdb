@@ -822,6 +822,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             if (!table) {
                 if (request.cancelled.stop_requested()) throw std::runtime_error("migration cancelled");
                 RequireNewTableName(request.table);
+                RequireUnshardedName(request.table);
                 staged_name = OperationName(request.table);
                 staging = StagingDir() / staged_name;
                 const auto [registration, inserted] = active_staging_.insert(staged_name);

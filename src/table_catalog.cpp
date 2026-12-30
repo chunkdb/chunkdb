@@ -33,6 +33,7 @@
 #include "shared_durability_log.hpp"
 #include "snapshot_generation.hpp"
 #include "process_lock.hpp"
+#include "range_store.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_group.hpp"
@@ -246,6 +247,7 @@ Table::Table(
       dir_(std::move(dir)),
       store_id_(store_id),
       lineage_(store->lineage()),
+      part_(store->part_),
       follower_(store->follower()),
       feed_buffer_bytes_(feed_buffer_bytes),
       effective_feed_buffer_bytes_(options.feed_buffer_bytes.value_or(feed_buffer_bytes)),
@@ -1808,6 +1810,12 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     RecoverFeatureActivation(config_.data_dir, config_.access_mode, process_lock_.get(), config_.shared_durability_segment_bytes);
     if (activation) directory = read_directory();
     managed_writes_ = directory.replication_membership.has_value();
+    if (!grouped && !config_.precedes_group && (directory.features.incompat & kFeatureRangeParts) != 0U) {
+        const auto ranges = ReadRangeFile(config_.data_dir, directory.data_dir_id);
+        if (ranges && ranges->records.cluster)
+            throw std::invalid_argument("this directory has ranges of sharded tables, which only a replication group can "
+                "keep; start chunkdb_server with --replication-create to make a new group of it");
+    }
     CommitOwnerBootstrap::ValidateDirectoryScopes(config_.data_dir, config_.access_mode);
     const auto migrations_at_open = RecoverMigrations(config_.data_dir, config_.access_mode);
     if (process_lock_ && config_.access_mode == AccessMode::kReadWrite) RecoverPendingTableSwap(config_.data_dir);
@@ -1868,10 +1876,21 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
         SyncFilePath(DataDirManifestPath(config_.data_dir));
         SyncDirectoryPath(config_.data_dir);
         ReplicationWrites::DiscardCopies(config_.data_dir);
+        // A joined member has the features of its group before the first copy
+        // brings the ranges.
+        const bool copied = !directory.replication_membership->joined || log->applied() != 0U;
+        ranges_ = std::make_unique<RangeStore>(config_.data_dir, directory.data_dir_id,
+            copied && (directory.features.incompat & kFeatureRangeParts) != 0U);
+        {
+            const auto marker = ReadChangeMarker(config_.data_dir, commit_owner_context_->scope().directory_id, *log);
+            CheckRangesOfLog(ReadRangeFile(config_.data_dir, directory.data_dir_id), *log,
+                marker ? *marker - 1U : log->applied());
+        }
         const auto repaired = ReplicationWrites::RepairTables(config_.data_dir, *log);
         OpenExistingTables();
         if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
         ReplicationWrites::Recover(*this, *log, repaired, config_.startup_stop);
+        CheckRanges();
         const auto applied = log->applied_position();
         log.reset();
         // A DROP in the log can have raised the version floor there.
@@ -1884,7 +1903,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             applied);
         auto* const writes = replication_group_->writes.get();
         auto hooks = std::make_shared<StoreResources::ManagedHooks>();
-        hooks->leading = [writes] { return writes->ServingTerm() != 0U; };
+        hooks->leading = [writes](const ChunkStore& store) { return writes->GivesRevisions(store); };
         hooks->commit = [writes](ChunkStore& store, TxnGroupEdit& edit) {
             const ReplicationWrites::BackgroundScope background;
             std::vector<TxnGroupTable> tables;
@@ -1974,6 +1993,7 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     requests_ = std::make_shared<TxnRequestLedger>(
         config_.data_dir / kTxnRequestsFile, config_.request_id_window, config_.request_id_max_bytes);
     requests_->Load(commit_owner_context_->scope().directory_id);
+    ranges_->Reload((snapshot.commits.features & kFeatureRangeParts) != 0U);
     OpenExistingTables();
     if (!fenced_.empty()) throw std::runtime_error("replication cut has a fenced table");
     // The election and a DROP take their own locks, of the election and of the
@@ -1981,6 +2001,7 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     // stay out until recovery_required is cleared, and the log until `paused`
     // ends.
     tables_lock.unlock();
+    CheckRanges();
     if (users) users->Reload();
     writes->Resume(paused, snapshot.boundary.entry.position);
     group->election->FinishInstall();
@@ -2264,7 +2285,7 @@ void TableCatalog::OpenExistingTables() {
     const std::filesystem::directory_iterator end;
     for (; !ec && it != end; it.increment(ec)) {
         const auto name = it->path().filename().string();
-        if (!IsValidTableName(name) || !IsDirectory(it->path())) {
+        if (!IsTableDirectoryName(name) || !IsDirectory(it->path())) {
             // Not something chunkdb creates there (an OS metadata file, say).
             LogMessage(
                 LogLevel::kWarn,
@@ -2516,7 +2537,9 @@ std::vector<CatalogTableView> TableCatalog::CatalogTables(std::span<const std::s
     };
     if (all) {
         view.reserve(tables_.size() + fenced_.size());
-        for (const auto& [name, table] : tables_) view.push_back({.name = name, .table = table});
+        // A part has a hidden name.
+        for (const auto& [name, table] : tables_)
+            if (table->part() == nullptr) view.push_back({.name = name, .table = table});
         for (const auto& [name, fence] : fenced_)
             if (!tables_.contains(name)) add_fence(name, fence);
     } else {
@@ -2879,6 +2902,7 @@ std::shared_ptr<Table> TableCatalog::CreateAdmitted(
     migration_health_->Check();
     // A fenced table still has its directory, or may have it again.
     ThrowIfFenced(table_name);
+    RequireUnshardedName(table_name);
     const auto existing = Find(table_name);
     if (if_not_exists && existing) return existing;
     const auto prepared = definition();
@@ -3222,6 +3246,9 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
         }
     }
     if (table == nullptr) table = Require(name);
+    // Its range would still ask for it.
+    if (table->part() != nullptr)
+        throw TableArgumentError("part_of_table", "'" + table->name_ + "' is a part of a sharded table and goes only with its range");
     std::lock_guard ddl(table->ddl_mutex_);
     if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
     // Nobody can want an index of a table that goes away.
@@ -4402,6 +4429,9 @@ bool TableCatalog::EnableFeature(std::string_view name) {
         throw FeatureAdmissionError("startup_required", std::string(name),
             "quorum_failover is activated by explicit replication bootstrap at startup");
     if (managed_writes_) return EnableReplicatedFeature(*feature);
+    if (feature->incompat == kFeatureRangeParts)
+        throw FeatureAdmissionError("feature_unavailable", std::string(name),
+            "only a replication group keeps ranges of sharded tables");
     const bool shared_log = feature->incompat == kFeatureSharedDurabilityLog;
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();

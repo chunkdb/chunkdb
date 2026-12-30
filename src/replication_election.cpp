@@ -20,6 +20,7 @@
 #include "catalog_revision.hpp"
 #include "checkpoint.hpp"
 #include "chunkdb/logging.hpp"
+#include "range_store.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_write_entry.hpp"
@@ -47,6 +48,9 @@ struct Boundary {
     // The feature bits that entries through this one set, applied here or not.
     // The directory manifest has those of every applied entry.
     std::uint32_t features = 0U;
+    // SHA-256 of the range records after every entry through this one, applied
+    // here or not. A member without the file has the digest of no records.
+    crypto::Sha256Digest ranges{};
 };
 
 struct Peer {
@@ -160,6 +164,13 @@ std::optional<crypto::Sha256Digest> UsersAtBase(const ReplicationDirectoryLog& l
     return std::nullopt;
 }
 
+// The same for the range records, which only the entries name that change them.
+std::optional<crypto::Sha256Digest> RangesAtBase(const ReplicationDirectoryLog& log) {
+    for (const auto& entry : log.entries())
+        if (const auto digests = RangesDigestsOf(entry)) return digests->before;
+    return std::nullopt;
+}
+
 }  // namespace
 
 struct ReplicationElection::State {
@@ -255,14 +266,15 @@ struct ReplicationElection::State {
         first.prefix = base.prefix;
         const auto stored = registry ? crypto::Sha256Of(*registry) : crypto::Sha256Digest{};
         first.users = UsersAtBase(log).value_or(stored);
+        const auto ranges = StoredRangesDigest(root, manifest.data_dir_id);
+        first.ranges = RangesAtBase(log).value_or(ranges);
         first.members = std::make_shared<const GroupMembers>(
             first.position.index ? Decode(base.entry, first.users).members : FoundingMembers(membership));
         boundaries.push_back(std::move(first));
         for (const auto& entry : log.entries()) {
             Boundary next = boundaries.back();
             if (IsTableEntry(entry)) {
-                FollowUsers(entry, &next.users);
-                next.features |= FeaturesOf(entry);
+                Follow(entry, &next);
             } else {
                 const auto record = Decode(entry, next.users);
                 CheckMembersTransition(record, entry.position, *next.members, next.position);
@@ -277,6 +289,8 @@ struct ReplicationElection::State {
         // The applied entries made this file, so another one was put there.
         if (At(committed).users != stored)
             throw std::invalid_argument("chunkdb.users differs from the users of the replication log");
+        if (At(committed).ranges != ranges)
+            throw std::invalid_argument("chunkdb.ranges differs from the ranges of the replication log");
         if ((At(committed).features & ~manifest.features.incompat) != 0U)
             throw std::invalid_argument("chunkdb.manifest lacks a feature that the replication log enabled");
         SyncPeers();
@@ -539,6 +553,13 @@ struct ReplicationElection::State {
         ++peers_version;
         peer_work.notify_all();
     }
+    // What an entry that is no election record changes. Throws std::runtime_error
+    // if it does not follow the state before it.
+    void Follow(const DirectoryLogEntry& entry, Boundary* boundary) const {
+        FollowUsers(entry, &boundary->users);
+        boundary->features |= FeaturesOf(entry);
+        FollowRanges(entry, manifest.features.incompat | boundary->features, &boundary->ranges);
+    }
     // The members and digests after a checked record.
     static void Take(const MembersEntry& record, Boundary* boundary) {
         if (record.kind != Kind::kTermStart) boundary->members = std::make_shared<const GroupMembers>(record.members);
@@ -731,6 +752,7 @@ struct ReplicationElection::State {
         base.prefix = log.snapshot().prefix;
         base.members = std::make_shared<const GroupMembers>(record.members);
         base.users = record.users;
+        base.ranges = StoredRangesDigest(root, manifest.data_dir_id);
         catalog = record.catalog;
         boundaries.assign(1U, std::move(base));
         committed = log.committed();
@@ -1675,8 +1697,7 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
         if (IsTableEntry(entry)) {
             // An entry this version cannot apply must not count as stored.
             CheckTableEntry(entry);
-            FollowUsers(entry, &end.users);
-            end.features |= FeaturesOf(entry);
+            s.Follow(entry, &end);
         } else {
             const auto record = s.Decode(entry, end.users);
             CheckMembersTransition(record, entry.position, *end.members, matched);
@@ -1954,6 +1975,7 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
     const auto digest = crypto::Sha256Of(payload);
     DirectoryLogEntry entry{{}, std::move(payload)};
     const auto users = UsersDigestsOf(entry);
+    const auto ranges = RangesDigestsOf(entry);
     const auto features = FeaturesOf(entry);
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
@@ -1969,6 +1991,11 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
         after.users = users->after;
     }
     after.features |= features;
+    if (ranges) {
+        if (((s.manifest.features.incompat | after.features) & kFeatureRangeParts) == 0U || ranges->before != after.ranges)
+            throw std::runtime_error("replication election: the ranges of this member are not those of its log");
+        after.ranges = ranges->after;
+    }
     after.position = entry.position = next;
     after.prefix = ExtendDirectoryLogPrefix(after.prefix, next, entry.payload.size(), digest);
     s.StageEntry(std::move(entry), std::move(after));

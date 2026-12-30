@@ -42,6 +42,7 @@
 #include "user_registry.hpp"
 #include "users.hpp"
 #include "wal_replay.hpp"
+#include "range_store.hpp"
 #include "shared_file_input.hpp"
 
 namespace chunkdb {
@@ -571,6 +572,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
         // Freeze the root manifest while feature admission is still held.
         // The table pins preserve the stores while their own files are linked.
         auto catalog_manifest = LoadFile(DataDirManifestPath(config_.data_dir), kDataDirManifestMaxSize);
+        const auto ranges = ReadRangeFile(config_.data_dir, source_id);
         if (log_cut) {
             // The log changes these too, so they belong to the same entry.
             migrations = read_migrations();
@@ -830,6 +832,7 @@ BackupResult TableCatalog::CreateBackup(const std::filesystem::path& target, con
             users = ReadUsersFile(config_.data_dir);
         }
         if (migrations) save(std::string(kMigrationsFileName), *migrations);
+        if (ranges) save(std::string(kRangesFileName), EncodeRangeFile(*ranges));
         if (users) save(kUsersFileName, EncodeUsers(*users));
         if (time_certified_anchor)
             record.archive_anchor->captured_through_ms = std::max({record.archive_anchor->captured_through_ms,

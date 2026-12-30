@@ -1,0 +1,343 @@
+// The ranges of a cluster in a replication group
+// (docs/design/SYNCHRONOUS_WRITES.md, Ranges). One entry of the log has the new
+// range records and the parts that come and go with them. It is the journal.
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <shared_mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "checkpoint.hpp"
+#include "chunk_coordinate_index.hpp"
+#include "chunk_store_internal.hpp"
+#include "chunkdb/logging.hpp"
+#include "chunkdb/table_catalog.hpp"
+#include "commit_owner_bootstrap.hpp"
+#include "durability_io.hpp"
+#include "feature_flags.hpp"
+#include "file_permissions.hpp"
+#include "migration_unit.hpp"
+#include "range_store.hpp"
+#include "replication_group.hpp"
+#include "replication_write_entry.hpp"
+#include "replication_writes.hpp"
+#include "statement_control.hpp"
+#include "store_manifest.hpp"
+#include "table_part.hpp"
+#include "user_registry.hpp"
+#include "users.hpp"
+
+namespace chunkdb {
+namespace {
+
+using Action = ChangeTable::Action;
+
+// A new part in its private directory, which one rename publishes.
+struct StagedPart {
+    std::string name{};
+    std::filesystem::path directory{};
+    StoreManifest manifest{};
+    TableOptions options{};
+    std::shared_ptr<const CommitOwnerContext> admission{};
+};
+
+// Crash tests stop before each step and after the last one.
+void CrashBeforeStep(int step) {
+    CrashAtFailpoint(("CHUNKDB_FAILPOINT_CRASH_REPLICATION_PARTS_BEFORE_STEP_" + std::to_string(step) + "_ONCE").c_str());
+}
+
+std::string OperationName(const std::string& part) { return part + "." + StoreIdHex(NewStoreId()).substr(0U, 16U); }
+
+void Move(const std::filesystem::path& from, const std::filesystem::path& to) {
+    if (const auto error = MoveDirectoryNoReplace(from, to))
+        throw std::runtime_error("cannot move table directory " + from.string() + " to " + to.string() + ": " + error.message());
+}
+
+}  // namespace
+
+std::shared_ptr<const RangeRecords> TableCatalog::Ranges() const {
+    return ranges_ ? ranges_->Records() : std::make_shared<const RangeRecords>();
+}
+
+void TableCatalog::RequireRangeParts() const {
+    FeatureFlags held;
+    if (ranges_ && ranges_->exists()) held.incompat = kFeatureRangeParts;
+    RequireFeature(held, *FindFeature("range_parts"));
+}
+
+std::map<std::string, StoreId> TableCatalog::PartEpochs() const {
+    std::map<std::string, StoreId> epochs;
+    const std::shared_lock lock(tables_mutex_);
+    for (const auto& [name, table] : tables_)
+        if (table->part() != nullptr) epochs.emplace(name, table->store_id());
+    return epochs;
+}
+
+void TableCatalog::CheckRanges() const {
+    HeldTables held;
+    {
+        const std::shared_lock lock(tables_mutex_);
+        for (const auto& [name, table] : tables_) {
+            if (const auto* const part = table->part()) held.parts.push_back({name, table->store_id(), *part});
+            else held.names.insert(name);
+        }
+    }
+    CheckHeldTables(*Ranges(), held);
+}
+
+void TableCatalog::RequireUnshardedName(std::string_view name) const {
+    if (Ranges()->tables.contains(std::string(name)))
+        throw TableExistsError("the cluster has the sharded table '" + std::string(name) + "'; use another name");
+}
+
+bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& define) {
+    if (!managed_writes_ || !ReplicationWrites::DecidingChange())
+        throw std::logic_error("only a statement on the leader of a replication group changes parts");
+    RequireRangeParts();
+    const auto before = replication_group_->writes->StagedRanges();
+    const auto next = step(*before);
+    if (!next) return false;
+    const auto old_parts = PartsOf(*before);
+    const auto new_parts = PartsOf(*next);
+    if (new_parts.size() > kMaxGroupParts && new_parts.size() > old_parts.size())
+        throw TableArgumentError("range_limit", "a group has at most " + std::to_string(kMaxGroupParts) + " parts of sharded tables");
+    for (const auto& [name, _] : next->tables) {
+        if (before->tables.contains(name)) continue;
+        // No other change of a table runs beside this one.
+        ThrowIfFenced(name);
+        if (Find(name)) throw TableExistsError("table '" + name + "' already exists and is not sharded; use another name");
+    }
+
+    ChangeEntry entry;
+    entry.ranges = MakeRangeEntry(*before, *next);
+    const auto root = ReadDataDirManifest(config_.data_dir);
+    if (!root) throw std::runtime_error("data directory manifest disappeared");
+    for (const auto& [name, wanted] : new_parts) {
+        if (old_parts.contains(name)) continue;
+        const auto table = ParsePartName(name).value().first;
+        auto manifest = define(table, wanted.range);
+        const auto source = std::exchange(manifest.store_id, NewStoreId());
+        if (wanted.importing != (source != StoreId{}))
+            throw std::invalid_argument("only a part that is copied has the epoch of another one");
+        if (manifest.schema.pending) throw std::invalid_argument("a part cannot begin with an unfinished column change");
+        if (const auto reason = UnsupportedSchemaReason(manifest.schema); !reason.empty()) throw std::invalid_argument(reason);
+        const auto options = DecodeTableOptions(manifest.options);
+        RequireValidTableOptions(options);
+        if (!manifest.chunk_schema) manifest.chunk_schema = Geometry(manifest.geometry, manifest.schema).chunk_schema();
+        manifest.features = NewTableFeatures(root->features, options);
+        manifest.features.incompat |= kFeatureRangeParts;
+        if (!manifest.indexes.empty()) {
+            RequireFeature(root->features, *FindFeature("secondary_indexes"));
+            manifest.features.incompat |= kFeatureSecondaryIndexes;
+        }
+        manifest.commit_owner = root->commit_owner;
+        manifest.lineage.reset();
+        manifest.follower.reset();
+        manifest.name_floor = 0U;
+        manifest.part = TablePart{.map = wanted.map, .dims = wanted.dims, .range = wanted.range, .box = wanted.box,
+            .parent_epoch = source};
+        entry.tables.push_back({.action = Action::kCreate, .epoch = manifest.store_id, .name = name,
+            .manifest = SerializeStoreManifest(manifest)});
+    }
+    for (const auto& [name, _] : old_parts)
+        if (!new_parts.contains(name))
+            entry.tables.push_back({.action = Action::kDrop, .epoch = Require(name)->store_id(), .name = name});
+    if (entry.tables.size() > kMaxChangeTables)
+        throw TableArgumentError("range_limit", "one change makes or drops at most " + std::to_string(kMaxChangeTables) + " parts");
+    std::ranges::sort(entry.tables, {}, &ChangeTable::epoch);
+    // No member can refuse the entry later.
+    RequireDecidedParts(*before, *next, entry.tables);
+    RequireNamedParts(*before, *next, PartEpochs());
+    MakePartsChange(std::move(entry));
+    return true;
+}
+
+void TableCatalog::MakePartsChange(ChangeEntry entry) {
+    const bool applying = ReplicationWrites::ApplyingDefinition();
+    // A restart can find the records changed, and everything before them made.
+    const bool recorded = applying && ranges_->applied().index >= ReplicationWrites::DecidedPosition().index;
+    const auto topology = LockTopologyShared(StatementStopToken());
+    const auto feature_metadata = LockFeatureMetadataShared();
+    // A backup has all parts of a range or none.
+    if (!backup_metadata_gate_.lock_shared(StatementStopToken())) CheckStatementCancellation();
+    const std::shared_lock backup_metadata(backup_metadata_gate_, std::adopt_lock);
+
+    std::map<std::string, MigrationMember> dropped;
+    std::vector<StagedPart> created;
+    bool creates = false;
+    for (const auto& table : entry.tables) {
+        auto found = FindByEpoch(table.epoch);
+        if (found && found->name() != table.name)
+            throw std::runtime_error("a replicated change of ranges names another part '" + table.name + "'");
+        if (table.action == Action::kDrop) {
+            if (found) dropped[table.name].table = std::move(found);
+            else if (!recorded) throw std::runtime_error("a replicated change of ranges drops the unknown part '" + table.name + "'");
+            continue;
+        }
+        creates = true;
+        if (found) continue;
+        if (recorded) throw std::runtime_error("the part '" + table.name + "' of a finished change of ranges is missing");
+        auto& part = created.emplace_back();
+        part.name = table.name;
+        part.manifest = ParseStoreManifest(table.manifest);
+        part.options = DecodeTableOptions(part.manifest.options);
+    }
+    for (auto& [_, member] : dropped) {
+        member.ddl = std::unique_lock(member.table->ddl_mutex_);
+        member.previous = member.table->Info().options;
+    }
+    if (!CloseReplicatedUnit(dropped)) throw std::runtime_error("a replicated change of ranges was cancelled");
+
+    // Declared before the lock, so that the callbacks of a change of users run
+    // without it.
+    std::optional<DecidedUsersChange> users;
+    const std::lock_guard operations(operations_mutex_);
+    bool decided = false;
+    std::optional<RangeRecords> next;
+    // The records that this entry follows are in the file once everything before
+    // it is applied. An applying thread has that from the start.
+    const auto plan = [&] {
+        const auto before = ranges_->Records();
+        next = ApplyRangeEntry(*before, entry.ranges.value());
+        RequireDecidedParts(*before, *next, entry.tables);
+    };
+    try {
+        migration_health_->Check();
+        if (applying && !recorded) plan();
+        std::uint64_t floor = 0U;
+        for (auto& [_, member] : dropped) {
+            auto& store = *member.store;
+            store.StopMaintenanceThread();
+            member.maintenance_stopped = true;
+            if (Table::StoreFenceReason(store) == nullptr) store.FlushWalBatchesForReopen();
+            floor = std::max(floor, store.version_clock_ceiling_.load(std::memory_order_acquire));
+            member.unsynced = std::make_shared<ChunkStore::UnsyncedArtifacts>();
+        }
+        if (!dropped.empty()) {
+            // A later table of the name must not give a version again.
+            RaiseVersionFloor(floor);
+            if (!applying) entry.version_floor = std::max<std::uint64_t>(floor, 1U);
+        }
+        const auto gone = RemovedTables(*entry.ranges);
+        if (applying ? entry.users.has_value() : !gone.empty()) {
+            users.emplace(config_.data_dir, users_.get());
+            if (applying) {
+                users->Plan(UsersPatchOf(*entry.users));
+            } else if (auto patch = users->Plan([&](Users& planned) {
+                           for (auto& [_, user] : planned.users)
+                               for (const auto& table : gone) user.grants.erase(table);
+                       })) {
+                entry.users = MakeChangeUsers(std::move(*patch));
+            } else {
+                users.reset();
+            }
+        }
+        if (!created.empty()) EnsureDirectoryPathExists(StagingDir(), /*durable_sync=*/true);
+        for (auto& part : created) {
+            RequireUnusedEpoch(part.manifest.store_id);
+            const auto target = TablesDir() / part.name;
+            if (std::filesystem::symlink_status(target).type() != std::filesystem::file_type::not_found)
+                throw TableExistsError("cannot create part '" + part.name + "': " + target.string() +
+                    " exists but is not a table this server opened");
+            const auto operation = OperationName(part.name);
+            if (!CreateOwnerOnlyDirectory(StagingDir() / operation)) throw std::runtime_error("the stage of a part already exists");
+            part.directory = StagingDir() / operation;
+            const Geometry geometry(part.manifest.geometry, part.manifest.schema, part.manifest.chunk_schema.value());
+            if (!ChunkCoordinateIndex::InitializeEmpty(part.directory, geometry, part.manifest.store_id))
+                throw std::runtime_error("coordinate inventory appeared in the stage of a part");
+            if (!PublishNewFile(StoreManifestPath(part.directory), SerializeStoreManifest(part.manifest)))
+                throw std::runtime_error("the stage of a part has a manifest already");
+            if (commit_owner_context_) part.admission = commit_owner_context_->ForStagedTable(operation, part.manifest.store_id);
+        }
+        if (!created.empty()) SyncDirectoryPath(StagingDir());
+
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_PARTS_BEFORE_DECISION_ONCE");
+        entry = ReplicationWrites::DecideDefinition({}, std::move(entry));
+        decided = true;
+        if (!applying) plan();
+        CrashBeforeStep(1);
+        for (const auto& part : created) {
+            Move(part.directory, TablesDir() / part.name);
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_CREATE_AFTER_PUBLISH_ONCE");
+        }
+        if (creates) {
+            // Also after a restart that finds them there.
+            SyncDirectoryPath(TablesDir());
+            (void)SyncDirectoryPathIfPresent(StagingDir());
+        }
+        // The new parts before the records that ask for them, and the old ones
+        // after the records that no longer do.
+        CrashBeforeStep(2);
+        if (!recorded) ranges_->Write(next.value(), ReplicationWrites::DecidedPosition());
+        CrashBeforeStep(3);
+        std::vector<std::filesystem::path> trees;
+        if (!dropped.empty()) EnsureDirectoryPathExists(DroppedDir(), /*durable_sync=*/true);
+        for (auto& [name, member] : dropped) {
+            member.store->HandOverUnsyncedOnClose(member.unsynced);
+            member.store.reset();
+            trees.push_back(DroppedDir() / OperationName(name));
+            Move(member.table->dir_, trees.back());
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_RENAME_ONCE");
+        }
+        if (recorded || !dropped.empty()) {
+            SyncDirectoryPath(TablesDir());
+            (void)SyncDirectoryPathIfPresent(DroppedDir());
+        }
+        CrashBeforeStep(4);
+        if (users) users->Publish();
+        CrashBeforeStep(5);
+
+        std::vector<std::shared_ptr<Table>> opened;
+        for (auto& part : created) {
+            const auto target = TablesDir() / part.name;
+            auto store = OpenStore(part.name, target, part.manifest.geometry, 0U, part.options, std::move(part.admission));
+            auto geometry = store->geometry();
+            opened.push_back(std::shared_ptr<Table>(new Table(part.name, target, part.manifest.store_id, std::move(geometry),
+                part.options, std::move(store), config_.feed_buffer_bytes, migration_health_, config_.feed_linger)));
+        }
+        {
+            const std::unique_lock lock(tables_mutex_);
+            for (auto& table : opened) {
+                const auto name = table->name();
+                tables_.emplace(name, std::move(table));
+            }
+        }
+        ranges_->Publish();
+        for (auto& [_, member] : dropped) {
+            member.admitted = false;
+            RetireTable(*member.table, member.previous, FeedEndCause::kDropped);
+        }
+        for (const auto& tree : trees) RemoveDroppedTree(tree);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_PARTS_AFTER_OPEN_ONCE");
+    } catch (const std::exception&) {
+        // This member stops with the change. Statements that wait for its tables
+        // still get an answer.
+        if (decided) migration_health_->failed.store(true, std::memory_order_release);
+        ReleaseUnit(dropped);
+        if (!decided) {
+            for (auto& part : created) {
+                part.admission.reset();
+                std::error_code ignored;
+                if (!part.directory.empty()) std::filesystem::remove_all(part.directory, ignored);
+            }
+        }
+        throw;
+    }
+    LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated ranges changed",
+        {{"parts_created", std::to_string(created.size())}, {"parts_dropped", std::to_string(dropped.size())}});
+}
+
+}  // namespace chunkdb

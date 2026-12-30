@@ -23,6 +23,7 @@ The server opens read-write and therefore refuses either of the first two unknow
 | `0x4000` | `wal_archive_time` | Directory owns the durable time floor for certified WAL archive bounds. |
 | `0x8000` | `quorum_failover` | Directory owns managed genesis, membership, the checked log and the sealed genesis inventory. The creation of a replication group activates it and fences standalone mutations. |
 | `0x10000` | `shared_durability_log` | A synced primary table owns its [shared durability log](shared-durability-log.md). The log is prepared before the table manifest claims the feature. |
+| `0x20000` | `range_parts` | Directory owns `chunkdb.ranges` and the log entries that change it. Tables that are [parts of a sharded table](ranges.md#parts) record option 19. |
 
 `commit_groups` also requires an immutable manifest owner scope and the checked canonical `chunkdb.groups.owner`. A missing claimed owner is damage.
 The reader requires the envelope tags specified for each file type in this reference.
@@ -31,6 +32,7 @@ New directories enable every registered baseline feature before serving requests
 A directory adds bits through explicit `ENABLE FEATURE` or by starting a writer that archives its WAL or that enters a replication group. Slot creation and migrations never enable missing bits.
 In a replication group `ENABLE FEATURE` is a [log entry](replication-log.md#definition-entries). Each member sets the bits of its tables first and those of its directory last.
 The `quorum_failover` bit is reserved for checked activation when a replication group is created. An online `ENABLE FEATURE 'quorum_failover'` on a standalone writer returns `INVALID_ARGUMENT reason=startup_required`.
+`range_parts` exists only in a replication group. A standalone writer refuses to enable it, and a standalone server refuses a directory that has ranges.
 An image's or WAL header's features must be a subset of its table manifest's features.
 Unknown option, image-section, WAL-TLV, or WAL-record types may be skipped only when an enclosing feature set has an unknown bit.
 WAL parsing also considers the manifest’s features.

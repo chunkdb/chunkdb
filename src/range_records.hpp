@@ -206,6 +206,10 @@ struct RangeEntry {
 // log.
 [[nodiscard]] RangeEntry DecodeRangeEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsRangeEntry(const DirectoryLogEntry& entry) noexcept;
+// Whether the entry adds, changes or removes the record of a sharded table, and
+// the names of those that it removes.
+[[nodiscard]] bool ChangesTables(const RangeEntry& entry) noexcept;
+[[nodiscard]] std::vector<std::string> RemovedTables(const RangeEntry& entry);
 
 struct ImportChunk {
     ChunkCoord coord{};
