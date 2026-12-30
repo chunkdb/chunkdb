@@ -28,6 +28,18 @@ std::uint64_t Value(const Reply& reply, const std::source_location& where = std:
         throw std::runtime_error(std::to_string(where.line()) + ": expected a block, got " + DescribeReply(reply));
     return Number(reply.items[0], &reply, where);
 }
+// Begins a transaction with its first statement, which takes the snapshot. A table
+// that is busy at that moment asks for a new transaction.
+Reply Begin(Client& client, std::string_view begin, std::string_view first) {
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    for (;;) {
+        client.Ok(begin);
+        auto reply = client.Command(first);
+        if (!reply.value.starts_with("ERR CONFLICT reason=snapshot_busy") || std::chrono::steady_clock::now() >= deadline)
+            return reply;
+        client.Ok("ROLLBACK");
+    }
+}
 std::string Backup(const std::filesystem::path& path) {
     std::string quoted;
     for (const char c : path.string()) { quoted += c; if (c == '\'') quoted += c; }
@@ -1131,11 +1143,9 @@ void SwapStatement() {
     WaitAck(*admin, "t", "consumer", acked);
 
     auto txn = harness.Connect();
-    txn->Ok("BEGIN");
-    assert(Value(txn->Command("GET BLOCK 0 0 FROM t")) == 8U);
+    assert(Value(Begin(*txn, "BEGIN", "GET BLOCK 0 0 FROM t")) == 8U);
     auto baseline = harness.Connect();
-    baseline->Ok("BEGIN READ ONLY");
-    const auto snapshot = baseline->Command("DESCRIBE t");
+    const auto snapshot = Begin(*baseline, "BEGIN READ ONLY", "DESCRIBE t");
     assert(Field(snapshot, "epoch").value == live && Number(Field(snapshot, "revision")) == acked);
     assert(Value(baseline->Command("GET BLOCK 0 0 FROM t")) == 8U);
     admin->Ok("SWAP TABLES t, t_restored");
@@ -1223,8 +1233,7 @@ void RenameStatement() {
     WaitAck(*admin, "r", "consumer", acked);
 
     auto txn = harness.Connect();
-    txn->Ok("BEGIN");
-    assert(Value(txn->Command("GET BLOCK 1 1 FROM r")) == 3U);
+    assert(Value(Begin(*txn, "BEGIN", "GET BLOCK 1 1 FROM r")) == 3U);
     admin->Ok("ALTER TABLE r RENAME TO r_old");
     Error(txn->Command("SET BLOCK 0 0 IN r n = 9"), "CONFLICT");
     txn->Ok("ROLLBACK");
