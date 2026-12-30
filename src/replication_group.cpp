@@ -28,6 +28,7 @@
 #include "replication_directory_log.hpp"
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
+#include "replication_indexes.hpp"
 #include "replication_log_segments.hpp"
 #include "replication_metrics.hpp"
 #include "replication_tree.hpp"
@@ -1153,6 +1154,27 @@ std::string HandleReplicationRpc(ReplicationElection& election, const MemberReco
         Protocol::AppendBulk(reply, "applied");
         Protocol::AppendInteger(reply, result.applied);
     }
+    return reply;
+}
+
+std::string HandleReplicationPrepare(const ReplicationGroup& group, const MemberRecord& sender,
+    const cql::ReplicationPrepare& prepare, std::span<const std::optional<std::string>> parameters) {
+    if (auto refused = RefuseRemovedPeer(*group.election, sender)) return std::move(*refused);
+    if (group.writes->Failed())
+        return Protocol::Error("INVALID_ARGUMENT", "this member failed and needs a restart",
+            {{"reason", "replication_fenced"}});
+    // The offer can overtake the first heartbeat of a term, or arrive after its end.
+    if (!group.election->FollowsLeader(sender.identity, prepare.instance, prepare.term))
+        return Protocol::Error("INVALID_ARGUMENT", "this member does not follow the sender in that term",
+            {{"reason", "stale_term"}});
+    const auto& bytes = parameters[prepare.change.index - 1U];
+    if (!bytes) Bad("the change of REPLICATION PREPARE must not be NULL");
+    const auto raw = crypto::Bytes(*bytes);
+    IndexOffer offer;
+    offer.term = prepare.term;
+    offer.payload.assign(raw.begin(), raw.end());
+    std::string reply;
+    AppendIndexReport(reply, group.writes->AnswerIndexOffer(offer));
     return reply;
 }
 

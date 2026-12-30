@@ -1,6 +1,7 @@
 # Feature activation decision
 
 `chunkdb.feature.pending` belongs to directory incompatibility feature `feature_activation` (`0x10`).
+A member of a replication group never has this file. Its [log](replication-log.md#definition-entries) holds the decision, and it does not start beside such a file.
 The decision has this layout:
 
 | Order | Bytes |

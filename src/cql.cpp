@@ -1875,6 +1875,13 @@ class Parser {
                 if (!join.learner) Expect("voter");
                 return join;
             }
+            if (Accept("prepare")) {
+                ReplicationPrepare prepare;
+                prepare.instance = text();
+                prepare.term = Unsigned("an election term", limit);
+                prepare.change = IdParameter("REPLICATION PREPARE");
+                return prepare;
+            }
             const bool vote = Accept("vote");
             if (vote || Accept("append")) {
                 ReplicationRpc rpc;

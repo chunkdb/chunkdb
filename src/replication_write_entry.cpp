@@ -4,6 +4,7 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -44,8 +45,8 @@ enum class ChangeSection : std::uint16_t {
     throw std::invalid_argument(std::string("replicated write: ") + detail);
 }
 
-[[noreturn]] void Damaged(const char* detail) {
-    throw std::runtime_error(std::string("replicated write entry: ") + detail);
+[[noreturn]] void Damaged(const std::string& detail) {
+    throw std::runtime_error("replicated write entry: " + detail);
 }
 
 void Check(const WriteEntry& entry) {
@@ -651,13 +652,26 @@ void FollowUsers(const DirectoryLogEntry& entry, crypto::Sha256Digest* users) {
     *users = digests->after;
 }
 
+std::uint32_t FeaturesOf(const DirectoryLogEntry& entry) {
+    return IsDefinitionEntry(entry) ? DecodeChangeEntry(entry.payload).features : 0U;
+}
+
 void RequireApplicable(const ChangeEntry& entry) {
-    if (entry.tables.size() > 1U || !entry.names.empty() || !entry.slots.empty() || entry.migration || entry.features != 0U)
-        Damaged("this version applies only the change of one table and of users");
+    if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) > 1U || !entry.slots.empty() || entry.migration)
+        Damaged("this version applies only the change of one table, of names, of users and of features");
+    if (entry.features != 0U) {
+        if (!entry.tables.empty() || !entry.names.empty() || entry.users)
+            Damaged("this version enables features only alone");
+        // A member without the feature would refuse later entries that need it.
+        if (const auto unknown = entry.features & ~kReplicatedFeatures; unknown != 0U)
+            Damaged("this version cannot enable the features " + DescribeFeatures({.incompat = unknown}) +
+                " in a group; upgrade this member");
+    }
     if (entry.users) {
-        // A DROP takes the grants on its table away.
-        if (!entry.tables.empty() && entry.tables.front().action != ChangeTable::Action::kDrop)
-            Damaged("this version changes users only alone or with a DROP");
+        // A DROP takes the grants on its table away, and a rename moves them.
+        // A swap leaves them with the names.
+        if ((!entry.tables.empty() && entry.tables.front().action != ChangeTable::Action::kDrop) || entry.names.size() > 1U)
+            Damaged("this version changes users only alone, with a DROP or with a rename");
         // A later version can give a user more than this one knows. A member
         // that stored such a record could not apply it.
         try {
@@ -682,7 +696,8 @@ bool IsDefinitionEntry(const DirectoryLogEntry& entry) noexcept {
 
 ChangeScope ScopeOf(const ChangeEntry& entry) {
     ChangeScope scope;
-    if (entry.features != 0U) {
+    // The bits of the other features are in the directory alone.
+    if ((entry.features & kTableScopedFeatures.incompat) != 0U) {
         scope.all = true;
         return scope;
     }

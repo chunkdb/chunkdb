@@ -364,9 +364,9 @@ namespace {
 // Features and the migration ledger of the leader's directory.
 void CheckDirectoryRecords(const std::filesystem::path& root, const DataDirManifest& manifest,
     const RetainedCommits& commits) {
-    // Nothing enables a feature in a running group, so only another binary or
-    // another seed can have one that this directory lacks.
-    if (const auto missing = commits.features & ~manifest.features.incompat; missing != 0U) {
+    // The installation sets those that an entry can enable. Only another
+    // program or another seed can have a further one that this directory lacks.
+    if (const auto missing = commits.features & ~manifest.features.incompat & ~kReplicatedFeatures; missing != 0U) {
         const auto known = std::ranges::find_if(kFeatureRegistry,
             [&](const FeatureDefinition& feature) { return (missing & feature.incompat) != 0U; });
         throw std::runtime_error("managed catalog replay: the leader's directory has the feature " +
@@ -401,6 +401,26 @@ void CheckSnapshot(const std::filesystem::path& root, const DataDirManifest& man
     if (snapshot.commits) CheckDirectoryRecords(root, manifest, *snapshot.commits);
 }
 
+DataDirManifest WithFeatures(DataDirManifest manifest, const RetainedCommits& commits) {
+    manifest.features.incompat |= commits.features;
+    return manifest;
+}
+
+// Before the guard, which names the bytes of this file. A stop in between leaves
+// a directory whose bits are ahead of its tables. That is harmless: the group has
+// enabled them, so the log or the next copy brings those tables up to date before
+// this member can lead.
+void PublishFeatures(const std::filesystem::path& root, DataDirManifest& manifest, const RetainedCommits& commits) {
+    if ((commits.features & ~manifest.features.incompat) == 0U) return;
+    const auto live = ReadDataDirManifest(root);
+    if (!live || SerializeDataDirManifest(*live) != SerializeDataDirManifest(manifest))
+        BadReplay("the directory manifest changed before the installation");
+    auto next = WithFeatures(manifest, commits);
+    AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(next), true, true, nullptr, nullptr, false);
+    manifest = std::move(next);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_AFTER_FEATURES_ONCE");
+}
+
 DirectoryLogCatalogGenesis SnapshotGenesis(const std::filesystem::path& root, const ReplicationDirectoryLog& log,
     const ReplayPlan& plan) {
     if (log.committed()) return CatalogGenesis(plan);
@@ -421,17 +441,20 @@ void StageElectionDirectory(const std::filesystem::path& root, const DataDirMani
         BadReplay("the leader and this member differ in --replication-sync-writes");
     CheckSnapshot(root, manifest, snapshot);
     if (stage) stage(snapshot.tree, snapshot.tables);
-    CheckStagedTables(root, manifest, snapshot.tree, snapshot.tables, snapshot.version_floor, synchronous);
+    // The tables of the cut have to have what its directory has.
+    CheckStagedTables(root, snapshot.commits ? WithFeatures(manifest, *snapshot.commits) : manifest, snapshot.tree,
+        snapshot.tables, snapshot.version_floor, synchronous);
 }
 
 std::shared_ptr<const ReplicationGenesis> InstallElectionDirectory(const std::filesystem::path& root,
-    const DataDirManifest& manifest, ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot) {
+    DataDirManifest& manifest, ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot) {
     const auto position = snapshot.boundary.entry.position;
     if (!manifest.replication_term_vote || !manifest.replication_term_vote->participating ||
             manifest.replication_term_vote->term < position.term)
         BadReplay("election snapshot requires durable election admission in its term");
     if (snapshot.boundary.covered) {
         CheckSnapshot(root, manifest, snapshot);
+        PublishFeatures(root, manifest, snapshot.commits.value());
         const auto held = ReplicationGenesis::ReadTables(root / kReplicationInventoryName, log.inventory_digest());
         PublishReplicationCut(root, manifest, log, &snapshot.boundary, {.tree = snapshot.tree,
             .version_floor = std::max(snapshot.version_floor, held.version_floor), .users = snapshot.users,

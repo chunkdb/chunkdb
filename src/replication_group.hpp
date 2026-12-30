@@ -24,6 +24,7 @@ namespace chunkdb {
 
 namespace cql {
 struct ReplicationJoin;
+struct ReplicationPrepare;
 struct ReplicationRpc;
 }
 class ProcessLock;
@@ -250,5 +251,9 @@ struct ReplicationStatement {
 [[nodiscard]] std::optional<std::string> RefuseRemovedPeer(ReplicationElection& election, const MemberRecord& sender);
 [[nodiscard]] std::string HandleReplicationRpc(ReplicationElection& election, const MemberRecord& sender,
     const cql::ReplicationRpc& rpc, std::span<const std::optional<std::string>> parameters = {});
+// The answer of a member with synchronous writes to an index that its leader
+// offers. It does not wait for the build.
+[[nodiscard]] std::string HandleReplicationPrepare(const ReplicationGroup& group, const MemberRecord& sender,
+    const cql::ReplicationPrepare& prepare, std::span<const std::optional<std::string>> parameters);
 
 }  // namespace chunkdb

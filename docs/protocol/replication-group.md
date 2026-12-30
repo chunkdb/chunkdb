@@ -74,12 +74,13 @@ A member with the role `joining` answers its users in the same way until its fir
 | `INVALID_ARGUMENT reason=unknown_member` | The group has no member with this ID. A removed member is no member any more, and its identity cannot return. |
 | `INVALID_ARGUMENT reason=invalid_membership` | The member already has a vote, or has none to take away. Keep at least one voter. |
 | `INVALID_ARGUMENT reason=learner_behind` | Wait for the learner to confirm the leader's committed cut. |
+| `INVALID_ARGUMENT reason=member_feature` | The program of the learner lacks a feature of the group. Upgrade it. |
 | `INVALID_ARGUMENT reason=log_exhausted` | The remaining index space cannot hold a joint and final entry. |
 | `OUTCOME_UNKNOWN stage=replication_membership` | A proposal may survive a timeout or leadership change. Inspect the committed members on the next serving leader before making another change. |
 
 ## Synchronous writes
 
-A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` need the leader and a session that logged in during its term.
+A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `CREATE INDEX`, `DROP INDEX` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
 
 These are the complete replies of a member that is not the leader, of a leader without a quorum, of a leader to a session from an earlier term, and of a write that waited longer than `--replication-quorum-timeout-ms`.
 
@@ -103,9 +104,13 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
 | `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
-| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on the table of `COMPACT TOMBSTONES`, `ALTER TABLE` or `DROP TABLE`. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on a table of `COMPACT TOMBSTONES`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES` or an index statement, or on any table for `ENABLE FEATURE`. |
+| `INVALID_ARGUMENT reason=index_build_in_progress` | Not applied. The leader builds an index of the table, or of any table for a feature that tables have too. Wait for `CREATE INDEX`, or end it with `DROP INDEX`. |
+| `INVALID_ARGUMENT reason=index_build_failed` with `member` | Not applied. This member could not build the index, so no member has it. The server logs have the cause. |
 | `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit, or the records of the users that one statement changes, exceed 20 MiB. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every rename, swap, index, slot, migration and feature statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every slot and migration statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=member_feature` with `feature` | Not applied. The text of `ENABLE FEATURE` names the voters that have not said in this term that they know the feature, and the learners that do not know it. Start or upgrade them and repeat the statement. |
+| `INVALID_ARGUMENT reason=feature_unavailable` with `feature` | Not applied. A group cannot use this feature. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed` | The next leader decides. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` | The local log failed after the entry was staged. This member stops. |
@@ -113,6 +118,8 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 A write with an [ID](request-ids.md) can be repeated on the serving leader after any of these. The leader answers the retained result, or performs the write if its entry was replaced. A repeat on the same leader waits for the pending entry.
 
 `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` run on the leader and get the same errors. After an unknown outcome look at `SHOW USERS` on the current leader, or repeat the statement there. A repeated `GRANT`, `REVOKE`, `ALTER USER`, `CREATE USER IF NOT EXISTS` or `DROP USER IF EXISTS` is harmless.
+
+`CREATE INDEX` answers when the log has the index. If the leadership ends during the builds, the reply is `not_leader`. After an unknown outcome look at `DESCRIBE` on the current leader, or repeat the statement there with `IF NOT EXISTS`. For `DROP INDEX` use `IF EXISTS`.
 
 ## Peer sessions
 
@@ -162,7 +169,7 @@ The peer then opens a control session with the statement below. The first three 
 REPLICATION HELLO 'group-id' 'sending-identity' 'genesis-sha256' $1
 ```
 
-Connect to the receiving member's registered endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own identity, the common genesis digest and your own [member record](../storage-format/replication-membership.md#member-record) as the parameter. The receiving server checks the group and the genesis, and refuses its own identity. The record must have the member ID and endpoint that the receiver's log has for the sender. On success the reply includes `state` set to `bootstrapped`, both fence booleans, `group_id`, `member_id`, `identity`, `genesis`, `configuration_index`, and the unsigned integers `entry_version` and `known_features`. The first one is 1 and numbers the kinds of log entries that the program can store. The second one has the incompatible [feature bits](../storage-format/feature-flags.md) that it can open. A leader writes a newer kind of entry only after every voter has reported that it knows it. Verify the group, the genesis and the receiving identity against the intended destination before treating the connection as a peer.
+Connect to the receiving member's registered endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own identity, the common genesis digest and your own [member record](../storage-format/replication-membership.md#member-record) as the parameter. The receiving server checks the group and the genesis, and refuses its own identity. The record must have the member ID and endpoint that the receiver's log has for the sender. On success the reply includes `state` set to `bootstrapped`, both fence booleans, `group_id`, `member_id`, `identity`, `genesis`, `configuration_index`, and the unsigned integers `entry_version` and `known_features`. The first one is 1 and numbers the kinds of log entries that the program can store. The second one has the incompatible [feature bits](../storage-format/feature-flags.md) that it can open. A leader writes a newer kind of entry, or enables a feature, only after every voter has reported in its term that it knows it. Verify the group, the genesis and the receiving identity against the intended destination before treating the connection as a peer.
 
 A mismatch receives `AUTH_FAILED reason=peer_mismatch`, and the session of a user `AUTH_FAILED reason=peer_required`. A member that the group has removed receives `AUTH_FAILED reason=member_removed` here and for each later VOTE, APPEND or FETCH, also on a connection from before the removal. It must not campaign any more. Believe this answer only after the login has completed and the server signature was right. A repeated admission on the same connection receives `INVALID_ARGUMENT reason=duplicate_peer`. A member can reconnect while its earlier session is still open.
 
@@ -190,6 +197,24 @@ A receiver in that mode, or one whose applied catalog differs from the record, r
 A member with synchronous writes sends up to 1 MiB of entries at once or a single larger one, and any other member one election record. The receiver syncs what it takes before it reports a match. When its tables are far behind, it takes only the first entries of a batch, or none, and the match names the last one that it holds. Send the rest at the next heartbeat. A member with the role `joining` takes no entry, grants no vote and reports index 0. From the first statement whose commit index reaches its own admission it fetches the directory of the leader. The leader sends it heartbeats without entries meanwhile. A member refuses a [write or maintenance entry](../storage-format/replication-log.md) unless it has the same mode, which the peer HELLO reports as boolean `sync_writes`. A leader can send heartbeats on a second connection while a large append is on its way. They name a position that the peer already confirmed.
 
 Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. The reply to an append also has unsigned `applied`, the index of the last entry that the tables of the receiver have. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. If the named position lies below the receiver's own compacted base, the refusal reports its committed index with the prefix digest there. A member with synchronous writes does so for every position that it does not hold. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
+
+## Index offers
+
+```sql
+REPLICATION PREPARE 'instance' <term> $1
+```
+
+A leader with synchronous writes sends this statement on its second connection at each heartbeat while it [builds an index](../design/INDEXES.md#replication-groups). The parameter is a [change entry](../storage-format/replication-log.md#definition-entries) with one ALTER of indexes alone, which the log does not have. Its last index definition is the offered one. Its revision is the first one that the leader's table had not given when the leader began to capture writes. The same bytes ask again about the same build. Other bytes are a new offer, also for the same definition.
+
+The receiver begins the build and answers at once with a map.
+
+| Field | Contents |
+|---|---|
+| `state` | `building`, also while the receiver waits for its table or for the feature `secondary_indexes`, `ready`, or `failed` |
+| `done`, `total` | Chunks that the scan has read, and an estimate of all. `total` is 0 before the scan. |
+| `reason` | The cause of a failure, otherwise empty |
+
+Do not wait for a member that refuses with `INVALID_ARGUMENT reason=stale_term`, because it does not follow the sender in that term, or with `reason=replication_fenced`, because it needs a restart. Another `INVALID_ARGUMENT`, `SYNTAX` or `UNKNOWN_COMMAND` means that it cannot build the index. Every other error says nothing about the build, so connect and ask again. The receiver drops the build if the statement does not come again within ten seconds, but not before it has applied the entries that its log has then.
 
 ## Fetch a snapshot
 

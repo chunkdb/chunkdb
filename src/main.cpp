@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -750,6 +752,8 @@ int main(int argc, char** argv) {
         const auto with_directory_hint = [&](const auto& open) {
             try {
                 return open();
+            } catch (const chunkdb::StartupStoppedError&) {
+                throw;
             } catch (const std::exception& error) {
                 const std::string detail(error.what());
                 const auto hint = read_only
@@ -940,8 +944,26 @@ int main(int argc, char** argv) {
             }
             if (g_shutdown_requested.load()) return 0;
         }
-        const auto catalog = with_directory_hint(
-            [&] { return std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config)); });
+        const auto catalog = with_directory_hint([&] {
+            // The log of a member can make its start long. The first process of a
+            // container has no default action of a signal, so the start looks for
+            // one by itself.
+            std::stop_source stopped;
+            std::jthread signal_watcher;
+            if (sync_writes) {
+                HandleSignals(true);
+                catalog_config.startup_stop = stopped.get_token();
+                signal_watcher = std::jthread([&stopped](std::stop_token opened) {
+                    std::mutex mutex;
+                    std::condition_variable_any end;
+                    std::unique_lock lock(mutex);
+                    while (!opened.stop_requested() && !g_shutdown_requested.load())
+                        (void)end.wait_for(lock, opened, std::chrono::milliseconds(50), [] { return false; });
+                    if (!opened.stop_requested()) (void)stopped.request_stop();
+                });
+            }
+            return std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config));
+        });
         if (const auto* group = catalog->replication_group(); group && group->joining.load()) {
             // The users of the group come with the first copy of its directory.
             engine_config.users =
@@ -996,6 +1018,9 @@ int main(int argc, char** argv) {
         for (auto& worker : election_workers) worker.request_stop();
         election_workers.clear();
         return install_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;
+    } catch (const chunkdb::StartupStoppedError& stopped) {
+        chunkdb::LogMessage(chunkdb::LogLevel::kInfo, chunkdb::LogComponent::kServer, stopped.what());
+        return 0;
     } catch (const std::exception& e) {
         chunkdb::SetLogLevel(log_level);
         chunkdb::LogMessage(

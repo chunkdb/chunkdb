@@ -4,6 +4,7 @@
 #include <array>
 #include <condition_variable>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -11,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <stop_token>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -40,6 +42,9 @@ struct Boundary {
     // SHA-256 of the users file after every entry through this one, applied
     // here or not. An election record repeats it.
     crypto::Sha256Digest users{};
+    // The feature bits that entries through this one set, applied here or not.
+    // The directory manifest has those of every applied entry.
+    std::uint32_t features = 0U;
 };
 
 struct Peer {
@@ -80,6 +85,9 @@ constexpr std::uint64_t kLearnerLag = 1024U;
 
 // The longest time that a voter waits for its leader.
 constexpr auto kLongestSilence = 10 * kReplicationHeartbeat;
+
+// How much longer a voter waits that could not serve yet as a leader.
+constexpr auto kCampaignDelay = 3 * kLongestSilence;
 
 // A server that has not repeated its request to join for so long is gone.
 constexpr auto kJoinMemory = 50 * kReplicationHeartbeat;
@@ -159,6 +167,8 @@ struct ReplicationElection::State {
     std::uint64_t leader_changes = 0;
     // Another member said that the group took this one out.
     bool removed = false;
+    // See DelayCampaign.
+    bool delayed = false;
     bool enabled;
     const bool synchronous;
     // One owner of the log file at a time. A batch is written without the
@@ -217,6 +227,7 @@ struct ReplicationElection::State {
             } else if (IsTableEntry(entry)) {
                 if (!synchronous) throw std::invalid_argument("a write entry requires synchronous writes");
                 FollowUsers(entry, &next.users);
+                next.features |= FeaturesOf(entry);
             } else {
                 if (entry.position.index > committed)
                     throw std::invalid_argument("cannot elect with an unverified legacy suffix");
@@ -231,6 +242,8 @@ struct ReplicationElection::State {
         // The applied entries made this file, so another one was put there.
         if (At(committed).users != stored)
             throw std::invalid_argument("chunkdb.users differs from the users of the replication log");
+        if ((At(committed).features & ~manifest.features.incompat) != 0U)
+            throw std::invalid_argument("chunkdb.manifest lacks a feature that the replication log enabled");
         SyncPeers();
         if (!enabled) return;
         if (synchronous) {
@@ -294,6 +307,25 @@ struct ReplicationElection::State {
             const auto found = peers.find(identity);
             return found != peers.end() && (*found->second).*mark;
         });
+    }
+    // Every feature that this member has or gets with an entry of its log.
+    std::uint64_t Features() const { return manifest.features.incompat | boundaries.back().features; }
+    // Whether the program of another member can store such entries. A voter has
+    // to say so in this term. A learner only must not have said the opposite: no
+    // write waits for it, and one that is away for good would hold this up.
+    bool Knows(const MemberRecord& member, const MemberVersions& needed) const {
+        const auto peer = FindPeer(member.identity);
+        const auto versions = peer ? peer->versions : MemberVersions{};
+        if (!Votes(&member) && versions.entry_version == 0U) return true;
+        return versions.entry_version >= needed.entry_version &&
+            (needed.known_features & ~versions.known_features) == 0U;
+    }
+    std::vector<std::string> MembersWithout(const MemberVersions& needed) const {
+        std::vector<std::string> names;
+        for (const auto& member : Latest().members)
+            if (member.identity != local && !Knows(member, needed)) names.push_back(member.name);
+        std::ranges::sort(names);
+        return names;
     }
     // Whether nothing has been heard of a member for longer than a voter waits
     // for its leader. A lost connection alone says little.
@@ -475,6 +507,20 @@ struct ReplicationElection::State {
 
     void Persist(std::uint64_t term, const MemberIdentity& vote) {
         Publish([&] { PersistReplicationTermVote(root, manifest, {term, vote, true}); });
+    }
+
+    // Changes the directory manifest beside the vote in it. `edit` says whether
+    // there is anything to write.
+    void UpdateManifest(const std::function<bool(DataDirManifest&)>& edit) {
+        auto live = ReadDataDirManifest(root);
+        if (!live || live->data_dir_id != manifest.data_dir_id ||
+                live->replication_term_vote != manifest.replication_term_vote)
+            throw std::runtime_error("the directory manifest changed since election admission");
+        // A failure can leave the new file visible. The next change of the term
+        // reads the live manifest, so nothing in it is lost.
+        if (edit(*live))
+            AtomicWrite(DataDirManifestPath(root), SerializeDataDirManifest(*live), true, true, nullptr, nullptr, false);
+        manifest = std::move(*live);
     }
 
     void Higher(std::uint64_t term) {
@@ -800,6 +846,7 @@ struct ReplicationElection::State {
             return;
         }
         if (!Electable()) return;
+        if (delayed && !Alone() && now() < deadline + kCampaignDelay) return;
         if (Hard().term == std::numeric_limits<std::uint64_t>::max()) {
             Follow();
             enabled = false;
@@ -952,7 +999,9 @@ ElectionJoin ReplicationElection::Join(const MemberRecord& request, bool wants_v
         answer.admitted = known->admitted;
         return answer;
     }
-    if (versions.entry_version < needed.entry_version || (needed.known_features & ~versions.known_features) != 0U)
+    // An entry on its way can enable more than the directory has yet.
+    const auto features = needed.known_features | s.Features();
+    if (versions.entry_version < needed.entry_version || (features & ~versions.known_features) != 0U)
         return refuse("member_feature");
     if (members.joint() || members.index > s.committed) return reply(Answer::kPending);
     const auto endpoint = EndpointKey(request.endpoint);
@@ -982,6 +1031,8 @@ ElectionJoin ReplicationElection::Join(const MemberRecord& request, bool wants_v
     std::ranges::sort(next->members, {}, &MemberRecord::identity);
     EnterStatementDecision();
     s.Stage(Kind::kLearners, next);
+    // Its program counts from here on, also before it connects.
+    if (const auto peer = s.FindPeer(request.identity)) peer->versions = versions;
     s.joining.erase(request.identity);
     s.Advance();
     return reply(Answer::kPending);
@@ -1183,17 +1234,21 @@ void ReplicationElection::Tick() {
 void ReplicationElection::RaiseVersionFloor(std::uint64_t floor) {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
-    auto live = ReadDataDirManifest(s.root);
-    if (!live || live->data_dir_id != s.manifest.data_dir_id ||
-            live->replication_term_vote != s.manifest.replication_term_vote)
-        throw std::runtime_error("the directory manifest changed since election admission");
-    // A failure can leave the higher floor visible. That is harmless, and the
-    // next change of the term reads the live manifest.
-    if (DataDirVersionFloor(*live) < floor) {
-        SetDataDirVersionFloor(&*live, floor);
-        AtomicWrite(DataDirManifestPath(s.root), SerializeDataDirManifest(*live), true, true, nullptr, nullptr, false);
-    }
-    s.manifest = std::move(*live);
+    s.UpdateManifest([&](DataDirManifest& manifest) {
+        if (DataDirVersionFloor(manifest) >= floor) return false;
+        SetDataDirVersionFloor(&manifest, floor);
+        return true;
+    });
+}
+
+void ReplicationElection::EnableFeatures(std::uint32_t features) {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    s.UpdateManifest([&](DataDirManifest& manifest) {
+        if ((features & ~manifest.features.incompat) == 0U) return false;
+        manifest.features.incompat |= features;
+        return true;
+    });
 }
 
 void ReplicationElection::SetPeerInstance(const MemberIdentity& identity, std::string instance_id, bool synchronous,
@@ -1218,14 +1273,43 @@ void ReplicationElection::SetPeerInstance(const MemberIdentity& identity, std::s
 }
 
 bool ReplicationElection::EveryVoterKnows(const MemberVersions& needed) const {
+    return MembersWithout(needed).empty();
+}
+
+std::vector<std::string> ReplicationElection::MembersWithout(const MemberVersions& needed) const {
     const auto& s = *state_;
     std::lock_guard lock(s.mutex);
-    return std::ranges::all_of(s.Latest().members, [&](const MemberRecord& member) {
-        if (member.identity == s.local || !State::Votes(&member)) return true;
+    return s.MembersWithout(needed);
+}
+
+ElectionFollowers ReplicationElection::Followers() const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    ElectionFollowers followers;
+    if (!s.enabled || s.role != Role::kLeader) return followers;
+    followers.term = s.Hard().term;
+    followers.leader = s.local;
+    followers.members = s.boundaries.back().members;
+    for (const auto& member : followers.members->members) {
         const auto peer = s.FindPeer(member.identity);
-        return peer && peer->versions.entry_version >= needed.entry_version &&
-            (needed.known_features & ~peer->versions.known_features) == 0U;
-    });
+        if (peer && s.Follows(*peer)) followers.following.push_back(member.identity);
+    }
+    return followers;
+}
+
+bool ReplicationElection::FollowsLeader(const MemberIdentity& leader, std::string_view instance_id,
+    std::uint64_t term) const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    const auto peer = s.FindPeer(leader);
+    return s.enabled && s.role == Role::kFollower && s.leader == leader && s.Hard().term == term && peer &&
+        !instance_id.empty() && peer->instance == instance_id;
+}
+
+void ReplicationElection::DelayCampaign(bool delay) {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    s.delayed = delay;
 }
 
 std::optional<ElectionRequest> ReplicationElection::Request(const MemberIdentity& identity) {
@@ -1359,6 +1443,7 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
             // An entry this version cannot apply must not count as stored.
             CheckTableEntry(entry);
             FollowUsers(entry, &end.users);
+            end.features |= FeaturesOf(entry);
         } else {
             const auto record = s.Decode(entry, end.users);
             CheckMembersTransition(record, entry.position, *end.members, matched);
@@ -1503,6 +1588,9 @@ MembershipProposal ReplicationElection::Propose(std::uint64_t session_term, bool
         const auto peer = s.FindPeer(target->identity);
         if (!peer || (s.synchronous ? !s.Follows(*peer) : peer->confirmed < s.committed))
             return {.refusal = "learner_behind"};
+        // It can still lack an entry that its program would refuse.
+        if (s.synchronous && (s.Features() & ~peer->versions.known_features) != 0U)
+            return {.refusal = "member_feature"};
     }
     if (s.Last().index > std::numeric_limits<std::uint64_t>::max() - 2U)
         return {.refusal = "log_exhausted"};
@@ -1547,9 +1635,12 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
     const auto digest = crypto::Sha256Of(payload);
     DirectoryLogEntry entry{{}, std::move(payload)};
     const auto users = UsersDigestsOf(entry);
+    const auto features = FeaturesOf(entry);
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     if (const auto reason = s.ApplicationFence(session_term); !reason.empty()) return reason;
+    // Under the same lock as every change of the members and of their programs.
+    if (features != 0U && !s.MembersWithout({kReplicationEntryVersion, features}).empty()) return "member_feature";
     if (s.Last().index == std::numeric_limits<std::uint64_t>::max()) return "log_exhausted";
     const DirectoryLogPosition next{s.Hard().term, s.Last().index + 1U};
     Boundary after = s.boundaries.back();
@@ -1558,6 +1649,7 @@ std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std
             throw std::runtime_error("replication election: the users of this member are not those of its log");
         after.users = users->after;
     }
+    after.features |= features;
     after.position = entry.position = next;
     after.prefix = ExtendDirectoryLogPrefix(after.prefix, next, entry.payload.size(), digest);
     s.StageEntry(std::move(entry), std::move(after));

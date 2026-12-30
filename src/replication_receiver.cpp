@@ -19,8 +19,10 @@
 #include "cql.hpp"
 #include "decimal.hpp"
 #include "replication_election.hpp"
+#include "replication_indexes.hpp"
 #include "replication_push.hpp"
 #include "replication_tree.hpp"
+#include "replication_writes.hpp"
 #include "server_socket.hpp"
 #include "store_manifest.hpp"
 
@@ -129,11 +131,35 @@ ChunkReplyMap GreetElectionPeer(ChunkConnection& peer, const ReplicationGroup& g
     return greeting;
 }
 
+// Offers an index to a member and asks how far it is. The answer never waits for
+// the build.
+IndexReport AskForIndex(ChunkConnection& peer, const std::string& instance, const IndexOffer& offer,
+    Clock::time_point deadline, std::stop_token stop) {
+    try {
+        return ReadIndexReport(QueryPeer(peer, IndexOfferStatement(instance, offer), deadline, std::move(stop)));
+    } catch (const ServerReplyError& refused) {
+        // Otherwise the group took it out, or its server had no room for this
+        // statement. The next connection asks again.
+        if (auto report = ReadIndexRefusal(refused.reply())) return std::move(*report);
+        throw;
+    }
+}
+
 // The second connection of a leader with synchronous writes. The first one
-// carries one statement at a time, so a large append would silence it.
+// carries one statement at a time, so a large append would silence it. It also
+// offers the indexes that the leader builds.
 void RunPulse(std::stop_token stop, const ReplicationGroup& group, const MemberRecord& destination,
     const ChunkConnectionOptions& options) {
     auto& election = *group.election;
+    auto& indexes = group.writes->Indexes();
+    // The member can have left the group. A statement that waited for it looks
+    // again.
+    struct Forgotten {
+        ReplicationIndexes& indexes;
+        const MemberIdentity& member;
+        ~Forgotten() { indexes.Forget(member); }
+    };
+    const Forgotten forgotten{indexes, destination.identity};
     while (!stop.stop_requested() && election.Status().enabled) {
         try {
 #ifdef _WIN32
@@ -158,9 +184,13 @@ void RunPulse(std::stop_token stop, const ReplicationGroup& group, const MemberR
                 } else if (peer && peer->Query("PING", until, stop) != "PONG") {
                     throw std::runtime_error("invalid peer heartbeat");
                 }
+                if (const auto offer = peer ? indexes.Offered() : nullptr)
+                    indexes.Observe(destination.identity, *offer,
+                        AskForIndex(*peer, election.instance, *offer, until, stop));
                 WaitUntil(stop, start + kReplicationHeartbeat);
             }
         } catch (const std::exception&) {
+            indexes.Forget(destination.identity);
             // The first connection reports a peer that is away.
             WaitUntil(stop, Clock::now() + 5 * kReplicationHeartbeat);
         }

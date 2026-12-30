@@ -36,6 +36,18 @@ A table with the log can use `fsync-wal` or `fsync-checkpoint`. ALTER TABLE and 
 
 A table without `max_disk_bytes` reserves `--shared-durability-segment-bytes` per log segment, 16 MiB by default, and rotation can hold two segments for a while. Disk usage includes the reserved bytes. See [Shared durability log](../../storage-format/shared-durability-log.md).
 
+## In a replication group
+
+In a [group with synchronous writes](../server/replication-group.md#take-writes-with-a-quorum) run ENABLE FEATURE on the leader. Every member then gets the feature, also one that is away or joins later.
+
+Upgrade every member first. Each voter must have been connected to the leader since the last election and know the feature. A learner that is away does not matter. The error names the members that stand in the way.
+
+A feature that tables have too closes all tables on each member until its files are written. Running statements finish first. `migrations`, `secondary_indexes` and `catalog_apply` close no table.
+
+A feature that closes the tables is refused with `reason=index_build_in_progress` while the leader builds an index.
+
+A group cannot use `shared_durability_log`, `wal_archive` and `wal_archive_time`.
+
 ## Failures
 
 A fenced table refuses activation with INTERNAL until RECOVER TABLE.
@@ -48,8 +60,12 @@ The server checks the feature name first, then `startup_required`, `feature_requ
 | INVALID_ARGUMENT reason=feature_disabled | Another statement needs the feature named by `feature`. |
 | INVALID_ARGUMENT reason=feature_required | Enable the feature named by `feature` first. |
 | INVALID_ARGUMENT reason=unknown_feature | The server has no feature of that name. |
+| INVALID_ARGUMENT reason=feature_unavailable | A replication group cannot use the feature named by `feature`. |
+| INVALID_ARGUMENT reason=member_feature | The members in the text have not said that they know the feature. Start or upgrade them. |
 | INVALID_ARGUMENT reason=startup_required | `quorum_failover` is enabled only by replication bootstrap at startup. |
 | OUTCOME_UNKNOWN stage=barrier_sync | Syncing a table before activation failed. The feature is not enabled, and that table is fenced until RECOVER TABLE. |
 | OUTCOME_UNKNOWN stage=feature_activation | The activation may have been published. Restart the server to finish it. |
+
+On a group the statement also gets the [replies of a leader and of other members](../../protocol/replication-group.md#synchronous-writes).
 
 [Table reference index](../TABLES.md)
