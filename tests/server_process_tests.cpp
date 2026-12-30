@@ -3328,7 +3328,8 @@ void TestAllMembersAreLost(const std::string& binary, const std::string& restore
         // The user came along with its password and its only right.
         const auto app = group.Login(i, "app", "of-the-app");
         ExpectSameReply(app->Command("GET BLOCK 1000 0 FROM t"), row);
-        Error(app->Command("GET BLOCK 1000 0 FROM other"), "PERMISSION_DENIED");
+        // Without any right the table does not exist for it.
+        Error(app->Command("GET BLOCK 1000 0 FROM other"), "NO_TABLE");
 
         // A watch of the lost group starts again, and learns where the table is from.
         const auto now = Start(group.Login(i)->Command("DESCRIBE t")).first;
