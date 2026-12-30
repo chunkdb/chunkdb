@@ -50,6 +50,7 @@
 #include "replication_startup.hpp"
 #include "replication_writes.hpp"
 #include "scram.hpp"
+#include "slot_watch.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
@@ -659,6 +660,31 @@ void ARestoredBackupBecomesAnotherGroup() {
     ExpectVerified(restored);
 }
 
+// The first push of a watch that is a resync, or not, and the changes of its slot
+// until the one with this revision.
+std::pair<bool, std::vector<std::uint64_t>> ReadSlot(Session& session, std::uint64_t through) {
+    const auto reply = session.Run("WATCH t SLOT 's'");
+    if (!reply.starts_with('%')) Expect(reply, "an open watch");
+    const auto watch = std::exchange(session.state.slot_watch, nullptr);
+    (void)watch->Activate();
+    std::optional<bool> resync;
+    std::vector<std::uint64_t> changes;
+    while (changes.empty() || changes.back() < through) {
+        (void)watch->WorkStep();
+        while (const auto output = watch->Take(kDefaultFeedBufferBytes)) {
+            if (!resync) resync = output->bytes->find("\r\nresync\r\n") != std::string::npos;
+            if (output->revision) watch->Sent(*output->revision);
+            watch->Consumed(output->bytes->size());
+            if (output->revision && output->bytes->find("\r\nchange\r\n") != std::string::npos) changes.push_back(*output->revision);
+        }
+        assert(!watch->Finished());
+        std::this_thread::yield();
+    }
+    watch->Cancel();
+    (void)watch->WorkStep();
+    return {resync.value(), changes};
+}
+
 // A slot goes on in the new group where it was. A server of its own can have
 // given a revision that no chunk has, and the group does not give it again: the
 // slot would miss that write. After a restore the next watch starts with resync.
@@ -692,7 +718,13 @@ void ADirectoryKeepsItsSlots() {
         assert(slots.size() == 1U && !slots.front().lost && slots.front().resync == restored);
         assert(restored || slots.front().position.revision == acked);
         Session session(catalog);
-        assert(Revision(session.Run("SET BLOCK 2 0 IN t n = 8")) > slots.front().position.revision);
+        // Another value each time: a write that changes nothing has no revision of
+        // its own, and the restored directory has the block of the first one.
+        const auto written = Revision(session.Run("SET BLOCK 2 0 IN t n = " + std::string(restored ? "9" : "8")));
+        assert(written > slots.front().position.revision);
+        // The watch opens after the write, so only the saved position can bring it.
+        const auto [resync, changes] = ReadSlot(session, written);
+        assert(resync == restored && changes.size() == 1U && changes.front() == written);
     };
     Create(root);
     check(root, false);
