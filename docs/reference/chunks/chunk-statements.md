@@ -35,7 +35,7 @@ GET, SCAN CHUNKS and SHOW TABLE STATS need READ on the table; SHOW TABLE STATS a
 - Supply exactly the table's number of axes, including when `cz` is zero.
 - `TO`: inclusive opposite corner; endpoints must be ordered on every axis.
 - `RADIUS`: distance in chunks from zero through 9223372036854775807. The area contains coordinates whose sum of squared active-axis offsets is at most radius².
-- `WITHIN`: keep only the chunks of an AREA AROUND inside this box of chunk coordinates, corners included and ordered on every axis. Only these chunks count toward the limits and join a transaction's read set. If no chunk is left, the statement selects nothing and succeeds. Give the lowest or highest coordinate where an axis has no bound.
+- `WITHIN`: keep only the chunks of an AREA AROUND inside this box of chunk coordinates, corners included and ordered on every axis. Only these chunks count toward the limits and join a transaction's read set. If no chunk is left, the statement selects nothing and succeeds, except that COPY and MOVE [check the whole ball first](copy-area.md). Give the lowest or highest coordinate where an axis has no bound.
 - `BLOCKS`: the blocks from one corner to the other in block coordinates, inclusive and ordered on every axis; it covers the chunks that hold any of them and keeps only these blocks of each.
 - `COLUMNS`: a block-column projection in requested order; chunk metadata remains complete.
 - `WITH SCHEMA`: return `[schema_version, result]` for either an array or a page, including when no chunks match.

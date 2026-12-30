@@ -31,7 +31,7 @@ AT always takes block coordinates. It names the block of the target that receive
 
 WITHIN selects fewer chunks and does not move that corner, so the parts of a divided COPY use the same AT as the whole one. The parts are separate commits, and a later part reads what an earlier one wrote. Together they equal the whole only if the source and target areas do not overlap.
 
-A selected or target block outside the 64-bit coordinates gives OUT_OF_RANGE. So does AREA AROUND if its center plus or minus the radius is outside them on any axis, also with WITHIN.
+A selected or target block outside the 64-bit coordinates gives OUT_OF_RANGE. So does AREA AROUND if its center plus or minus the radius is outside them on any axis, or if the lowest block of the chunk at the center minus the radius is. Both hold also with WITHIN, even if it leaves no chunk.
 
 ## Which blocks change
 
