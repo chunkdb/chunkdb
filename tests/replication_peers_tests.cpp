@@ -258,7 +258,7 @@ void AnotherGroupIsNoUser() {
     std::filesystem::remove(cluster);
     refused(engine, name, kNext, true, "INTERNAL reason=cluster_secret");
     config.cluster_secret.reset();
-    CommandEngine without(config, group.catalogs[1]);
+    CommandEngine without(config, group.catalogs[0]);
     refused(without, name, kNext, true, "INVALID_ARGUMENT reason=no_cluster_secret");
 }
 

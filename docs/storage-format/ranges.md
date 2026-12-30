@@ -40,8 +40,8 @@ Numbers in a key have the highest byte first, so that keys sort as numbers do. K
 
 | Type | Key | Body |
 |---|---|---|
-| 1 cluster | empty | Cluster ID, map group, own group, map version (`u64`), last range ID and last change ID (`u64` each), count of the changes of its table records (`u64`), reason why the group [stopped](#after-a-restart-of-a-whole-group) (text of at most 255 bytes, normally empty) |
-| 2 group | group ID | Name (text), endpoint count (`u8`, 1 to 64), endpoints (texts), the highest ended change that the group took part in (`u64`), its count of changes of table records (`u64`), removed (`u8`, 0 or 1) |
+| 1 cluster | empty | Cluster ID, map group, own group, map version (`u64`), last range ID and last change ID (`u64` each), count of the changes of its table records and users (`u64`), reason why the group [stopped](#after-a-restart-of-a-whole-group) (text of at most 255 bytes, normally empty) |
+| 2 group | group ID | Name (text), endpoint count (`u8`, 1 to 64), endpoints (texts), the highest ended change that the group took part in (`u64`), its count of changes of table records and users (`u64`), removed (`u8`, 0 or 1) |
 | 3 map | name | Dimensions (`u8`), node count (`u16`), nodes in preorder |
 | 4 table | name | Name of its map (text), then its [definition](#definition) |
 | 5 change | change ID | Name of the map (text), dimensions (`u8`), the range as a part, target count (`u8`), targets as parts |
@@ -154,7 +154,7 @@ Before step 6 the source can end a freeze or cancel the change, and the range go
 A group can come back with older files, for example after a restore of its disks, and then its records can claim a range that another group has by now. The group cannot see that by itself. So a group whose members all restarted asks the others before it serves a range. A cluster with one group asks nobody.
 
 1. The leader asks the leader of the map group, which tells the ranges and the open changes of this group and the numbers in its group record.
-2. It asks the other groups of each open change. A range whose targets have not all answered waits. The other ranges serve.
+2. It asks the other groups of each open change. A range whose targets have not all answered waits. The other ranges serve. The members know which changes are open, so a new leader asks only about those.
 3. If nothing speaks against its records, the group goes on as after any crash.
 
 A leader that gets such a question first forgets every plan, answer and report that it has from the asking group or that is still on its way. Then it commits everything in its own log, and only then it answers.
@@ -165,7 +165,9 @@ The group stops if an answer shows something that its records lack. No crash and
 - a range that the maps give to this group
 - the end of a change, or another owner of a range that serves here
 - a copy of a range of this group for an unknown change, for a later freeze or with later writes, or one that serves already
-- a hand-over to a copy that is not here
+- a hand-over to a copy that is not here, or changes that the source of a copy released because this group had them
+
+An old table is no such sign. If the map group dropped a table that is still here, or has another one with its name, the group refuses statements on this table until the DROP TABLE arrives.
 
 A stopped group serves none of its ranges, because they all share one log. It keeps all data, and the reason is in its cluster record.
 

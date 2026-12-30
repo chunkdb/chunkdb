@@ -524,6 +524,8 @@ ClusterView ViewFor(const RangeRecords& records, const StoreId& group) {
         if (Takes(plan, group)) view.changes.emplace(id, plan);
     for (const auto& [id, record] : records.groups)
         if (record.removed) view.removed.push_back(id);
+    for (const auto& [name, table] : records.tables) view.tables.emplace(name, table.id);
+    view.dropped_tables = records.dropped_tables;
     return view;
 }
 
@@ -585,10 +587,16 @@ std::vector<PutBackSign> CopySigns(const RangeRecords& records, RangeChangeId ch
     return signs;
 }
 
-// The source counted a report of this group before it handed a range over to it, so the
-// copy with this freeze was here.
-std::vector<PutBackSign> MovedCopySigns(const RangeRecords& records, const ClusterView& view,
-    const std::map<RangeChangeId, RangeAnswer>& answers) {
+std::vector<RangeEnd> Of(const std::map<RangeId, std::vector<RangeEnd>>& own, RangeId range) {
+    const auto held = own.find(range);
+    return held == own.end() ? std::vector<RangeEnd>{} : held->second;
+}
+
+// What the source of a copy shows. It counted a report of this group before it handed a
+// range over to it, so the copy with this freeze was here. And it released only changes
+// that this group had.
+std::vector<PutBackSign> SourceSigns(const RangeRecords& records, const ClusterView& view,
+    const std::map<RangeChangeId, RangeAnswer>& answers, const std::map<RangeId, std::vector<RangeEnd>>& own_ends) {
     std::vector<PutBackSign> signs;
     const auto look = [&](const RangeAnswer& answer, RangeId id) {
         const auto found = records.ranges.find(id);
@@ -599,6 +607,10 @@ std::vector<PutBackSign> MovedCopySigns(const RangeRecords& records, const Clust
     };
     const auto& own = Cluster(records).group;
     for (const auto& [change, answer] : answers) {
+        for (const auto& [id, range] : records.ranges)
+            if (range.state == RangeState::kImporting && range.change == change && IsAhead(answer.released, Of(own_ends, id)))
+                signs.push_back({PutBackSign::Kind::kReleasedWrites, Name(id) + " needs changes that " + Name(range.parent) +
+                    " released, because this group had them"});
         if (const auto open = view.changes.find(change); open != view.changes.end()) {
             for (const auto& target : open->second.targets)
                 if (target.group == own) look(answer, target.range);
@@ -610,16 +622,18 @@ std::vector<PutBackSign> MovedCopySigns(const RangeRecords& records, const Clust
     return signs;
 }
 
-std::vector<RangeEnd> Of(const std::map<RangeId, std::vector<RangeEnd>>& own, RangeId range) {
-    const auto held = own.find(range);
-    return held == own.end() ? std::vector<RangeEnd>{} : held->second;
-}
-
 void Add(std::vector<PutBackSign>& signs, std::vector<PutBackSign> more) {
     std::ranges::move(more, std::back_inserter(signs));
 }
 
 }  // namespace
+
+std::vector<PutBackSign> MissingRanges(const RangeRecords& records, const ClusterView& view) {
+    std::vector<PutBackSign> signs;
+    for (const auto range : view.ranges)
+        if (!records.ranges.contains(range)) signs.push_back({PutBackSign::Kind::kMissingRange, Name(range) + " of this group is missing"});
+    return signs;
+}
 
 std::vector<PutBackSign> PutBackSigns(const RangeRecords& records, const ClusterView& view, std::span<const RangeReport> reports,
     const std::map<RangeChangeId, RangeAnswer>& answers, const std::map<RangeId, std::vector<RangeEnd>>& own) {
@@ -630,8 +644,7 @@ std::vector<PutBackSign> PutBackSigns(const RangeRecords& records, const Cluster
         signs.push_back({Kind::kClosedChange, "change " + std::to_string(view.closed) + " ended with this group, which does not know it"});
     if (view.definitions > cluster.definitions)
         signs.push_back({Kind::kDefinitions, "this group had later definitions of its tables"});
-    for (const auto range : view.ranges)
-        if (!records.ranges.contains(range)) signs.push_back({Kind::kMissingRange, Name(range) + " of this group is missing"});
+    Add(signs, MissingRanges(records, view));
     for (const auto& [id, range] : records.ranges) {
         if (!range.readable()) continue;
         // Between the activation of a range and the end of its change the map has the old one.
@@ -647,18 +660,29 @@ std::vector<PutBackSign> PutBackSigns(const RangeRecords& records, const Cluster
     }
     for (const auto& [change, plan] : view.changes)
         if (plan.source.group == cluster.group) Add(signs, CopySigns(records, change, plan, reports, Of(own, plan.source.range)));
-    Add(signs, MovedCopySigns(records, view, answers));
+    Add(signs, SourceSigns(records, view, answers, own));
     return signs;
 }
 
-std::vector<PutBackSign> LaterSigns(const RangeRecords& records, const ClusterView& view, const std::set<RangeId>& waiting,
+std::vector<PutBackSign> LaterSigns(const RangeRecords& records, const ClusterView& view, const std::set<RangeChangeId>& open,
     std::span<const RangeReport> reports, const std::map<RangeChangeId, RangeAnswer>& answers,
     const std::map<RangeId, std::vector<RangeEnd>>& own) {
     std::vector<PutBackSign> signs;
     for (const auto& [change, plan] : view.changes)
-        if (waiting.contains(plan.source.range)) Add(signs, CopySigns(records, change, plan, reports, Of(own, plan.source.range)));
-    Add(signs, MovedCopySigns(records, view, answers));
+        if (open.contains(change)) Add(signs, CopySigns(records, change, plan, reports, Of(own, plan.source.range)));
+    Add(signs, SourceSigns(records, view, answers, own));
     return signs;
+}
+
+std::set<std::string> DroppedElsewhere(const RangeRecords& records, const ClusterView& view) {
+    std::set<std::string> gone;
+    for (const auto& [name, table] : records.tables) {
+        const auto found = view.tables.find(name);
+        if ((found != view.tables.end() && found->second != table.id) ||
+                std::ranges::find(view.dropped_tables, table.id) != view.dropped_tables.end())
+            gone.insert(name);
+    }
+    return gone;
 }
 
 std::string OldMapSign(const RangeRecords& group, const RangeRecords& map) {
@@ -685,6 +709,12 @@ std::optional<RangeRecords> HearVersion(const RangeRecords& records, std::uint64
     if (Cluster(records).group == Cluster(records).map_group) Differs("another group knows a later version of the maps");
     auto next = records;
     next.cluster->version = version;
+    return next;
+}
+
+RangeRecords CountUserChange(const RangeRecords& records) {
+    auto next = records;
+    if (next.cluster) ++next.cluster->definitions;
     return next;
 }
 

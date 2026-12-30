@@ -2,6 +2,7 @@
 // (docs/protocol/cluster.md, Between groups), and the thread that keeps the endpoints in
 // the group's own record current.
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -24,6 +25,7 @@
 #include "chunk_connection.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "cluster_link.hpp"
+#include "cluster_report.hpp"
 #include "group_test_server.hpp"
 #include "range_records.hpp"
 #include "replication_cluster.hpp"
@@ -172,8 +174,10 @@ void TheOwnRecordFollowsTheMembers() {
     });
     worker = {};
     const auto records = f.group.catalogs[0]->Ranges();
-    const std::vector<std::string> now{f.relays[0].Uri(), f.relays[1].Uri(), f.relays[2].Uri()};
-    assert(records->cluster->version == version + 1U && records->groups.begin()->second.endpoints == now);
+    const auto now = MemberEndpoints(f.group.Group(0U));
+    assert(now.size() == 3U && std::ranges::find(now, f.relays[0].Uri()) != now.end());
+    assert(records->cluster->version == version + 1U);
+    assert(records->groups.begin()->second.endpoints == now);
 }
 
 }  // namespace

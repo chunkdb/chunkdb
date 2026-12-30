@@ -63,7 +63,7 @@ struct ClusterRecord {
     // it took part in, for the same reason.
     RangeId last_range = 0U;
     RangeChangeId last_change = 0U;
-    // Counts the changes of the table records of this group, dropped ones included.
+    // Counts the changes of the table records and the users of this group.
     std::uint64_t definitions = 0U;
     // Why this group stopped: what shows that it, or its map, was put back. Then it serves
     // no range and changes none until an operator decides. Empty otherwise.

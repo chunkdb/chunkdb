@@ -109,6 +109,10 @@ struct RangeAnswer {
     std::vector<RangePart> successors{};
     // Of a moved range: its data is gone, so every successor served.
     bool dropped = false;
+    // For a target that restarted: the revision of each table through which this group
+    // keeps the changes of the range no longer, because every target had them.
+    // AnswerAbout does not know it.
+    std::vector<RangeEnd> released{};
     // Of an open change: the tables of the map, in ascending name order. They stay as
     // they are until the change ends.
     std::vector<RangeTable> tables{};
@@ -188,8 +192,9 @@ struct RangeReport {
 // does not try to repair it: whatever shows it stops the group, and an operator decides.
 // 1. The leader asks the leader of the map group, which answers with ViewFor.
 // 2. It asks the other groups of QuestionsFor. A range whose targets have not all answered
-//    waits and serves nothing. The other ranges do not wait for them. A leader that takes
-//    over before all have answered begins again.
+//    waits and serves nothing. The other ranges do not wait for them. The members of the
+//    group know these open changes, so the next leader asks only about them. While a
+//    leader waits it reads the view again, because an operator can remove a group.
 // 3. Without a PutBackSign the group goes on as after any crash. Otherwise its log gets
 //    StopGroup, and none of its ranges serves, because they all share this one log.
 // A leader that answers such a question first forgets all plans, answers and reports of the
@@ -212,6 +217,9 @@ struct ClusterView {
     // The open changes in which it is the source or a target.
     std::map<RangeChangeId, RangePlan> changes{};
     std::vector<StoreId> removed{};
+    // The sharded tables, and those that were dropped.
+    std::map<std::string, StoreId> tables{};
+    std::vector<StoreId> dropped_tables{};
     friend bool operator==(const ClusterView&, const ClusterView&) = default;
 };
 // Refuses with unknown_group or group_removed.
@@ -243,27 +251,38 @@ struct PutBackSign {
         kLaterWrites,
         // Of a copy in this group.
         kMovedCopy,
+        kReleasedWrites,
     };
     Kind kind = Kind::kClosedChange;
     // For SHOW CLUSTER and the log.
     std::string text{};
 };
-// `reports` and `answers` are those that have come, and `own` has the last revision of each
-// table in each range that serves here. Empty if nothing speaks against these records.
+// `reports` and `answers` are those that have come. `own` has the last revision of each
+// table in each range that serves here, and of the source in each copy. Empty if nothing
+// speaks against these records.
 [[nodiscard]] std::vector<PutBackSign> PutBackSigns(const RangeRecords& records, const ClusterView& view,
     std::span<const RangeReport> reports, const std::map<RangeChangeId, RangeAnswer>& answers,
     const std::map<RangeId, std::vector<RangeEnd>>& own);
-// The same when the last answers come while the group works already. The view is old by
-// then, so this looks only at the ranges that still wait and at copies of this group.
+// The part about ranges that are in the maps and not here. Also for a group that works
+// already and still waits, as soon as it gets a new view.
+[[nodiscard]] std::vector<PutBackSign> MissingRanges(const RangeRecords& records, const ClusterView& view);
+// The part that such a group learns from later answers about these changes.
 [[nodiscard]] std::vector<PutBackSign> LaterSigns(const RangeRecords& records, const ClusterView& view,
-    const std::set<RangeId>& waiting, std::span<const RangeReport> reports, const std::map<RangeChangeId, RangeAnswer>& answers,
+    const std::set<RangeChangeId>& open, std::span<const RangeReport> reports, const std::map<RangeChangeId, RangeAnswer>& answers,
     const std::map<RangeId, std::vector<RangeEnd>>& own);
+// The sharded tables here that the cluster dropped, or whose name has another table by now.
+// That is no evidence: a tool can stop between two groups. The group refuses statements on
+// them until the DROP TABLE arrives, because their rows are old.
+[[nodiscard]] std::set<std::string> DroppedElsewhere(const RangeRecords& records, const ClusterView& view);
 // What `group` knows that the map group does not. Empty if there is nothing.
 [[nodiscard]] std::string OldMapSign(const RangeRecords& group, const RangeRecords& map);
 [[nodiscard]] std::optional<RangeRecords> StopGroup(const RangeRecords& records, std::string reason);
 
 // On every other group, whenever the map group tells its version.
 [[nodiscard]] std::optional<RangeRecords> HearVersion(const RangeRecords& records, std::uint64_t version);
+// The users of a group have no record here, but a rollback can bring back a right that was
+// taken away. So an entry that changes them counts like a new definition.
+[[nodiscard]] RangeRecords CountUserChange(const RangeRecords& records);
 // On the map group, whenever another one tells its count.
 [[nodiscard]] std::optional<RangeRecords> HearDefinitions(const RangeRecords& records, const StoreId& group,
     std::uint64_t definitions);

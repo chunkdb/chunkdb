@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <set>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -561,6 +562,12 @@ void AfterARestart() {
     Refused("range_differs", [&] { (void)FinishImport(earlier, 3U, moved); });
     auto dropped = moved;
     dropped.dropped = true;
+    // The source released changes after revision 40 that this copy has, or not.
+    auto released = AnswerAbout(frozen, 1U, 1U);
+    released.released = Ends(45U);
+    const auto copy_has = [](std::uint64_t revision) { return Own{{3U, Ends(revision)}}; };
+    assert(PutBackSigns(before, target_view, {}, Answers{{1U, released}}, copy_has(45U)).empty());
+    assert(kinds(PutBackSigns(before, target_view, {}, Answers{{1U, released}}, copy_has(44U))) == Found{Sign::kReleasedWrites});
     assert(kinds(PutBackSigns(before, target_view, {}, Answers{{1U, dropped}}, {})) == Found{Sign::kMovedCopy});
     Refused("range_differs", [&] { (void)FinishImport(before, 3U, dropped); });
 
@@ -568,6 +575,31 @@ void AfterARestart() {
     const auto stopped = StopGroup(untouched, "why").value();
     assert(stopped.cluster->stopped == "why" && !StopGroup(stopped, "again"));
     assert(StopGroup(untouched, std::string(1000U, 'x')).value().cluster->stopped.size() == kMaxStoppedBytes);
+}
+
+// A tool that stops between two groups leaves an old table, and that is no evidence.
+void OldTables() {
+    const auto table = [](std::uint8_t id) {
+        TableRecord record;
+        record.map = "terrain";
+        record.id = Id(id);
+        return record;
+    };
+    auto map = Group(1U);
+    map.tables.emplace("world", table(8U));
+    map.dropped_tables.push_back(Id(7U));
+    map.dropped_tables.push_back(Id(6U));
+    auto here = Group(2U);
+    here.tables.emplace("world", table(7U));
+    here.tables.emplace("caves", table(6U));
+    here.tables.emplace("later", table(5U));
+    const auto view = ViewFor(map, Id(2U));
+    assert(DroppedElsewhere(here, view) == (std::set<std::string>{"caves", "world"}));
+    assert(PutBackSigns(here, view, {}, {}, {{1U, Ends(5U)}}).empty());
+    here.tables.at("world").id = Id(8U);
+    here.tables.erase("caves");
+    assert(DroppedElsewhere(here, view).empty());
+    assert(CountUserChange(here).cluster->definitions == here.cluster->definitions + 1U && CountUserChange({}) == RangeRecords{});
 }
 
 // A cancelled change ended with its source alone, also if its plan never arrived there.
@@ -621,6 +653,7 @@ void ARemovedGroup() {
 int main() {
     Plans();
     AfterARestart();
+    OldTables();
     ACancelIsKnown();
     TheMapGroupRestarts();
     ARemovedGroup();
