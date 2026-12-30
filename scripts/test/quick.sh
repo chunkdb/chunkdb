@@ -36,4 +36,6 @@ fi
 
 cmake "${cmake_args[@]}"
 cmake --build "${BUILD_DIR}" --parallel "${PARALLEL_JOBS}"
-ctest --test-dir "${BUILD_DIR}" -L smoke --output-on-failure
+# The tests have deadlines of their own, so a large machine does not run more than four at once.
+TEST_JOBS="${CTEST_PARALLEL_LEVEL:-$(( PARALLEL_JOBS < 4 ? PARALLEL_JOBS : 4 ))}"
+ctest --test-dir "${BUILD_DIR}" -L smoke --parallel "${TEST_JOBS}" --output-on-failure
