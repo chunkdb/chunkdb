@@ -15,7 +15,7 @@
 Table names follow the [directory name rules above](directory-layout.md). A swap has two names in strictly increasing order. A promotion repeats the same name with the old follower identity first and the staged primary identity second.
 All identities are nonzero, and the two table identities differ.
 Publication syncs the temporary file, moves it to the pending name without replacement, and syncs the data directory.
-Windows moves the first table to `tables/.chunkdb.swap.<suffix>/`, the second to the first name, and the parked table to the second name. Each move refuses an existing destination.
+Windows, and a member of a replication group whose file system has no directory exchange, moves the first table to `tables/.chunkdb.swap.<suffix>/`, the second to the first name, and the parked table to the second name. Each move refuses an existing destination.
 After syncing `tables/`, it removes the guard and syncs the data directory again.
 Writer recovery validates the directory identity and both table manifests, determines the next move from the identities found at the three paths, writes a fresh copy of the guard, and finishes the remaining steps.
 The parked table is part of the catalog's owner scope and epoch checks before recovery.

@@ -425,6 +425,7 @@ void EveryVoterReportsItsVersion() {
     const auto report = [&](std::size_t member, MemberVersions versions) {
         leader.SetPeerInstance(Id(group.names[member]), group[member].instance, true, versions);
     };
+    for (const std::size_t member : {1U, 2U}) report(member, {});
     assert(!leader.EveryVoterKnows({.entry_version = 1U, .known_features = 0U}));
     report(1U, {.entry_version = 2U, .known_features = 7U});
     assert(!leader.EveryVoterKnows({.entry_version = 1U, .known_features = 0U}));
@@ -433,6 +434,8 @@ void EveryVoterReportsItsVersion() {
     assert(leader.EveryVoterKnows(common));
     assert(!leader.EveryVoterKnows({.entry_version = 2U, .known_features = 0U}));
     assert(!leader.EveryVoterKnows({.entry_version = 1U, .known_features = 4U}));
+    const auto lacking = leader.MembersWithout({.entry_version = 1U, .known_features = 4U});
+    assert(lacking.size() == 1U && lacking.front() == "c");
     assert(leader.Introduce(Newcomer(1U, 100U)) == Introduction::kMember && leader.EveryVoterKnows(common));
 
     // What C said counts for this term. In the next one it can be another

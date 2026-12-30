@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "crypto.hpp"
+#include "feature_flags.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_log_entry.hpp"
 #include "replication_write_entry.hpp"
@@ -414,7 +415,8 @@ Bytes UserRecord(const std::string& name) {
 }
 
 // A member stores only what it can apply. Until a statement uses the other
-// parts, that is the change of one table, of users, or a DROP with users.
+// parts, that is the change of one table, of names, of users or of features, or a
+// DROP or a rename with users.
 void MembersStoreOnlyWhatTheyApply() {
     const auto stores = [](const ChangeEntry& entry) {
         const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
@@ -432,7 +434,7 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(!stores(Sample()));
     // Its records are no users.
     for (const auto& part : Parts())
-        if (part.tables.empty()) assert(!stores(part));
+        if (part.tables.empty()) assert(stores(part) == (!part.names.empty() || part.features != 0U));
     ChangeEntry users;
     auto& changed = users.users.emplace();
     changed.before = {1U};
@@ -452,6 +454,16 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores(with_drop));
     with_drop.tables = {create};
     assert(!stores(with_drop));
+    // A rename moves grants. A swap leaves them with the names.
+    auto with_names = users;
+    with_names.version_floor = 50U;
+    with_names.names.resize(1U);
+    with_names.names[0].epoch = Epoch(1U);
+    with_names.names[0].old_name = "a";
+    with_names.names[0].new_name = "b";
+    assert(stores(with_names));
+    with_names.names.push_back({.epoch = Epoch(2U), .old_name = "b", .new_name = "a"});
+    assert(!stores(with_names));
     // Another part beside the table.
     for (const auto& part : Parts()) {
         if (!part.tables.empty()) continue;
@@ -472,6 +484,31 @@ void MembersStoreOnlyWhatTheyApply() {
     steps.schema_after = 4U;
     assert(!stores({.tables = {steps}}));
     assert(stores({.version_floor = 50U, .tables = {create}}));
+
+    // Every feature that a running group can get, and none of a later version.
+    ChangeEntry features;
+    for (const auto& feature : kFeatureRegistry) {
+        features.features = feature.incompat;
+        assert(stores(features) == ((kReplicatedFeatures & feature.incompat) != 0U));
+    }
+    features.features = 0x80000000U | kFeatureWriteTags;
+    assert(!stores(features));
+    features.features = kReplicatedFeatures;
+    assert(stores(features));
+    const DirectoryLogEntry enabling{{1U, 1U}, EncodeChangeEntry(features)};
+    assert(FeaturesOf(enabling) == kReplicatedFeatures);
+    // A move always has a floor. Without one the entry has no encoding at all.
+    features.version_floor = 50U;
+    features.names = Sample().names;
+    assert(!stores(features));
+    features.names.clear();
+    features.version_floor = 0U;
+    features.features = 0U;
+    features.users = users.users;
+    const DirectoryLogEntry changing{{1U, 1U}, EncodeChangeEntry(features)};
+    assert(stores(features) && FeaturesOf(changing) == 0U);
+    features.features = kFeatureWriteTags;
+    assert(!stores(features));
 }
 
 // The digest of the users moves only at an entry that changes them, and that
@@ -516,8 +553,14 @@ void ChangesNameTheirTables() {
         return ScopeOfChange(logged).value();
     };
     auto entry = Sample();
+    entry.features = kFeatureWriteTags;
     const auto all = scope(entry);
     assert(all.all && all.tables.empty() && all.Contains(Epoch(99U)));
+    // A feature of the directory alone leaves the tables alone.
+    ChangeEntry directory;
+    directory.features = kFeatureSecondaryIndexes | kFeatureMigrations;
+    const auto beside = scope(directory);
+    assert(!beside.all && beside.tables.empty());
     entry.features = 0U;
     const auto some = scope(entry);
     std::set<StoreId> epochs;

@@ -8,8 +8,8 @@ The server replicates tables asynchronously, promotes a follower table by hand, 
 | `PROMOTE TABLE` | Works on standalone servers |
 | [Managed groups](../reference/server/replication-group.md): creation, joining, bootstrap, directory log, directory transfer, elections, membership | Works |
 | [Application writes with a quorum](#synchronous-writes) | Works in a group from `--replication-create`, and with `--replication-sync-writes on` in a bootstrapped one. Without either every member refuses them. |
-| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, users and grants in such a group | Works |
-| Renames, indexes, slots, migrations and features in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
+| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, renames, swaps, `CREATE INDEX`, `DROP INDEX`, users, grants and features in such a group | Works |
+| Slots and migrations in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
 
 ## Manual promotion
 
@@ -116,6 +116,8 @@ A learner must hold the leader's committed cut before it can become a voter. Wit
 - Reads and watches see only the committed and applied prefix.
 - Cancellation and a statement timeout can stop a write only before its entry can survive. After that point the reply is the real outcome or `OUTCOME_UNKNOWN`.
 - `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` replicate their decided effect, with the epoch and schema version that the leader chose.
+- A [rename or a swap](SYNCHRONOUS_WRITES.md#renames-and-swaps) moves tables by their epochs, and a rename moves the grants in the same entry.
+- `ENABLE FEATURE` needs a program that knows the feature on every voter, not only on a majority. See [Features](SYNCHRONOUS_WRITES.md#features).
 - Followers do not run expiry or collection on their own.
 - Table epochs and feed positions do not change with a leader. A consumer continues on any member that has reached its position.
 
@@ -123,4 +125,4 @@ A client can act on [the exact replies](../protocol/replication-group.md#synchro
 
 ## Changes that a group refuses
 
-A group with synchronous writes answers renames, `SWAP TABLES`, index, slot and migration statements, `ENABLE FEATURE` and `RESTORE TABLE` with `replication_fenced`. A rename moves a table and its grants, so it needs an entry that has both. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).
+A group with synchronous writes answers slot and migration statements and `RESTORE TABLE` with `replication_fenced`. A slot has a cursor and an archive on one server only, so it is no decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).

@@ -27,9 +27,11 @@
 #include <utility>
 #include <vector>
 
+#include "checkpoint.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "crypto.hpp"
+#include "feature_flags.hpp"
 #include "process_lock.hpp"
 #include "replication_election.hpp"
 #include "replication_group.hpp"
@@ -38,8 +40,10 @@
 #include "replication_test_members.hpp"
 #include "replication_transfer.hpp"
 #include "replication_tree.hpp"
+#include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "scram.hpp"
+#include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "user_registry.hpp"
 #include "verify.hpp"
@@ -116,23 +120,36 @@ struct Cluster {
     std::size_t members;
     std::vector<std::string> names{};
     test::ScopedTempDir temp{"chunkdb-writes"};
+    // Of a member that opens after it was set.
+    std::uint64_t min_free_disk_bytes = 0U;
     ElectionClock::time_point now{};
     // How far the clock of each member is behind `now`.
     std::vector<ElectionClock::duration> slow{};
+    // What the program of each member says about itself in a greeting.
+    std::vector<MemberVersions> programs;
     ReplicationWriteOptions options{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U};
     std::vector<std::shared_ptr<TableCatalog>> catalogs{};
 
     // The last `learners` members start without a vote. `seeding` runs in the
     // directory that every member starts from. Without `endpoints` no member has
-    // one that a connection could reach.
+    // one that a connection could reach. The seed and its tables lack the
+    // features `without`.
     explicit Cluster(std::size_t count = 3U, std::size_t learners = 0U, const std::vector<std::string>& seeding = {},
-        const std::vector<std::string>& endpoints = {})
-        : members(count), slow(count), catalogs(count) {
+        const std::vector<std::string>& endpoints = {}, std::uint32_t without = 0U)
+        : members(count), slow(count), programs(count, MemberVersions{kReplicationEntryVersion, kKnownFeatures.incompat}),
+          catalogs(count) {
         for (std::size_t i = 0U; i < members; ++i) names.push_back(std::string(1U, static_cast<char>('a' + i)));
         const auto seed = temp.path() / "seed";
         {
             CatalogConfig config;
             config.data_dir = seed;
+            if (without != 0U) {
+                // New tables take the features of their directory.
+                (void)std::make_shared<TableCatalog>(config);
+                auto manifest = ReadDataDirManifest(seed).value();
+                manifest.features.incompat &= ~without;
+                AtomicWrite(DataDirManifestPath(seed), SerializeDataDirManifest(manifest), true, true);
+            }
             auto initial = std::make_shared<TableCatalog>(config);
             {
                 Session session(initial);
@@ -180,6 +197,7 @@ struct Cluster {
         // Tests start each expiry sweep.
         config.expiry_interval = 0ms;
         config.maintenance_workers = 1U;
+        config.min_free_disk_bytes = min_free_disk_bytes;
         config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(options);
         return config;
     }
@@ -189,9 +207,14 @@ struct Cluster {
         catalogs[i] = std::make_shared<TableCatalog>(Config(i, bootstrap));
         for (std::size_t j = 0U; j < members; ++j) {
             if (j == i || !catalogs[j]) continue;
-            (*this)[j].SetPeerInstance(Id(names[i]), (*this)[i].instance, true);
-            (*this)[i].SetPeerInstance(Id(names[j]), (*this)[j].instance, true);
+            Greet(j, i);
+            Greet(i, j);
         }
+    }
+
+    // `at` connects to `member` and learns what program that is.
+    void Greet(std::size_t at, std::size_t member) const {
+        (*this)[at].SetPeerInstance(Id(names[member]), (*this)[member].instance, true, programs[member]);
     }
 
     // Leaves the files as they were at this moment, without the clean stop
@@ -320,8 +343,8 @@ struct PeerSession {
         session.replication_peer = std::make_shared<const MemberRecord>(
             group.Group(source).membership->founders.at(member));
     }
-    ChunkReplyMap Query(std::string_view statement) {
-        const auto wire = engine.Execute(session, std::string(statement) + "\r\n");
+    ChunkReplyMap Query(std::string_view statement, const Parameters& parameters = {}) {
+        const auto wire = engine.Execute(session, std::string(statement) + "\r\n", parameters);
         const auto reply = DecodeReplicationValue(wire);
         assert(reply.type == '%');
         ChunkReplyMap fields;

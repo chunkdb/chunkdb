@@ -751,22 +751,27 @@ void TableSecondaryIndexes::NoteFailedLayersLocked() noexcept {
 }
 
 void TableSecondaryIndexes::FlushLocked(ChunkStore& store, bool include_capture) {
-    try {
-        for (auto& index : indexes) {
-            if (index.build_stop) {
-                if (!include_capture || index.build_stop->stop_requested() || index.layers->delta_chunks() == 0U) continue;
-                // Keep a slot for the scanner's base. Capture never merges
-                // under the checkpoint's chunk and layer locks.
-                if (index.layers->runs() >= kMaxIndexRuns - 1U) {
-                    index.build_stop->request_stop();
-                    continue;
-                }
+    for (auto& index : indexes) {
+        if (!index.build_stop) {
+            try {
+                index.layers->Flush(kNoOpenSnapshot, &store);
+            } catch (const std::exception&) {
+                NoteFailedLayersLocked();
+                throw;
             }
-            index.layers->Flush(kNoOpenSnapshot, index.build_stop ? nullptr : &store);
+            continue;
         }
-    } catch (const std::exception&) {
-        NoteFailedLayersLocked();
-        throw;
+        if (!include_capture || index.build_stop->stop_requested() || index.layers->delta_chunks() == 0U) continue;
+        // A full capture merges its own runs, which leaves a slot for the
+        // scanner's base. Its budget bounds that merge. Nothing needs a private
+        // build, so its files never fail a checkpoint of the table.
+        try {
+            index.layers->Flush(kNoOpenSnapshot, nullptr);
+        } catch (const std::exception& error) {
+            index.build_stop->request_stop();
+            LogMessage(LogLevel::kWarn, LogComponent::kStore, "an index build ended, because its captured writes could not be stored",
+                {{"table_dir", store.data_dir().string()}, {"index_id", std::to_string(index.id)}, {"error", error.what()}});
+        }
     }
 }
 

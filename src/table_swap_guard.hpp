@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -44,13 +45,13 @@ void PublishTablePromotion(const std::filesystem::path& root, const std::string&
     const StoreId& old_epoch, const StoreId& new_epoch, const StoreId& staging_id,
     const PromotionInventorySeal& seal, bool& recovery_required);
 
-#ifdef _WIN32
+// Exchanges two tables without an atomic exchange: on Windows, and on a member
+// of a replication group whose file system has none.
 // The caller holds the exclusive writer lock and catalog table operations.
 // If this throws with recovery_required set, neither name may be reopened
 // until recovery finishes the decision or makes its removal durable.
 void SwapTableDirectoriesGuarded(const std::filesystem::path& root,
     const std::array<std::string, 2U>& names, const std::array<StoreId, 2U>& ids, bool& recovery_required);
-#endif
 
 // Startup runs under the exclusive writer lock. RECOVER TABLE runs under
 // catalog table operations, and finishes only a swap that names its table.

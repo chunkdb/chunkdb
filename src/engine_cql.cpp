@@ -1488,6 +1488,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ReplicationHello>(statement) ||
            std::holds_alternative<cql::ReplicationProbe>(statement) ||
            std::holds_alternative<cql::ReplicationJoin>(statement) ||
+           std::holds_alternative<cql::ReplicationPrepare>(statement) ||
            std::holds_alternative<cql::ReplicationFetch>(statement) ||
            std::holds_alternative<cql::ShowAppliedCatalog>(statement) ||
            std::holds_alternative<cql::ReloadTls>(statement) || std::holds_alternative<cql::Ping>(statement) ||
@@ -1499,7 +1500,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 [[nodiscard]] bool PeerStatement(const cql::Statement& statement) {
     return std::holds_alternative<cql::Ping>(statement) || std::holds_alternative<cql::ReplicationHello>(statement) ||
            std::holds_alternative<cql::ReplicationProbe>(statement) || std::holds_alternative<cql::ReplicationJoin>(statement) ||
-           std::holds_alternative<cql::ReplicationRpc>(statement) || std::holds_alternative<cql::ReplicationFetch>(statement);
+           std::holds_alternative<cql::ReplicationRpc>(statement) || std::holds_alternative<cql::ReplicationPrepare>(statement) ||
+           std::holds_alternative<cql::ReplicationFetch>(statement);
 }
 
 // What a server runs that has no replication group yet, and what a user can run on
@@ -2017,6 +2019,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::ReplicationHello&) { info.verb = "REPLICATION HELLO"; info.audit_event = "replication_hello"; },
             [&](const cql::ReplicationProbe&) { info.verb = "REPLICATION PROBE"; },
             [&](const cql::ReplicationJoin&) { info.verb = "REPLICATION JOIN"; info.audit_event = "replication_join"; },
+            [&](const cql::ReplicationPrepare&) { info.verb = "REPLICATION PREPARE"; },
             [&](const cql::ReplicationFetch&) { info.verb = "REPLICATION FETCH"; },
             [&](const cql::ShowAppliedCatalog&) { info.verb = "SHOW APPLIED CATALOG"; },
             [&](const cql::ShowConnections&) { info.verb = "SHOW CONNECTIONS"; },
@@ -2643,6 +2646,17 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
             return reject(Protocol::Error("SYNTAX", "ENTRIES and SNAPSHOT take $1"));
         request.parameter_limits = {rpc->snapshot ? kMaxMembersEntryBytes : limit};
         request.parameter_bytes_limit = limit;
+        request.plan = PayloadPlan::kParameters;
+        return request;
+    }
+    if (const auto* prepare = std::get_if<cql::ReplicationPrepare>(&parsed.statement)) {
+        if (!session.replication_peer)
+            return reject(Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
+                {{"reason", "peer_required"}}));
+        if (prepare->change.index != 1U || parsed.parameters != 1U)
+            return reject(Protocol::Error("SYNTAX", "REPLICATION PREPARE takes $1"));
+        request.parameter_limits = {kMaxWriteEntryBytes};
+        request.parameter_bytes_limit = kMaxWriteEntryBytes;
         request.plan = PayloadPlan::kParameters;
         return request;
     }
@@ -4409,9 +4423,11 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateIndex& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_directory(CatalogChange::kIndex, create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
+                    // In a group only the publication takes its turn among the
+                    // changes of the log, so the catalog enters it by itself.
+                    change_catalog(create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
                         catalog_->CreateIndex(create.table, create.name, create.column, create.if_not_exists,
-                            [&](bool uncertain) { catalog_refresh.Publish(uncertain); }, create.prefix);
+                            [&](bool uncertain) { catalog_refresh.Publish(uncertain); }, create.prefix, session.replication_term);
                     });
                     return Protocol::SimpleString("OK");
                 },
@@ -5159,8 +5175,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::EnableFeature& enable) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRightOnEveryTable(session, Right::kAdmin);
-                    catalog_->ChangeDirectory(CatalogChange::kFeature, session.replication_term,
+                    change_directory(CatalogChange::kFeature, {}, [&] { RequireRightOnEveryTable(session, Right::kAdmin); },
                         [&] { (void)catalog_->EnableFeature(enable.name); });
                     return Protocol::SimpleString("OK");
                 },
@@ -5230,6 +5245,17 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("INVALID_ARGUMENT", "replication elections are fenced",
                             {{"reason", "replication_fenced"}});
                     return HandleReplicationRpc(*group->election, *session.replication_peer, rpc, parameters);
+                },
+                [&](const cql::ReplicationPrepare& prepare) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!session.replication_peer)
+                        return Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
+                            {{"reason", "peer_required"}});
+                    const auto* group = catalog_->replication_group();
+                    if (!group || !group->election || !group->writes)
+                        return Protocol::Error("INVALID_ARGUMENT", "this member takes no offer of an index",
+                            {{"reason", "replication_fenced"}});
+                    return HandleReplicationPrepare(*group, *session.replication_peer, prepare, parameters);
                 },
                 [&](const cql::ReplicationHello& hello) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

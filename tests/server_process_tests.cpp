@@ -1948,6 +1948,62 @@ void TestJoinOverTheNetwork(const std::string& binary) {
     assert(!ReadReplicationJoin(servers.Path(3U)) && !ReadDataDirManifest(servers.Path(3U)));
 }
 
+// The leader builds an index together with two servers that joined, while a client
+// writes. Every member then has it, and none after the drop.
+void TestIndexesOverTheNetwork(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    CreatedServers servers(binary);
+    {
+        auto tables = std::make_shared<TableCatalog>(MemberConfig(servers.Path(0U)));
+        CommandEngine engine(EngineConfig{.require_auth = false}, tables);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+        assert(engine.Execute(session, "ENABLE FEATURE 'secondary_indexes'\r\n") == "+OK\r\n");
+        assert(engine.Execute(session, "CREATE TABLE t (n u32) CHUNK 4 x 4\r\n") == "+OK\r\n");
+        for (int x = 0; x < 400; x += 4)
+            assert(engine.Execute(session, "SET BLOCK " + std::to_string(x) + " 0 IN t n = 7\r\n").starts_with(':'));
+        (void)test::MakeUsers(servers.Path(0U), "admin", "secret");
+    }
+    const std::vector<std::size_t> all{0U, 1U, 2U};
+    servers.Start(0U, servers.Options(0U, true, {}));
+    (void)servers.Await(0U, "writes_fenced", "f");
+    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
+        servers.Start(i, servers.Options(i, false, all));
+        (void)servers.Await(i, "role", "learner");
+    }
+    // Waits until all members answer alike, and as the caller expects.
+    const auto agree = [&](std::string_view part) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        std::string seen;
+        while (std::chrono::steady_clock::now() < until) {
+            seen.clear();
+            std::vector<std::string> answers;
+            for (const auto i : all)
+                answers.push_back(DescribeReply(servers.Connect(i)->Command("GET BLOCKS FROM t COLUMNS n WHERE n = 9")));
+            for (const auto& answer : answers) seen += answer + '\n';
+            if (answers[0].find(part) != std::string::npos && answers[1] == answers[0] && answers[2] == answers[0]) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        throw std::runtime_error("the members have different indexes: " + seen);
+    };
+    agree("no_index");
+    std::atomic<bool> built{false};
+    std::jthread writer([&] {
+        const auto client = servers.Connect(0U);
+        for (int x = 0; !built.load() || x < 40; x = x + 4)
+            ExpectType(client->Command("SET BLOCK " + std::to_string(x % 400) + " 0 IN t n = 9"), ':');
+    });
+    servers.Connect(0U)->Ok("CREATE INDEX idx ON t (n)");
+    built.store(true);
+    writer.join();
+    agree("rows");
+    servers.Connect(0U)->Ok("CREATE INDEX IF NOT EXISTS idx ON t (n)");
+    assert(servers.Connect(1U)->Command("DROP INDEX idx ON t").value.find("reason=not_leader") != std::string::npos);
+    servers.Connect(0U)->Ok("DROP INDEX idx ON t");
+    agree("no_index");
+}
+
 // A server stops between its admission and its first copy, and another one with the
 // same member ID and its own endpoint takes the place. The first one learns it when
 // it comes back, although nobody connects to it any more.
@@ -3453,6 +3509,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--replication-join") {
         TestJoinOverTheNetwork(argv[2]);
         TestALostPlaceIsNoticed(argv[2]);
+        TestIndexesOverTheNetwork(argv[2]);
         std::puts("replication group join test passed");
         return 0;
     }
