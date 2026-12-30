@@ -48,7 +48,7 @@ class Parser {
 
     [[nodiscard]] Expression ConditionExpression() {
         Begin();
-        const std::uint32_t root = Or();
+        const std::uint32_t root = Written([this] { return Or(); });
         return Finish(root);
     }
 
@@ -220,15 +220,27 @@ class Parser {
         return Add(Op::kOr, column, std::move(operands));
     }
 
+    // The node `parse` returns, with where its text is.
+    template <typename Parse>
+    std::uint32_t Written(Parse parse) {
+        const std::size_t begin = Position();
+        const std::uint32_t index = parse();
+        const auto text = line_.substr(begin, Position() - begin);
+        auto& node = current_.nodes[index];
+        node.begin = begin;
+        node.end = begin + text.find_last_not_of(" \t") + 1U;
+        return index;
+    }
+
     std::uint32_t And() {
-        const std::uint32_t first = NotExpression();
+        const std::uint32_t first = Written([this] { return NotExpression(); });
         if (!IsWord(Peek(), "and")) {
             return first;
         }
         const std::size_t column = Peek().column;
         std::vector<std::uint32_t> operands{first};
         while (AcceptWord("and")) {
-            operands.push_back(NotExpression());
+            operands.push_back(Written([this] { return NotExpression(); }));
         }
         return Add(Op::kAnd, column, std::move(operands));
     }
@@ -1228,6 +1240,29 @@ Expression ParseConditionAt(
     Expression expression = parser.ConditionExpression();
     *position = parser.Position();
     return expression;
+}
+
+std::optional<std::string> ConditionText(
+    std::string_view line,
+    const Expression& condition,
+    std::optional<std::uint32_t> without) {
+    const auto written = [&](const Node& node) { return line.substr(node.begin, node.end - node.begin); };
+    if (!without) return std::string(written(condition.nodes[condition.root]));
+    std::string text;
+    // Nesting is bounded by Limits::max_depth.
+    const auto append = [&](const auto& self, std::uint32_t index) -> void {
+        if (index == *without) return;
+        const Node& node = condition.nodes[index];
+        if (node.op == Op::kAnd) {
+            for (const std::uint32_t operand : node.operands) self(self, operand);
+            return;
+        }
+        if (!text.empty()) text += " AND ";
+        text += written(node);
+    };
+    append(append, condition.root);
+    if (text.empty()) return std::nullopt;
+    return text;
 }
 
 std::vector<AssignmentExpression> ParseAssignmentsAt(

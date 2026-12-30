@@ -28,6 +28,7 @@ Text and bytes use the truncated, bytewise key to find candidates. A strict comp
 A rectangular selector covering at most 16 chunks uses a coordinate scan. Connections opt into explicit scan admission for larger rectangular filters with HELLO option `block_value_lookup=true`. Selectorless filters always require ALLOW SCAN if they cannot use an index. Rectangular LIMIT continues to count requested cells.
 Transactions can use current index entries to narrow a snapshot page. Read-only processes can use validated manifest-listed runs for a stable on-disk cut. A missing or unusable index is reported as `INVALID_ARGUMENT reason=no_index` or `reason=index_unavailable`, respectively, when a scan would require permission.
 When a selected index is unavailable, ALLOW SCAN permits a fallback before the first indexed page. An indexed continuation requires the same slot, column and prefix length. A transactional continuation can switch to a scan with ALLOW SCAN when its candidate budget is exhausted because both plans already use coordinate order.
+EXPLAIN runs the read up to this decision and reports it. The bounds of a fixed-width index decide the conjunct they come from exactly, so the report leaves only the other conjuncts as residual. A prefix index decides none.
 
 ## Keys and order
 

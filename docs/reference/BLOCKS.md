@@ -10,4 +10,5 @@ Run examples in the [CLI shell](../QUICK_START.md#2-connect-the-shell).
 - <a name="errors"></a>[Errors](blocks/errors.md)
 - <a name="read-several-specified-points"></a>[Read several specified points](blocks/point-list-reads.md)
 - <a name="find-blocks-by-value"></a>[Find blocks by value](blocks/block-value-lookups.md)
+- <a name="explain"></a>[EXPLAIN](blocks/explain.md)
 - <a name="publish"></a>[Publish](blocks/publish.md)
