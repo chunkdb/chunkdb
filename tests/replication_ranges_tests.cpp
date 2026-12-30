@@ -1125,13 +1125,14 @@ void FollowerCrashBoundaries(const std::string& executable) {
         ExpectCrash(executable, {"--copy-child", out.string(), point});
         const Path root(Written(out));
         ExpectVerified(root);
-        const auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
+        auto catalog = std::make_shared<TableCatalog>(SingleConfig(root));
         if (point == kFileBefore || point == kFileAfter || point == kFeatures) {
             assert(*catalog->Ranges() == RangeRecords{} && PartNames(*catalog).empty());
         } else {
             assert(catalog->Ranges()->ranges.at(kFirst).state == RangeState::kFrozen && PartNames(*catalog).size() == 3U);
         }
         CheckRangeDirectory(root, ReadDataDirManifest(root).value());
+        catalog.reset();
         std::filesystem::remove_all(root.parent_path());
     }
 }
