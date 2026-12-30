@@ -965,8 +965,8 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_replication_votes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_votes COMMAND chunkdb_replication_votes_test)
     set_tests_properties(replication_votes PROPERTIES TIMEOUT 300)
-    # Two changes with six steps each, for a new leader and for a restart. Every
-    # case opens a group of four or five.
+    # Two changes with seven steps each, for a new leader and for a restart, and a
+    # few partitions. Every case opens a group of four or five.
     chunkdb_add_crash_test(replication_votes_crash chunkdb_replication_votes_test --crash)
     set_tests_properties(replication_votes_crash PROPERTIES TIMEOUT 600)
 

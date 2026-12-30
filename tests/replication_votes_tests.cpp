@@ -155,6 +155,25 @@ void AnUnsteadyServerGetsNoVote() {
     assert(group.Voters() == "abc" && group.Status().members->index == settled && group.Tolerated() == 1U);
 }
 
+// D has waited long enough, but C comes and goes. A good moment of C is not enough for
+// an even number of voters.
+void AFlappingVoterHoldsUpAnEvenNumber() {
+    JoinedGroup group;
+    Form(group, 3U);
+    group.Bring("d");
+    const auto settled = group.Status().members->index;
+    for (unsigned int i = 0U; i < 30U; ++i) {
+        group.Pass(5 * kBeat);
+        assert(group.Tolerated() == 1U);
+        group.Cut("c");
+        group.Pass(2 * kBeat);
+        group.Heal("c");
+    }
+    assert(group.Voters() == "abc" && group.Learners() == "d" && group.Status().members->index == settled);
+    group.Pass(kSoon);
+    assert(group.Voters() == "abcd" && group.Tolerated() == 1U);
+}
+
 // A new disk takes over the vote of the lost one, after a statement.
 void AServerWithANewDiskTakesTheVote() {
     JoinedGroup group;
@@ -405,47 +424,88 @@ void TheReplacedMemberLeads() {
     for (const auto* label : {"a", "b", "x"}) group.ExpectData(label);
 }
 
-// Where a joint change of the leader A stops.
+// The group has room for 64 members, and a replacement needs a place too, because the
+// lost member keeps its own until the end.
+void AFullGroupAdmitsNobody() {
+    using Answer = ElectionJoin::State;
+    JoinedGroup group;
+    Form(group, 3U);
+    const MemberVersions versions{kReplicationEntryVersion, kKnownFeatures.incompat};
+    const auto join = [&](const std::string& name) {
+        MemberRecord request;
+        request.identity = NewStoreId();
+        request.name = name;
+        request.endpoint = JoinedGroup::Endpoint(name);
+        return group["a"].Election().Join(request, false, versions, versions);
+    };
+    for (std::size_t i = 4U; i <= kMaxGroupMembers; ++i) {
+        const auto answer = join("m" + std::to_string(i));
+        assert(answer.state == Answer::kPending);
+        group.Turn();
+    }
+    assert(group.Status().members->members.size() == kMaxGroupMembers);
+    const auto late = join("late");
+    assert(late.state == Answer::kRefused && late.refusal == "group_full");
+    group.Lose("c");
+    group.Pass(kSilence + kBeat);
+    const auto waiting = join("c");
+    assert(waiting.state == Answer::kWaiting);
+    Refuses(group, "REPLACE MEMBER 'c'", "group_full");
+    Expect(group.Alter("REMOVE MEMBER 'm4'"), kOk);
+    Expect(group.Alter("REPLACE MEMBER 'c'"), kOk);
+    assert(group.Status().members->members.size() == kMaxGroupMembers);
+}
+
+// Where a joint change of a leader stops.
 enum class Step {
-    // The joint entry is in memory only, then on A alone, then on the others while A
-    // does not know that.
+    // The joint entry is in memory only, then on the leader alone, then on the others
+    // while the leader does not know that.
     kStaged,
     kSynced,
     kStored,
-    // A has committed it and made the final entry, which reaches the others next.
+    // The leader has committed it and has the final entry in memory, then on its own
+    // disk, and then the others have it.
     kJoint,
+    kFinalSynced,
     kFinalStored,
-    // Only A knows that the change is complete.
+    // Only the leader knows that the change is complete.
     kDone
 };
-constexpr Step kSteps[]{Step::kStaged, Step::kSynced, Step::kStored, Step::kJoint, Step::kFinalStored, Step::kDone};
+constexpr Step kSteps[]{Step::kStaged, Step::kSynced, Step::kStored, Step::kJoint, Step::kFinalSynced,
+    Step::kFinalStored, Step::kDone};
 
-// A has staged the joint entry.
-void Reach(const JoinedGroup& group, Step step, const JoinedGroup::Labels& others) {
-    const auto start = group["a"].Status();
+// The leader has staged the joint entry.
+void Reach(const JoinedGroup& group, const std::string& leader, Step step, const JoinedGroup::Labels& others) {
+    const auto start = group[leader].Status();
     assert(!start.members->joint() && start.committed.index < start.last.index);
     const auto joint = start.last.index;
     if (step == Step::kStaged) return;
-    group.Sync("a");
+    group.Sync(leader);
     if (step == Step::kSynced) return;
     // Up to the commit, so that nobody else knows of it.
     const auto send = [&](std::uint64_t index, bool answered) {
         for (const auto& label : others)
-            if (group["a"].Status().committed.index < index) (void)group.Deliver("a", label, answered);
+            if (group[leader].Status().committed.index < index) (void)group.Deliver(leader, label, answered);
     };
     send(joint, step != Step::kStored);
-    auto status = group["a"].Status();
+    auto status = group[leader].Status();
     if (step == Step::kStored) {
         assert(status.last.index == joint && !status.members->joint());
         return;
     }
     assert(status.committed.index == joint && status.members->joint() && status.last.index == joint + 1U);
     if (step == Step::kJoint) return;
-    group.Sync("a");
-    send(joint + 1U, step != Step::kFinalStored);
-    status = group["a"].Status();
-    assert(status.last.index == joint + 1U && status.members->joint() == (step == Step::kFinalStored));
-    assert(status.committed.index == (step == Step::kFinalStored ? joint : joint + 1U));
+    group.Sync(leader);
+    if (step != Step::kFinalSynced) send(joint + 1U, step == Step::kDone);
+    status = group[leader].Status();
+    assert(status.last.index == joint + 1U && status.members->joint() == (step != Step::kDone));
+    assert(status.committed.index == (step == Step::kDone ? joint + 1U : joint));
+}
+
+// The next leader has finished the change or never had it.
+void ExpectNoChange(const JoinedGroup& group) {
+    const auto status = group.Status();
+    assert(!status.members->joint() && status.committed == status.last);
 }
 
 // A dies at the step. Then either B leads and A comes back later, or A restarts and
@@ -459,9 +519,7 @@ void FailOver(JoinedGroup& group, bool restart) {
         group.Elect("b");
     }
     group.Pass(2 * kBeat);
-    // The next leader has finished the change or never had it.
-    const auto status = group.Status();
-    assert(!status.members->joint() && status.committed == status.last);
+    ExpectNoChange(group);
 }
 
 void ExpectSettled(JoinedGroup& group, const JoinedGroup::Labels& voters) {
@@ -476,26 +534,29 @@ void ExpectSettled(JoinedGroup& group, const JoinedGroup::Labels& voters) {
     }
 }
 
+// Saves a group of A, B and C with the learner D, and returns how much it has.
+std::uint64_t SaveWithLearner(const std::filesystem::path& saved) {
+    JoinedGroup group;
+    Form(group, 3U);
+    group.Bring("d", "d", true);
+    group.Write();
+    group.Pass(2 * kBeat);
+    const auto written = group.written();
+    group.Save(saved);
+    return written;
+}
+
 // D takes the vote of C while the leader fails at each step.
 void AReplacementSurvivesEveryStep() {
     const test::ScopedTempDir saved{"chunkdb-votes"};
-    std::uint64_t written = 0U;
-    {
-        JoinedGroup group;
-        Form(group, 3U);
-        group.Bring("d", "d", true);
-        group.Write();
-        group.Pass(2 * kBeat);
-        written = group.written();
-        group.Save(saved.path());
-    }
+    const auto written = SaveWithLearner(saved.path());
     for (const bool restart : {false, true}) {
         for (const auto step : kSteps) {
             JoinedGroup group(saved.path(), {"a", "b", "c", "d"}, written);
             group.Write();
             const auto change = Propose(group, Change::kReplace, "c", "d");
             assert(change.refusal.empty());
-            Reach(group, step, {"b", "d"});
+            Reach(group, "a", step, {"b", "d"});
             FailOver(group, restart);
             // An entry that only the lost leader had is gone, unless it leads again.
             const bool kept = step != Step::kStaged && (restart || step != Step::kSynced);
@@ -506,6 +567,112 @@ void AReplacementSurvivesEveryStep() {
             ExpectSettled(group, {"a", "b", "d"});
             assert(group["c"].Status().role == "removed");
         }
+    }
+}
+
+// The change starts over after a leader that never had it, and then ends.
+void ExpectLostAndRepeated(JoinedGroup& group, const JoinedGroup::Labels& holders) {
+    ExpectNoChange(group);
+    const auto end = group.Status().last;
+    assert(group.Voters() == "abc" && group.Learners() == "d");
+    for (const auto& label : holders) {
+        const auto status = group[label].Status();
+        assert(status.last == end && group.Voters(label) == "abc");
+    }
+    Expect(group.Alter("REPLACE MEMBER 'c' WITH 'd'"), kOk);
+    ExpectSettled(group, {"a", "b", "d"});
+    assert(group["c"].Status().role == "removed");
+}
+
+// The entry goes out before the leader has it on its disk. So after a crash only the
+// member that leaves, or only the one that comes, can have the joint entry. The others
+// elect a leader without it, and that member goes back to the old voters.
+void AMinorityLosesTheJointEntry() {
+    const test::ScopedTempDir saved{"chunkdb-votes"};
+    const auto written = SaveWithLearner(saved.path());
+    for (const std::string holder : {"c", "d"}) {
+        JoinedGroup group(saved.path(), {"a", "b", "c", "d"}, written);
+        group.Write();
+        const auto before = group.Status().last.index;
+        assert(Propose(group, Change::kReplace, "c", "d").refusal.empty());
+        const bool stored = group.Deliver("a", holder);
+        assert(stored && group[holder].Status().last.index == before + 1U);
+        group.Kill("a");
+        group.Start("a");
+        assert(group["a"].Status().last.index == before && group["b"].Status().last.index == before);
+        group.Elect("b");
+        group.Pass(3 * kBeat);
+        ExpectLostAndRepeated(group, {"a", holder});
+    }
+}
+
+// A partition leaves the leader and D with the joint entry. They are a majority of the
+// next voters and not of the present ones, so nothing commits there. B and C go on
+// without it, and the old leader gives it up when it hears of them.
+void AnOldLeaderGivesUpItsChange() {
+    const test::ScopedTempDir saved{"chunkdb-votes"};
+    const auto written = SaveWithLearner(saved.path());
+    JoinedGroup group(saved.path(), {"a", "b", "c", "d"}, written);
+    group.Write();
+    const auto before = group.Status().last.index;
+    const auto change = Propose(group, Change::kReplace, "c", "d");
+    assert(change.refusal.empty());
+    group.Sync("a");
+    const bool stored = group.Deliver("a", "d");
+    assert(stored);
+    group.Cut("a");
+    group.Cut("d");
+    group.Elect("b");
+    group.Write();
+    assert(group.Leader() == "b");
+    for (const auto* label : {"a", "d"}) {
+        const auto status = group[label].Status();
+        assert(status.last.index == before + 1U && status.committed.index <= before);
+    }
+    assert(group["a"].Status().role == "leader");
+    group.Heal("a");
+    group.Heal("d");
+    group.Pass(3 * kBeat);
+    assert(group["a"].Status().role == "follower");
+    assert(group["a"].Election().Result(change, false) == "outcome_unknown");
+    ExpectLostAndRepeated(group, {"a", "d"});
+}
+
+// C came back before its replacement X had the data, and leads. It is lost for good
+// after the joint entry of its own removal has committed. A finishes the change.
+void ALeavingLeaderDies() {
+    const test::ScopedTempDir saved{"chunkdb-votes"};
+    std::uint64_t written = 0U;
+    {
+        JoinedGroup group;
+        Form(group, 3U);
+        group.Kill("c");
+        group.Pass(kSilence + kBeat);
+        (void)group.Ask("x", "c");
+        Expect(group.Alter("REPLACE MEMBER 'c'"), kOk);
+        group.Start("c");
+        group.Bring("x", "c");
+        group.Write();
+        group.Pass(2 * kBeat);
+        assert(group.Voters() == "abc" && group.Learners() == "x");
+        written = group.written();
+        group.Save(saved.path());
+    }
+    for (const auto step : {Step::kJoint, Step::kFinalSynced, Step::kFinalStored}) {
+        JoinedGroup group(saved.path(), {"c", "a", "b", "x"}, written);
+        group.Write();
+        assert(group.Leader() == "c");
+        const auto before = group.Status().last;
+        for (unsigned int i = 0U; i < 20U && group.Status().last == before; ++i) group.Pass(kBeat);
+        Reach(group, "c", step, {"a", "b", "x"});
+        group.Kill("c");
+        group.Elect("a");
+        group.Pass(3 * kBeat);
+        ExpectNoChange(group);
+        assert(group.Voters() == "abx" && group.Tolerated() == 1U);
+        group.Start("c");
+        ExpectSettled(group, {"a", "b", "x"});
+        assert(group["c"].Status().role == "removed");
     }
 }
 
@@ -530,7 +697,7 @@ void AutomaticVotesSurviveEveryStep() {
             assert(group.Voters() == "abc" && group.Learners() == "de");
             const auto before = group.Status().last;
             for (unsigned int i = 0U; i < 20U && group.Status().last == before; ++i) group.Pass(kBeat);
-            Reach(group, step, {"b", "c", "d", "e"});
+            Reach(group, "a", step, {"b", "c", "d", "e"});
             FailOver(group, restart);
             group.Write();
             group.Pass(kSoon);
@@ -575,6 +742,9 @@ void TheAdmissionOfAReplacementSurvives() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         AReplacementSurvivesEveryStep();
+        AMinorityLosesTheJointEntry();
+        AnOldLeaderGivesUpItsChange();
+        ALeavingLeaderDies();
         AutomaticVotesSurviveEveryStep();
         TheAdmissionOfAReplacementSurvives();
         return 0;
@@ -583,6 +753,7 @@ int main(int argc, char** argv) {
     AnEvenNumberWaitsForASecondLearner();
     AThirdLearnerDoesNotHoldUpTwo();
     AnUnsteadyServerGetsNoVote();
+    AFlappingVoterHoldsUpAnEvenNumber();
     AServerWithANewDiskTakesTheVote();
     AReplacementIsReplaced();
     AMemberTakesTheVoteOfAnother();
@@ -592,5 +763,6 @@ int main(int argc, char** argv) {
     TheQuorumIsKept();
     OneChangeAtATime();
     TheReplacedMemberLeads();
+    AFullGroupAdmitsNobody();
     return 0;
 }

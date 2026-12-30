@@ -2141,7 +2141,13 @@ void TestVotesOverTheNetwork(const std::string& binary) {
     const auto name = [&](std::size_t i) { return servers.Path(i).filename().string(); };
     const auto login = [&](std::size_t i) {
         auto client = std::make_unique<Client>(servers.Server(i).port(), true);
-        client->Login();
+        try {
+            client->Login();
+        } catch (const std::logic_error&) {
+            // The users come with the first copy. Before it the server has only the
+            // administrator of its flags, for whom no key was prepared.
+            throw std::runtime_error("server " + std::to_string(i) + " has no copy yet");
+        }
         return client;
     };
     // Repeats `look` on the leader among `members` until it is content, and returns the
@@ -2184,16 +2190,15 @@ void TestVotesOverTheNetwork(const std::string& binary) {
     };
 
     for (const auto i : all) servers.Start(i, options(i, i == 0U));
-    (void)servers.Await(0U, "writes_fenced", "f");
-    const auto first = until({0U}, "no three voters", complete(all));
+    // On a busy machine any of them can lead, here and at each later step.
+    (void)until(all, "no three voters", complete(all));
     ConstantWrites load(servers, all);
     load.Await(50U);
 
-    // Any follower will do. On a busy machine another one can lead by now.
+    std::size_t lost = 0U;
     std::string lost_identity;
-    const auto leader = until(all, "no leader", [](Client&, const Reply&) { return true; });
-    const std::size_t lost = leader == first ? 1U : first;
-    (void)until({leader}, "no follower", [&](Client&, const Reply& status) {
+    (void)until(all, "no follower", [&](Client&, const Reply& status) {
+        lost = Field(status, "member_id").value == name(1U) ? 2U : 1U;
         lost_identity = identity(status, name(lost));
         return !lost_identity.empty();
     });
@@ -2218,7 +2223,7 @@ void TestVotesOverTheNetwork(const std::string& binary) {
         (void)client.Command("ALTER REPLICATION GROUP REPLACE MEMBER '" + name(lost) + "'");
         return false;
     });
-    (void)until(rest, "the replacement has no vote", [&](Client& client, const Reply& status) {
+    (void)until(all, "the replacement has no vote", [&](Client& client, const Reply& status) {
         return complete(all)(client, status) && identity(status, name(lost)) != lost_identity;
     });
     load.Await(50U);
@@ -2237,7 +2242,7 @@ void TestVotesOverTheNetwork(const std::string& binary) {
     load.Await(50U);
     auto next = rest;
     next.push_back(3U);
-    (void)until(rest, "the lost leader was not replaced", [&](Client& client, const Reply& status) {
+    (void)until(next, "the lost leader was not replaced", [&](Client& client, const Reply& status) {
         if (complete(next)(client, status)) return true;
         (void)client.Command("ALTER REPLICATION GROUP REPLACE MEMBER '" + name(old) + "' WITH 'd' AT CONFIGURATION " +
             std::to_string(Number(Field(status, "configuration_index"))));

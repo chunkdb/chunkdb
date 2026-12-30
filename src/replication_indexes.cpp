@@ -461,8 +461,10 @@ void ReplicationIndexes::Stop() noexcept {
 void ReplicationIndexes::Conclude(Preparation& own, IndexReport::State state, std::string reason) {
     const std::lock_guard lock(mutex_);
     if (own.unwanted) return;
+    // The heartbeats of a leader pass this lock, and a log that blocks must not
+    // stop them.
     if (state == ReportState::kFailed)
-        LogMessage(LogLevel::kWarn, LogComponent::kStore, "an index for the replication group could not be built here",
+        DeferLogMessage(LogLevel::kWarn, LogComponent::kStore, "an index for the replication group could not be built here",
             {{"index", own.definition.name}, {"error", reason}});
     own.state = state;
     own.reason = std::move(reason);

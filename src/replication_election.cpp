@@ -77,9 +77,10 @@ struct Peer {
     // The last round of reads in a request to it, and in one that it answered.
     std::uint64_t reads_sent = 0;
     std::uint64_t reads_answered = 0;
-    // On the leader: since when it has confirmed positions without a break.
+    // On the leader, as its last tick saw it: since when the member has confirmed
+    // positions without a break.
     std::optional<Time> steady{};
-    // The log says that its vote waits for a voter that is away.
+    // The log says that its vote waits for a voter that does not keep up.
     bool held = false;
 };
 
@@ -797,13 +798,14 @@ struct ReplicationElection::State {
         std::vector<Vote> ready;
         for (const auto& member : Latest().members) {
             const auto found = peers.find(member.identity);
-            if (!member.wants_vote || found == peers.end()) continue;
+            if (found == peers.end()) continue;
             auto& peer = *found->second;
             if (peer.instance.empty() || peer.matched == 0U) {
                 peer.steady.reset();
                 continue;
             }
             if (!peer.steady) peer.steady = time;
+            if (!member.wants_vote) continue;
             // Its program must be able to store whatever the log has.
             const bool knows = peer.versions.entry_version >= kReplicationEntryVersion &&
                 (Features() & ~peer.versions.known_features) == 0U;
@@ -824,15 +826,20 @@ struct ReplicationElection::State {
         // for a second one, but not for ever: a group can be meant to have two
         // members, or to grow one by one. While a voter is away the extra vote would
         // only make the group depend on the learner too. It then waits until
-        // that voter returns or an administrator takes it out or replaces it.
+        // that voter returns or an administrator takes it out or replaces it. One good
+        // moment is no return, so every voter has to pass the trial of a learner.
         if (added != 0 && (voters + added) % 2 == 0) {
             auto& last = *ready.back().peer;
             const bool waited = time - *last.steady >= kVotePairing;
-            const auto away = std::ranges::find_if(Latest().members,
-                [this](const MemberRecord& member) { return member.voter && !Healthy(member.identity); });
+            const auto away = std::ranges::find_if(Latest().members, [&](const MemberRecord& member) {
+                if (!member.voter || member.identity == local) return false;
+                const auto peer = FindPeer(member.identity);
+                return !peer || !Follows(*peer) || !peer->steady || time - *peer->steady < kVoteTrial;
+            });
+            // Under the mutex a log that blocks would stop the leader.
             if (waited && away != Latest().members.end() && !std::exchange(last.held, true))
-                LogMessage(LogLevel::kWarn, LogComponent::kServer,
-                    "a learner gets no vote while a voter is away; replace or remove that voter if it is lost",
+                DeferLogMessage(LogLevel::kWarn, LogComponent::kServer,
+                    "a learner gets no vote while a voter does not keep up; replace or remove that voter if it is lost",
                     {{"learner", ready.back().member->name}, {"voter", away->name}});
             if (!waited || away != Latest().members.end()) ready.pop_back();
         }
@@ -851,7 +858,8 @@ struct ReplicationElection::State {
         // down when the change commits.
         if (const auto spare = Spare(Latest()); spare < 0 || Spare(*next) < spare) return;
         Stage(Kind::kJoint, next);
-        LogMessage(LogLevel::kInfo, LogComponent::kServer, "members that caught up get a vote", {{"members", names}});
+        DeferLogMessage(LogLevel::kInfo, LogComponent::kServer, "members that caught up get a vote",
+            {{"members", names}});
         Advance();
     }
 
@@ -1680,7 +1688,7 @@ MembershipProposal ReplicationElection::Propose(std::uint64_t session_term, cons
             s.Advance();
         } catch (const std::runtime_error& failure) {
             if (s.enabled) throw;
-            LogMessage(LogLevel::kError, LogComponent::kRecovery, "membership publication requires recovery",
+            DeferLogMessage(LogLevel::kError, LogComponent::kRecovery, "membership publication requires recovery",
                 {{"error", failure.what()}});
             return {.refusal = "outcome_unknown"};
         }

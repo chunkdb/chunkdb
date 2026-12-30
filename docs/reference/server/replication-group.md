@@ -70,7 +70,7 @@ The secret alone admits a server to the group and to all its data. Nobody withou
 The leader gives a vote to each learner that wants one, has followed for 2 seconds without a break, and is at most 1,024 entries behind. Three servers that start together become three voters in one step.
 
 - An even number of voters tolerates no more failures than the odd number below it. So a learner whose vote would make the number even waits up to 30 seconds for a second one. After that it gets its vote alone.
-- While a voter is away, such a learner waits until that voter returns, is removed or is replaced. The log of the leader says so once.
+- While a voter is away or comes and goes, such a learner waits until that voter has followed for 2 seconds too, is removed or is replaced. The log of the leader says so once.
 - The leader never takes a vote away by itself. A voter that is away stays a voter.
 
 `SHOW REPLICATION GROUP` on the leader reports in `failures_tolerated` how many voters can fail now before writes stop. Wait until it is 1 before you rely on a group of three. A group of two needs both servers for every write.

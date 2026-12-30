@@ -103,7 +103,7 @@ The wish for a vote and the voter to replace are in the log, so the next leader 
 - A learner has to follow for 2 seconds without a break. A server that comes and goes would only make writes wait.
 - A vote is given only if as many voters can fail afterwards as before. An added voter that is healthy never lowers this number, but only an odd number of voters raises it.
 - A learner that would make the number even waits up to 30 seconds for a second one. Two voters depend on both servers, and one voter only on itself, so servers that start together become three voters in one step. The wait has an end, because a group can be meant to have two members or grow by one at a time.
-- While a voter is away, the even number is not made. The group would then need the learner too for every write, and gain nothing. An administrator removes or replaces the voter, or it returns.
+- While a voter is away, the even number is not made. The group would then need the learner too for every write, and gain nothing. An administrator removes or replaces the voter, or it returns and then follows for 2 seconds without a break itself.
 - A replacement does not change the number, so it only has to catch up.
 
 Nothing takes a vote away without a statement. A short failure therefore changes no configuration, and a wrongly mounted empty volume cannot take over a vote.
