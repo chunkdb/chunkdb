@@ -21,13 +21,13 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 |---|---|
 | `role` | Bulk string `follower`, `candidate`, `leader`, `learner`, `joining`, `removed` or `fenced`. `joining` is a learner that has no copy of the leader's directory yet. Voting eligibility uses the latest durable configuration, including a pending change. `removed` means that this log or another member says that the group took this member out. It starts no election any more. |
 | `leader_id`, `leader_endpoint` | Advisory member ID and registered URI, empty while unknown. |
-| `writes_fenced` | False only when the leader can admit managed membership writes. With `mode` `synchronous` it then takes application writes and table definitions too. User, index and slot changes remain fenced. |
+| `writes_fenced` | False only on a leader that takes writes now. With `mode` `synchronous` these are application writes and table definitions: the leader has a quorum of voters in this mode and has applied what its log inherited. It can take changes of the members before that. Without this mode, `writes_fenced` stands for changes of the members alone. User, index and slot changes remain fenced. |
 | `elections_fenced` | True when the election service is disabled or a local failure requires recovery. Learners cannot campaign, and a candidate counts their votes only after its log admits them as voters. |
 | `voted_for` | SHOW only. Member ID of the durable choice in `term`, or an empty string. If that member has left the group, its identity. |
 | `last_term`, `last_index` | SHOW only. Unsigned position of the durable log end, including private uncommitted entries. |
 | `applied_index` | SHOW only. Unsigned index of the last applied entry. |
 | `mode` | `membership`, or `synchronous` when the leader also takes writes to tables. |
-| `durable_index`, `applied_durable_index` | SHOW with `synchronous` only. Unsigned ends of the synced local log and of the entries that the tables hold durably. |
+| `durable_index`, `applied_durable_index` | SHOW with `synchronous` only. Unsigned ends of the synced local log and of the entries that the tables hold durably. Both are 0 while `elections_fenced` is true, because the log can have failed. |
 | `progress` | SHOW with `synchronous` only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, and boolean `needs_snapshot`. `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
 | `joining` | SHOW on a `synchronous` leader only. Array of the servers that asked to join under the ID of another member and wait, each a map with `member_id`, `identity` and `endpoint`. A server that has not asked for 10 seconds is left out. |
 | `failures_tolerated` | SHOW on a `synchronous` leader only. Unsigned number of voters that can fail now before writes stop. It counts voters that are connected and at most 1,024 entries behind, less the majority. During a joint change the smaller set decides. |

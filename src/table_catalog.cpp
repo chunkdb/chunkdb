@@ -599,6 +599,7 @@ FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const 
             return *existing;
         }
     }
+    RequireUserFeedSlotName(name);
     {
         const auto lease = Acquire();
         if (!lease) throw TableNotFoundError("table was dropped");
@@ -1862,6 +1863,7 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     group->election->FinishInstall();
     group->joining.store(false);
     group->recovery_required = false;
+    group->snapshots_installed.fetch_add(1U, std::memory_order_relaxed);
     if (writes) {
         ChangedDefinitions changed;
         changed.all = true;
