@@ -160,10 +160,11 @@ void ASessionLearnsPositions() {
     const auto read = Split(asking.Run("GET BLOCK 0 0 FROM t"));
     Expect(read.reply, Row(3U));
     assert(read.position == write.position);
-    const auto refused = Split(asking.Run("SET BLOCK 0 0 IN t n = 4 IF VERSION 1"));
+    // Such a write asks a quorum first, so it needs the pump too.
+    const auto refused = Split(group.Write(0U, 1U, asking, "SET BLOCK 0 0 IN t n = 4 IF VERSION 1"));
     ExpectPart(refused.reply, "VERSION_MISMATCH");
     assert(refused.position == write.position);
-    const auto same = Split(asking.Run("SET BLOCK 0 0 IN t n = 3"));
+    const auto same = Split(group.Write(0U, 1U, asking, "SET BLOCK 0 0 IN t n = 3"));
     (void)Revision(same.reply);
     assert(same.position == write.position);
     Expect(plain.Run("GET BLOCK 0 0 FROM t"), Row(3U));

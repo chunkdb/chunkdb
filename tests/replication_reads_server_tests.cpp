@@ -76,13 +76,15 @@ constexpr std::size_t kDataBytes = 2147483648U;
 
 template <class Condition>
 void Await(const char* what, Condition&& condition) {
-    const auto until = std::chrono::steady_clock::now() + 20s;
+    const auto until = std::chrono::steady_clock::now() + 60s;
     while (!condition()) {
         if (std::chrono::steady_clock::now() >= until) {
             std::fprintf(stderr, "waited too long for %s\n", what);
             std::abort();
         }
-        std::this_thread::yield();
+        // Some conditions take a whole credit pool for a moment, which the
+        // server needs too.
+        std::this_thread::sleep_for(1ms);
     }
 }
 
@@ -582,7 +584,7 @@ class Relay {
 // first connection, or the second one while a large append blocks the first.
 void WhoeverGetsTheAnswerConfirms() {
     Relay relay;
-    Cluster group(3U, 0U, {"CREATE TABLE large (n u32) CHUNK 128 x 128"},
+    Cluster group(3U, 0U, {"CREATE TABLE large (w text(8192) NULL) CHUNK 4 x 4"},
         {"chunks://127.0.0.1:1/", relay.Uri(), "chunks://127.0.0.1:2/"});
     group.Elect(0U, 1U);
     group.CatchUp(0U, 1U);
@@ -608,8 +610,10 @@ void WhoeverGetsTheAnswerConfirms() {
 
     Await("both connections", [&] { return relay.connections() >= 2U; });
     relay.Arm(true);
-    auto write = std::async(std::launch::async,
-        [&] { return writer.Run("SET BLOCKS 0 0 TO 127 127 IN large n = pos_x WHERE NOT EXISTS"); });
+    // 4 MiB, for which A waits six seconds before it connects again.
+    auto write = std::async(std::launch::async, [&] {
+        return writer.Run("SET BLOCKS 0 0 TO 31 15 IN large w = $1 WHERE NOT EXISTS", {std::string(8192U, 'w')});
+    });
     group.AwaitPending(0U, 1U);
     (void)group[0].SyncLog();
     Await("the append to block", [&] { return relay.held() != 0U; });
@@ -619,7 +623,7 @@ void WhoeverGetsTheAnswerConfirms() {
     // clock of A. In all the clock moves by less than an election takes.
     for (unsigned int i = 0U; i < 3U && read.wait_for(0s) != std::future_status::ready; ++i) {
         group.ahead += std::chrono::duration_cast<chunkdb::ElectionClock::duration>(300ms).count();
-        (void)read.wait_for(10s);
+        (void)read.wait_for(12s);
     }
     assert(read.wait_for(0s) == std::future_status::ready);
     chunkdb::replication_test::Expect(read.get(), chunkdb::replication_test::Row(1U));
