@@ -27,6 +27,7 @@
 #include "store_manifest.hpp"
 #include "txn_block_deltas.hpp"
 #include "txn_requests.hpp"
+#include "users.hpp"
 #include "wal_replay.hpp"
 #include "wal_writer.hpp"
 
@@ -74,17 +75,18 @@ std::shared_ptr<Table> FindTable(const TableCatalog& catalog, const std::string&
     return table && table->store_id() == epoch ? table : catalog.FindByEpoch(epoch);
 }
 
-// The names whose definitions an entry changes. An empty one stands for all of
-// them.
-std::set<std::string> ChangedNames(const ChangeEntry& entry) {
+ChangedDefinitions ChangedBy(const ChangeEntry& entry) {
     std::set<std::string> names;
     for (const auto& table : entry.tables) names.insert(table.name);
     for (const auto& name : entry.names) {
         names.insert(name.old_name);
         names.insert(name.new_name);
     }
-    if (names.empty()) names.emplace();
-    return names;
+    ChangedDefinitions changed;
+    changed.tables.assign(names.begin(), names.end());
+    // A slot names its table by epoch only.
+    changed.all = !entry.slots.empty() || entry.features != 0U;
+    return changed;
 }
 
 // Cuts the native WAL of one chunk at its first invalid frame. Ordinary
@@ -658,9 +660,9 @@ void ReplicationWrites::ObserveDefinitions(const void* owner, DefinitionObserver
     else observers_.erase(owner);
 }
 
-void ReplicationWrites::NotifyDefinitions(const std::string& table, bool before) {
+void ReplicationWrites::NotifyDefinitions(const ChangedDefinitions& changed, bool before) {
     std::lock_guard lock(observers_mutex_);
-    for (const auto& item : observers_) item.second(table, before);
+    for (const auto& item : observers_) item.second(changed, before);
 }
 
 ReplicationWrites::Turn::~Turn() {
@@ -907,19 +909,16 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         auto name = decoded.tables.empty() ? std::string() : decoded.tables.front().name;
         BeginTableChange(entry, std::move(scope), std::move(name),
             [this, definition = std::move(decoded)](const Mark& mark, std::stop_token stop) {
-                const auto names = ChangedNames(definition);
-                const auto notify = [&](bool before) {
-                    for (const auto& changed : names) NotifyDefinitions(changed, before);
-                };
-                notify(true);
+                const auto changed = ChangedBy(definition);
+                NotifyDefinitions(changed, true);
                 bool done = false;
                 try {
                     done = ApplyDefinition(catalog_, definition, mark, std::move(stop));
                 } catch (const std::exception&) {
-                    notify(false);
+                    NotifyDefinitions(changed, false);
                     throw;
                 }
-                notify(false);
+                NotifyDefinitions(changed, false);
                 return done;
             });
     } else if (maintenance && maintenance->chunks.empty()) {
@@ -1361,6 +1360,7 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
         if (!CreateOwnerOnlyDirectory(copy->directory)) throw std::runtime_error("the directory copy already exists");
         std::optional<DirectoryLogSnapshot> boundary;
         RetainedCommits commits;
+        std::vector<std::uint8_t> users;
         std::uint64_t version_floor = 0U;
         {
             const auto cut = CutForCopy([&](DirectoryLogPosition position) {
@@ -1370,6 +1370,9 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
                 commits.last_txn = catalog_.last_txn_.load();
                 commits.requests = catalog_.Requests().Records();
                 ReadDirectoryRecords(root, &commits);
+                // No change of users runs at a cut, so the file is that of its
+                // entry. The record of the boundary has its digest.
+                users = ReadUsersFileImage(root).value();
                 version_floor = catalog_.version_floor_;
             });
             options.private_copy = true;
@@ -1388,7 +1391,7 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
             copy->records.tree = DescribeReplicationTree(tables, sink);
         }, false, false, nullptr, nullptr, false);
         copy->snapshot = EncodeReplicationSnapshot(root, membership, *boundary,
-            {.records = copy->records, .version_floor = version_floor}, ReadTableNamespace(tables), &commits);
+            {.records = copy->records, .version_floor = version_floor}, ReadTableNamespace(tables), users, &commits);
         copy->digest = crypto::Sha256Of(copy->snapshot);
         LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "copied the directory for a member behind the log",
             {{"index", std::to_string(copy->position.index)},

@@ -963,6 +963,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME replication_copy COMMAND chunkdb_replication_copy_test)
     set_tests_properties(replication_copy PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_users_test tests/replication_users_tests.cpp)
+    target_link_libraries(chunkdb_replication_users_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_users_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_users COMMAND chunkdb_replication_users_test)
+    chunkdb_add_crash_test(replication_users_crash chunkdb_replication_users_test --crash)
+    set_tests_properties(replication_users replication_users_crash PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -1721,6 +1728,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
         chunkdb_replication_copy_test
+        chunkdb_replication_users_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1886,6 +1894,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_changes
         replication_backup
         replication_copy
+        replication_users
         migrations_engine
         feed_slot_records
         feed_archive_reader

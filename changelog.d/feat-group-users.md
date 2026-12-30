@@ -1,0 +1,2 @@
+- `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` work in a replication group with synchronous writes. The leader takes them, every member applies them from the log, and open sessions on every member follow. (#483)
+- `DROP TABLE` in a replication group removes the grants on its table in the same log entry. The refusal with `reason=table_grants` is gone. (#483)

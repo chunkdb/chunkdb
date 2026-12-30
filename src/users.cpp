@@ -582,7 +582,12 @@ void WriteUsersFileImage(const std::filesystem::path& data_dir, const std::vecto
     AtomicWrite(
         data_dir / kUsersFileName, image, /*fsync_file=*/true, /*fsync_directory=*/true,
         out_replaced, /*after_rename_failpoint=*/nullptr,
-        /*enable_generic_failpoints=*/true, EnterStatementDecision);
+        /*enable_generic_failpoints=*/true,
+        [] {
+            EnterStatementDecision();
+            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_USERS_BEFORE_RENAME_ONCE");
+        },
+        "CHUNKDB_FAILPOINT_CRASH_USERS_AFTER_RENAME_ONCE");
 }
 
 }  // namespace chunkdb

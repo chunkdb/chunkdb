@@ -51,6 +51,7 @@
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "cql.hpp"
+#include "crypto.hpp"
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
 #include "login_helpers.hpp"
@@ -64,6 +65,7 @@
 #include "replication_snapshot.hpp"
 #include "replication_tree.hpp"
 #include "replication_write_entry.hpp"
+#include "scram.hpp"
 #include "server_socket.hpp"
 #include "server_slots_test_utils.hpp"
 #include "store_manifest.hpp"
@@ -1503,11 +1505,23 @@ void TestSynchronousWrites(const std::string& binary) {
     };
     write(100U);
     const auto first = leader();
+    // Users go through the same log. A change on another leader is repeated.
+    const auto change = [&](const std::string& line) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (connect(leader())->Command(line).value != "OK") assert(std::chrono::steady_clock::now() < until);
+    };
+    const auto verifier = [](const std::string& password) {
+        return scram::FormatVerifier(scram::MakeVerifier(password, crypto::RandomBytes(16U), scram::kMinIterations));
+    };
+    change("CREATE USER IF NOT EXISTS app VERIFIER '" + verifier("first") + "'");
+    change("GRANT READ ON t TO app");
     servers[first]->Kill();
     servers[first].reset();
     relays[first].clear();
     check(leader(), 100U);
     write(200U);
+    change("CREATE USER IF NOT EXISTS late VERIFIER '" + verifier("late") + "'");
+    change("GRANT READ ON t TO late");
     // More than the log retains: each statement rewrites a chunk of 64 KiB.
     {
         auto client = connect(leader());
@@ -1523,6 +1537,25 @@ void TestSynchronousWrites(const std::string& binary) {
     start(first, false);
     for (std::size_t i = 0; i < names.size(); ++i) check(i, 200U);
     ExpectSameReply(connect(first)->Command("GET BLOCK 127 127 FROM large"), {'*', "1", {{':', "24127", {}}}});
+    // The copy of the directory brought the user that it missed, and the log
+    // brings the next change of that user.
+    const auto reads = [&](std::size_t server, const std::string& table, char type) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        const auto admin = connect(server);
+        const auto known = [&] {
+            const auto users = admin->Command("SHOW USERS");
+            return std::ranges::any_of(users.items, [](const Reply& user) { return Field(user, "name").value == "late"; });
+        };
+        while (!known()) assert(std::chrono::steady_clock::now() < until);
+        Client client(servers[server]->port(), true);
+        client.Login("late", "late");
+        while (client.Command("GET BLOCK 0 0 FROM " + table).type != type) assert(std::chrono::steady_clock::now() < until);
+    };
+    reads(first, "t", '*');
+    change("GRANT READ ON large TO late");
+    for (std::size_t i = 0; i < names.size(); ++i) reads(i, "large", '*');
+    change("REVOKE READ ON t FROM late");
+    for (std::size_t i = 0; i < names.size(); ++i) reads(i, "t", '-');
     write(300U);
     for (std::size_t i = 0; i < names.size(); ++i) check(i, 300U);
 

@@ -696,6 +696,18 @@ struct PreparedIndex {
     [[nodiscard]] explicit operator bool() const noexcept { return build != nullptr; }
 };
 
+// What a statement changes in a directory besides the content of its tables.
+enum class CatalogChange : std::uint8_t {
+    kTable,  // CREATE, ALTER or DROP TABLE.
+    kUsers,
+    kRename,
+    kSwap,
+    kIndex,
+    kSlot,
+    kMigration,
+    kFeature,
+};
+
 // The tables of one data directory (docs/storage-format/directory-layout.md):
 // `chunkdb.manifest`, the writer lock, and one store per `tables/<name>/`.
 // Tables share one StoreResources, so the cache and WAL-stream budgets cover
@@ -719,10 +731,12 @@ class TableCatalog {
     // `revision` meanwhile.
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
-    // CREATE, ALTER or DROP TABLE from the log of a replication group. Changes
-    // nothing where a restart finds the change done. False if `stop` ended a
-    // scan or the wait for one. The table is then as before.
+    // A change of a table, of users, or a DROP with the grants on its table, from
+    // the log of a replication group. Changes nothing where a restart finds the
+    // change done. False if `stop` ended a scan or the wait for one. The table is
+    // then as before.
     [[nodiscard]] bool ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop = {});
+    void ApplyReplicatedUsers(const ChangeEntry& entry);
     // Publishes the one index that `image` has beyond the table, from a scan
     // beside reads. False if the change is another one, if only a reopen can
     // give the index a directory, or after `stop`.
@@ -808,8 +822,16 @@ class TableCatalog {
     // admission. A failure before that leaves the member serving. A later one
     // fences statements until a restart recovers the cut.
     void InstallElectionDirectory(const ElectionDirectory& source, ReceivedSnapshot& snapshot,
-        const std::function<void(const ReplicationTree&, const std::map<std::string, StoreId, std::less<>>&)>& stage,
-        UserRegistry& users);
+        const std::function<void(const ReplicationTree&, const std::map<std::string, StoreId, std::less<>>&)>& stage);
+    // The registry that serves the users of this directory. It takes over the
+    // file as it is now. On a member of a replication group the log and an
+    // installed directory then change the users there, and the changes of its
+    // own methods go through the log.
+    void AttachUsers(std::shared_ptr<UserRegistry> users);
+    // Runs `change`, the part of a statement that changes this directory. A
+    // replication group with synchronous writes takes it on the leader of
+    // `session_term` only, as one entry of its log.
+    void ChangeDirectory(CatalogChange kind, std::uint64_t session_term, const std::function<void()>& change);
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
@@ -1080,7 +1102,9 @@ class TableCatalog {
     // exclusive admission, before feature, backup, table and catalog locks.
     std::shared_ptr<Table> CreateAdmitted(std::string_view name, const std::function<TableDefinition()>& definition,
         bool if_not_exists);
-    void DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch);
+    // `replicated` is the entry of a group that this member applies.
+    void DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch,
+        const ChangeEntry* replicated = nullptr);
     void RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled,
         std::optional<StoreId> follower_epoch);
     void SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
@@ -1200,8 +1224,11 @@ class TableCatalog {
     // The managed directory is verified and settled. Makes the mode durable.
     void EnableSynchronousWrites();
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
-    // Tables change only by applying the replication log.
+    // Tables and users change only by applying the replication log.
     bool managed_writes_ = false;
+    // On a member of a replication group, under operations_mutex_. Null until a
+    // server opened them. The start applies the log before that.
+    std::shared_ptr<UserRegistry> users_{};
     // Serializes Create, Drop and SetOptions.
     mutable Table::DdlMutex operations_mutex_;
     // Topology operations otherwise retain their existing admission order.

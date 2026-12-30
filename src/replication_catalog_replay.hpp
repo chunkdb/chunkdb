@@ -52,9 +52,12 @@ struct ManagedCatalogEntry {
 // Whether the payload is an election record (replication_members.hpp).
 [[nodiscard]] bool IsElectionEntry(const DirectoryLogEntry& entry);
 // Checks every entry of the log of a member with synchronous writes: the ones
-// that change tables, and the members from one election record to the next.
-// Throws std::runtime_error.
-void CheckReplicatedHistory(const ReplicationMembership& membership, const ReplicationDirectoryLog& log);
+// that change tables or users, and the members and the users from one election
+// record to the next. Throws std::runtime_error. The digest that chunkdb.users
+// has after the applied position. Nothing if the log does not tell it, or if a
+// later entry changes the users and can have reached the file already.
+[[nodiscard]] std::optional<crypto::Sha256Digest> CheckReplicatedHistory(const ReplicationMembership& membership,
+    const ReplicationDirectoryLog& log);
 
 // The two steps of a complete directory from the elected leader. Staging
 // reads only the metadata files, so appends can continue. The install needs

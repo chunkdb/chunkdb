@@ -1026,7 +1026,6 @@ void TableDefinitionsReachEveryMember() {
     const auto before = group[0].Status().last;
     ExpectPart(s.Run("ALTER TABLE fresh ALTER COLUMN n TYPE u8"), "cannot be narrowed");
     ExpectPart(s.Run("ALTER TABLE fresh ADD CHECK small (n < 100)"), "CHECK_FAILED");
-    ExpectPart(s.Run("DROP TABLE words"), "reason=table_grants");
     assert(group[0].Status().last == before);
     Expect(s.Run("GET BLOCK 0 0 FROM fresh"), "*2\r\n:300\r\n:3\r\n");
     change("ALTER TABLE fresh ALTER COLUMN m TYPE u8");

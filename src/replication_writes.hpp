@@ -182,18 +182,30 @@ struct DirectoryCopy {
     crypto::Sha256Digest digest{};
 };
 
+// The definitions that one entry changes, for those who watch them. Users can
+// change with every entry, also without a table.
+struct ChangedDefinitions {
+    // Every name that a table of the entry had or gets.
+    std::vector<std::string> tables{};
+    // Every table, as after an installation.
+    bool all = false;
+};
+
 // Synchronous writes of a replication group (docs/design/SYNCHRONOUS_WRITES.md). The
 // leader's statements plan, stage an entry and wait. One thread on every
 // member applies committed entries in log order. A change of a whole table
 // runs beside it, one at a time, while entries of other tables go on.
 //
 // Lock order: the catalog's gate for captures, the exclusive gate, the pins of
-// a copy, the durable mutex, the apply gate, the maintenance gates of tables,
+// a copy, the catalog's lock for operations, the lock of the user registry, the
+// durable mutex, the apply gate, the maintenance gates of tables,
 // table leases, claims, chunk locks, the order mutex, this object's mutex, the
 // election's mutex. No disk or network wait holds one of the last four. The
 // applying thread waits under its gate for a change of a table, and that change
 // for the pins, so nobody waits for the apply gate with pins while such a
-// change runs. An installation and Stop first stop a change that only scans.
+// change runs. An installation and Stop first stop a change that only scans. An
+// installation reads the users under the apply gate, because no statement and no
+// change is left then.
 class ReplicationWrites {
   public:
     ReplicationWrites(TableCatalog& catalog, std::shared_ptr<ReplicationElection> election,
@@ -234,12 +246,12 @@ class ReplicationWrites {
     [[nodiscard]] static ChangeEntry DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry);
     // This thread applies a definition that the leader checked.
     [[nodiscard]] static bool ApplyingDefinition() noexcept;
-    // `observer` runs before (true) and after (false) the applying thread
-    // changes a definition, or all of them for an empty name. An empty
+    // `observer` runs once before (true) and once after (false) the applying
+    // thread makes an entry that changes definitions or users. An empty
     // function removes it and waits for a running call.
-    using DefinitionObserver = std::function<void(const std::string& table, bool before)>;
+    using DefinitionObserver = std::function<void(const ChangedDefinitions& changed, bool before)>;
     void ObserveDefinitions(const void* owner, DefinitionObserver observer);
-    void NotifyDefinitions(const std::string& table, bool before);
+    void NotifyDefinitions(const ChangedDefinitions& changed, bool before);
 
     // Applies what is ready and follows leadership. Whether it did anything.
     bool Step();

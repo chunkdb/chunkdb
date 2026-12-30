@@ -341,12 +341,11 @@ inline void TakeDirectory(const Cluster& group, std::size_t source, const std::f
     assert(pending);
     group.Writes(source).MakeCopy();
     auto snapshot = receive();
-    UserRegistry users(group.Path(2U), std::nullopt, std::array<std::uint8_t, 32>{}, true);
     group.catalogs[2]->InstallElectionDirectory(wanted, snapshot,
         [&](const ReplicationTree& tree, const TableNamespace& names) {
             StageTreeFromPeer(group.Path(2U), query, tree, names);
             if (staged) staged();
-        }, users);
+        });
 }
 
 }  // namespace chunkdb::replication_test
