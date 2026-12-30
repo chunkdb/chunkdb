@@ -173,6 +173,10 @@ class IdleIo : public std::enable_shared_from_this<IdleIo> {
     // Runs a complete request of this thread and replies. One that an
     // installation of a directory holds back stays ready for a later pass.
     void RunControl(ServerConnection& connection);
+    // Starts the wait of a request that is held back, unless it waits already.
+    void Hold(ServerConnection& connection);
+    // Ends the wait for a plan, with the stop that its statement got.
+    std::optional<StatementStopReason> EndPlanHold(ServerConnection& connection);
     void ReplyStopped(ServerConnection& connection, StatementStopReason reason, bool keep_reply_credit = false);
     bool ReserveReply(ServerConnection& connection, std::size_t bytes, bool control);
     bool ReserveReply(ServerConnection& connection, std::size_t bytes, server_detail::ConnectionByteBudget& pool);

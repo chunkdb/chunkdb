@@ -16,12 +16,12 @@ An ordinary error can use the same code and leave the connection usable, includi
 | `handshake_limit` | BUSY | A plaintext connection exceeds the per-address limit for concurrent handshakes. |
 | `hello_parameter_limit` | PROTOCOL | An initial HELLO names more than 12 parameters. |
 | `hello_required` | PROTOCOL | A statement arrives before HELLO 3 or HELLO gives an unsupported version. |
-| `hello_timeout` | PROTOCOL | The greeting is incomplete at the handshake deadline. |
+| `hello_timeout` | PROTOCOL | The greeting is incomplete at the handshake deadline. The deadline stands still while a member of a replication group holds the login back. |
 | `input_budget` | BUSY | Input credit is unavailable at login or is not granted by the wait deadline after login. |
 | `parameter_frame_limit` | PROTOCOL | A declared parameter body length exceeds the bound for that frame. |
 | `parameter_framing` | PROTOCOL | Parameter framing is invalid, or parameter bytes that would be discarded exceed the configured limit. |
 | `parameter_timeout` | PROTOCOL | A parameter frame misses its input deadline after login. |
-| `replication_install` | BUSY | A member of a replication group replaces its tables with a copy of the leader's directory, or waits to do so, and holds a request with parameters back past the wait deadline. It is not applied. |
+| `replication_install` | BUSY | A member of a replication group replaces its tables with a copy of the leader's directory, or waits to do so, and holds a login, a request with parameters, or a control request inside a transaction back past the wait deadline. It is not applied, and the login did not fail. |
 | `request_line_budget` | BUSY | The shared data request-line pool cannot admit the line. |
 | `request_line_limit` | PROTOCOL | A request line exceeds its byte limit. |
 | `self_kill` | Successful KILL CONNECTION map | The session successfully killed itself. |

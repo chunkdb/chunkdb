@@ -9,7 +9,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,6 +22,7 @@
 #include <string_view>
 #include <thread>
 
+#include "audit_log.hpp"
 #include "server_slots_test_utils.hpp"
 
 #include "replication_cluster.hpp"
@@ -33,18 +37,19 @@ using slot_socket_test::Reply;
 // Serves member A with one worker for statements.
 class Server {
   public:
-    explicit Server(const Cluster& group) {
+    explicit Server(const Cluster& group, std::chrono::milliseconds io_timeout = 30s, const std::filesystem::path& audit = {}) {
         const auto root = group.Path(0U);
         EngineConfig engine_config;
         engine_config.require_auth = true;
         engine_config.users = std::make_shared<UserRegistry>(root, std::nullopt, std::array<std::uint8_t, 32>{}, true);
         const auto verifier = engine_config.users->Find("admin")->verifier;
         (void)test::PrepareLoginVerifier("secret", verifier.salt, verifier.iterations);
+        if (!audit.empty()) engine_config.audit = std::make_shared<AuditLog>(audit);
         auto engine = std::make_shared<CommandEngine>(engine_config, group.catalogs[0]);
         ServerConfig config;
         config.port = 0;
         config.worker_threads = 1;
-        config.client_io_timeout_ms = 30000;
+        config.client_io_timeout_ms = static_cast<std::size_t>(io_timeout.count());
         config.tls_enabled = true;
         const auto cert = group.temp.path() / "server.pem";
         const auto key = group.temp.path() / "server.key";
@@ -116,19 +121,32 @@ std::uint64_t LogIn(Client& client) {
     return slot_socket_test::Number(slot_socket_test::Field(hello, "connection_id"));
 }
 
-// Until the only worker runs the statement of this connection.
-void AwaitRunning(Client& control, std::uint64_t id) {
+// Until the server reports this state for the connection.
+void AwaitState(Client& control, std::uint64_t id, std::string_view state) {
     const auto until = std::chrono::steady_clock::now() + 30s;
     for (;;) {
         const auto list = control.Command("SHOW CONNECTIONS");
         for (const auto& item : list.items)
             if (slot_socket_test::Number(slot_socket_test::Field(item, "id")) == id &&
-                    slot_socket_test::Field(item, "state").value == "running")
+                    slot_socket_test::Field(item, "state").value == state)
                 return;
         assert(std::chrono::steady_clock::now() < until);
         std::this_thread::sleep_for(1ms);
     }
 }
+// The only worker runs its statement.
+void AwaitRunning(Client& control, std::uint64_t id) { AwaitState(control, id, "running"); }
+
+// Logs in and ends every statement after this time.
+void LogInWithTimeout(Client& client, std::chrono::milliseconds timeout) {
+    const auto login = scram::StartClientLogin("admin", scram::NewNonce());
+    client.Send("HELLO 3 USER admin $1 WITH statement_timeout_ms=" + std::to_string(timeout.count()) + "\r\n$" +
+        std::to_string(login.first.size()) + "\r\n" + login.first + "\r\n");
+    const auto first = client.Read();
+    client.Send(test::AuthBytes(login, "secret", "+" + first.value).bytes);
+    assert(client.Read().type == '%');
+}
+
 
 void AWaitingInstallHoldsNoConnectionUp() {
     Cluster group;
@@ -174,14 +192,87 @@ void AStatementTimeoutEndsTheWait() {
     group.Elect(0U, 1U);
     const Server server(group);
     Client client(server.port(), true);
-    const auto login = scram::StartClientLogin("admin", scram::NewNonce());
-    client.Send("HELLO 3 USER admin $1 WITH statement_timeout_ms=200\r\n$" + std::to_string(login.first.size()) + "\r\n" +
-        login.first + "\r\n");
-    const auto first = client.Read();
-    client.Send(test::AuthBytes(login, "secret", "+" + first.value).bytes);
-    assert(client.Read().type == '%');
+    Client planned(server.port(), true);
+    LogInWithTimeout(client, 200ms);
+    LogInWithTimeout(planned, 200ms);
     const WaitingInstall install(group);
     assert(Error(client.Command("PING")).starts_with("ERR TIMEOUT applied=false "));
+    // The frame is not here yet, and the plan that would ask for it is held.
+    assert(Error(planned.Command("SHOW COMMIT $1")).starts_with("ERR TIMEOUT applied=false "));
+    slot_socket_test::Closed(planned);
+}
+
+void ACancelEndsTheWaitForAPlan() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    const Server server(group);
+    Client planned(server.port(), true);
+    Client control(server.port(), true);
+    const auto id = LogIn(planned);
+    (void)LogIn(control);
+    WaitingInstall install(group);
+    const auto cancel = [&] {
+        return slot_socket_test::Boolean(slot_socket_test::Field(
+            control.Command("CANCEL " + std::to_string(id)), "cancelled"));
+    };
+    planned.Line("SHOW COMMIT $1");
+    AwaitState(control, id, "queued");
+    assert(cancel());
+    assert(Error(planned.Read()).starts_with("ERR CANCELLED applied=false "));
+    slot_socket_test::Closed(planned);
+    // The next request of another connection gets its plan once the wait ends.
+    Client later(server.port(), true);
+    install.End();
+    (void)LogIn(later);
+    later.Send(test::LineWithFrame("SHOW COMMIT $1", "unknown"));
+    assert(later.Read().type != 0);
+}
+
+// Each held request has a limit. None of them is a failed login.
+void AHeldRequestIsRefusedInTheEnd() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    const auto audit = group.temp.path() / "audit";
+    {
+        const Server server(group, 2s, audit);
+        Client writer(server.port(), true);
+        Client reader(server.port(), true);
+        (void)LogIn(writer);
+        (void)LogIn(reader);
+        assert(reader.Command("BEGIN READ ONLY").type != '-');
+        Client late(server.port(), true);
+        const WaitingInstall install(group);
+        const auto login = scram::StartClientLogin("admin", scram::NewNonce());
+        late.Send(test::HelloUserBytes(login, "admin"));
+        writer.Line("SHOW COMMIT $1");
+        reader.Line("SHOW CONNECTIONS");
+        for (auto* const client : {&late, &writer, &reader}) {
+            assert(Error(client->Read()).starts_with("ERR BUSY reason=replication_install "));
+            slot_socket_test::Closed(*client);
+        }
+    }
+    std::ifstream in(audit, std::ios::binary);
+    const std::string events{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    // The two logins before the installation are there, and nothing failed.
+    assert(events.find("\"ok\":true") != std::string::npos && events.find("\"ok\":false") == std::string::npos);
+}
+
+// The wait does not use up the time for the rest of a login.
+void AHeldLoginCanFinish() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    const Server server(group, 2s);
+    Client late(server.port(), true);
+    WaitingInstall install(group);
+    const auto login = scram::StartClientLogin("admin", scram::NewNonce());
+    late.Send(test::HelloUserBytes(login, "admin"));
+    assert(!late.Ready(1500ms));
+    install.End();
+    const auto first = late.Read();
+    assert(first.type == '+');
+    std::this_thread::sleep_for(1s);
+    late.Send(test::AuthBytes(login, "secret", "+" + first.value).bytes);
+    assert(late.Read().type == '%');
 }
 
 void AStopEndsTheWait() {
@@ -222,6 +313,9 @@ int main() {
     try {
         AWaitingInstallHoldsNoConnectionUp();
         AStatementTimeoutEndsTheWait();
+        ACancelEndsTheWaitForAPlan();
+        AHeldRequestIsRefusedInTheEnd();
+        AHeldLoginCanFinish();
         AStopEndsTheWait();
         AMemberThatNeedsARestartIsNotLive();
     } catch (const std::exception& error) {

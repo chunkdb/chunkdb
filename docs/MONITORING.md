@@ -46,7 +46,8 @@ The limits are examples. Set them to what your application needs.
 | `ChunkdbExpiryFails` | Read the log of the server. |
 | `ChunkdbSlowPointCommands` | Check the disk, the cache size and the free workers. |
 | `ChunkdbLoginsFail` | Find the client with an old password. The audit log names the users. |
-| `ChunkdbGroupTakesNoWrites` | Check the network between the voters, their certificates and the peer secret. It fires only while the metrics of all voters arrive, because a missing member could be the leader. `ChunkdbDown` covers the other case. |
+| `ChunkdbGroupTakesNoWrites` | Check the network between the voters, their certificates and the peer secret. It fires only while the metrics of all voters arrive, because a missing member could be the leader. |
+| `ChunkdbGroupNoKnownLeader` | No scraped member takes writes, and a member without metrics could be the leader. Start the servers and exporters that `ChunkdbDown` names, then check the network between the voters. |
 | `ChunkdbGroupMemberFenced` | Read the log of the member and restart it. |
 | `ChunkdbGroupWritesStuck` | Check the connections and the disks of the other voters. |
 | `ChunkdbGroupToleratesNoFailure` | Bring the missing voter back before you restart another one. |

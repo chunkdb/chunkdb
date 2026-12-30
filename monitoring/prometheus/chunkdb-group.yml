@@ -5,7 +5,7 @@ groups:
     rules:
       - alert: ChunkdbGroupTakesNoWrites
         # Only if every voter is scraped, or the missing one could be the leader.
-        # ChunkdbDown fires for a member that is not.
+        # The next alert covers the other case.
         expr: >-
           sum by (group_id) ((1 - chunkdb_group_writes_fenced)
           * on (job, instance) group_left (group_id) chunkdb_group_info) == 0
@@ -19,7 +19,20 @@ groups:
           severity: critical
         annotations:
           summary: "Group {{ $labels.group_id }} has no leader that takes writes"
-          description: "All voters answer, so look for what keeps them apart: the network, the certificates, the peer secret or a fenced member. With a voter that is not scraped, ChunkdbDown fires instead."
+          description: "All voters answer, so look for what keeps them apart: the network, the certificates, the peer secret or a fenced member."
+
+      - alert: ChunkdbGroupNoKnownLeader
+        # Also with members missing. The longer time leaves room for a scrape
+        # that fails and for the election after the loss of a leader.
+        expr: >-
+          sum by (group_id) ((1 - chunkdb_group_writes_fenced)
+          * on (job, instance) group_left (group_id) chunkdb_group_info) == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No scraped member of group {{ $labels.group_id }} takes writes"
+          description: "A member without metrics could be the leader. If ChunkdbDown fires for one, start that server or its exporter first. Then check the network between the voters."
 
       - alert: ChunkdbGroupMemberFenced
         expr: chunkdb_group_elections_fenced == 1
