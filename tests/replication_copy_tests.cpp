@@ -1,8 +1,8 @@
 // The slots and the feed archive in the copy of a member's directory
 // (docs/design/SYNCHRONOUS_WRITES.md, Copying the directory).
 //
-// No statement of a group creates or moves a slot yet, so the tests do both
-// on the tables of one member.
+// Only the position of a slot moves on the tables of one member here, without
+// an entry of the log.
 
 #include <cassert>
 #include <chrono>
@@ -94,9 +94,11 @@ std::filesystem::path BasePath(const std::filesystem::path& root, std::uint64_t 
     return ArchivePath(root) / ArchiveBaseFileName({0, 0}, 2U, first);
 }
 
-// Creates slot `s` of table t on one member and returns its position.
-std::uint64_t CreateSlot(const Cluster& group, std::size_t member) {
-    return group.catalogs[member]->Require("t")->CreateFeedSlot("s").position.revision;
+// Creates slot `s` of table t with A as the leader and returns its position.
+std::uint64_t CreateSlot(const Cluster& group) {
+    Session session(group.catalogs[0]);
+    Expect(group.Write(0U, 1U, session, "CREATE SLOT 's' ON t"), "+OK\r\n");
+    return group.catalogs[0]->Require("t")->ListFeedSlots(true).front().position.revision;
 }
 
 FeedSlot Slot(const Cluster& group, std::size_t member) {
@@ -178,7 +180,7 @@ void ACopiedMemberHasTheHistoryOfASlot() {
     group.options.retain_bytes = 1U;
     group.Open(0U);
     group.Elect(0U, 1U);
-    const auto created = CreateSlot(group, 0U);
+    const auto created = CreateSlot(group);
     Session s(group.catalogs[0]);
     Changes changes;
     for (std::uint64_t value = 2U; value <= 5U; ++value) {
@@ -226,8 +228,8 @@ void ACopiedMemberHasTheHistoryOfASlot() {
 void ASlotThatMovesOnLeavesTheCopyWhole() {
     Cluster group;
     group.Elect(0U, 1U);
+    const auto created = CreateSlot(group);
     group.CatchUp(0U, 1U);
-    const auto created = CreateSlot(group, 1U);
     Session s(group.catalogs[0]);
     std::uint64_t last = 0U;
     for (std::uint64_t value = 2U; value <= 4U; ++value) {
@@ -265,7 +267,7 @@ void ACopyHasTheBasesOfItsHistory() {
     group.options.retain_bytes = 1U;
     group.Open(0U);
     group.Elect(0U, 1U);
-    (void)CreateSlot(group, 0U);
+    (void)CreateSlot(group);
     Session s(group.catalogs[0]);
     const auto removed = Write(group, 0U, 1U, s, 2U).revision;
     Seal(group, 0U);
@@ -302,7 +304,7 @@ void ACopyHasTheBasesOfItsHistory() {
 void OnlyALiveSlotOfAMemberNeedsTheArchive() {
     Cluster group;
     group.Elect(0U, 1U);
-    const auto created = CreateSlot(group, 0U);
+    const auto created = CreateSlot(group);
     Session s(group.catalogs[0]);
     const auto written = Write(group, 0U, 1U, s, 2U).revision;
     Seal(group, 0U);

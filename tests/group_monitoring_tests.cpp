@@ -118,8 +118,7 @@ Metrics Compare(const Cluster& group, std::size_t member) {
     const auto show = DecodeReplicationValue(wire);
     auto metrics = Metrics::Of(session);
     metrics.Expect("chunkdb_group_info{group_id=\"" + std::string(Get(show, "group_id").text) + "\"," + MemberLabels(show) + "}", 1U);
-    for (const auto* const field : {"writes_fenced", "elections_fenced"})
-        metrics.Expect("chunkdb_group_" + std::string(field), Flag(show, field));
+    metrics.Expect("chunkdb_group_writes_fenced", Flag(show, "writes_fenced"));
     for (const auto* const field : {"term", "commit_index", "applied_index", "last_index", "durable_index", "applied_durable_index"})
         metrics.Expect("chunkdb_group_" + std::string(field), Number(show, field));
     const std::string role(Get(show, "role").text);
@@ -255,7 +254,6 @@ void TheMetricsFollowAFailover() {
     group[2].Fence();
     Session fenced(group.catalogs[2]);
     const auto metrics = Metrics::Of(fenced);
-    metrics.Expect("chunkdb_group_elections_fenced", 1U);
     metrics.Expect("chunkdb_group_role{role=\"fenced\"}", 1U);
     assert(!metrics.Has("chunkdb_group_durable_index") && !metrics.Has("chunkdb_group_applied_durable_index"));
     ExpectReady(group, 2U, false, false);
@@ -277,25 +275,6 @@ void TheLagStartsAnewWithEachTerm() {
     group.CatchUp(0U, 2U);
     (void)group.Deliver(0U, 2U);
     Compare(group, 0U).Expect(lag, 0U);
-}
-
-// A majority hears this leader and cannot store its writes.
-void ALeaderNeedsVotersWithSynchronousWrites() {
-    Cluster group;
-    group.Elect(0U, 1U);
-    ExpectReady(group, 0U, true, true);
-    group[0].SetPeerInstance(Id("b"), group[1].instance, false);
-    group[0].SetPeerInstance(Id("c"), group[2].instance, false);
-    const auto term = group[0].Status().state.term;
-    // It still takes changes of the members.
-    assert(group[0].WriteFence(term).empty() && group[0].Status().serving);
-    Session s(group.catalogs[0]);
-    ExpectPart(s.Run("SET BLOCK 0 0 IN t n = 5"), "-ERR INVALID_ARGUMENT reason=no_quorum ");
-    Compare(group, 0U).Expect("chunkdb_group_writes_fenced", 1U);
-    ExpectReady(group, 0U, true, false);
-    group[0].SetPeerInstance(Id("b"), group[1].instance, true);
-    Compare(group, 0U).Expect("chunkdb_group_writes_fenced", 0U);
-    ExpectReady(group, 0U, true, true);
 }
 
 // C misses entries that the log of A no longer has.
@@ -395,7 +374,7 @@ void OnlyAKnownStateIsReady() {
         assert(ready("bootstrapped", role, true, true) == reads);
     for (const auto* const role : {"removed", "fenced", "joining", ""})
         assert(ready("bootstrapped", role, false, false) == neither);
-    for (const auto* const state : {"waiting", "bootstrap_required"})
+    for (const auto* const state : {"waiting", "joining"})
         assert(ready(state, "leader", false, false) == neither && ready(state, {}, false, false) == neither);
     assert(Throws([] { (void)exporter::ReadinessOf({}); }));
 }
@@ -509,7 +488,6 @@ int main(int argc, char** argv) {
     assert(argc == 2);
     TheMetricsFollowAFailover();
     TheLagStartsAnewWithEachTerm();
-    ALeaderNeedsVotersWithSynchronousWrites();
     TheMetricsCountDirectoryCopies();
     AWaitingInstallDoesNotLookDead();
     OnlyAKnownStateIsReady();

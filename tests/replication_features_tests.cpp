@@ -1,4 +1,4 @@
-// ENABLE FEATURE in a replication group with synchronous writes
+// ENABLE FEATURE in a replication group
 // (docs/design/SYNCHRONOUS_WRITES.md, Features): one entry for each feature on every
 // member, the programs that have to know it, entries that need it, the vote in
 // the same file, copies and backups, and a stop at every durable step.
@@ -666,9 +666,9 @@ void ACopyHasTheFeaturesOfItsCut() {
     PeerSession peer(group, 0U);
     const ReplicationQuery query = [&](std::string_view statement) { return peer.Query(statement); };
     auto observed = wanted.position.index;
-    auto snapshot = ReceiveReplicationSnapshot(*group.Group(2U).membership, query, wanted.term, observed);
-    assert((snapshot.commits->features & kFeatureMessages) != 0U && (snapshot.commits->features & kFeatureFeedSlots) == 0U);
-    assert((snapshot.commits->features & kFeatureSecondaryIndexes) == 0U && !TakesDefaultTag(group, 2U));
+    auto snapshot = ReceiveReplicationSnapshot(group.Group(2U).membership, query, wanted.term, observed);
+    assert((snapshot.commits.features & kFeatureMessages) != 0U && (snapshot.commits.features & kFeatureFeedSlots) == 0U);
+    assert((snapshot.commits.features & kFeatureSecondaryIndexes) == 0U && !TakesDefaultTag(group, 2U));
     const auto vote = group[2].Status().state;
     group.catalogs[2]->InstallElectionDirectory(wanted, snapshot,
         [&](const ReplicationTree& tree, const TableNamespace& names) { StageTreeFromPeer(group.Path(2U), query, tree, names); });
@@ -705,8 +705,7 @@ std::vector<Change> Changes() {
 CatalogConfig SingleConfig(const Path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 
@@ -764,10 +763,10 @@ int InstallChild(const Path& root, const Path& copy, const char* point) {
     auto snapshot = DecodeReplicationSnapshot(LoadFile(copy / "snapshot"), manifest.replication_membership.value(), cut);
     txn_test::ScopedEnv failpoint(point, "1");
     StageElectionDirectory(root, manifest, snapshot, [&](const ReplicationTree& tree, const TableNamespace&) {
-        const auto staged = StageLocalReplicationTree(root, copy / "tables");
+        const auto staged = StageLocalTree(root, copy / "tables");
         assert(staged == tree);
     });
-    (void)InstallElectionDirectory(root, manifest, log, snapshot);
+    InstallElectionDirectory(root, manifest, log, snapshot);
     return 3;
 }
 

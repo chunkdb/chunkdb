@@ -19,6 +19,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -62,7 +63,12 @@ namespace {
 std::atomic<bool> g_shutdown_requested{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 
+// How many stop signals came. The second one ends a handover of the leadership.
+std::atomic<unsigned int> g_stop_signals{0U};
+static_assert(std::atomic<unsigned int>::is_always_lock_free);
+
 void OnSignal(int) {
+    g_stop_signals.fetch_add(1U);
     g_shutdown_requested.store(true);
 }
 
@@ -90,13 +96,20 @@ void HandleSignals([[maybe_unused]] bool hangups) {
 #endif
 }
 
+// What a member of a replication group does between a signal and the end of its
+// service. It returns after the limit, or after its stop.
+struct BeforeStop {
+    std::function<void(std::stop_token)> run{};
+    std::chrono::milliseconds limit{0};
+};
+
 // How often the server looks whether its certificate was renewed.
 constexpr std::chrono::seconds kTlsFilesInterval{5};
 
 // Serves until a signal, or until `ended` says so. `report` publishes the phase of the
 // server and is called until it says that nothing can change any more.
 void Serve(chunkdb::ChunkServer& server, const std::shared_ptr<chunkdb::AuditLog>& audit, bool tls_enabled,
-    const std::function<bool()>& ended, const std::function<bool()>& report) {
+    const std::function<bool()>& ended, const std::function<bool()>& report, const BeforeStop& before_stop = {}) {
     if (tls_enabled) server.WatchTls(kTlsFilesInterval);
     const std::jthread signal_watcher([&](std::stop_token served) {
         std::uint64_t hangups = 0;
@@ -125,6 +138,33 @@ void Serve(chunkdb::ChunkServer& server, const std::shared_ptr<chunkdb::AuditLog
                     }
                 }
             }
+        }
+        // On a thread of its own, so that a disk that does not answer cannot keep the
+        // server from stopping. It is joined after the stop.
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool done = false;
+        std::jthread last;
+        if (before_stop.run && !served.stop_requested() && !ended()) {
+            const auto deadline = std::chrono::steady_clock::now() + before_stop.limit;
+            try {
+                last = std::jthread([&](std::stop_token stop) {
+                    before_stop.run(std::move(stop));
+                    const std::lock_guard lock(mutex);
+                    done = true;
+                    changed.notify_all();
+                });
+            } catch (const std::system_error& error) {
+                done = true;
+                chunkdb::LogMessage(chunkdb::LogLevel::kWarn, chunkdb::LogComponent::kServer,
+                                    "stopping without a handover: its thread did not start", {{"error", error.what()}});
+            }
+            std::unique_lock lock(mutex);
+            while (!done && !served.stop_requested() && g_stop_signals.load() < 2U &&
+                   std::chrono::steady_clock::now() < deadline)
+                (void)changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return done; });
+            lock.unlock();
+            (void)last.request_stop();
         }
         server.Stop();
     });
@@ -213,6 +253,17 @@ std::vector<std::string> SplitList(const std::string& text) {
     return items;
 }
 
+// What takes the place of a flag that only development builds before 2.0.0 had.
+std::optional<std::string> RemovedFlag(std::string_view arg) {
+    if (arg == "--replication-bootstrap" || arg == "--print-replication-genesis")
+        return "start the first server with --replication-create and the others with --replication-peers";
+    if (arg == "--replication-elections" || arg == "--replication-sync-writes")
+        return "every replication group has elections and synchronous writes";
+    if (arg == "--convert-shared-durability-log")
+        return "--replication-create converts the tables of the directory itself";
+    return std::nullopt;
+}
+
 void PrintUsage() {
     std::cout
         << "Usage: chunkdb_server [options]\n"
@@ -282,8 +333,6 @@ void PrintUsage() {
         << "      The first administrator, created when the data directory has no users\n"
         << "      (also CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD).\n"
         << "  --data-dir <path>\n"
-        << "  --print-replication-genesis\n"
-        << "      Settle the catalog baseline, print the stopped directory's genesis SHA-256 and exit.\n"
         << "  --replication-member <id> --replication-endpoint <chunks://host:port/>\n"
         << "      This server in its replication group, and where the others and clients reach it.\n"
         << "  --replication-create\n"
@@ -298,18 +347,13 @@ void PrintUsage() {
         << "      Accept no other group, and create none.\n"
         << "  --replication-peer-secret-file <path> [--replication-peer-ca-file <path>]\n"
         << "      The members of a group share the secret in the first line.\n"
-        << "  --replication-bootstrap <path> --replication-member <id>\n"
-        << "      Bootstrap fenced group membership from a checked offline copy.\n"
-        << "  --replication-elections <off|on>\n"
-        << "      Elect a leader in a bootstrapped group.\n"
-        << "  --replication-sync-writes <off|on>\n"
-        << "      Take writes on the elected leader and acknowledge them once a majority has them durable. Permanent.\n"
         << "  --replication-quorum-timeout-ms <ms>\n"
         << "      The longest wait of a write for its chunks, and then for the majority (default 5000).\n"
+        << "  --replication-handover-ms <ms>\n"
+        << "      How long a leader that is told to stop waits until another member leads (default 5000).\n"
+        << "      0 stops at once, and a second signal does too.\n"
         << "  --replication-log-retain-bytes <bytes>\n"
         << "      Log entries kept in memory and on disk for members that are away (default 256 MiB).\n"
-        << "  --convert-shared-durability-log (with --print-replication-genesis)\n"
-        << "      Convert the stopped directory's shared-log tables to native WAL before printing genesis.\n"
         << "  --read-only\n"
         << "      Serve a live directory or a completed backup with data changes disabled.\n"
         << "      A live directory requires a shared serving lease.\n"
@@ -359,15 +403,11 @@ int main(int argc, char** argv) {
         chunkdb::ServerConfig server_config;
         chunkdb::StoreConfig store_config;
         chunkdb::WalArchiveConfig wal_archive;
-        std::filesystem::path replication_bootstrap;
         chunkdb::ReplicationStartupRequest replication;
         chunkdb::ReplicationPeerCredentials peer_credentials;
         std::string peer_secret_file;
-        bool elections = false;
-        bool sync_writes = false;
-        chunkdb::ReplicationWriteOptions write_options;
-        bool print_replication_genesis = false;
-        bool convert_shared_logs = false;
+        chunkdb::ReplicationOptions replication_options;
+        std::chrono::milliseconds handover{5000};
         std::optional<bool> shared_durability_log_for_new_tables;
         chunkdb::EngineConfig engine_config;
         std::uint64_t min_free_disk_bytes = 0U;
@@ -523,11 +563,6 @@ int main(int argc, char** argv) {
                 admin_password_file = require_value("--admin-password-file");
             } else if (arg == "--data-dir") {
                 store_config.data_dir = require_value("--data-dir");
-            } else if (arg == "--print-replication-genesis") {
-                print_replication_genesis = true;
-            } else if (arg == "--replication-bootstrap") {
-                replication_bootstrap = require_value("--replication-bootstrap");
-                if (replication_bootstrap.empty()) throw std::invalid_argument("--replication-bootstrap must not be empty");
             } else if (arg == "--replication-member") {
                 replication.member = require_value("--replication-member");
                 if (replication.member.empty()) throw std::invalid_argument("--replication-member must not be empty");
@@ -547,20 +582,12 @@ int main(int argc, char** argv) {
                 replication.group = chunkdb::ParseEpochHex(require_value("--replication-group"));
                 if (!replication.group || *replication.group == chunkdb::StoreId{})
                     throw std::invalid_argument("--replication-group takes a group ID of 32 lowercase hexadecimal digits");
-            } else if (arg == "--replication-elections") {
-                const auto mode = require_value("--replication-elections");
-                if (mode != "on" && mode != "off")
-                    throw std::invalid_argument("--replication-elections is off or on");
-                elections = mode == "on";
-            } else if (arg == "--replication-sync-writes") {
-                const auto mode = require_value("--replication-sync-writes");
-                if (mode != "on" && mode != "off")
-                    throw std::invalid_argument("--replication-sync-writes is off or on");
-                sync_writes = mode == "on";
             } else if (arg == "--replication-quorum-timeout-ms") {
-                write_options.quorum_timeout = std::chrono::milliseconds(number(100U, 60000U));
+                replication_options.writes.quorum_timeout = std::chrono::milliseconds(number(100U, 60000U));
+            } else if (arg == "--replication-handover-ms") {
+                handover = std::chrono::milliseconds(number(0U, 60000U));
             } else if (arg == "--replication-log-retain-bytes") {
-                write_options.retain_bytes = number(1024U * 1024U);
+                replication_options.writes.retain_bytes = number(1024U * 1024U);
             } else if (arg == "--replication-peer-secret-file") {
                 peer_secret_file = require_value("--replication-peer-secret-file");
                 if (peer_secret_file.empty())
@@ -568,8 +595,6 @@ int main(int argc, char** argv) {
             } else if (arg == "--replication-peer-ca-file") {
                 peer_credentials.ca_file = require_value("--replication-peer-ca-file");
                 if (peer_credentials.ca_file.empty()) throw std::invalid_argument("--replication-peer-ca-file must not be empty");
-            } else if (arg == "--convert-shared-durability-log") {
-                convert_shared_logs = true;
             } else if (arg == "--read-only") {
                 store_config.access_mode = chunkdb::AccessMode::kReadOnly;
             } else if (arg == "--shared-durability-log") {
@@ -643,6 +668,8 @@ int main(int argc, char** argv) {
             } else if (arg == "--help" || arg == "-h") {
                 PrintUsage();
                 return 0;
+            } else if (const auto instead = RemovedFlag(arg)) {
+                throw std::invalid_argument(arg + " is not a flag any more: " + *instead);
             } else {
                 throw std::invalid_argument("unknown argument: " + arg);
             }
@@ -651,23 +678,6 @@ int main(int argc, char** argv) {
         chunkdb::SetLogLevel(log_level);
 
         engine_config.require_auth = auth_mode == "scram";
-        if (sync_writes && !elections)
-            throw std::invalid_argument("--replication-sync-writes on requires --replication-elections on");
-        if (elections && print_replication_genesis)
-            throw std::invalid_argument(
-                "elections require --replication-peer-secret-file and exclude --print-replication-genesis");
-        if (convert_shared_logs && !print_replication_genesis)
-            throw std::invalid_argument("--convert-shared-durability-log requires --print-replication-genesis");
-        if (convert_shared_logs && store_config.access_mode == chunkdb::AccessMode::kReadOnly)
-            throw std::invalid_argument("--convert-shared-durability-log requires write access");
-        if (print_replication_genesis) {
-            if (!replication_bootstrap.empty() || replication.given())
-                throw std::invalid_argument("print the replication genesis before specifying bootstrap flags");
-            chunkdb::SetLogSink([](const std::string& line) { std::cerr << line << '\n'; });
-            const auto digest = chunkdb::PrintReplicationGenesis(store_config.data_dir, convert_shared_logs);
-            std::cout << digest << '\n';
-            return 0;
-        }
         // The first administrator, used only when the data directory has no
         // users yet.
         std::optional<chunkdb::FirstAdministrator> first_admin;
@@ -763,14 +773,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(detail + hint);
             }
         };
-        // Without a bootstrap file the directory itself says that it is a member,
-        // and then it has elections and synchronous writes.
+        // The directory itself says whether it is a member of a group.
         chunkdb::ReplicationDirectoryState group_directory;
-        if (!replication_bootstrap.empty()) {
-            if (!replication.endpoint.empty() || !replication.peers.empty() || replication.create || replication.group ||
-                replication.learner)
-                throw std::invalid_argument("--replication-bootstrap takes only --replication-member beside it");
-        } else if (read_only) {
+        if (read_only) {
             if (replication.given()) throw std::invalid_argument("a member of a replication group needs write access");
         } else {
             group_directory = with_directory_hint(
@@ -782,30 +787,25 @@ int main(int argc, char** argv) {
                 if (!replication.group) replication.group = group_directory.join->group;
             }
         }
-        const bool enter_group = !group_directory.membership && replication_bootstrap.empty() && replication.given();
-        if (enter_group || group_directory.created()) {
+        const bool enter_group = !group_directory.membership && replication.given();
+        const bool grouped = enter_group || group_directory.membership.has_value();
+        if (grouped) {
             if (peer_secret_file.empty())
                 throw std::invalid_argument("a member of a replication group needs --replication-peer-secret-file");
             if (wal_archive.enabled())
                 throw std::invalid_argument("a member of a replication group cannot archive its WAL; start it without "
                     "--archive-dir and --archive-command");
-            elections = true;
-            sync_writes = true;
-        }
-        if (enter_group && replication.create && !group_directory.users && !first_admin)
-            throw std::invalid_argument("--replication-create needs the first administrator, because this directory has "
-                "no users: set --admin-user and --admin-password-file, or CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD");
-        if (elections) {
-            if (peer_secret_file.empty())
-                throw std::invalid_argument(
-                    "elections require --replication-peer-secret-file and exclude --print-replication-genesis");
             peer_credentials.secret = std::make_shared<const chunkdb::PeerSecret>(peer_secret_file);
             engine_config.peer_secret = peer_credentials.secret;
         } else if (!peer_secret_file.empty() || !peer_credentials.ca_file.empty()) {
             throw std::invalid_argument(
-                "--replication-peer-secret-file and --replication-peer-ca-file require --replication-elections on, or a "
-                "server that is or becomes a member of a replication group");
+                "--replication-peer-secret-file and --replication-peer-ca-file belong to a member of a replication group, "
+                "and this directory is none; a new member also needs --replication-member and --replication-endpoint, with "
+                "--replication-create or --replication-peers");
         }
+        if (enter_group && replication.create && !group_directory.users && !first_admin)
+            throw std::invalid_argument("--replication-create needs the first administrator, because this directory has "
+                "no users: set --admin-user and --admin-password-file, or CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD");
 
         std::string build_type = "unknown";
 #ifdef CHUNKDB_BUILD_TYPE_STR
@@ -894,13 +894,8 @@ int main(int argc, char** argv) {
         catalog_config.request_id_window = std::chrono::milliseconds(request_id_window_ms);
         catalog_config.request_id_max_bytes = request_id_max_bytes;
         catalog_config.wal_archive = wal_archive;
-        if (!replication_bootstrap.empty()) {
-            catalog_config.replication_bootstrap = std::move(replication_bootstrap);
-            catalog_config.replication_member = replication.member;
-        }
-        if (elections) catalog_config.replication_elections = std::make_shared<chunkdb::ReplicationElectionOptions>();
-        if (sync_writes)
-            catalog_config.replication_sync_writes = std::make_shared<const chunkdb::ReplicationWriteOptions>(write_options);
+        if (grouped)
+            catalog_config.replication = std::make_shared<const chunkdb::ReplicationOptions>(std::move(replication_options));
         chunkdb::ServerPhaseFile phase(store_config.data_dir);
         std::shared_ptr<ssl_ctx_st> prepared_tls;
         std::string prepared_files;
@@ -950,7 +945,7 @@ int main(int argc, char** argv) {
             // one by itself.
             std::stop_source stopped;
             std::jthread signal_watcher;
-            if (sync_writes) {
+            if (grouped) {
                 HandleSignals(true);
                 catalog_config.startup_stop = stopped.get_token();
                 signal_watcher = std::jthread([&stopped](std::stop_token opened) {
@@ -987,9 +982,9 @@ int main(int argc, char** argv) {
         HandleSignals(tls_enabled || audit != nullptr);
         std::atomic<bool> install_failed{false};
         std::vector<std::jthread> election_workers;
-        auto* const replicated_writes = elections ? catalog->replication_group()->writes.get() : nullptr;
-        if (replicated_writes) replicated_writes->Start();
-        if (elections)
+        auto* const replicated_writes = grouped ? catalog->replication_group()->writes.get() : nullptr;
+        if (replicated_writes) {
+            replicated_writes->Start();
             election_workers = chunkdb::StartElectionWorkers(*catalog->replication_group(), peer_credentials, store_config.data_dir,
                 [&](const auto& source, auto& snapshot, const auto& stage) {
                     try {
@@ -1003,6 +998,7 @@ int main(int argc, char** argv) {
                         throw;
                     }
                 }, replication.peers);
+        }
         const auto* const group = catalog->replication_group();
         const auto report = [&] {
             // It has no writer lock and no phase but this one. The check asks its port.
@@ -1014,7 +1010,12 @@ int main(int argc, char** argv) {
         };
         // A member that cannot store or apply a committed write is out of the group. A
         // restart applies its log again.
-        Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); }, report);
+        BeforeStop before_stop;
+        if (replicated_writes && handover.count() != 0) {
+            before_stop.limit = handover;
+            before_stop.run = [&](std::stop_token stop) { replicated_writes->LeaveLeadership(handover, std::move(stop)); };
+        }
+        Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); }, report, before_stop);
         for (auto& worker : election_workers) worker.request_stop();
         election_workers.clear();
         return install_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;

@@ -52,7 +52,7 @@ The limits are examples. Set them to what your application needs.
 | `ChunkdbGroupWritesStuck` | Check the connections and the disks of the other voters. |
 | `ChunkdbGroupToleratesNoFailure` | Bring the missing voter back before you restart another one. |
 | `ChunkdbGroupMemberDisconnected` | Check the member, its certificate, the peer secret and the network. |
-| `ChunkdbGroupMemberBehind` | Check the disk of the member. Its reads are old. |
+| `ChunkdbGroupMemberBehind` | Check the disk of the member. Its reads are old. A long change of a table, such as an index, has the same effect until it ends. |
 | `ChunkdbGroupCopiesFail` | Make room for a second copy of the tables on the member and on the leader. |
 | `ChunkdbGroupLeaderChanges` | Look for an overloaded member or a slow network. |
 
@@ -71,11 +71,10 @@ There are four questions, and each has its own check.
 |---|---|---|---|
 | Standalone | yes | yes | yes |
 | Started with `--read-only` | yes | yes | no |
-| Leader with a quorum, with synchronous writes | yes | yes | yes |
+| Leader with a quorum | yes | yes | yes |
 | Leader without a quorum, or one that still applies older entries | yes | yes | no |
 | Follower, candidate or learner | yes | yes | no |
-| Leader while fewer than a majority of the voters run with synchronous writes | yes | yes | no |
-| Member that failed, was removed, or runs without elections | yes | no | no |
+| Member that failed or was removed | yes | no | no |
 | Member while it switches to a copy of the leader's directory | yes | no | no |
 | Member whose switch failed, so that it needs a restart | no | no | no |
 
@@ -118,7 +117,7 @@ the server has not started: phase copying
 | `caught_up` | Has everything that a leader had committed. | yes |
 
 - `started` stays passed until the process ends, also if the member falls behind or loses its leader later. `read` and the metrics tell that.
-- A restarted member needs a leader for it. While a majority of the voters is gone, a survivor stays in `serving`. It still serves reads. A member without elections never passes.
+- A restarted member needs a leader for it. While a majority of the voters is gone, a survivor stays in `serving`. It still serves reads.
 - The check only reads the file `.chunkdb.lock/server.phase` in the data directory. The file counts only for the process that wrote it, so one from before a crash or from a copied volume does not pass.
 - A server with `--read-only` writes no file. For it `started` asks the same as `live`, because it opens its port when it serves.
 

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -51,5 +53,9 @@ struct MigrationRequest {
     // are this request's.
     std::vector<MigrationRequest> then{};
 };
+
+// Whether the ledger in `root` has the name of this migration with the same
+// statement. Throws MigrationConflictError if it has the name for another one.
+[[nodiscard]] bool HasAppliedMigration(const MigrationRequest& request, const std::filesystem::path& root);
 
 }  // namespace chunkdb

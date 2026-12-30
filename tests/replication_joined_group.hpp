@@ -59,7 +59,7 @@ struct JoinedServer {
     [[nodiscard]] const ReplicationGroup& Group() const { return *catalog->replication_group(); }
     [[nodiscard]] ReplicationElection& Election() const { return *Group().election; }
     [[nodiscard]] ReplicationWrites& Writes() const { return *Group().writes; }
-    [[nodiscard]] const MemberIdentity& Identity() const { return Group().membership->identity; }
+    [[nodiscard]] const MemberIdentity& Identity() const { return Group().membership.identity; }
     [[nodiscard]] ElectionStatus Status() const { return Election().Status(); }
     // In a session of its own, because a session belongs to the term of its login.
     std::string Run(const std::string& line) {
@@ -92,7 +92,8 @@ class JoinedGroup {
         Elect("a");
     }
     // The servers of a group that was saved, led by the first one.
-    JoinedGroup(const Path& saved, const Labels& labels, std::uint64_t written) : written_(written) {
+    JoinedGroup(const Path& saved, const Labels& labels, std::uint64_t written,
+        std::chrono::milliseconds handover_pause = 60s) : written_(written), handover_pause_(handover_pause) {
         for (const auto& label : labels) CopyDirectory(saved / label, Root(label));
         for (const auto& label : labels) Start(label);
         Elect(labels.front());
@@ -116,12 +117,12 @@ class JoinedGroup {
         auto config = Standalone(label);
         config.maintenance_workers = 1U;
         config.expiry_interval = 0ms;
-        auto election = std::make_shared<ReplicationElectionOptions>();
-        election->now = [this] { return now; };
-        election->seed = 10U + static_cast<unsigned char>(label.front());
-        config.replication_elections = std::move(election);
-        config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(
-            ReplicationWriteOptions{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U});
+        ReplicationOptions replication;
+        replication.election.now = [this] { return now; };
+        replication.election.seed = 10U + static_cast<unsigned char>(label.front());
+        replication.writes = {.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U, .handover_time = 60s,
+            .handover_pause = handover_pause_};
+        config.replication = std::make_shared<const ReplicationOptions>(std::move(replication));
         servers_[label] = std::make_unique<JoinedServer>(std::move(config));
         labels_[servers_.at(label)->Identity()] = label;
         Link();
@@ -165,7 +166,7 @@ class JoinedGroup {
     }
     [[nodiscard]] std::string Leader() const {
         for (const auto& [label, server] : servers_)
-            if (!cut_.contains(label) && server->Status().role == "leader" && server->Writes().ServingTerm() != 0U)
+            if (!cut_.contains(label) && Serves(*server))
                 return label;
         assert(false && "the group has no leader");
         return {};
@@ -202,13 +203,14 @@ class JoinedGroup {
         if (answered) sender.Election().Observe(receiver.Identity(), *request, reply);
         return reply.accepted;
     }
-    // Every leader syncs its log and sends once to each other member, and all apply
-    // what is committed.
+    // Every leader syncs its log and sends once to each other member, a candidate asks
+    // for the votes, and all apply what is committed.
     void Turn() {
         Link();
         const auto labels = Running();
         for (const auto& from : labels) {
-            if ((*this)[from].Status().role != "leader") continue;
+            const auto role = (*this)[from].Status().role;
+            if (role != "leader" && role != "candidate") continue;
             Sync(from);
             for (const auto& to : labels) (void)Deliver(from, to);
         }
@@ -247,8 +249,15 @@ class JoinedGroup {
                 if (voter != label && election.Status().role == "candidate") (void)Deliver(label, voter);
         }
         assert(election.Status().role == "leader");
-        for (unsigned int i = 0U; i < 16U && (*this)[label].Writes().ServingTerm() == 0U; ++i) Turn();
-        assert((*this)[label].Writes().ServingTerm() == election.Status().state.term);
+        // A leader of an earlier term still serves that one until it applies.
+        for (unsigned int i = 0U; i < 64U && !Serves((*this)[label]); ++i) Turn();
+        assert(Serves((*this)[label]));
+    }
+
+    // Whether it takes writes as the leader of its present term.
+    [[nodiscard]] static bool Serves(const JoinedServer& server) {
+        const auto status = server.Status();
+        return status.role == "leader" && server.Writes().ServingTerm() == status.state.term;
     }
 
     // Runs a statement on the leader while the group goes on.
@@ -378,7 +387,7 @@ class JoinedGroup {
             return;
         }
         assert(answer == Introduction::kMember);
-        here.Election().SetPeerInstance(to, there.Election().instance, true,
+        here.Election().SetPeerInstance(to, there.Election().instance,
             {kReplicationEntryVersion, kKnownFeatures.incompat});
     }
     void Unlink(const std::string& label) const {
@@ -402,7 +411,7 @@ class JoinedGroup {
         };
         const auto receive = [&] {
             auto observed = wanted.position.index;
-            return ReceiveReplicationSnapshot(*member.Group().membership, query, wanted.term, observed);
+            return ReceiveReplicationSnapshot(member.Group().membership, query, wanted.term, observed);
         };
         // The first request only starts the copy, unless one of this term is there.
         std::optional<ReceivedSnapshot> snapshot;
@@ -424,6 +433,7 @@ class JoinedGroup {
     std::set<std::string> cut_{};
     std::map<std::uint64_t, MemberIdentity> leaders_{};
     std::uint64_t written_ = 0U;
+    std::chrono::milliseconds handover_pause_ = 60s;
 };
 
 }  // namespace chunkdb::replication_test

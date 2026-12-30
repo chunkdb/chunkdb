@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <optional>
+#include <span>
 #include <stdexcept>
-#include <system_error>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "backup.hpp"
 #include "checkpoint.hpp"
@@ -23,7 +26,6 @@
 #include "shared_file_input.hpp"
 #include "snapshot_generation.hpp"
 #include "store_manifest.hpp"
-#include "txn_history.hpp"
 #include "wal_archive.hpp"
 #include "wal_replay.hpp"
 
@@ -49,20 +51,17 @@ bool Excluded(const std::filesystem::path& relative) {
         return leaf == "chunkdb.snapshot.live" || leaf == "chunkdb.snapshot.changes";
     return leaf == kDataDirManifestFileName || leaf == kReplicationGenesisFileName || leaf == kReplicationApplyName ||
         leaf == kReplicationInstallName || leaf.starts_with("chunkdb.replication.install.tmp.") ||
-        leaf == kReplicationDirectoryLogName || leaf == kReplicationInventoryName || leaf == kReplicationAppliedName ||
+        leaf == kReplicationDirectoryLogName || leaf == kReplicationSegmentsName ||
+        leaf == kReplicationInventoryName || leaf == kReplicationAppliedName ||
         leaf.starts_with("chunkdb.replication.applied.tmp.") ||
         leaf.starts_with("chunkdb.replication.log.tmp.") || leaf.starts_with("chunkdb.replication.inventory.tmp.") ||
         leaf.starts_with("chunkdb.manifest.tmp.") || leaf.starts_with("chunkdb.feature.pending.tmp.") ||
-        leaf.starts_with("chunkdb.replication.pending.tmp.") || leaf.starts_with("chunkdb.replication.apply.tmp.") ||
-        leaf.starts_with("chunkdb.replication.apply.users.tmp.") || leaf.starts_with("chunkdb.replication.apply.catalog.tmp.");
+        leaf.starts_with("chunkdb.replication.pending.tmp.") || leaf.starts_with("chunkdb.replication.apply.tmp.");
 }
 
 struct CutName {
     std::string name;
     bool directory = false;
-    bool deferred = false;
-    bool archive = false;
-    bool intent = false;
 };
 
 // With `native`, refuses tables that still have to be converted from the shared
@@ -79,11 +78,12 @@ std::vector<CutName> CutNames(const std::filesystem::path& root, bool native = t
             continue;
         }
         const auto type = it->symlink_status().type();
-        if (native && relative.parent_path().parent_path() == "tables") {
-            if (relative.filename() == kNativeWalConversionFileName)
-                BadCut("native WAL conversion is pending; rerun with --convert-shared-durability-log", it->path());
-            if (relative.filename() == kSharedDurabilityDirectory)
-                BadCut("managed replication requires native WAL tables without shared_durability_log; use --convert-shared-durability-log", it->path());
+        if (native && relative.parent_path().parent_path() == "tables" &&
+                (relative.filename() == kNativeWalConversionFileName || relative.filename() == kSharedDurabilityDirectory)) {
+            // Both can be there, and a directory has no fixed order.
+            if (std::filesystem::exists(it->path().parent_path() / kNativeWalConversionFileName))
+                BadCut("native WAL conversion is pending", it->path());
+            BadCut("a replication group requires native WAL tables without shared_durability_log", it->path());
         }
         if (Excluded(relative)) {
             it.disable_recursion_pending();
@@ -100,7 +100,7 @@ std::vector<CutName> CutNames(const std::filesystem::path& root, bool native = t
 }
 
 // Live chunk images and WALs are checked at load, and a feed archive by the
-// reader that replays it. Durable indexes are checked at open.
+// reader that replays it.
 bool DeferredPayload(const std::filesystem::path& relative) {
     const auto extension = relative.extension();
     if (extension != ".wal" && extension != ".chk") return false;
@@ -120,11 +120,6 @@ bool ArchivedPayload(const std::filesystem::path& relative) {
     const auto table = archive.parent_path();
     return archive.filename() == kFeedArchiveDirName && table.parent_path() == "tables" &&
         IsValidTableName(table.filename().string());
-}
-
-bool IntentArtifact(const std::filesystem::path& relative) {
-    const auto directory = relative.parent_path();
-    return directory.filename() == kConditionalIntentDirName && directory.parent_path().parent_path() == "tables";
 }
 
 std::vector<std::uint8_t> GenesisManifest(const DataDirManifest& manifest) {
@@ -515,170 +510,6 @@ crypto::Sha256Digest ReplicationGenesis::StageTableInventory(const std::filesyst
         place();
     }, true, true);
     return after.Finish();
-}
-
-std::shared_ptr<const ReplicationGenesis> ReplicationGenesis::Read(const std::filesystem::path& root,
-    const DataDirManifest& manifest, const crypto::Sha256Digest& digest, bool verify_all,
-    std::span<const ReplicationMetadataCut> metadata) {
-    const auto path = root / kReplicationInventoryName;
-    if (std::filesystem::symlink_status(path).type() == std::filesystem::file_type::not_found)
-        BadCut("required file is missing", path);
-    SharedFileInput input(path);
-    std::uint64_t remaining = input.Size();
-    if (remaining > kMaxInventoryBytes) BadCut("record exceeds SHA-256 length limit", path);
-    crypto::Sha256 inventory_hash;
-    std::vector<std::uint8_t> bytes;
-    const auto read = [&](std::size_t count) {
-        if (count > remaining) BadCut("truncated record", path);
-        bytes.resize(count);
-        if (input.ReadSome(bytes) != count) BadCut("truncated record", path);
-        remaining -= count;
-        inventory_hash.Update(bytes);
-    };
-    read(kHeaderBytes);
-    const auto version = ReadLe16(bytes, 4U);
-    if (!std::ranges::equal(kMagic, std::span(bytes).first(4U)) || (version != 1U && version != 2U) ||
-        ReadLe16(bytes, 6U) != 0U)
-        BadCut("invalid record header", path);
-    const auto manifest_digest = crypto::Sha256Of(GenesisManifest(manifest));
-    if (!std::ranges::equal(manifest_digest, std::span(bytes).subspan(8U, 32U)))
-        BadCut("data-directory manifest differs from the sealed genesis", root);
-
-    auto inventory = std::make_shared<ReplicationGenesis>();
-    inventory->root_ = root;
-    auto& tables = inventory->tables_;
-    if (version == 2U) {
-        read(kFloorBytes);
-        tables.version_floor = ReadLe64(bytes, 0U);
-        if (tables.version_floor == 0U) BadCut("version floor is zero", path);
-    }
-    ReplicationTreeDigest tree;
-    std::optional<std::uint64_t> tree_offset;
-    auto names = CutNames(root);
-    const auto check_metadata = [&](const auto& change, const auto& file) {
-        const auto bytes = ReadOptionalRegularFile(file, change.max_bytes, "managed metadata");
-        const auto actual = bytes ? std::optional{crypto::Sha256Of(*bytes)} : std::nullopt;
-        if (actual != change.live && (!change.pending || actual != change.pending))
-            BadCut("metadata differs from the applied or guarded cut", file);
-    };
-    std::size_t matched_metadata = 0U;
-    for (const auto& change : metadata) {
-        if (change.genesis) continue;
-        // A legacy cut without this file has no inventory record to consume.
-        // Still validate the live path before removing it from the name walk.
-        check_metadata(change, root / change.name);
-        std::erase_if(names, [&](const CutName& name) { return name.name == change.name; });
-        ++matched_metadata;
-    }
-    if (!verify_all) {
-        std::size_t artifacts = 0U;
-        std::size_t name_bytes = 0U;
-        for (auto& entry : names) {
-            if (entry.directory) continue;
-            const std::filesystem::path relative(entry.name);
-            entry.deferred = DeferredPayload(relative);
-            entry.archive = !entry.deferred && ArchivedPayload(relative);
-            entry.intent = IntentArtifact(relative);
-            if (entry.deferred || entry.intent) {
-                if (entry.name.size() > inventory->artifact_names_.max_size() - name_bytes)
-                    BadCut("retained pathnames exceed the addressable size", path);
-                name_bytes += entry.name.size();
-                ++artifacts;
-            }
-        }
-        inventory->artifact_names_.reserve(name_bytes);
-        inventory->artifacts_.reserve(artifacts);
-    }
-    for (const auto& entry : names) {
-        const auto& name = entry.name;
-        const auto file = root / name;
-        if (remaining < 4U + kArtifactBytes) BadCut("unexpected artifact", file);
-        const bool table = name.starts_with(kReplicationTreePrefix);
-        if (table && !tree_offset) tree_offset = input.Size() - remaining;
-        read(4U);
-        if (ReadLe32(bytes, 0U) != name.size()) BadCut("artifact names differ from the sealed genesis", file);
-        if (table) tree.Add(bytes, 0U);
-        read(name.size());
-        if (name != std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()))
-            BadCut("artifact names differ from the sealed genesis", file);
-        if (table) tree.Add(bytes, 0U);
-        read(kArtifactBytes);
-        if (table) tree.Add(bytes, ReadLe64(bytes, 1U));
-        if (bytes.front() != (entry.directory ? 'D' : 'F')) BadCut("artifact type differs from the sealed genesis", file);
-        Artifact artifact{.size = ReadLe64(bytes, 1U)};
-        std::ranges::copy(std::span(bytes).subspan(9U), artifact.digest.begin());
-        if (entry.directory) {
-            if (artifact.size != 0U || artifact.digest != crypto::Sha256Digest{}) BadCut("invalid directory record", file);
-            continue;
-        }
-        if (const auto change = std::ranges::find(metadata, std::string_view(name), &ReplicationMetadataCut::name);
-                change != metadata.end()) {
-            if (artifact.digest != change->genesis) BadCut("metadata history does not start at genesis", file);
-            check_metadata(*change, file);
-            ++matched_metadata;
-            continue;
-        }
-        if (std::filesystem::file_size(file) != artifact.size) BadCut("artifact size differs from the sealed genesis", file);
-        if (!entry.deferred && !entry.archive) {
-            SharedFileHandle payload(file, true);
-            if (HashFile(payload, file, artifact.size) != artifact.digest)
-                BadCut("artifact bytes differ from the sealed genesis", file);
-        }
-        if (entry.deferred || entry.intent) {
-            inventory->artifact_names_.append(name);
-            artifact.name_end = inventory->artifact_names_.size();
-            inventory->artifacts_.push_back(artifact);
-        }
-        if (entry.intent && IsTxnIntentFileName(file.filename().string()))
-            ++inventory->txn_intent_counts_[file.parent_path()];
-    }
-    if (matched_metadata != metadata.size()) BadCut("managed metadata is missing from the sealed cut", root);
-    std::array<std::uint8_t, 1U> extra{};
-    if (remaining != 0U || input.ReadSome(extra) != 0U) BadCut("sealed artifacts are missing", root);
-    if (inventory_hash.Finish() != digest) BadCut("inventory digest differs from the directory log", path);
-    tables.records = {.file = path, .offset = tree_offset.value_or(0U), .tree = tree.Finish()};
-    return inventory;
-}
-
-void ReplicationGenesis::CheckTxnIntentCount(const std::filesystem::path& directory, std::size_t count) const {
-    const auto expected = txn_intent_counts_.find(directory);
-    if (count != (expected == txn_intent_counts_.end() ? 0U : expected->second))
-        BadCut("transaction intents differ from the sealed genesis", directory);
-}
-
-const ReplicationGenesis::Artifact* ReplicationGenesis::FindArtifact(const std::filesystem::path& path) const {
-    const auto name = path.lexically_relative(root_).generic_string();
-    const auto name_of = [&](const Artifact& artifact) {
-        const auto start = &artifact == artifacts_.data() ? 0U : (&artifact - 1)->name_end;
-        return std::string_view(artifact_names_.data() + start, artifact.name_end - start);
-    };
-    const auto expected = std::ranges::lower_bound(artifacts_, std::string_view(name), {}, name_of);
-    return expected != artifacts_.end() && name_of(*expected) == name ? &*expected : nullptr;
-}
-
-void ReplicationGenesis::CheckArtifact(const std::filesystem::path& path, bool present,
-    std::span<const std::uint8_t> bytes) const {
-    const auto* expected = FindArtifact(path);
-    if (present != (expected != nullptr) ||
-        (present && (bytes.size() != expected->size || crypto::Sha256Of(bytes) != expected->digest)))
-        BadCut("chunk artifact differs from the sealed genesis", path);
-}
-
-std::optional<std::vector<std::uint8_t>> ReplicationGenesis::ReadWal(const std::filesystem::path& path) const {
-    const auto* expected = FindArtifact(path);
-    std::optional<SharedFileHandle> input;
-    try {
-        input.emplace(path, true);
-    } catch (const std::system_error& error) {
-        if (error.code() != std::errc::no_such_file_or_directory) throw;
-        if (!expected) return std::nullopt;
-        BadCut("chunk artifact differs from the sealed genesis", path);
-    }
-    if (!expected) BadCut("chunk artifact differs from the sealed genesis", path);
-    if (input->Size() != expected->size) BadCut("WAL extent differs from the sealed genesis", path);
-    auto bytes = ReadMeasuredFile(*input, expected->size, path);
-    if (crypto::Sha256Of(bytes) != expected->digest) BadCut("chunk artifact differs from the sealed genesis", path);
-    return bytes;
 }
 
 }  // namespace chunkdb

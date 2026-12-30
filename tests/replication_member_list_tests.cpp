@@ -1,4 +1,4 @@
-// The members of a replication group with synchronous writes: what the leader
+// The members of a replication group: what the leader
 // reports about them, what a log keeps of them, and what a directory copy
 // carries besides them.
 
@@ -90,7 +90,7 @@ void TheLeaderReportsWhoMayFail() {
     group[0].SetPeerInstance(Id("c"), {});
     const auto lost = group[0].Status();
     assert(lost.failures_tolerated == 0U && !lost.peers.at(1U).connected && lost.peers.at(0U).connected);
-    group[0].SetPeerInstance(Id("c"), group[2].instance, true);
+    group[0].SetPeerInstance(Id("c"), group[2].instance);
     Settle(group);
     assert(group[0].Status().failures_tolerated == 1U);
     // During a joint change the smaller set of voters decides.
@@ -125,7 +125,7 @@ void ACompactedLogKeepsTheConfigurationIndex() {
     const auto root = group.Path(0U);
     {
         const auto log = ReplicationDirectoryLog::Read(root, ReadDataDirManifest(root).value(), std::nullopt).value();
-        assert(log.base_covers_writes() && log.snapshot().entry.position.index > members.index);
+        assert(log.snapshot().entry.position.index > members.index);
         assert(DecodeMembersEntry(log.snapshot().entry).members == members);
     }
     std::ostringstream report;
@@ -164,7 +164,7 @@ void VerificationFollowsTheMembers() {
     while (group.Writes(0U).Step()) {}
     auto members = *group[0].Status().members;
     const auto last = group[0].Status().last.index;
-    assert(members.index == 1U && last == 1U);
+    assert(members.index == 1U && last == 2U);
     group.catalogs[0].reset();
     const auto root = group.Path(0U);
     MemberRecord joiner;
@@ -192,31 +192,18 @@ void VerificationFollowsTheMembers() {
     Refused("a final record does not finish the joint change", [&] { group.Open(0U); });
 }
 
-// The bootstrap file of C gives D a vote, that of the others does not. The
-// first entries are gone from the log of A, so only the base can show it.
-void ADifferentBootstrapFileIsReported() {
+// The log of C gives D a vote, that of the others does not. The first entries are
+// gone from the log of A, so only the base can show it.
+void AnotherListOfMembersIsReported() {
     Cluster group(4U, 1U);
-    const auto roster = group.temp.path() / "roster";
-    std::string text;
-    {
-        std::ifstream in(roster);
-        std::ostringstream all;
-        all << in.rdbuf();
-        text = all.str();
-    }
-    const auto line = text.find("learner d ");
-    assert(line != std::string::npos);
-    text.replace(line, 7U, "voter");
-    {
-        std::ofstream out(roster);
-        out << text;
-        out.close();
-        assert(out);
-    }
+    auto members = *group[0].Status().members;
+    for (auto& member : members.members) member.voter = true;
+    const auto seed = group.temp.path() / "seed";
     group.catalogs[2].reset();
     std::filesystem::remove_all(group.Path(2U));
-    std::filesystem::copy(group.temp.path() / "seed", group.Path(2U), std::filesystem::copy_options::recursive);
-    group.Open(2U, true);
+    std::filesystem::copy(seed, group.Path(2U), std::filesystem::copy_options::recursive);
+    MakeTestMember(group.Path(2U), SettleTestSeed(seed), members, "c");
+    group.Open(2U);
     assert(Voters(*group[2].Status().members) == 15U && Voters(*group[0].Status().members) == 7U);
 
     group.options.retain_bytes = 1U;
@@ -226,11 +213,11 @@ void ADifferentBootstrapFileIsReported() {
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 5"));
     group.CatchUp(0U, 1U);
     group.Writes(0U).MakeAppliedDurable();
-    Refused("the bootstrap files differ", [&] {
+    Refused("other members at the same configuration index", [&] {
         for (unsigned int i = 0U; i < 3U; ++i) (void)group.Deliver(0U, 2U);
     });
     const auto status = group[2].Status();
-    assert(status.enabled && status.last.index == 0U && !group[2].WantedDirectory());
+    assert(status.enabled && status.last.index == 1U && !group[2].WantedDirectory());
     // D agrees with A and gets the offer.
     for (unsigned int i = 0U; i < 3U && !group[3].WantedDirectory(); ++i) (void)group.Deliver(0U, 3U);
     assert(group[3].WantedDirectory()->leader == Id("a"));
@@ -283,19 +270,19 @@ class Endpoint {
 // The threads of a running server dial whom the log names, at the endpoint
 // that it names, and nobody else.
 void ConnectionsFollowTheLog() {
-    std::array<Endpoint, 3U> founders;
+    std::array<Endpoint, 3U> voters;
     Endpoint first;
     Endpoint second;
     Endpoint third;
     Endpoint fourth;
-    Cluster group(3U, 0U, {}, {founders[0].Uri(), founders[1].Uri(), founders[2].Uri()});
+    Cluster group(3U, 0U, {}, {voters[0].Uri(), voters[1].Uri(), voters[2].Uri()});
     group.Elect(0U, 1U);
     auto& member = group[1];
     const auto root = group.Path(1U);
     const auto members = *member.Status().members;
     auto request = group[0].Request(Id("b")).value();
     assert(request.entries.empty() && !request.snapshot && request.previous == member.Status().last);
-    assert(request.previous.index == 1U && request.previous.term == 1U && members.index == 1U);
+    assert((request.previous == DirectoryLogPosition{2U, 2U}) && members.index == 1U);
     const auto start = request;
 
     const auto secret = group.temp.path() / "secret";
@@ -311,8 +298,8 @@ void ConnectionsFollowTheLog() {
         std::make_shared<const PeerSecret>(secret.string()), (group.temp.path() / "no-certificates").string()};
     const auto workers = StartElectionWorkers(group.Group(1U), credentials, root,
         [](const ElectionDirectory&, ReceivedSnapshot&, const ReplicationTreeStager&) {});
-    founders[0].Await();
-    founders[2].Await();
+    voters[0].Await();
+    voters[2].Await();
 
     const auto append = [&](std::size_t leader, std::vector<DirectoryLogEntry> entries) {
         const auto sender = Id(group.names[leader]);
@@ -323,7 +310,7 @@ void ConnectionsFollowTheLog() {
         // B can refuse a message right after this names it.
         bool accepted = false;
         for (unsigned int i = 0U; i < 1000U && !accepted; ++i) {
-            member.SetPeerInstance(sender, instance, true);
+            member.SetPeerInstance(sender, instance);
             accepted = member.Receive(sender, instance, request).accepted;
         }
         assert(accepted);
@@ -332,7 +319,7 @@ void ConnectionsFollowTheLog() {
             request.previous = entry.position;
         }
     };
-    // The founders and one learner, which the entry at this index adds.
+    // The voters and one learner, which the entry at this index adds.
     const auto with = [&](std::uint64_t index, std::uint8_t identity, const Endpoint& endpoint) {
         MemberRecord learner;
         learner.identity.fill(0xffU);
@@ -347,7 +334,7 @@ void ConnectionsFollowTheLog() {
     };
     const auto learners = MembersEntry::Kind::kLearners;
     std::vector<DirectoryLogEntry> entries;
-    entries.push_back(Record(root, {1U, 2U}, learners, with(2U, 1U, first)));
+    entries.push_back(Record(root, {2U, 3U}, learners, with(3U, 1U, first)));
     append(0U, std::move(entries));
     first.Await();
 
@@ -355,8 +342,8 @@ void ConnectionsFollowTheLog() {
     // adds it at another endpoint, so no thread sees the state between them.
     request = start;
     entries.clear();
-    entries.push_back(Record(root, {2U, 2U}, MembersEntry::Kind::kTermStart, members));
-    entries.push_back(Record(root, {2U, 3U}, learners, with(3U, 1U, second)));
+    entries.push_back(Record(root, {3U, 3U}, MembersEntry::Kind::kTermStart, members));
+    entries.push_back(Record(root, {3U, 4U}, learners, with(4U, 1U, second)));
     append(2U, std::move(entries));
     second.Await();
     // The old threads ended before the new ones started. While those dial
@@ -367,7 +354,7 @@ void ConnectionsFollowTheLog() {
 
     // Another member takes the place of the learner.
     entries.clear();
-    entries.push_back(Record(root, {2U, 4U}, learners, with(4U, 2U, third)));
+    entries.push_back(Record(root, {3U, 5U}, learners, with(5U, 2U, third)));
     append(2U, std::move(entries));
     third.Await();
     while (second.Take()) {}
@@ -384,9 +371,9 @@ void ConnectionsFollowTheLog() {
     assert(member.Introduce(candidate) == ReplicationElection::Introduction::kMember);
     fourth.Await();
     // The connections to the others went on.
-    while (founders[0].Take()) {}
-    founders[0].Await();
-    assert(!founders[1].Take());
+    while (voters[0].Take()) {}
+    voters[0].Await();
+    assert(!voters[1].Take());
 }
 
 // A member that takes a directory gets the names of the applied migrations and
@@ -407,19 +394,19 @@ void ACopyCarriesTheLedgerAndTheFeatures() {
     (void)group.Writes(0U).RequestCopy(group[0].Status().state.term, 1U);
     group.Writes(0U).MakeCopy();
     const auto copy = group.Writes(0U).CurrentCopy();
-    const auto membership = group.Group(2U).membership.value();
+    const auto& membership = group.Group(2U).membership;
     const auto decode = [&](const std::vector<std::uint8_t>& bytes) {
         return DecodeReplicationSnapshot(bytes, membership, copy->position);
     };
     const auto snapshot = decode(copy->snapshot);
-    const auto& commits = snapshot.commits.value();
+    const auto& commits = snapshot.commits;
     assert(commits.features == directory.features.incompat && (commits.features & kFeatureQuorumFailover) != 0U);
     assert(DecodeMigrationRecords(commits.ledger, directory.data_dir_id) == std::vector<MigrationRecord>{first});
 
     // A later leader can add a section. Its flag says who may ignore it.
     auto later = copy->snapshot;
     later.insert(later.end(), {9U, 0U, 0U, 0U, 1U, 0U, 0U, 0U, 42U});
-    assert(decode(later).commits->ledger == commits.ledger);
+    assert(decode(later).commits.ledger == commits.ledger);
     later[later.size() - 7U] = 1U;
     Refused("unknown required snapshot section", [&] { (void)decode(later); });
     auto shorter = copy->snapshot;
@@ -431,9 +418,9 @@ void ACopyCarriesTheLedgerAndTheFeatures() {
         Refused(detail, [&] { StageElectionDirectory(root, ReadDataDirManifest(root).value(), received, {}); });
     };
     auto newer = snapshot;
-    newer.commits->features |= kFeatureWalArchive;
+    newer.commits.features |= kFeatureWalArchive;
     refuse(newer, "the feature 'wal_archive', which this member lacks");
-    newer.commits->features = commits.features | 0x80000000U;
+    newer.commits.features = commits.features | 0x80000000U;
     refuse(newer, "which this member lacks");
     // C knows a migration that the snapshot lacks, or another one in its place.
     write(2U, {first, second});
@@ -448,7 +435,7 @@ int main() {
     TheLeaderReportsWhoMayFail();
     ACompactedLogKeepsTheConfigurationIndex();
     VerificationFollowsTheMembers();
-    ADifferentBootstrapFileIsReported();
+    AnotherListOfMembersIsReported();
     ConnectionsFollowTheLog();
     ACopyCarriesTheLedgerAndTheFeatures();
 }

@@ -1547,9 +1547,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::WriteArea>(statement) || std::holds_alternative<cql::CopyArea>(statement);
 }
 
-// The other statements that belong to the log of a group with synchronous
-// writes, so that only its leader takes them. TableCatalog::ChangeDirectory
-// refuses those without a replicated form.
+// The other statements that belong to the log of a group, so that only its leader
+// takes them.
 [[nodiscard]] bool ChangesDirectory(const cql::Statement& statement) {
     // A group has no follower tables.
     if (const auto* create = std::get_if<cql::CreateTable>(&statement))
@@ -1563,12 +1562,12 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::DropUser>(statement) || std::holds_alternative<cql::GrantRight>(statement);
 }
 
-// What every member of a group with synchronous writes runs besides writes:
-// it reads or copies the member's applied cut, or changes only the connection.
+// What every member of a group runs besides writes: it reads or copies the
+// member's applied cut, or changes only the connection.
 // The rest has no place in a group: it needs a follower table, or changes this
 // directory alone.
 [[nodiscard]] bool ManagedMember(const cql::Statement& statement) {
-    return (AvailableReadOnly(statement) && !std::holds_alternative<cql::Ack>(statement)) ||
+    return AvailableReadOnly(statement) ||
            std::holds_alternative<cql::Begin>(statement) || std::holds_alternative<cql::Watch>(statement) ||
            std::holds_alternative<cql::ShowCommit>(statement) || std::holds_alternative<cql::FlushWal>(statement) ||
            std::holds_alternative<cql::CheckTable>(statement) || std::holds_alternative<cql::Backup>(statement);
@@ -2022,7 +2021,9 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
                 info.verb = "ALTER REPLICATION GROUP";
                 info.audit_event = "alter_replication_group";
             },
-            [&](const cql::ReplicationRpc& rpc) { info.verb = rpc.vote ? "REPLICATION VOTE" : "REPLICATION APPEND"; },
+            [&](const cql::ReplicationRpc& rpc) {
+                info.verb = rpc.vote ? "REPLICATION VOTE" : rpc.transfer ? "REPLICATION TRANSFER" : "REPLICATION APPEND";
+            },
             [&](const cql::ReplicationHello&) { info.verb = "REPLICATION HELLO"; info.audit_event = "replication_hello"; },
             [&](const cql::ReplicationProbe&) { info.verb = "REPLICATION PROBE"; },
             [&](const cql::ReplicationJoin&) { info.verb = "REPLICATION JOIN"; info.audit_event = "replication_join"; },
@@ -2828,13 +2829,6 @@ std::string CommandEngine::ExecuteStatement(
         if (RefusedWhileJoining(catalog_->replication_group(), session, parsed.statement)) return NoCopyYet();
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
             if (!AvailableReadOnly(parsed.statement)) {
-                if (const auto* group = catalog_->replication_group()) {
-                    // BACKUP needs no leader, so leadership is not its reason.
-                    const auto fence = group->election && !std::holds_alternative<cql::Backup>(parsed.statement)
-                        ? group->election->WriteFence(session.replication_term) : std::string_view{};
-                    return Protocol::Error("INVALID_ARGUMENT", "managed replication has fenced writes",
-                        {{"reason", fence.empty() ? "replication_fenced" : fence}});
-                }
                 StatementLogInfo described;
                 DescribeStatement(parsed.statement, described);
                 return Protocol::Error(
@@ -3300,6 +3294,8 @@ std::string CommandEngine::ExecuteStatement(
                         .member = watch.member,
                     };
                     if (watch.slot) {
+                        // Every member keeps the slot, but only the leader delivers it.
+                        if (const auto* writes = ManagedWrites()) writes->RequireLeader(session.replication_term);
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchUserRecheck, watch.table);
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;
@@ -3315,7 +3311,8 @@ std::string CommandEngine::ExecuteStatement(
                         if (session.reserve_slot_watch && !reservation)
                             return Protocol::Error("BUSY", "maximum slot catch-up workers reached", {{"reason", "slot_worker_limit"}, {"table", watch.table}});
                         auto state = SlotWatch::Create(table, *watch.slot, options, watch.takeover,
-                            config_.require_auth ? session.user : std::string{}, authorize_owner, session.remote_endpoint);
+                            config_.require_auth ? session.user : std::string{}, authorize_owner, session.remote_endpoint,
+                            catalog_->LeadSlots(session.replication_term, session.backup_cancelled));
                         // A reply encoding failure must release the claim without publishing the watch.
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchReply, watch.table);
@@ -3324,8 +3321,19 @@ std::string CommandEngine::ExecuteStatement(
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotOwnerBind, watch.table);
                         if (session.watch_right) {
-                            ScopedDecisionHook owner_mark(mark_catalog, catalog_refresh.decided);
-                            if (state->BindOwner(authorize_owner) != session.user)
+                            // The user can have lost the right, or have been dropped
+                            // and created again, while this waited. Such a user must
+                            // not become the owner for good.
+                            const std::function<void()> require = [&] {
+                                if (CurrentUser(session) == nullptr) throw UserDroppedError();
+                                RequireRight(session, table->name(), Right::kRead);
+                            };
+                            const StageCheck at_stage(require);
+                            const ScopedDecisionHook owner_mark([&] {
+                                require();
+                                mark_catalog();
+                            }, catalog_refresh.decided);
+                            if (catalog_->BindFeedSlotOwner(*state, table, session.replication_term, authorize_owner) != session.user)
                                 session.watch_right->RequireEveryTableAdmin();
                         }
                         if (reservation) reservation->Publish(state);
@@ -3347,10 +3355,13 @@ std::string CommandEngine::ExecuteStatement(
                     const auto table = RequireNamedTable(session, create.table, Right::kAdmin);
                     if (create.if_epoch && table->store_id() != *create.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
-                    catalog_->ChangeDirectory(CatalogChange::kSlot, session.replication_term, [&] {
-                        (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
+                    const auto change = [&] {
+                        catalog_->CreateFeedSlot(table, create.name, create.if_not_exists, SlotFilters(table, create),
                             SlotOwner(create, config_.require_auth, session.user), create.owner.has_value(), create.partitions.value_or(1U));
-                    });
+                    };
+                    if (ManagedWrites() == nullptr) change();
+                    else change_directory(CatalogChange::kSlot, create.table,
+                        [&] { RequireRight(session, create.table, Right::kAdmin); }, change);
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropSlot& drop) {
@@ -3361,8 +3372,10 @@ std::string CommandEngine::ExecuteStatement(
                     // that object even if the catalog name is retargeted.
                     if (drop.if_epoch && table->store_id() != *drop.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
-                    catalog_->ChangeDirectory(CatalogChange::kSlot, session.replication_term,
-                        [&] { table->DropFeedSlot(drop.name, drop.if_exists); });
+                    const auto change = [&] { catalog_->DropFeedSlot(table, drop.name, drop.if_exists); };
+                    if (ManagedWrites() == nullptr) change();
+                    else change_directory(CatalogChange::kSlot, drop.table,
+                        [&] { RequireRight(session, drop.table, Right::kAdmin); }, change);
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::ShowSlots& show) {
@@ -5203,7 +5216,7 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     const auto* group = catalog_->replication_group();
                     const auto directory = ReadDataDirManifest(catalog_->data_dir());
-                    if (!group || !group->membership || !directory)
+                    if (!group || !directory)
                         return Protocol::Error("INVALID_ARGUMENT", "this server is in no replication group",
                             {{"reason", "replication_fenced"}});
                     AppendReplicationProbe(reply, *group, directory->features.incompat);
@@ -5227,10 +5240,33 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRightOnEveryTable(session, Right::kAdmin);
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->election)
-                        return Protocol::Error("INVALID_ARGUMENT", "membership changes require elections",
+                    if (!group)
+                        return Protocol::Error("INVALID_ARGUMENT", "this server is in no replication group",
                             {{"reason", "replication_fenced"}});
                     using Change = cql::AlterReplicationGroup::Change;
+                    if (change.change == Change::kTransfer) {
+                        HandoverRequest asked;
+                        asked.term = session.replication_term;
+                        asked.target = change.successor;
+                        auto result = group->writes->HandOver(asked, session.backup_cancelled);
+                        if (result.state == HandoverResult::State::kUnknown)
+                            return Protocol::Error("OUTCOME_UNKNOWN", "another member was asked to lead and no new leader "
+                                "is known yet; look at SHOW REPLICATION GROUP on the members", {{"stage", "replication_transfer"}});
+                        if (result.state == HandoverResult::State::kFailed)
+                            return Protocol::Error("INVALID_ARGUMENT", result.detail, {{"reason", result.reason}});
+                        // Another voter won. A repeat there can still move it to the target.
+                        if (change.successor && result.leader != *change.successor)
+                            throw ReplicationWriteRefused("not_leader", std::move(result.leader), std::move(result.endpoint));
+                        std::string reply;
+                        Protocol::AppendMapHeader(reply, 3U);
+                        Protocol::AppendBulk(reply, "leader_id");
+                        Protocol::AppendBulk(reply, result.leader);
+                        Protocol::AppendBulk(reply, "leader_endpoint");
+                        Protocol::AppendBulk(reply, result.endpoint);
+                        Protocol::AppendBulk(reply, "term");
+                        Protocol::AppendInteger(reply, result.term);
+                        return reply;
+                    }
                     using Kind = MembershipChange::Kind;
                     MembershipChange asked;
                     asked.kind = change.change == Change::kAdd ? Kind::kAdd
@@ -5253,7 +5289,7 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
                             {{"reason", "peer_required"}});
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->election || !group->election->Status().enabled)
+                    if (!group || !group->election->Status().enabled)
                         return Protocol::Error("INVALID_ARGUMENT", "replication elections are fenced",
                             {{"reason", "replication_fenced"}});
                     return HandleReplicationRpc(*group->election, *session.replication_peer, rpc, parameters);
@@ -5264,7 +5300,7 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
                             {{"reason", "peer_required"}});
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->election || !group->writes)
+                    if (!group)
                         return Protocol::Error("INVALID_ARGUMENT", "this member takes no offer of an index",
                             {{"reason", "replication_fenced"}});
                     return HandleReplicationPrepare(*group, *session.replication_peer, prepare, parameters);
@@ -5272,7 +5308,7 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::ReplicationHello& hello) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->membership)
+                    if (!group)
                         return Protocol::Error("INVALID_ARGUMENT", "replication peer admission is fenced",
                             {{"reason", "replication_fenced"}});
                     if (!session.peer_login)
@@ -5287,7 +5323,7 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("AUTH_FAILED", "this member was removed from the group",
                             {{"reason", "member_removed"}});
                     if (admitted == ReplicationGroup::Admission::kMismatch)
-                        return Protocol::Error("AUTH_FAILED", "peer identity or bootstrap does not match",
+                        return Protocol::Error("AUTH_FAILED", "peer identity or group does not match",
                             {{"reason", "peer_mismatch"}});
                     if (admitted == ReplicationGroup::Admission::kFull)
                         return Protocol::Error("BUSY", "too many members that this log does not name yet",
@@ -5308,17 +5344,15 @@ std::string CommandEngine::ExecuteStatement(
                             {{"reason", "replication_fenced"}});
                     // An open connection outlives the removal of its member and
                     // a change of the peer secret.
-                    if (group->election)
-                        if (auto refused = RefuseRemovedPeer(*group->election, *session.replication_peer))
-                            return std::move(*refused);
+                    if (auto refused = RefuseRemovedPeer(*group->election, *session.replication_peer))
+                        return std::move(*refused);
                     if (!fetch.tree.empty()) {
                         const auto limit = std::min<std::uint64_t>(fetch.limit, kReplicationPieceBytes);
                         // Admit the piece before reading it.
                         if (reserve_reply) (*reserve_reply)(static_cast<std::size_t>(limit) + 512U);
-                        return group->FetchTree(catalog_->data_dir(), fetch.tree, fetch.record, fetch.offset, limit);
+                        return group->FetchTree(fetch.tree, fetch.record, fetch.offset, limit);
                     }
-                    return group->FetchSnapshot(catalog_->data_dir(), fetch.term, fetch.index, fetch.offset,
-                        session.replication_snapshot);
+                    return group->FetchSnapshot(fetch.term, fetch.index, fetch.offset, session.replication_snapshot);
                 },
                 [&](const cql::ShowStatus&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

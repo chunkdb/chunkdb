@@ -14,12 +14,12 @@ data_dir/
   chunkdb.requests                    retained results of commits with an ID, from the first of them
   chunkdb.bootstrap.pending           creation decision, until creation completes
   chunkdb.feature.pending             decided feature activation, until it completes
-  chunkdb.replication.pending         checked genesis and membership decision, until bootstrap completes; the only file of a directory that asks to join a group
-  chunkdb.replication.log             checked managed directory log, required once membership is published
-  chunkdb.replication.segments/       entries of a version 4 directory log, from the first start with synchronous writes
-  chunkdb.replication.inventory       sealed artifact inventory, including the applied table cut
-  chunkdb.replication.install         checked snapshot, table or log installation decision
-  chunkdb.replication.apply           checked managed catalog apply decision, until replay settles; with synchronous writes the last table change begun, keep with the directory log
+  chunkdb.replication.pending         checked genesis and membership decision, until the creation completes; the only file of a directory that asks to join a group
+  chunkdb.replication.log             checked header of the directory log, required once membership is published
+  chunkdb.replication.segments/       entries of the directory log
+  chunkdb.replication.inventory       files of the genesis cut, with the tables of the last installed directory
+  chunkdb.replication.install         checked decision to install the directory of the leader
+  chunkdb.replication.apply           last table change begun, keep with the directory log
   chunkdb.replication.applied         checked applied position bound to the committed prefix, keep with the directory log
   .chunkdb.lock/                      process locks and writer diagnostics
   .chunkdb.lock/serving.lock          shared live-reader lease, exclusive for managed replication

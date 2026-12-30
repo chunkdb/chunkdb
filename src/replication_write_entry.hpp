@@ -6,6 +6,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "chunkdb/chunk_store.hpp"
@@ -13,10 +14,12 @@
 #include "commit_group_format.hpp"
 #include "crypto.hpp"
 #include "feature_flags.hpp"
+#include "feed_slot_records.hpp"
 
 namespace chunkdb {
 
 struct DirectoryLogEntry;
+struct MigrationRecord;
 struct UsersPatch;
 
 // The complete effect of one committed write in the replication directory
@@ -118,7 +121,8 @@ struct ChangeTable {
     std::uint16_t aspects = 0U;
     StoreId epoch{};
     std::string name{};
-    // Of an ALTER in the table's feed, 0 for the others.
+    // Of an ALTER in the table's feed, 0 for the others. An ALTER takes one revision
+    // for each schema version that it adds, and this is the last one.
     std::uint64_t revision = 0U;
     // The schema versions around an ALTER, 0 for the others. They are equal
     // when only options or indexes change.
@@ -207,6 +211,17 @@ inline constexpr std::uint32_t kReplicatedFeatures = kFeatureFeedSlots | kFeatur
 // The part of an entry for a change of users (users.hpp), and back.
 [[nodiscard]] ChangeUsers MakeChangeUsers(UsersPatch patch);
 [[nodiscard]] UsersPatch UsersPatchOf(const ChangeUsers& change);
+// The part for the record of a migration (migrations_records.hpp) that follows
+// `ledger_count` others, and back.
+[[nodiscard]] ChangeMigration MakeChangeMigration(std::size_t ledger_count, const MigrationRecord& record);
+[[nodiscard]] MigrationRecord RecordOf(const ChangeMigration& change);
+
+// The `record` of a ChangeSlot. Its positions are 0, because the slot starts at
+// the position of the change. A change of the owner has only the name and that.
+[[nodiscard]] std::vector<std::uint8_t> EncodeSlotRecord(const StoreId& epoch, std::uint8_t dims, FeedSlotRecord slot);
+// Nothing for a drop. Throws std::runtime_error for a record that this version
+// cannot apply.
+[[nodiscard]] std::optional<FeedSlotRecord> DecodeSlotRecord(const ChangeSlot& slot);
 
 // The digests of chunkdb.users around an entry that changes users. Nothing for
 // every other entry.
@@ -269,11 +284,15 @@ struct SlotProgressEntry {
     friend bool operator==(const SlotProgressEntry&, const SlotProgressEntry&) = default;
 };
 
+// What the parts of an entry take of kMaxSlotProgressBytes.
+inline constexpr std::size_t kSlotProgressHeaderBytes = 12U;
+[[nodiscard]] inline std::size_t SlotProgressTableBytes(std::string_view name) noexcept { return 22U + name.size(); }
+[[nodiscard]] inline std::size_t SlotProgressBytes(const SlotProgress& progress) noexcept { return 14U + progress.slot.size(); }
 [[nodiscard]] std::vector<std::uint8_t> EncodeSlotProgressEntry(const SlotProgressEntry& entry);
 [[nodiscard]] SlotProgressEntry DecodeSlotProgressEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsSlotProgressEntry(const DirectoryLogEntry& entry) noexcept;
 
-// Any of the four kinds. Only members with synchronous writes have them.
+// Any of the four kinds. The others are election records.
 [[nodiscard]] inline bool IsTableEntry(const DirectoryLogEntry& entry) noexcept {
     return IsWriteEntry(entry) || IsMaintenanceEntry(entry) || IsDefinitionEntry(entry) ||
         IsSlotProgressEntry(entry);

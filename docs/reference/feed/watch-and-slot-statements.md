@@ -99,6 +99,8 @@ ACK, UNWATCH and WATCH AREA count toward the user's [`statements_per_sec`](../us
 WATCH, ACK, UNWATCH, CREATE SLOT, DROP SLOT and SHOW SLOTS do not run inside a transaction.
 After ordinary UNWATCH, the subscription is removed and its configured history linger begins before success returns.
 
+In a replication group the leader takes CREATE SLOT, DROP SLOT and WATCH with SLOT, and every member has the slots. See [In a replication group](slot-delivery.md#in-a-replication-group).
+
 See [Slot delivery and ACKs](slot-delivery.md) for the durable frontier, `--slot-sync-ms`, the ACK bound and ACK persistence.
 
 ## Limits

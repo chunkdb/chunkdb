@@ -33,19 +33,19 @@ The expiry metrics appear for each serving primary table with an [`expire_column
 
 ### Replication group
 
-Every managed server has these metrics, and a standalone server has none. They come from the same look at the member as [SHOW REPLICATION GROUP](replication-group.md#inspect-membership), read no file and wait for no other member. A field and its metric have the same name after `chunkdb_group_`, or after `chunkdb_group_member_` for a map in `progress`. Fences and other booleans are 0 or 1.
+Every member of a replication group has these metrics, and a standalone server has none. They come from the same look at the member as [SHOW REPLICATION GROUP](replication-group.md#inspect-membership), read no file and wait for no other member. A field and its metric have the same name after `chunkdb_group_`, or after `chunkdb_group_member_` for a map in `progress`. Fences and other booleans are 0 or 1.
 
 - `chunkdb_group_info` is always 1. Join it to the other metrics by `instance` to get the group and the member.
 - `chunkdb_group_role` has one sample for each role, 1 for the present one.
-- `chunkdb_group_writes_fenced` is 0 only on a leader that takes application writes now. Without synchronous writes it stands for changes of the members alone. The sum of `1 - chunkdb_group_writes_fenced` over a group is 1 in good health. It is 0 while nobody takes writes.
+- `chunkdb_group_writes_fenced` is 0 only on a leader that takes application writes now. The sum of `1 - chunkdb_group_writes_fenced` over a group is 1 in good health. It is 0 while nobody takes writes.
 - `chunkdb_group_failures_tolerated` is on the leader alone. At 0, the loss of one more voter stops the writes.
 - `chunkdb_group_leader_changes_total` counts the leaders in a new term that this member followed or became since its start, without the first one. The same member can lead again.
 - `chunkdb_group_undecided_writes` is the number of writes in the log of this leader that no quorum has decided yet. Writes that are decided and not applied do not count. A busy leader always has some. It is a problem when `chunkdb_group_commit_index` stands still meanwhile.
-- `chunkdb_group_member_lag_entries` is the number of committed entries that the tables of the member lacked in its last answer to the leader. It counts log entries, not time. There is no sample until the member has reported an applied entry in the present term. The number grows for a member that is away.
+- `chunkdb_group_member_lag_entries` is the number of committed entries that the tables of the member lacked in its last answer to the leader. It counts log entries, not time. There is no sample until the member has reported an applied entry in the present term. The number grows for a member that is away. It also grows while a member changes a whole table or scans one for an index, because later entries count only after the end of that change. It then falls at once.
 - `chunkdb_group_snapshot_needed` is 1 while this member needs a copy of the leader's directory. `chunkdb_group_snapshot_transfers_total` counts the copies that it installed and the tries that failed since its start. It tries again by itself.
 
 - `chunkdb_group_durable_index` and `chunkdb_group_applied_durable_index` have no sample on a fenced member.
 
-The position metrics and the lag need elections, and the durable positions, the undecided writes and the metrics of the other members need synchronous writes. SHOW METRICS waits while a member switches to a copy, so a scrape can fail then.
+SHOW METRICS waits while a member switches to a copy, so a scrape can fail then.
 
 [Server reference index](../SERVER.md)

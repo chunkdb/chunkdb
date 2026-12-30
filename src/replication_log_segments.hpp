@@ -19,7 +19,7 @@ class WalAppendStream;
 inline constexpr std::string_view kReplicationSegmentsName = "chunkdb.replication.segments";
 inline constexpr std::uint64_t kReplicationSegmentBytes = 16U * 1024U * 1024U;
 
-// The append-only entry files of a version 4 directory log
+// The append-only entry files of the directory log
 // (docs/storage-format/replication-log.md). One write and one sync cover a
 // batch. A batch that starts below the current end replaces the suffix.
 class ReplicationLogSegments {
@@ -29,9 +29,9 @@ class ReplicationLogSegments {
     ReplicationLogSegments(const ReplicationLogSegments&) = delete;
     ReplicationLogSegments& operator=(const ReplicationLogSegments&) = delete;
 
-    // Removes what an interrupted conversion left and starts segment `number`
-    // with these entries, which follow `base`.
-    void Create(std::uint64_t base, std::span<const DirectoryLogEntry> entries, std::uint64_t number = 1U);
+    // Removes what an interrupted call left and starts the empty segment `number`,
+    // whose entries will follow `base`.
+    void Create(std::uint64_t base, std::uint64_t number);
 
     struct Contents {
         // Contiguous entries after the base.

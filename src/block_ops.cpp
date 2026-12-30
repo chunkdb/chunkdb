@@ -8,6 +8,7 @@
 #include "chunk_vars_storage.hpp"
 #include "eviction.hpp"
 #include "process_lock.hpp"
+#include "replication_writes.hpp"
 #include "wal_replay.hpp"
 #include "wal_stream_pool.hpp"
 #include "txn_history.hpp"
@@ -1529,6 +1530,7 @@ std::optional<std::string> ChunkStore::FindValueNotFitting(
     bool has_cursor = false;
     ChunkCoord cursor{};
     while (true) {
+        if (managed_) ReplicationWrites::RequireDecidingLeader();
         const auto page = ScanPopulatedChunks(has_cursor, cursor, kMaxChunkScanLimit);
         for (const auto& coord : page.coords) {
             const auto chunk = GetOrLoadRegularChunk(coord);
@@ -1583,6 +1585,7 @@ std::optional<std::string> ChunkStore::FindCheckFailure(const Geometry* pending)
     bool has_cursor = false;
     ChunkCoord cursor{};
     while (true) {
+        if (managed_) ReplicationWrites::RequireDecidingLeader();
         const auto page = ScanPopulatedChunks(has_cursor, cursor, kMaxChunkScanLimit);
         for (const auto& coord : page.coords) {
             const auto chunk = GetOrLoadRegularChunk(coord);

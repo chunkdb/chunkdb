@@ -20,7 +20,7 @@ Pending member output has a write-progress deadline of `--client-io-timeout-ms`,
 When a member's share changes, its old watch saves accepted ACKs and sends `[rebalance, epoch, revision]` before returning to ordinary statements. The revision is the lowest saved position of that watch's previous partitions. If the socket cannot send the push at a frame boundary immediately, it closes. Use the same member name and timeout to WATCH again within the timeout interval. A different timeout receives INVALID_ARGUMENT while the member is registered. Its next WATCH identifies its current assignment and generation.
 
 One watch owns a partition at a time. The new watch starts from the saved position of each partition and sees that partition's changes in increasing revision order. Unacknowledged changes can replay, including on partitions the member keeps. ACKs from the old watch cannot advance the new watch.
-The group keeps its assignments in memory. After restart, workers join again and resume from the persisted per-partition positions.
+The group keeps its assignments in memory. After restart, workers join again and resume from the persisted per-partition positions. They do the same on the new leader of a [replication group](slot-delivery.md#in-a-replication-group). There a worker that lost its connection can leave its last ACKs behind, and their changes come again.
 Manual watches and group members use a slot at different times. The number of members is bounded by the partitions available to the group. A disconnected reservation can temporarily reduce that capacity. SHOW SLOTS reports saved positions and live holders, so a reserved partition can appear unattached.
 
 [Feed reference index](../FEED.md)

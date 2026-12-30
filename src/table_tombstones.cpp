@@ -32,7 +32,7 @@ class ScopeExit {
 
 std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64_t before, std::uint64_t leader_term) {
     RequireWritable("COMPACT TOMBSTONES");
-    if (replication_group_ && replication_group_->writes)
+    if (replication_group_)
         return replication_group_->writes->CompactTombstones(Require(name), before, leader_term);
     return CompactTableTombstones(Require(name), before, std::nullopt).value();
 }
@@ -83,7 +83,7 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
         if (before <= 1U || frontier == 0U ||
             (decide && std::min(before - 1U, frontier) <= store->RetainedDeletionFloor())) {
             if (replicated && decide) {
-                store->WalBarrier();
+                store->MakeAppliedDurable();
                 (void)decide(*store, frontier);
                 (void)store->ApplyReplicatedProgress(*replicated);
             }
@@ -96,7 +96,7 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
             // Every member compacts with one bound and one revision. The
             // decision names this change in the directory, and a restart then
             // takes every earlier write of the table for durable.
-            store->WalBarrier();
+            store->MakeAppliedDurable();
             const auto [bound, revision] = decide(*store, frontier);
             before = bound;
             replicated = frontier = revision;

@@ -1,5 +1,5 @@
-// ALTER TABLE ... RENAME TO and SWAP TABLES in a replication group with
-// synchronous writes (docs/design/SYNCHRONOUS_WRITES.md, Renames and swaps): one
+// ALTER TABLE ... RENAME TO and SWAP TABLES in a replication group
+// (docs/design/SYNCHRONOUS_WRITES.md, Renames and swaps): one
 // entry with the moves, the version floor and the grants, tables that every
 // later step finds by their epoch, and restarts at every step.
 //
@@ -585,7 +585,7 @@ void ATransactionEndsWithItsTable() {
 }
 
 // A rename keeps the position of a slot, and a swap marks the slots of both
-// tables. No statement creates a slot in a group yet, so B has one of its own.
+// tables.
 void SlotsFollowTheirTable() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -594,7 +594,9 @@ void SlotsFollowTheirTable() {
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 2"));
     Expect(group.Write(0U, 1U, s, "ALTER TABLE t SET checkpoint_updates = 77"), "+OK\r\n");
     group.CatchUp(0U, 1U);
-    const auto created = group.catalogs[1]->Require("t")->CreateFeedSlot("s").position;
+    Expect(group.Write(0U, 1U, s, "CREATE SLOT 's' ON t"), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    const auto created = group.catalogs[1]->Require("t")->ListFeedSlots(true).front().position;
     assert(created.revision == group.Position(1U, "t"));
     const auto slot = [&](const std::string& table) {
         const auto slots = group.catalogs[1]->Require(table)->ListFeedSlots(true);
@@ -1145,8 +1147,7 @@ void ExpectState(const std::shared_ptr<TableCatalog>& catalog, const Move& move,
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 

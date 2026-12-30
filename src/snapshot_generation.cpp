@@ -37,7 +37,6 @@
 #include "chunkdb/zrle.hpp"
 
 #include "snapshot_generation.hpp"
-#include "replication_genesis.hpp"
 #include "shared_durability_log.hpp"
 #include "shared_file_input.hpp"
 #include "txn_history.hpp"
@@ -530,16 +529,11 @@ template <typename Reader>
     const std::function<std::vector<std::uint8_t>(const std::filesystem::path&)>& txn_intent_reader,
     const std::function<void(
         std::size_t,
-        ReadOnlySnapshotArtifact)>& observation,
-    const ReplicationGenesis* genesis) {
+        ReadOnlySnapshotArtifact)>& observation) {
     ReadOnlyChunkDiskSnapshot snapshot;
     snapshot.image = ReadArtifactForSnapshot(data_path, image_reader);
     observation(collection, ReadOnlySnapshotArtifact::kImage);
-    if (genesis) {
-        if (auto wal = genesis->ReadWal(wal_path)) snapshot.wal = {.present = true, .bytes = std::move(*wal)};
-    } else {
-        snapshot.wal = ReadArtifactForSnapshot(wal_path);
-    }
+    snapshot.wal = ReadArtifactForSnapshot(wal_path);
     observation(collection, ReadOnlySnapshotArtifact::kWal);
     snapshot.intent = ReadArtifactForSnapshot(intent_path, ReadConditionalIntentBytes);
     snapshot.txn_intents = ReadTxnIntentsForSnapshot(txn_intent_dir, txn_intent_reader);
@@ -690,7 +684,7 @@ std::optional<SnapshotGenerationObservation> StableSnapshotGeneration(
     const std::function<void(
         std::size_t,
         ReadOnlySnapshotArtifact)>& observation,
-    const std::function<void()>& index_reader, const ReplicationGenesis* genesis) {
+    const std::function<void()>& index_reader) {
     // Bounded backoff, not an unbounded wait: the reader still fails closed,
     // it just stops treating a normal-length writer bracket as damage.
     const auto backoff_budget =
@@ -711,7 +705,7 @@ std::optional<SnapshotGenerationObservation> StableSnapshotGeneration(
                 }
             }
             auto snapshot = CollectReadOnlyChunkDiskSnapshot(
-                data_path, wal_path, intent_path, txn_intent_dir, attempt, image_reader, txn_intent_reader, observation, genesis);
+                data_path, wal_path, intent_path, txn_intent_dir, attempt, image_reader, txn_intent_reader, observation);
             const auto after =
                 ReadSnapshotGeneration(generation_path, generation_record_required);
             if ((before.second & 1U) == 0U && before == after &&

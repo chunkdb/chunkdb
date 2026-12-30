@@ -62,6 +62,7 @@ class TxnGroupJournal;
 struct PreparedTableIndexes;
 struct ChunkCoordinateNode;
 struct ChunkIndexRecord;
+struct ArchiveSyncs;
 struct WriteEntry;
 struct MaintenanceEntry;
 struct ManagedCommit;
@@ -1853,7 +1854,7 @@ class ChunkStore {
     std::optional<TableLineage> lineage_;
     // The follower option's base revision; std::nullopt for an ordinary table.
     std::optional<std::uint64_t> follower_base_;
-    // A table of a replication group with synchronous writes.
+    // A table of a replication group.
     bool managed_ = false;
     std::uint64_t managed_clock_floor_ = 0U;
     // A managed table's last revision without a chunk, and what its position
@@ -2372,7 +2373,8 @@ class ChunkStore {
     // when the clock bookkeeping was lost and restarted low.
     void RaiseVersionClockAbove(std::uint64_t revision);
     // A follower's clock starts just above the revision its data holds.
-    void StartFollowerClock();
+    // `slot_frontier` is the highest position that the slot file can hold.
+    void StartFollowerClock(std::uint64_t slot_frontier);
     // The commit identity APPLY gives CommitTransactionImpl.
     struct ReplicatedIdentity {
         std::uint64_t revision = 0U;
@@ -2428,6 +2430,10 @@ class ChunkStore {
     // Makes the revision of the last change that no chunk holds durable, so
     // that a restart reports the same position. One caller at a time.
     void PersistManagedPosition();
+    // WalBarrier before a change that the log decided. A restart then takes every
+    // earlier write and slot position of the table for durable, and a reopened
+    // table reads its slots from their file.
+    void MakeAppliedDurable();
     // The lowest revision a leader can give next, above every one this table
     // or an earlier owner of its name ever reported.
     [[nodiscard]] std::uint64_t ManagedRevisionFloor() const noexcept;
@@ -2911,6 +2917,8 @@ class ChunkStore {
     // it before returning or propagating a failure.
     // `collect`, on a follower, is the revision of the source's collection of
     // this empty chunk; without it a follower keeps the chunk's empty image.
+    // `shared` takes the syncs of an empty chunk whose tombstone is durable, and
+    // whose archive is prepared where a slot needs one.
     bool CheckpointChunk(
         const ChunkCoord& chunk_coord,
         const std::shared_ptr<RegularChunk>& chunk,
@@ -2918,7 +2926,8 @@ class ChunkStore {
         std::unique_lock<RegularChunkMutex>* release = nullptr,
         CheckpointFailureLog failure_log = CheckpointFailureLog::kCheckpoint,
         IndexCheckpoint flush_indexes = &ChunkStore::FlushSecondaryIndexes,
-        std::optional<std::uint64_t> collect = std::nullopt);
+        std::optional<std::uint64_t> collect = std::nullopt,
+        ArchiveSyncs* shared = nullptr);
     void PublishCollectionLocked(const ChunkCoord& coord, const RegularChunk& chunk, std::optional<std::uint64_t> collect);
 
     void AcquireProcessLock(bool allow_multiple_processes);
@@ -2985,13 +2994,14 @@ class StoreResources {
 
   private:
     friend class ChunkStore;
+    friend class FeedSlots;
     friend class Table;
     friend class TableCatalog;
     friend struct ExpiryTestAccess;
     friend struct TableIndexTestAccess;
 
     [[nodiscard]] std::shared_ptr<MaintenancePool> MaintenanceWorkers();
-    // Where expiry sweeps run. With synchronous writes a deletion waits for
+    // Where expiry sweeps run. In a replication group a deletion waits for
     // its application, which can wait for a checkpoint queued on the shared
     // workers. Sweeps then have a worker of their own.
     [[nodiscard]] std::shared_ptr<MaintenancePool> ExpiryWorkers();
@@ -3001,13 +3011,14 @@ class StoreResources {
     std::shared_ptr<MaintenancePool> expiry_pool_;
     // Set before any catalog stores register. Standalone stores have no catalog fence.
     std::shared_ptr<const std::atomic<bool>> catalog_fenced_{};
-    // Set during managed catalog admission, before the process serves reads.
-    std::shared_ptr<const ReplicationGenesis> replication_genesis_{};
-    // How background work writes in a directory with synchronous writes. Set
-    // by the catalog before it starts any.
+    // How background work writes on a member of a replication group. Set by the
+    // catalog before it starts any.
     struct ManagedHooks {
         std::function<bool()> leading{};
         std::function<void(ChunkStore&, TxnGroupEdit&)> commit{};
+        // A slot has an acknowledgement that no log entry has yet. Runs under
+        // the lock of the slot records.
+        std::function<void()> acknowledged{};
     };
     std::shared_ptr<const ManagedHooks> managed_hooks_{};
 

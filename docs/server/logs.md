@@ -53,7 +53,7 @@ A failure adds `error_code`. A failed login also adds `reason`:
 | `banned` | The source address is banned. |
 | `no_user` | HELLO names no user. |
 | `invalid_user_name` | The user field is not a valid name. |
-| `invalid_login` | The login line, its options or its frames are invalid, or a member of a replication group dials a server that runs without elections or cannot read its peer secret. |
+| `invalid_login` | The login line, its options or its frames are invalid, or a member of a replication group dials a server that is in no group or cannot read its peer secret. |
 | `channel_binding` | The login is bound to another TLS connection, or is not bound on a server that requires binding. |
 | `channel_binding_required` | The login is not bound and its user requires binding. |
 | `stale_login` | The proof is right, but the user was dropped or its login settings changed before the login finished. |

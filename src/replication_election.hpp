@@ -13,11 +13,13 @@
 #include <string_view>
 #include <vector>
 
-#include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_members.hpp"
+#include "replication_tree.hpp"
 
 namespace chunkdb {
+
+struct ReceivedSnapshot;
 
 using ElectionClock = std::chrono::steady_clock;
 inline constexpr std::chrono::milliseconds kReplicationHeartbeat{200};
@@ -33,16 +35,6 @@ struct ReplicationElectionOptions {
     std::optional<std::uint64_t> seed{};
 };
 
-// A committed election record of the leader at the request's preceding
-// position. It carries the members and the digests of the applied catalog. A
-// receiver with another catalog needs the leader's directory. With
-// synchronous writes every receiver does: the record then only states the
-// members at that position, and the entry there can be a write.
-struct ElectionSnapshot {
-    crypto::Sha256Digest preceding{};
-    std::vector<std::uint8_t> payload{};
-};
-
 // The authenticated session supplies group, sender and destination. Requests
 // are correlated by the caller on a single, ordered peer connection.
 struct ElectionRequest {
@@ -51,16 +43,20 @@ struct ElectionRequest {
     DirectoryLogPosition previous{};
     crypto::Sha256Digest prefix{};
     std::uint64_t commit = 0;
-    // Contiguous entries after `previous`. A member without synchronous
-    // writes gets at most one.
+    // Contiguous entries after `previous`.
     std::vector<DirectoryLogEntry> entries{};
-    // Sent without entries to a peer whose log ends below the leader's base.
-    std::optional<ElectionSnapshot> snapshot{};
+    // Sent without entries to a peer whose log ends below the leader's base, which
+    // then needs the leader's directory: an election record that states the members
+    // at `previous`. The entry there can be a write.
+    std::optional<std::vector<std::uint8_t>> snapshot{};
     // Local only. A delayed reply cannot refresh a newer probe's deadline.
     std::uint64_t sequence = 0;
     ElectionClock::time_point sent{};
     // Local only. The last round of reads that began before this request.
     std::uint64_t reads = 0;
+    // The leader, whose log ends at `previous` and is committed through there, asks
+    // the receiver to campaign at once.
+    bool transfer = false;
 };
 
 // A member of the election whose catalog is older than the leader's asks for
@@ -70,6 +66,10 @@ struct ElectionDirectory {
     std::uint64_t term = 0;
     DirectoryLogPosition position{};
 };
+
+// The longest wait for the answer to a question to lead. Its receiver stores a new
+// term and its own vote first. Then the connection ends.
+inline constexpr std::chrono::milliseconds kReplicationAnswerTime = 10 * kReplicationHeartbeat;
 
 struct ElectionReply {
     std::uint64_t term = 0;
@@ -100,6 +100,8 @@ struct ElectionStatus {
     // Name of the member that got the vote, or its identity in hex if it left.
     std::string voted_for{};
     std::string_view role{};
+    // The leader, or the member that this one handed the leadership to, until it is
+    // known who won.
     std::string leader{};
     std::string leader_endpoint{};
     DirectoryLogPosition last{};
@@ -107,13 +109,9 @@ struct ElectionStatus {
     // The members at the committed position.
     std::shared_ptr<const GroupMembers> members{};
     bool enabled = false;
-    // This member takes changes of the members now, as WriteFence says.
+    // This member leads with a quorum now, as WriteFence says.
     bool serving = false;
-    // The group takes writes to tables here now, as ApplicationFence says.
-    // Without synchronous writes it takes none, and this is `serving`.
-    bool writable = false;
     ElectionClock::time_point deadline{};
-    bool synchronous = false;
     // Both are 0 while `enabled` is false: the log can have failed.
     std::uint64_t durable = 0;
     // The end of the log that a restart need not apply again.
@@ -190,6 +188,44 @@ struct ElectionFollowers {
     std::vector<MemberIdentity> following{};
 };
 
+// Whom a leader chose to take its place, or why nobody can.
+struct ElectionSuccessor {
+    MemberIdentity identity{};
+    std::string member{};
+    std::string endpoint{};
+    // How many other members can be tried after it.
+    std::size_t others = 0;
+    // The caller named this leader itself. No handover began.
+    bool self = false;
+    std::string_view refusal{};
+};
+
+// How far a handover has come, as the member that was the leader sees it.
+struct ElectionHandover {
+    enum class State {
+        // This member still leads in its term, and the successor has not answered.
+        kWaiting,
+        // The same, and the successor said no.
+        kRefused,
+        // The same, and the connection to the successor ended after the question. Or it
+        // does not follow closely any more and was not asked yet.
+        kSilent,
+        // This member leads no more. No entry of a later leader is committed here.
+        kOpen,
+        // Another member leads: the start of its term is committed here.
+        kMoved,
+        // This member was elected again.
+        kKept
+    };
+    State state = State::kWaiting;
+    // The successor may have got the question.
+    bool asked = false;
+    // Of the leader after the move.
+    std::string leader{};
+    std::string leader_endpoint{};
+    std::uint64_t term = 0;
+};
+
 // What the group answers to a server that asks to join.
 struct ElectionJoin {
     enum class State {
@@ -227,7 +263,8 @@ struct MembershipChange {
 
 struct MembershipProposal {
     std::uint64_t term = 0;
-    // The final entry, or the joint one where other entries can come between.
+    // The entry that was staged. Other entries can come between a joint one and
+    // its final one.
     std::uint64_t index = 0;
     bool joint = false;
     std::string_view refusal{};
@@ -238,7 +275,7 @@ struct MembershipProposal {
 class ReplicationElection {
   public:
     ReplicationElection(const std::filesystem::path& root, const DataDirManifest& manifest,
-        const ReplicationElectionOptions* options);
+        const ReplicationElectionOptions& options);
     ~ReplicationElection();
     ReplicationElection(const ReplicationElection&) = delete;
     ReplicationElection& operator=(const ReplicationElection&) = delete;
@@ -294,8 +331,7 @@ class ReplicationElection {
     // Register the incarnation observed at the peer's configured TLS
     // endpoint. Clear it when the outbound control connection closes. A peer
     // that left the group has no part in any of these calls.
-    void SetPeerInstance(const MemberIdentity& peer, std::string instance_id, bool synchronous = false,
-        MemberVersions versions = {});
+    void SetPeerInstance(const MemberIdentity& peer, std::string instance_id, MemberVersions versions = {});
     // Whether every other voter has said in this term that it can store such
     // entries. A majority is not enough: a voter that refuses one stays out
     // until its upgrade, and the next failure then stops the writes. A learner
@@ -310,6 +346,40 @@ class ReplicationElection {
     // While this member scans a table for a change from the log, it lets others
     // campaign first: as a leader it could take no write before the scan ends.
     void DelayCampaign(bool delay);
+    // This server is about to stop. It starts no election any more and takes no
+    // leadership that is offered to it, but it still votes, and a leader goes on.
+    void StopCampaigning();
+
+    // Who could take the place of this leader: the voter `name`, or the one with the
+    // most of the log and of the tables that is not in `tried`. It has to be connected
+    // and close behind in both. The members must not be changing. Only a leader that
+    // `leaves` with that change hands over in the middle of it, to a voter that stays.
+    // Members whose tables have the entry `settled` come first. A voter that is to be
+    // replaced comes later, and a leader that is to be replaced itself does not choose
+    // one, because the two would pass the leadership to each other.
+    [[nodiscard]] ElectionSuccessor ChooseSuccessor(std::uint64_t session_term, const std::optional<std::string>& name,
+        const std::vector<MemberIdentity>& tried, bool leaves, std::uint64_t settled = 0) const;
+    // The same, and begins a handover to it. The members do not change until
+    // EndHandover. One handover at a time, and the caller sees to that.
+    [[nodiscard]] ElectionSuccessor BeginHandover(std::uint64_t session_term, const std::optional<std::string>& name,
+        const std::vector<MemberIdentity>& tried, bool leaves, std::uint64_t settled = 0);
+    // Until the tables of the successor have this entry and no change of a table runs
+    // there before it. False if that did not happen in time, or it does not follow or
+    // this member does not lead any more.
+    [[nodiscard]] bool AwaitSuccessor(std::uint64_t applied, ElectionClock::time_point deadline, std::stop_token stop);
+    // The caller stages nothing any more. The successor is asked to campaign as soon
+    // as it has the end of the log. Terms and votes alone decide what comes of it.
+    void AskSuccessor();
+    // Waits until the state is another one than `seen`.
+    [[nodiscard]] ElectionHandover AwaitHandover(ElectionHandover::State seen, ElectionClock::time_point deadline,
+        std::stop_token stop);
+    // Asks the successor no more. False, and nothing changed, if it may have been asked.
+    [[nodiscard]] bool CancelHandover();
+    void EndHandover();
+    // This leader loses its vote with a change of the members that others are ready
+    // for. For a while it lets another voter lead first, so that no write ends with an
+    // unknown outcome. Then the change goes on without that.
+    [[nodiscard]] bool WantsSuccessor() const;
     [[nodiscard]] std::optional<ElectionRequest> Request(const MemberIdentity& peer);
     [[nodiscard]] ElectionReply Receive(const MemberIdentity& peer, std::string_view instance_id,
         const ElectionRequest& request);
@@ -319,15 +389,13 @@ class ReplicationElection {
     [[nodiscard]] std::optional<ElectionRequest> Pulse(const MemberIdentity& peer);
     void ObservePulse(const MemberIdentity& peer, const ElectionRequest& request, const ElectionReply& reply);
 
-    // The last committed record while this member leads and serves its term.
-    [[nodiscard]] std::optional<DirectoryLogSnapshot> CommittedCut() const;
     [[nodiscard]] std::optional<ElectionDirectory> WantedDirectory() const;
     // The first commit index of a leader through which this member knew the whole log
     // since its start, or nothing. That leader had committed an entry of its own term,
     // so nothing that a group acknowledged before is above it.
     [[nodiscard]] std::optional<std::uint64_t> CatchUpTarget();
-    // The same for a leader with synchronous writes, at an entry of its term
-    // that its tables have.
+    // The members and the prefix digest at an entry of its term that the tables of
+    // this leader have. Nothing if it does not lead any more.
     [[nodiscard]] std::optional<DirectoryLogSnapshot> CutAt(DirectoryLogPosition position) const;
     // The prefix digest at a committed position that the log still reaches, on
     // any member and in any term: every later leader keeps such a prefix.
@@ -340,13 +408,14 @@ class ReplicationElection {
     // `pause` stops the application of the log, and `begin` closes the table
     // stores. An error before `begin` changes nothing. A later one fences this
     // member.
-    [[nodiscard]] std::shared_ptr<const ReplicationGenesis> InstallDirectory(const ElectionDirectory& source,
-        ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage, const std::function<void()>& admit,
-        const std::function<void()>& pause, const std::function<void()>& begin);
+    void InstallDirectory(const ElectionDirectory& source, const ReceivedSnapshot& snapshot,
+        const ReplicationTreeStager& stage, const std::function<void()>& admit, const std::function<void()>& pause,
+        const std::function<void()>& begin);
     // The stores of an installed directory are open. Until then this member
     // starts no election, whatever time their recovery takes.
     void FinishInstall();
 
+    // Why a write or a change of the members is refused now, or nothing.
     [[nodiscard]] std::string_view WriteFence(std::uint64_t session_term) const;
     // Stages one change of the members, or answers why not. A vote moves through a
     // joint entry. A learner that leaves, or a server that is admitted to replace a
@@ -363,11 +432,7 @@ class ReplicationElection {
     // confirming the final cut. A lost term leaves a staged outcome unknown.
     [[nodiscard]] std::string_view Result(const MembershipProposal& proposal, bool wait);
 
-    // Synchronous writes (docs/design/SYNCHRONOUS_WRITES.md). The mode is durable, so
-    // it never changes while a directory is open.
-    [[nodiscard]] bool synchronous() const noexcept;
-    // Why an application write is refused now, or nothing.
-    [[nodiscard]] std::string_view ApplicationFence(std::uint64_t session_term) const;
+    // Writes to the tables (docs/design/SYNCHRONOUS_WRITES.md).
     // Puts one write entry at the end of the leader's log, or answers why
     // not. Staging does not wait for the disk or the network. An entry that
     // enables features gets member_feature while EveryVoterKnows is false for
@@ -394,8 +459,9 @@ class ReplicationElection {
     // covers once the log holds more than `retain_bytes` of payload.
     void RecordApplied(std::uint64_t index, std::uint64_t retain_bytes,
         std::uint64_t hold = std::numeric_limits<std::uint64_t>::max());
-    // The tables have this entry, durably or not.
-    void NoteApplied(std::uint64_t index);
+    // The applying thread has passed this entry. The tables have everything through
+    // `complete`, durably or not, which is less while a change of a table runs.
+    void NoteApplied(std::uint64_t index, std::uint64_t complete);
     // A member that cannot apply a committed entry leaves the group.
     void Fence() noexcept;
 

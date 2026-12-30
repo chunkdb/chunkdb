@@ -1,0 +1,5 @@
+- `MIGRATE` works in a replication group. The leader takes it, and every member applies all steps from one log entry or none. Every member has the migration ledger, so a repeat on the next leader answers `skipped`. (#483)
+- In a replication group a check of stored values by `MIGRATE` holds up only the checked table, and tables that a migration leaves as they were do not wait for the other members. (#483)
+- A replication group takes every statement that changes definitions. Only `APPLY`, `PROMOTE TABLE`, `RECOVER TABLE`, `RESTORE TABLE` and `CREATE TABLE ... WITH follower` stay with standalone servers. (#483)
+- A leader of a replication group that cannot make a change of a table which the group has decided, for example on a full disk, takes no write behind it. Such a write could stop every member. (#483)
+- A change of a table that waited behind a handover is refused with `reason=not_leader` before it closes or reads the table. (#483)

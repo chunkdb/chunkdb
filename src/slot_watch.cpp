@@ -9,6 +9,7 @@
 #include "feed_slot_logging.hpp"
 #include "feed_slot_partitions.hpp"
 #include "feed_slots.hpp"
+#include "replication_writes.hpp"
 #include "chunkdb/protocol.hpp"
 #include "chunkdb/logging.hpp"
 #include "statement_control.hpp"
@@ -24,6 +25,9 @@ bool Charge(std::atomic<std::size_t>& counter, std::size_t bytes, std::size_t li
         if (used > limit - bytes) return false;
         if (counter.compare_exchange_weak(used, used + bytes, std::memory_order_acq_rel)) return true;
     }
+}
+void RequireServing(const SlotLeadership* leadership) {
+    if (leadership && !leadership->serving()) leadership->refuse();
 }
 }  // namespace
 
@@ -195,7 +199,8 @@ void FeedSlotGroup::Invalidate() noexcept {
 
 std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     std::string name, FeedOptions options, bool takeover, std::string user,
-    const std::function<void(std::string_view)>& authorize_owner, std::string peer) {
+    const std::function<void(std::string_view)>& authorize_owner, std::string peer,
+    std::shared_ptr<const SlotLeadership> leadership) {
     if (options.areas.size() > kMaxFeedAreas) throw std::invalid_argument("a watch takes at most 64 areas");
     for (const auto& area : options.areas) {
         if (area.first.x > area.last.x || area.first.y > area.last.y)
@@ -209,7 +214,16 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     if (options.ack_timeout_ms && *options.ack_timeout_ms == 0U)
         throw std::invalid_argument("ACK TIMEOUT must be positive");
     if (options.buffer_bytes && *options.buffer_bytes == 0U) throw std::invalid_argument("feed buffer must be positive");
-    auto [slot, claim] = table->ClaimFeedSlot(name, options, takeover, std::move(user), authorize_owner, std::move(peer));
+    auto [slot, claim] = [&] {
+        try {
+            return table->ClaimFeedSlot(name, options, takeover, std::move(user), authorize_owner, std::move(peer),
+                leadership.get());
+        } catch (const std::exception&) {
+            // The end of a term also ends what a new watch waits for.
+            RequireServing(leadership.get());
+            throw;
+        }
+    }();
     // Keep a guard until the watch takes responsibility for releasing the
     // member, including on failures before the subscription has been made.
     const auto release = [&](FeedSlotClaim* member) noexcept {
@@ -234,7 +248,7 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     auto floors = FeedSlotPartitionFloors(slot, claim->partitions);
     if (options.member) options.partitions = claim->partitions;
     auto result = std::shared_ptr<SlotWatch>(new SlotWatch(std::move(table), claim, start,
-        std::move(options), resync, std::move(floors)));
+        std::move(options), resync, std::move(floors), std::move(leadership)));
     (void)guard.release();
     result->acknowledged_ = slot.position.revision;
     result->written_ = slot.position.revision;
@@ -251,8 +265,14 @@ std::shared_ptr<SlotWatch> SlotWatch::Create(std::shared_ptr<Table> table,
     { std::lock_guard lock(result->claim_->owner_mutex); result->claim_->owner = result; }
     return result;
 }
-std::string SlotWatch::BindOwner(const std::function<void(std::string_view)>& authorize_owner) {
-    try { return table_->BindClaimedFeedSlotOwner(claim_, authorize_owner); }
+std::string SlotWatch::BindOwner(const std::function<void(std::string_view)>& authorize_owner, const OwnerChange& change) {
+    try {
+        if (!change) return table_->BindClaimedFeedSlotOwner(claim_, authorize_owner);
+        if (auto owner = table_->ClaimedFeedSlotOwner(claim_, authorize_owner)) return std::move(*owner);
+        change(claim_->name, claim_->user);
+        // Another watch of the slot can have bound it first.
+        return table_->ClaimedFeedSlotOwner(claim_, authorize_owner).value();
+    }
     catch (const std::exception&) {
         // The attach was never granted: free the slot now, not when the
         // catch-up worker drops this watch.
@@ -262,9 +282,10 @@ std::string SlotWatch::BindOwner(const std::function<void(std::string_view)>& au
     }
 }
 SlotWatch::SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
-    FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors)
+    FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors,
+    std::shared_ptr<const SlotLeadership> leadership)
     : table_(std::move(table)), claim_(std::move(claim)), generation_(claim_),
-      member_claim_(claim_->generation.empty() ? nullptr : claim_), table_bytes_(claim_->output_bytes), pool_(claim_->excess), start_(start), options_(std::move(options)),
+      member_claim_(claim_->generation.empty() ? nullptr : claim_), table_bytes_(claim_->output_bytes), pool_(claim_->excess), leadership_(std::move(leadership)), start_(start), options_(std::move(options)),
       member_generation_(claim_->generation), partition_floors_(std::move(partition_floors)),
       quota_(budget()), sent_(start.revision), acknowledged_(start.revision), written_(start.revision), resync_(resync), cursor_(start), next_progress_(std::chrono::steady_clock::now() + options_.progress_interval) {}
 SlotWatch::~SlotWatch() {
@@ -603,12 +624,20 @@ void SlotWatch::StageAck(bool wait) {
     }
     staged_ = acknowledged;
 }
+void SlotWatch::RequireLeadership() const { RequireServing(leadership_.get()); }
 bool SlotWatch::FlushAck() {
     FlushSocketWake();
     std::uint64_t acknowledged;
     { std::lock_guard lock(mutex_); acknowledged = acknowledged_; }
     const bool member_handoff = !member_generation_.empty();
     const FeedPosition position{start_.epoch, acknowledged};
+    if (leadership_) {
+        // The next entry of the group has it. Its application wakes this worker,
+        // and the end of the term ends the watch.
+        table_->StageClaimedFeedSlotAck(claim_, position);
+        written_ = table_->ReadClaimedFeedSlotStatus(claim_).position.revision;
+        return acknowledged <= written_;
+    }
     if (!member_handoff) table_->StageClaimedFeedSlotAck(claim_, position);
     if (table_->ReadClaimedFeedSlotStatus(claim_).durable_watermark < acknowledged)
         table_->SyncClaimedFeedSlot(claim_);
@@ -1327,14 +1356,21 @@ bool SlotWatch::Work(bool stage_ack, std::size_t* replay_budget, std::chrono::st
         cancelled = cancelled_; unwatch = unwatch_; takeover = takeover_; expired = ack_expired_;
         admitted = active_ || member_reply_sent_;
     }
+    RequireLeadership();
     if (takeover) {
-        if (!FlushAck()) return false;
+        // In a group the new watch waits for the position, with a deadline and a
+        // stop. This one must not: a server that stops runs it once more only.
+        if (leadership_) StageAck(true);
+        else if (!FlushAck()) return false;
         Finish(std::nullopt);
         return true;
     }
     if (cancelled) {
         if (!member_generation_.empty()) {
-            if (admitted && !FlushAck()) return false;
+            // Nobody waits for the last ACK of a lost connection in a group. The
+            // next owner of its partitions can get those changes again.
+            if (admitted && leadership_) StageAck(true);
+            else if (admitted && !FlushAck()) return false;
             const auto end = !admitted ? FeedSlotGroup::End::kAbandon
                 : (unwatch || expired) ? FeedSlotGroup::End::kLeave
                 : Rebalancing() ? FeedSlotGroup::End::kRejoin : FeedSlotGroup::End::kDisconnect;
@@ -1545,7 +1581,8 @@ bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono
           member_finishing_ = !member_generation_.empty();
           unpersisted = acknowledged_ > written_;
           if (takeover_) takeover_error_ = std::current_exception(); }
-        if (unpersisted && claim_)
+        // The log of a group still takes a staged ACK.
+        if (unpersisted && claim_ && !leadership_)
             if (const auto group = claim_->group.lock()) group->Fail(std::current_exception());
         if (no_control) { Finish(std::nullopt); return; }
         // One bounded terminal control must fit even a tiny data quota.
@@ -1588,7 +1625,32 @@ bool SlotWatch::WorkStep(bool stage_ack, std::size_t* replay_budget, std::chrono
         }
         finish_failure(code, error.what(), error);
     };
-    try { return Work(stage_ack, replay_budget, deadline, batch_steps); }
+    const auto refused = [&](const ReplicationWriteRefused& error) {
+        FlushSocketWake();
+        bool no_control;
+        {
+            std::lock_guard lock(mutex_);
+            no_control = cancelled_ || takeover_;
+            member_finishing_ = !member_generation_.empty();
+            if (takeover_) takeover_error_ = std::current_exception();
+        }
+        LogMessage(LogLevel::kInfo, LogComponent::kServer, "slot watch ended with the leadership of this member",
+            {{"slot", claim_ ? claim_->name : std::string{}}, {"leader_id", error.leader()}});
+        if (no_control) { Finish(std::nullopt); return; }
+        Finish(Output{std::make_shared<const std::string>(Protocol::Error("INVALID_ARGUMENT",
+            "this member no longer leads the group; attach to the slot at its leader",
+            {{"reason", error.reason()}, {"leader_id", error.leader()}, {"leader_endpoint", error.endpoint()}})), {}, true, false});
+    };
+    try {
+        try { return Work(stage_ack, replay_budget, deadline, batch_steps); }
+        catch (const std::exception&) {
+            // What a member reports after its term says nothing about the slot,
+            // which the new leader delivers.
+            RequireLeadership();
+            throw;
+        }
+    }
+    catch (const ReplicationWriteRefused& error) { refused(error); }
     catch (const FeatureRecoveryRequiredError& error) { finish_failure("INTERNAL", error.what(), error); }
     catch (const MigrationRecoveryRequiredError& error) { finish_failure("INTERNAL", kMigrationRecoveryRequiredMessage, error); }
     catch (const TableNotFoundError& error) { fail("NO_TABLE", error); }

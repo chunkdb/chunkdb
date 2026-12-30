@@ -9,8 +9,12 @@
 | INVALID_ARGUMENT | You run MIGRATE inside a transaction. | End the transaction first. |
 | INVALID_ARGUMENT | You run MIGRATE on a server started with `--read-only`. | Run it on a server started without `--read-only`. |
 | INVALID_ARGUMENT reason=feature_disabled feature=migrations | The data directory lacks the `migrations` feature. | Run `ENABLE FEATURE 'migrations'`. |
+| INVALID_ARGUMENT reason=entry_too_large | In a replication group the changes of one migration exceed 20 MiB. | Split the migration. |
+| INVALID_ARGUMENT reason=index_build_in_progress | A replication group builds an index of a table that the migration names. | Wait for CREATE INDEX, or end it with DROP INDEX. |
+| INVALID_ARGUMENT reason=not_leader, stale_term or no_quorum | You run MIGRATE on another member than the [serving leader](../../protocol/replication-group.md#synchronous-writes), or the leader has no quorum. | Run it on the leader, or repeat it after a pause. |
 | MIGRATION_MISMATCH | A recorded name has different statement text. | Use a new name for the new change. |
 | OUTCOME_UNKNOWN stage=migration_completion | Publishing or completing the migration decision failed, so the outcome is unknown. | Restart the writer to recover, then retry the same name and text. |
+| OUTCOME_UNKNOWN stage=replication_quorum | The leadership of a replication group ended, or the leader failed, before the reply. | Repeat the same name and text on the current leader. |
 | OUT_OF_RANGE | The new record would take the ledger past 16384 records or 16777216 bytes. | Stop adding new migration names. |
 | PERMISSION_DENIED | You lack the inner statement's rights, or the name is recorded for a change outside your rights. | Request access, or use another name. |
 | SYNTAX | A step uses an unknown or disallowed statement, parameters, IF EPOCH or ALTER TABLE ... RENAME TO, or the step list has a trailing semicolon or more than 64 steps. | Use an allowed statement and put semicolons only between steps. |

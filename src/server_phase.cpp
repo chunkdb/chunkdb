@@ -65,12 +65,9 @@ std::string_view ServerPhaseName(ServerPhase phase) noexcept {
 
 ServerPhase GroupPhase(const ReplicationGroup& group) {
     const bool joining = group.joining.load();
-    if (group.election) {
-        const auto target = group.election->CatchUpTarget();
-        // Without synchronous writes the election itself applies what it commits.
-        if (!joining && target && (!group.writes || group.writes->Applied() >= *target)) return ServerPhase::kCaughtUp;
-        if (group.election->WantedDirectory()) return ServerPhase::kCopying;
-    }
+    const auto target = group.election->CatchUpTarget();
+    if (!joining && target && group.writes->Applied() >= *target) return ServerPhase::kCaughtUp;
+    if (group.election->WantedDirectory()) return ServerPhase::kCopying;
     return joining ? ServerPhase::kJoining : ServerPhase::kServing;
 }
 

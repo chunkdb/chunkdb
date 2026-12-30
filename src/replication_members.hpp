@@ -49,7 +49,7 @@ struct MemberRecord {
 };
 
 struct GroupMembers {
-    // Index of the entry that last changed the members, 1 for the founders. It
+    // Index of the entry that last changed the members, 1 for the founder. It
     // does not move with a term start, so it survives compaction.
     std::uint64_t index = 0U;
     // In ascending identity order.

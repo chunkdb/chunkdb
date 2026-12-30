@@ -4024,8 +4024,7 @@ constexpr std::string_view kAfterIndexSync = "CHUNKDB_FAILPOINT_CRASH_INDEX_TABL
 CatalogConfig MemberConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 

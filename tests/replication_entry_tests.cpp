@@ -21,6 +21,8 @@
 
 #include "crypto.hpp"
 #include "feature_flags.hpp"
+#include "feed_slot_records.hpp"
+#include "migrations_records.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_log_entry.hpp"
 #include "replication_write_entry.hpp"
@@ -337,6 +339,9 @@ void ChangesRefuseInvalidEntries() {
     assert(refused([&](ChangeEntry& e) { e.tables[1].revision = kLast; }));
     assert(refused([](ChangeEntry& e) { e.tables[1].schema_before = 0U; }));
     assert(refused([](ChangeEntry& e) { e.tables[1].schema_after = 1U; }));
+    // Each schema version takes a revision.
+    assert(refused([](ChangeEntry& e) { e.tables[1].revision = 1U; }));
+    assert(!refused([](ChangeEntry& e) { e.tables[1].revision = 2U; }));
     // An index alone changes no schema version.
     assert(refused([](ChangeEntry& e) { e.tables[1].aspects = kChangeIndexes; }));
     assert(!refused([](ChangeEntry& e) { e.tables[1].aspects = kChangeIndexes; e.tables[1].schema_after = 2U; }));
@@ -414,9 +419,9 @@ Bytes UserRecord(const std::string& name) {
     return EncodeUserRecord(name, user);
 }
 
-// A member stores only what it can apply. Until a statement uses the other
-// parts, that is the change of one table, of names, of users or of features, or a
-// DROP or a rename with users.
+// A member stores only what it can apply. Without a migration that is the change
+// of one table, of names, of one slot, of users or of features, or a DROP or a
+// rename with users.
 void MembersStoreOnlyWhatTheyApply() {
     const auto stores = [](const ChangeEntry& entry) {
         const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
@@ -432,9 +437,12 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores({.version_floor = 50U, .tables = {drop}}));
 
     assert(!stores(Sample()));
-    // Its records are no users.
-    for (const auto& part : Parts())
-        if (part.tables.empty()) assert(stores(part) == (!part.names.empty() || part.features != 0U));
+    // Its records are no users and no slots, and only the drop of a slot has none.
+    for (const auto& part : Parts()) {
+        const bool drops_slot = !part.slots.empty() && part.slots.front().action == ChangeSlot::Action::kDrop;
+        if (part.tables.empty())
+            assert(stores(part) == (!part.names.empty() || part.features != 0U || drops_slot || part.migration.has_value()));
+    }
     ChangeEntry users;
     auto& changed = users.users.emplace();
     changed.before = {1U};
@@ -469,7 +477,8 @@ void MembersStoreOnlyWhatTheyApply() {
         if (!part.tables.empty()) continue;
         auto both = part;
         both.tables = {drop};
-        assert(!stores(both));
+        // Its record is the only part here that goes with a DROP.
+        assert(stores(both) == part.migration.has_value());
     }
     auto second = create;
     second.epoch = Epoch(2U);
@@ -509,6 +518,140 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores(features) && FeaturesOf(changing) == 0U);
     features.features = kFeatureWriteTags;
     assert(!stores(features));
+}
+
+// A migration changes several tables, slots and users at once, but only what its
+// steps can.
+void MembersStoreMigrations() {
+    const auto stores = [](const ChangeEntry& entry) {
+        const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
+        return !Refuses<std::runtime_error>([&] { CheckTableEntry(logged); });
+    };
+    using Action = ChangeTable::Action;
+    FeedSlotRecord record;
+    record.name = "s";
+    ChangeEntry entry;
+    entry.migration = MakeChangeMigration(3U, {"m1", 77U, "alice", "ALTER TABLE a ADD COLUMN x u8 NULL"});
+    assert(entry.migration->ledger_count == 3U && RecordOf(*entry.migration).statement == "ALTER TABLE a ADD COLUMN x u8 NULL");
+    // Every condition of its steps held already.
+    assert(stores(entry));
+    entry.tables = {
+        {.action = Action::kCreate, .epoch = Epoch(1U), .name = "a", .manifest = {1U}},
+        {.action = Action::kAlter, .aspects = kChangeColumns, .epoch = Epoch(2U), .name = "b", .revision = 9U,
+            .schema_before = 2U, .schema_after = 5U, .manifest = {1U}},
+        {.action = Action::kAlter, .aspects = kChangeColumns, .epoch = Epoch(3U), .name = "c", .revision = 9U,
+            .schema_before = 2U, .schema_after = 2U, .manifest = {1U}},
+    };
+    for (const std::uint8_t table : {std::uint8_t{2U}, std::uint8_t{4U}}) {
+        auto& slot = entry.slots.emplace_back();
+        slot.epoch = Epoch(table);
+        slot.name = "s";
+        slot.position = 6U;
+        slot.record = EncodeSlotRecord(slot.epoch, 2U, record);
+    }
+    ChangeUsers users;
+    users.before = {1U};
+    users.after = {2U};
+    users.users.resize(1U);
+    users.users[0].name = "alice";
+    users.users[0].record = UserRecord("alice");
+    entry.users = users;
+    assert(stores(entry));
+
+    const auto refuses = [&](const auto& change) {
+        auto other = entry;
+        change(other);
+        return !stores(other);
+    };
+    assert(refuses([](ChangeEntry& e) { e.migration.reset(); }));
+    assert(refuses([](ChangeEntry& e) { e.tables[1].aspects |= kChangeIndexes; }));
+    assert(refuses([](ChangeEntry& e) { e.features = kFeatureMessages; }));
+    assert(refuses([](ChangeEntry& e) {
+        e.version_floor = 5U;
+        e.names.push_back({.epoch = Epoch(4U), .old_name = "x", .new_name = "y"});
+    }));
+    // One step creates a table, and DROP TABLE is a migration of its own.
+    assert(refuses([](ChangeEntry& e) {
+        e.tables[2] = e.tables[0];
+        e.tables[2].epoch = Epoch(3U);
+    }));
+    const ChangeTable drop{.action = Action::kDrop, .epoch = Epoch(5U), .name = "d"};
+    assert(refuses([&](ChangeEntry& e) {
+        e.version_floor = 5U;
+        e.tables.push_back(drop);
+    }));
+    auto dropped = entry;
+    dropped.version_floor = 5U;
+    dropped.tables = {drop};
+    assert(!stores(dropped));
+    dropped.slots.clear();
+    assert(stores(dropped));
+    // A slot of the new table, an owner alone, and records that nothing here reads.
+    assert(refuses([&](ChangeEntry& e) {
+        e.slots[0].epoch = Epoch(1U);
+        e.slots[0].record = EncodeSlotRecord(Epoch(1U), 2U, record);
+    }));
+    assert(refuses([](ChangeEntry& e) { e.slots[0].action = ChangeSlot::Action::kOwner; }));
+    assert(refuses([](ChangeEntry& e) { e.slots[1].record.back() ^= 1U; }));
+    assert(refuses([](ChangeEntry& e) { e.users->users[0].record->front() |= 0x80U; }));
+    // The ledger takes less than a text of an entry can be.
+    assert(refuses([](ChangeEntry& e) { e.migration->name = "Not a name"; }));
+    assert(refuses([](ChangeEntry& e) { e.migration->statement = "two\nlines"; }));
+    assert(refuses([](ChangeEntry& e) { e.migration->statement.assign(65537U, 'x'); }));
+}
+
+// The record of a slot is a whole slot file without positions, and a member
+// reads it before it stores the entry.
+void MembersStoreOnlySlotsTheyRead() {
+    const auto stores = [](const ChangeEntry& entry) {
+        const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
+        return !Refuses<std::runtime_error>([&] { CheckTableEntry(logged); });
+    };
+    FeedSlotRecord record;
+    record.name = "s";
+    record.written = 40U;
+    record.filters.no_before = true;
+    record.owner = "alice";
+    record.partitions.assign(3U, FeedSlotPartition{40U, false});
+    ChangeEntry create;
+    auto& slot = create.slots.emplace_back();
+    slot.epoch = Epoch(4U);
+    slot.name = "s";
+    slot.position = 41U;
+    slot.record = EncodeSlotRecord(slot.epoch, 2U, record);
+    assert(stores(create));
+    const auto read = DecodeSlotRecord(slot).value();
+    assert(read.name == "s" && read.owner == "alice" && read.filters == record.filters && read.written == 0U);
+    assert(read.partitions.size() == 3U && read.partitions[2].written == 0U);
+
+    const auto refuses = [&](const auto& change) {
+        auto damaged = create;
+        change(damaged);
+        return !stores(damaged);
+    };
+    assert(refuses([](ChangeEntry& e) { e.slots[0].name = "other"; }));
+    assert(refuses([](ChangeEntry& e) { e.slots[0].epoch = Epoch(5U); }));
+    assert(refuses([](ChangeEntry& e) { e.slots[0].record.back() ^= 1U; }));
+    assert(refuses([](ChangeEntry& e) { e.features = kFeatureMessages; }));
+    assert(refuses([](ChangeEntry& e) {
+        auto second = e.slots[0];
+        second.epoch = Epoch(5U);
+        e.slots.push_back(second);
+    }));
+    FeedSlotRecords records;
+    records.epoch = slot.epoch;
+    records.durable_watermark = 40U;
+    records.slots.push_back(record);
+    assert(refuses([&](ChangeEntry& e) { e.slots[0].record = SerializeFeedSlotRecords(records); }));
+
+    // A new owner is a record with the name and the owner.
+    auto owner = create;
+    owner.slots[0].action = ChangeSlot::Action::kOwner;
+    owner.slots[0].position = 0U;
+    assert(stores(owner));
+    record.owner.reset();
+    owner.slots[0].record = EncodeSlotRecord(slot.epoch, 2U, record);
+    assert(!stores(owner));
 }
 
 // The digest of the users moves only at an entry that changes them, and that
@@ -657,13 +800,22 @@ void SlotProgressCodec() {
     assert(Refuses<std::invalid_argument>([&] { (void)EncodeSlotProgressEntry(large); }));
 }
 
-// Slot progress belongs to the entries of tables, and no member can apply it
-// yet.
+// Slot progress belongs to the entries of tables.
 void SlotProgressInTheLog() {
     const DirectoryLogEntry logged{{3U, 5U}, EncodeSlotProgressEntry(Progress())};
     assert(IsSlotProgressEntry(logged) && IsTableEntry(logged) && !IsDefinitionEntry(logged) && !IsWriteEntry(logged) &&
         !IsMaintenanceEntry(logged));
-    assert(Refuses<std::runtime_error>([&] { CheckTableEntry(logged); }));
+    CheckTableEntry(logged);
+    auto damaged = logged;
+    damaged.payload.push_back(0U);
+    assert(Refuses<std::runtime_error>([&] { CheckTableEntry(damaged); }));
+    // The parts of an entry as its writer counts them.
+    auto bytes = kSlotProgressHeaderBytes;
+    for (const auto& table : Progress().tables) {
+        bytes += SlotProgressTableBytes(table.name);
+        for (const auto& at : table.positions) bytes += SlotProgressBytes(at);
+    }
+    assert(bytes == logged.payload.size());
     const crypto::Sha256Digest prefix{9U};
     assert(ExtendDirectoryLogPrefix(prefix, logged) == ExtendDirectoryLogPrefix(prefix, logged.position,
         logged.payload.size(), crypto::Sha256Of(logged.payload)));
@@ -678,8 +830,10 @@ int main() {
         ChangesRefuseInvalidEntries();
         ChangeLimits();
         MembersStoreOnlyWhatTheyApply();
+        MembersStoreMigrations();
+        MembersStoreOnlySlotsTheyRead();
         EntriesCarryTheUsersOn();
-    ChangesNameTheirTables();
+        ChangesNameTheirTables();
         SlotProgressCodec();
         SlotProgressInTheLog();
     } catch (const std::exception& error) {
