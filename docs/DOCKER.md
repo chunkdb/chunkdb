@@ -81,15 +81,15 @@ See [Server flags](SERVER_FLAGS.md) for every argument.
 
 ## Data and health
 
-The image runs as the chunkdb user, includes TLS support, and listens on port 4242.
+The image runs as user 999 and group 999, includes TLS support, and listens on port 4242.
 It also contains `chunkdb_exporter`, which serves the server's metrics to Prometheus; see [Export metrics](EXPORTER.md#docker).
 One volume at /var/lib/chunkdb contains data/ and backups/.
 Directories created by the server use owner-only mode 0700; new files use mode 0600.
 Startup tightens existing users-file permissions.
 
-Named volumes remain accessible to the container's user.
-For bind mounts, grant that same UID/GID access to the mounted directory.
-Find its IDs with `docker run --rm --entrypoint id ghcr.io/chunkdb/chunkdb:2`.
+The numbers 999:999 stay the same in later images, so a named volume stays accessible.
+For bind mounts, give these numbers access to the mounted directory, for example with `sudo chown 999:999 ./chunkdb-data`.
+In Kubernetes, set `runAsNonRoot: true` and `fsGroup: 999` for the pod. `fsGroup` lets the group write the volume, and BACKUP TO refuses such a directory, so use [BACKUP STREAM](BACKUP.md#download-a-backup) there.
 BACKUP TO 'snapshot' writes /var/lib/chunkdb/backups/snapshot; see [Backup and restore](BACKUP.md).
 
 `docker inspect --format '{{.State.Health.Status}}' chunkdb` prints `healthy` once the server answers.
@@ -101,6 +101,17 @@ Removing a container retains the named volume; deleting the volume deletes the d
 When recreating a container on the same Docker host with the same volume, get its hostname with `docker inspect --format '{{.Config.Hostname}}' chunkdb` before removing it and pass that value to `docker run --hostname`.
 The server refuses to start on a volume whose last writer had another hostname; see [Writer ownership](durability/writer-ownership.md).
 Keep the loopback binding for local use.
+
+## Move a volume of an older image
+
+Earlier builds of the image got the same numbers from their base image, so their volumes need no change.
+If the server may not write a volume, an image with other numbers has made it. Stop its container and give the volume to 999:999 once:
+
+```sh
+docker stop chunkdb
+docker run --rm --user 0:0 --entrypoint chown -v chunkdb-data:/var/lib/chunkdb \
+  ghcr.io/chunkdb/chunkdb:2 -R 999:999 /var/lib/chunkdb
+```
 
 ## Compose and local builds
 

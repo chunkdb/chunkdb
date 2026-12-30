@@ -2,7 +2,9 @@
 #include "catalog_revision.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -39,43 +41,82 @@
 
 namespace chunkdb {
 
-void ResetPassword(const std::filesystem::path& data_dir, const std::string& user, std::string_view password) {
-    if (password.empty()) {
-        throw std::invalid_argument("the new password is empty");
-    }
-    const auto no_users = [&data_dir] {
-        return std::invalid_argument("the data directory " + data_dir.string() + " has no users");
-    };
+namespace {
+
+// Locks a standalone data directory whose users change offline and recovers its
+// migrations. `require_directory` refuses a wrong directory.
+std::unique_ptr<ProcessLock> LockForUsersChange(const std::filesystem::path& data_dir,
+    const std::function<void()>& require_directory) {
     // A backup is never opened as a data directory; refuse it before the lock
     // creates anything inside it.
     RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
 #ifdef CHUNKDB_FAILPOINTS
     RunCatalogStartupBackupHookForTests();
 #endif
-    // Checked before the lock too, so a wrong directory gets no lock file.
-    if (!std::filesystem::exists(data_dir / kUsersFileName)) {
-        throw no_users();
-    }
+    // Before the lock, so a wrong directory gets no lock file.
+    require_directory();
     // Format admission precedes writer-lock and recovery bookkeeping.
     if (const auto users = ReadUsersFileImage(data_dir)) ValidateUsersImage(*users);
-    const auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
+    auto lock = AcquireWriterLock(data_dir, AccessMode::kReadWrite, /*allow_multiple_processes=*/false);
     RequireNotBackupDirectory(data_dir, AccessMode::kReadWrite);
     RequireStandaloneMutation(data_dir);
-    // The reset writes where a read-write open writes, so it admits only what
+    // The change writes where a read-write open writes, so it admits only what
     // such an open admits, before recovery changes anything.
     if (const auto root = ReadDataDirManifest(data_dir)) RequireOpenableFeatures(root->features, AccessMode::kReadWrite);
     // Recovery must precede any verifier change: pending users images must
     // still match their prepared before/after states. The writer lock covers
     // both recovery and the password publication.
     RecoverMigrations(data_dir, AccessMode::kReadWrite);
-    if (!ReadUsersFile(data_dir).has_value()) {
-        throw no_users();
+    return lock;
+}
+
+scram::Verifier NewVerifier(std::string_view password) {
+    return scram::MakeVerifier(password, crypto::RandomBytes(16), scram::kMinIterations);
+}
+
+}  // namespace
+
+void ResetPassword(const std::filesystem::path& data_dir, const std::string& user, std::string_view password) {
+    if (password.empty()) {
+        throw std::invalid_argument("the new password is empty");
     }
+    const auto require_users = [&data_dir] {
+        if (!std::filesystem::exists(data_dir / kUsersFileName))
+            throw std::invalid_argument("the data directory " + data_dir.string() + " has no users");
+    };
+    const auto lock = LockForUsersChange(data_dir, require_users);
+    require_users();
     // The user's catalog record changes offline: the next start moves past the
     // catalog revision a consumer may hold.
     MarkCatalogRevision(data_dir);
     UserRegistry registry(data_dir, std::nullopt, {});
-    registry.SetVerifier(user, scram::MakeVerifier(password, crypto::RandomBytes(16), scram::kMinIterations));
+    registry.SetVerifier(user, NewVerifier(password));
+}
+
+void SetAdministrator(const std::filesystem::path& data_dir, const std::string& user, std::string_view password) {
+    if (password.empty()) throw std::invalid_argument("the new password is empty");
+    if (!IsValidUserName(user))
+        throw std::invalid_argument("a user name is [a-z_][a-z0-9_]*, at most 63 bytes: " + user);
+    const auto lock = LockForUsersChange(data_dir, [&data_dir] {
+        if (!std::filesystem::exists(DataDirManifestPath(data_dir)))
+            throw std::invalid_argument("the directory " + data_dir.string() + " is not a chunkdb data directory");
+    });
+    auto users = ReadUsersFile(data_dir);
+    if (!users) {
+        users.emplace();
+        const auto secret = crypto::RandomBytes(users->secret.size());
+        std::copy(secret.begin(), secret.end(), users->secret.begin());
+    }
+    auto& administrator = users->users[user];
+    administrator.verifier = NewVerifier(password);
+    administrator.added_verifier.reset();
+    administrator.manages_users = true;
+    ApplyGrant(administrator, kEveryTable, Right::kAdmin, 0U, /*revoke=*/false);
+    // As for a reset: the next start moves past the catalog revision a consumer
+    // may hold.
+    MarkCatalogRevision(data_dir);
+    // One write, so a crash never leaves a user without a part of its rights.
+    WriteUsersFile(data_dir, *users);
 }
 
 namespace {

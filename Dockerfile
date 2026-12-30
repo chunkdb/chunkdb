@@ -38,8 +38,11 @@ RUN apt-get update \
         openssl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd --system chunkdb \
-    && useradd --system --gid chunkdb --home-dir /var/lib/chunkdb --create-home chunkdb
+# Fixed numbers, because a volume keeps the numbers of its owner and Kubernetes
+# accepts runAsNonRoot only for a user given by number. The base image gave
+# these to the images before, so their volumes stay writable.
+RUN groupadd --system --gid 999 chunkdb \
+    && useradd --system --uid 999 --gid 999 --home-dir /var/lib/chunkdb --create-home chunkdb
 
 WORKDIR /var/lib/chunkdb
 COPY --from=build /src/build/chunkdb_server /usr/local/bin/chunkdb_server
@@ -53,7 +56,7 @@ RUN mkdir -p /var/lib/chunkdb/data /var/lib/chunkdb/backups \
 COPY scripts/docker/entrypoint.sh /usr/local/bin/chunkdb-entrypoint
 COPY scripts/docker/healthcheck.sh /usr/local/bin/chunkdb-healthcheck
 
-USER chunkdb
+USER 999:999
 
 EXPOSE 4242
 VOLUME ["/var/lib/chunkdb"]

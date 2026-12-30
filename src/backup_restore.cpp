@@ -1833,6 +1833,23 @@ crypto::Sha256Digest InstalledArchiveRestoreOutput(const std::filesystem::path& 
     return digest.Finish();
 }
 
+// What a restore needs of a backed-up table besides sound files.
+void RequireRestorableTable(const std::filesystem::path& backup, const BackupTableCut& cut) {
+    const auto manifest = ReadStoreManifest(backup / "tables" / cut.name);
+    if (!manifest || (manifest->features.incompat & kFeatureTableLineage) == 0U)
+        throw FeatureAdmissionError("feature_disabled", "table_lineage",
+            "restore requires table_lineage on backed-up tables; enable it on the source and create another backup");
+    if (cut.revision == std::numeric_limits<std::uint64_t>::max())
+        throw std::overflow_error("restore fork revision has no successor");
+    RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite, kKnownFeatures);
+}
+
+void RequireSoundStorage(const std::filesystem::path& backup) {
+    std::ostringstream findings;
+    const auto verified = VerifyDataDirectory(backup, findings);
+    if (verified.errors != 0U) throw std::runtime_error("backup storage verification failed: " + findings.str());
+}
+
 void RequireNoInterruptedRestore(const std::filesystem::path& parent) {
     for (const auto& entry : backup_detail::DirectoryEntries(parent))
         if (entry.path().filename().string().rfind(".chunkdb.restore.", 0U) == 0U)
@@ -1895,16 +1912,9 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     }
     for (const auto& cut : source_record.tables) {
         if (archive_plan && !archive_plan->source_names.contains(cut.name)) continue;
-        const auto manifest = ReadStoreManifest(backup / "tables" / cut.name);
-        if (!manifest || (manifest->features.incompat & kFeatureTableLineage) == 0U)
-            throw FeatureAdmissionError("feature_disabled", "table_lineage",
-                "restore requires table_lineage on backed-up tables; enable it on the source and create another backup");
-        if (cut.revision == std::numeric_limits<std::uint64_t>::max())
-            throw std::overflow_error("restore fork revision has no successor");
+        RequireRestorableTable(backup, cut);
     }
-    std::ostringstream findings;
-    const auto verified = VerifyDataDirectory(backup, findings);
-    if (verified.errors != 0U) throw std::runtime_error("backup storage verification failed: " + findings.str());
+    RequireSoundStorage(backup);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RESTORE_AFTER_VERIFY_ONCE");
     const auto staging_parent = guarded_restore ? target : target.parent_path();
     if (!guarded_restore) {
@@ -2164,5 +2174,30 @@ std::vector<BackupTableCut> RestoreArchiveTime(const std::filesystem::path& back
     if (archive.empty()) throw std::invalid_argument("time restore requires a WAL archive");
     return RestoreBackupImpl(backup, target, CanonicalBackupPath(archive), {.until_ms = until_ms, .table = table,
         .allow_split = allow_split, .report = report}).tables;
+}
+
+BackupRecord CheckBackup(const std::filesystem::path& source, std::optional<ReplicationOrigin>* origin) {
+    const auto backup = CanonicalBackupPath(source);
+    if (std::filesystem::is_regular_file(backup)) {
+        // The storage checks read files, so the stream needs a copy of them.
+        const auto scratch = CanonicalBackupPath(std::filesystem::temp_directory_path()) /
+            ("chunkdb-backup-check." + StoreIdHex(NewStoreId()));
+        if (!CreateOwnerOnlyDirectory(scratch)) throw std::runtime_error("backup check directory already exists");
+        const PrivateRestoreCleanup cleanup{scratch};
+        const auto unpacked = scratch / "input";
+        if (!CreateOwnerOnlyDirectory(unpacked)) throw std::runtime_error("backup check directory is already owned");
+        ExtractBackupStream(backup, unpacked);
+        return CheckBackup(unpacked, origin);
+    }
+    auto record = ReadBackupRecord(backup);
+    ValidateBackupInventory(backup, record);
+    const auto manifest = ReadDataDirManifest(backup);
+    if (!manifest) throw std::runtime_error("backup data-directory manifest disappeared: " + DataDirManifestPath(backup).string());
+    // The restored directory must open for writing in this version.
+    RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
+    for (const auto& cut : record.tables) RequireRestorableTable(backup, cut);
+    RequireSoundStorage(backup);
+    if (origin) *origin = DataDirReplicationOrigin(*manifest);
+    return record;
 }
 } // namespace chunkdb

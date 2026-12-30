@@ -98,4 +98,4 @@ The last user with MANAGES USERS cannot lose that permission or be dropped.
 
 `--auth none` disables user authentication and bypasses rights checks. User management, GRANT, REVOKE and SHOW USERS require `--auth scram` and return INVALID_ARGUMENT without a user registry.
 Use `--auth none` only for local development.
-For a forgotten password, follow [Reset a forgotten password](PASSWORD_RESET.md).
+For a forgotten password, follow [Reset a forgotten password](PASSWORD_RESET.md). If no administrator can log in, [set one](PASSWORD_RESET.md#set-an-administrator).
