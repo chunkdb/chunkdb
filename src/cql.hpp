@@ -491,6 +491,8 @@ struct ReplicationHello {
     // The record that the sender has of itself.
     Parameter member;
 };
+// Asks a server whether it is in a group or waits for one.
+struct ReplicationProbe {};
 // A part of the leader's directory: its snapshot, or a piece of a table tree.
 struct ReplicationFetch {
     // The snapshot of this term, at this index or above.
@@ -674,6 +676,7 @@ using Statement = std::variant<
     AlterReplicationGroup,
     ReplicationRpc,
     ReplicationHello,
+    ReplicationProbe,
     ReplicationFetch,
     ShowConnections,
     Cancel,

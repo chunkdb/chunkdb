@@ -230,6 +230,8 @@ struct ReplicationElection::State {
         }
         Persist(Hard().term, Hard().voted_for);
         ResetDeadline();
+        // The only voter has no leader to wait for.
+        if (Electable() && Alone()) deadline = now();
     }
 
     const ReplicationTermVote& Hard() const { return *manifest.replication_term_vote; }

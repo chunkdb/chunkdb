@@ -207,7 +207,7 @@ DataDirManifest WriteDecision(const std::filesystem::path& root, const Replicati
     auto manifest = *ReadDataDirManifest(root);
     manifest.replication_membership.reset();
     manifest.replication_term_vote.reset();
-    std::vector<std::uint8_t> decision{'C', 'K', 'R', 'G', 1U, 0U, 0U, 0U};
+    std::vector<std::uint8_t> decision{'C', 'K', 'R', 'G', 2U, 0U, 1U, 0U};
     decision.insert(decision.end(), manifest.data_dir_id.begin(), manifest.data_dir_id.end());
     const auto bytes = EncodeReplicationMembership(membership);
     decision.insert(decision.end(), bytes.begin(), bytes.end());
@@ -401,7 +401,7 @@ void BootstrapAndPeerAdmission() {
     read_only.access_mode = AccessMode::kReadOnly;
     Reject([&] { TableCatalog refused(read_only); }, "exclusive writer lock");
     check_restart(fixture.Config(fixture.root));
-    const auto extra = fixture.root / "different-file";
+    const auto extra = fixture.root / "chunkdb.different-file";
     std::ofstream(extra) << "a changed genesis";
     Reject([&] { TableCatalog damaged(fixture.Config(fixture.root)); }, "artifact names differ from the sealed genesis");
     assert(std::filesystem::remove(extra));
@@ -530,7 +530,7 @@ void RestartRejectsOlderWal() {
 void StreamedGenesisInventory() {
     Fixture fixture(false);
     for (unsigned i = 0U; i < 512U; ++i) {
-        std::ofstream file(fixture.root / ("artifact-" + std::to_string(i) + std::string(96U, 'x')), std::ios::binary);
+        std::ofstream file(fixture.root / ("chunkdb.artifact-" + std::to_string(i) + std::string(96U, 'x')), std::ios::binary);
         assert(file);
     }
     const ProcessLock lock(fixture.root);
@@ -1779,7 +1779,7 @@ void CrashBoundaries(const std::filesystem::path& executable) {
         }
         if (std::string_view(point.point) == "CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE") {
             assert(!std::filesystem::exists(fixture.root / kReplicationDirectoryLogName));
-            const auto extra = fixture.root / "changed-cut";
+            const auto extra = fixture.root / "chunkdb.changed-cut";
             AtomicWrite(extra, {1U}, true, true);
             std::ostringstream invalid;
             assert(VerifyDataDirectory(fixture.root, invalid).errors != 0U);

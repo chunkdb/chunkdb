@@ -420,6 +420,27 @@ bool IsStoreEntryName(const std::string& name) {
            ParseStoredInt64(rest.substr(separator + 1)).has_value();
 }
 
+bool IsDataDirEntryName(const std::string& name) {
+    if (StartsWith(name, std::string(kDataDirManifestFileName) + ".tmp.")) return false;
+    return name == "tables" || IsStoreEntryName(name);
+}
+
+void RequireNoUnconvertedDataDir(const std::filesystem::path& data_dir) {
+    std::error_code ec;
+    std::filesystem::directory_iterator it(data_dir, ec);
+    const std::filesystem::directory_iterator end;
+    for (; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().string();
+        if (!IsDataDirEntryName(name)) continue;
+        throw std::runtime_error(
+            "data directory " + data_dir.string() + " has no " +
+            std::string(kDataDirManifestFileName) + " but holds chunkdb data (found '" + name +
+            "'): it was written by an older chunkdb, and this build opens only the 2.0 "
+            "storage format; the directory is not changed");
+    }
+    if (ec) throw std::runtime_error("cannot list data directory " + data_dir.string() + ": " + ec.message());
+}
+
 std::filesystem::path StoreManifestPath(const std::filesystem::path& data_dir) {
     return data_dir / std::string(kStoreManifestFileName);
 }

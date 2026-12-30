@@ -2,6 +2,46 @@
 
 Managed members serve reads from a durable directory cut. With elections they choose a leader, change voting membership and bring a member that has fallen behind up to date. With [synchronous writes](#take-writes-with-a-quorum) the leader also takes application writes. Without them a member answers statements as a read-only server does, so BEGIN, WATCH, FLUSH WAL and BACKUP are refused too. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
 
+## Create a group
+
+One command turns a data directory into a group with this server as its only member. The directory can be new, in use on a standalone server, or restored from a [backup](backup-and-restore.md#back-up-a-replication-group). Stop a standalone server and its read-only servers first, and take a backup, because there is no way back except a backup and its restore.
+
+```sh
+(umask 077 && openssl rand -base64 32 > ./peer-secret)
+chunkdb_server --data-dir ./member-a --replication-create --replication-member a \
+  --replication-endpoint chunks://a.example:4242/ --replication-peer-secret-file ./peer-secret \
+  --listen-uri chunks://0.0.0.0:4242/ --tls-cert ./a.pem --tls-key ./a.key \
+  --admin-user admin --admin-password-file ./admin-password
+```
+
+The server gives the group a random ID, elects itself and takes writes. A group of one has one copy of the data, and `SHOW REPLICATION GROUP` reports `failures_tolerated` 0. The same command serves every later start and changes nothing then. The administrator is needed only for a directory without users.
+
+The first start enables the features `feature_activation`, `commit_groups`, `catalog_revision` and `table_lineage` where they are missing, and moves tables with the [shared durability log](../../storage-format/shared-durability-log.md) to native WAL. It first checks the directory and reads every table completely, and it refuses one with a feed slot, a follower table, a damaged table or a file that it cannot read. The directory then stays a standalone one, so correct the cause and start again. After that it reads all data twice more. Files at the top of the directory that chunkdb did not create, such as `lost+found` on a volume, are ignored. If the start is interrupted, run the same command again. Until the server logs `replication group created`, the directory can already be closed to a standalone server.
+
+The port is closed while the directory is converted. For large tables that takes as long as three complete reads, and an interrupted conversion reads the data again. So turn off a liveness check with a short limit for this start, or it stops the server again and again. A termination signal takes effect when the conversion is done.
+
+### Look for the group first
+
+With `--replication-peers` a server asks the listed servers before it creates a group. Use the same list, the same peer secret and the same CA on all of them. The list can include the server itself.
+
+```sh
+chunkdb_server --data-dir ./member-a --replication-create --replication-member a \
+  --replication-endpoint chunks://a.example:4242/ --replication-peers chunks://a.example:4242/,chunks://b.example:4242/ \
+  --replication-peer-secret-file ./peer-secret --replication-peer-ca-file ./group-ca.pem \
+  --listen-uri chunks://0.0.0.0:4242/ --tls-cert ./a.pem --tls-key ./a.key \
+  --admin-user admin --admin-password-file ./admin-password
+```
+
+- If a listed server is in a group, this one creates none. It stops with an error if its directory has tables. Without tables it goes on waiting, because a server cannot join a group over the network yet.
+- If a listed server does not answer, this one waits.
+- If a listed server without a group has seen one since its start, this one waits too. So a member that comes back without its volume makes no second group, as long as one listed server is still in the group or has seen it and was not restarted since. If that group is gone for good, restart the waiting servers.
+- If all of them answer and none has a group, one of those with `--replication-create` creates it: the one with tables, else the lowest member ID. Two servers with tables create nothing.
+- Without `--replication-create` a server without tables only waits.
+
+While a server waits, it takes the logins of the users in its directory, or of the first administrator if there are none. It answers `PING` and `SHOW REPLICATION GROUP` and refuses every other statement, `BACKUP` included, with `replication_fenced`. `reason` and `detail` say what it waits for. It asks the others every second, and less often while the answers stay the same, down to every 16 seconds. [All reasons](../../protocol/replication-group.md#a-server-without-a-group)
+
+`--replication-group` with the ID of an existing group protects a server from every other one. Such a server never creates a group.
+
 ## Bootstrap a group
 
 1. Start a standalone directory with at least one user who manages users. Enable `feature_activation` if the directory lacks it. If the directory contains tables, run `ENABLE FEATURE 'commit_groups'` to establish checked catalog ownership. Enable `catalog_revision` if the directory lacks it. Finish any pending recovery, run `FLUSH WAL`, and stop the writer and all independent read-only servers on the seed. Managed replication requires native WAL tables. Use `--no-shared-durability-log` when creating new `fsync-wal` tables for a seed, or convert existing shared-log tables on the stopped seed with `chunkdb_server --data-dir ./seed --print-replication-genesis --convert-shared-durability-log`. The conversion checkpoints the tables and preserves their durability modes and retained feed history. Rerun the same command if it is interrupted.
@@ -110,4 +150,4 @@ A member whose disk is slower than the writes holds up the group if the majority
 
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`. Managed servers report `state=bootstrap_required` or `state=bootstrapped`, the write and election fences and the voters, of which there are none before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. Compare `last_index`, `commit_index` and `applied_index` for lag. With synchronous writes the leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. The [metrics](metrics.md#replication-group) have the same values, with [dashboards, alerts and health checks](../../MONITORING.md). During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`, and one that looks for its group `state=waiting` with the `reason`. Managed servers report `state=bootstrap_required` or `state=bootstrapped`, the write and election fences and the voters, of which there are none before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. Compare `last_index`, `commit_index` and `applied_index` for lag. With synchronous writes the leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. The [metrics](metrics.md#replication-group) have the same values, with [dashboards, alerts and health checks](../../MONITORING.md). During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)
