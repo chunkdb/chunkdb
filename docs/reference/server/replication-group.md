@@ -104,7 +104,7 @@ Members need to reach each other in both directions, each with the CA that verif
 
 Keep every `chunkdb.replication.*` file with the data directory, also after an interrupted start. A missing or damaged one prevents the start. Check the directory of a stopped member with `chunkdb_verify` if the start reports damage. The member drops the part of its log that it no longer needs by itself.
 
-A learner or a member that has fallen too far behind copies the directory of the leader. The tables arrive in pieces of at most 1 MiB, each within 30 seconds. A copy that does not fit on the disk is refused. If a copy fails, the server logs the error, keeps the pieces that arrived and tries again after a pause of one second, which doubles up to one minute. A failure after the new files begin to replace the old ones stops the server with exit status 1. Restart it to finish.
+A learner or a member that has fallen too far behind copies the directory of the leader. The tables arrive in pieces of at most 1 MiB, each within 30 seconds. A copy that does not fit on the disk is refused. `copy` in `SHOW REPLICATION GROUP` says [how far it is](../../protocol/replication-group.md#progress-of-a-copy). If a copy fails, the server logs the error, keeps the pieces that arrived and tries again after a pause of one second, which doubles up to one minute. A failure after the new files begin to replace the old ones stops the server with exit status 1. Restart it to finish.
 
 ## Change voters
 

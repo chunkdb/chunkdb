@@ -148,8 +148,9 @@ void MoveTree(const Path& from, const Path& to) {
     SyncParentDirectory(to);
 }
 
-// Remove what the wanted tree lacks and return the bytes already staged.
-std::uint64_t KeepWantedNames(const ReplicationTreeRecords& records, const Path& tables) {
+// Remove what the wanted tree lacks and return the bytes already staged. `files` gets
+// the number of files in the tree.
+std::uint64_t KeepWantedNames(const ReplicationTreeRecords& records, const Path& tables, std::uint64_t* files) {
     const auto names = TreeNames(tables);
     std::vector<Path> extra;
     std::uint64_t staged = 0U;
@@ -160,6 +161,7 @@ std::uint64_t KeepWantedNames(const ReplicationTreeRecords& records, const Path&
     };
     ReplicationTreeReader reader(records);
     while (const auto record = reader.Next()) {
+        if (!record->directory) ++*files;
         while (next != names.end() && next->name < record->name) drop();
         if (next == names.end() || next->name != record->name) continue;
         if (next->directory != record->directory) {
@@ -188,10 +190,13 @@ struct WantedFile {
 class TreeStage {
   public:
     TreeStage(ReplicationTreeRecords records, Path tables, const ReplicationTreeSource& source,
-        const std::function<Path(std::string_view)>& local)
-        : records_(std::move(records)), tables_(std::move(tables)), source_(source), local_(local) {}
+        const std::function<Path(std::string_view)>& local, std::uint64_t files)
+        : records_(std::move(records)), tables_(std::move(tables)), source_(source), local_(local) {
+        progress_.total_files = files;
+    }
 
     void Fill() {
+        Report();
         ReplicationTreeReader reader(records_);
         while (const auto record = reader.Next()) {
             const auto path = TreeFile(tables_, record->name);
@@ -206,6 +211,15 @@ class TreeStage {
     }
 
   private:
+    void Report() const {
+        if (source_.report) source_.report(progress_);
+    }
+    void Finished(std::uint64_t bytes) {
+        progress_.bytes += bytes;
+        ++progress_.files;
+        Report();
+    }
+
     static void Create(const Path& path) {
         const Bytes empty;
         WriteAtomicTempFile(path, empty, /*durable_sync=*/false, /*enable_generic_failpoints=*/false);
@@ -226,6 +240,7 @@ class TreeStage {
                     // of its own and starts again if they do not fit.
                     Fetch();
                     run_bytes_ = file.size - file.start;
+                    progress_.bytes += held;
                     run_.push_back(std::move(file));
                     return Fetch(/*resumed=*/true) || CopyLocal(record, path);
                 }
@@ -233,6 +248,7 @@ class TreeStage {
                     // An earlier attempt may have stopped before its sync.
                     SyncFilePath(path);
                     Fetch();
+                    Finished(record.size);
                     return true;
                 }
             }
@@ -254,6 +270,7 @@ class TreeStage {
             return false;
         }
         Fetch();
+        Finished(record.size);
         return true;
     }
 
@@ -262,6 +279,7 @@ class TreeStage {
         if (record.size == 0U) {
             if (record.digest != crypto::Sha256Of({})) BadTree("table artifact checksum mismatch: " + record.name);
             SyncFilePath(path);
+            Finished(0U);
             return;
         }
         Queue(WantedFile{.path = path, .position = record.position, .size = record.size, .digest = record.digest});
@@ -300,17 +318,22 @@ class TreeStage {
                     file.start += count;
                     at += count;
                     run_bytes_ -= count;
+                    progress_.bytes += count;
+                    if (at == piece.size()) Report();
                     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_TREE_PIECE_ONCE");
                 }
             }
             if (file.hash.Finish() != file.digest) {
                 std::filesystem::remove(file.path);
                 if (!resumed) BadTree("table artifact checksum mismatch: " + file.path.string());
+                progress_.bytes -= file.size;
                 run_.clear();
                 return false;
             }
             SyncFilePath(file.path);
+            ++progress_.files;
         }
+        if (!run_.empty()) Report();
         run_.clear();
         run_bytes_ = 0U;
         return true;
@@ -322,6 +345,7 @@ class TreeStage {
     const std::function<Path(std::string_view)>& local_;
     std::vector<WantedFile> run_{};
     std::uint64_t run_bytes_ = 0;
+    ReplicationTreeProgress progress_{};
 };
 
 }  // namespace
@@ -486,6 +510,13 @@ void StageReplicationTree(const Path& root, const ReplicationTree& tree, const R
             // An earlier attempt may have stopped between the rename and its
             // sync. The log can commit to this tree next.
             SyncParentDirectory(target);
+            if (source.report) {
+                ReplicationTreeProgress complete{.bytes = tree.content_bytes};
+                ReplicationTreeReader reader(StagedReplicationRecords(root, tree));
+                while (const auto record = reader.Next()) complete.total_files += record->directory ? 0U : 1U;
+                complete.files = complete.total_files;
+                source.report(complete);
+            }
             return;
         } catch (const ReplicationTreeError& error) {
             LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "staged replication tables are damaged; staging them again",
@@ -515,11 +546,12 @@ void StageReplicationTree(const Path& root, const ReplicationTree& tree, const R
         }, true, true, nullptr, nullptr, false);
         if (!RecordsMatch(records)) BadTree("received table records differ from their digest");
     }
-    const auto staged = KeepWantedNames(records, tables);
+    std::uint64_t files = 0U;
+    const auto staged = KeepWantedNames(records, tables, &files);
     // The next inventory repeats the records on the same filesystem.
     const auto missing = tree.content_bytes - staged;
     RequireSpace(unfinished, std::max(missing, missing + tree.record_bytes));
-    TreeStage(records, tables, source, local).Fill();
+    TreeStage(records, tables, source, local, files).Fill();
     CheckReplicationTree(records, tables, ReplicationTreeCheck::kMetadata);
     const auto names = TreeNames(tables);
     for (auto it = names.rbegin(); it != names.rend(); ++it)

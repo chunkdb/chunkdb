@@ -72,6 +72,24 @@ struct ElectionDirectory {
 // term and its own vote first. Then the connection ends.
 inline constexpr std::chrono::milliseconds kReplicationAnswerTime = 10 * kReplicationHeartbeat;
 
+// How far a member is with its copy of the leader's directory.
+struct ElectionCopy {
+    // `waiting`: it needs a copy and no try is running. `preparing`: the leader makes
+    // the private copy that it will serve. `copying`: the tables arrive. `installing`:
+    // all of them are here, and the member checks them and switches to them.
+    std::string state{"waiting"};
+    // Of the present try, or of the last one while it waits.
+    std::uint64_t bytes = 0;
+    std::uint64_t files = 0;
+    // Nothing until the leader has said it.
+    std::optional<std::uint64_t> total_bytes{};
+    std::optional<std::uint64_t> total_files{};
+    // Tries that failed since the member began to need this copy.
+    std::uint64_t failed_tries = 0;
+    // Since the last bytes that arrived or were found on the own disk.
+    std::chrono::milliseconds idle{0};
+};
+
 struct ElectionReply {
     std::uint64_t term = 0;
     bool accepted = false;
@@ -79,6 +97,8 @@ struct ElectionReply {
     crypto::Sha256Digest prefix{};
     // The last entry that the tables of the receiver have. Of an append only.
     std::uint64_t applied = 0;
+    // Of an append only, and only while the receiver needs a copy.
+    std::optional<ElectionCopy> copy{};
 };
 
 // What the program of a member can store, as its greeting says.
@@ -101,6 +121,9 @@ struct ElectionPeerStatus {
     // What it said last. A new leader forgets that of a member that is away, because it
     // can come back with another program.
     MemberVersions versions{};
+    // What it said last, with the time since then in `idle`. Nothing if it takes no copy
+    // or has not said so to this leader.
+    std::optional<ElectionCopy> copy{};
 };
 
 // A change of the members that is not complete.
@@ -166,6 +189,8 @@ struct ElectionStatus {
     std::uint64_t leader_changes = 0;
     // This member needs a copy of the leader's directory.
     bool wants_directory = false;
+    // How far that copy is, until the member has switched to it.
+    std::optional<ElectionCopy> copy{};
 };
 
 struct ElectionPeer {
@@ -423,6 +448,12 @@ class ReplicationElection {
     // since its start, or nothing. That leader had committed an entry of its own term,
     // so nothing that a group acknowledged before is above it.
     [[nodiscard]] std::optional<std::uint64_t> CatchUpTarget();
+    // What the thread that takes a copy tells about it: the leader still makes its own
+    // one, a try failed, or a part of the tables is here. The rest is known from
+    // InstallDirectory and FinishInstall.
+    void NoteCopyPreparing();
+    void NoteCopyFailed();
+    void NoteCopied(const ReplicationTreeProgress& progress);
     // The members and the prefix digest at an entry of its term that the tables of
     // this leader have. Nothing if it does not lead any more.
     [[nodiscard]] std::optional<DirectoryLogSnapshot> CutAt(DirectoryLogPosition position) const;
@@ -497,6 +528,10 @@ class ReplicationElection {
     void Fence() noexcept;
 
   private:
+    // Receive without the report of a copy.
+    [[nodiscard]] ElectionReply Answer(const MemberIdentity& peer, std::string_view instance_id,
+        const ElectionRequest& request);
+
     struct State;
     std::unique_ptr<State> state_;
 };

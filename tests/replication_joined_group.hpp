@@ -423,7 +423,8 @@ class JoinedGroup {
         }
         member.catalog->InstallElectionDirectory(wanted, *snapshot,
             [&](const ReplicationTree& tree, const TableNamespace& names) {
-                StageTreeFromPeer(Root(label), query, tree, names);
+                StageTreeFromPeer(Root(label), query, tree, names,
+                    [&](const ReplicationTreeProgress& progress) { member.Election().NoteCopied(progress); });
             });
     }
 

@@ -109,10 +109,22 @@ enum class ReplicationTreeCheck { kMetadata, kContents };
 void CheckReplicationTree(const ReplicationTreeRecords& records, const std::filesystem::path& tables,
     ReplicationTreeCheck check);
 
-// Both return exactly `limit` bytes, or throw.
+// How much of a tree is in private storage and checked. Bytes that an earlier attempt
+// left or that a local file has count as soon as they are found to fit. A file whose
+// bytes prove wrong at its end counts no more, so the numbers can fall.
+struct ReplicationTreeProgress {
+    std::uint64_t bytes = 0;
+    std::uint64_t files = 0;
+    std::uint64_t total_files = 0;
+};
+using ReplicationTreeReport = std::function<void(const ReplicationTreeProgress&)>;
+
+// The first two return exactly `limit` bytes, or throw. `report`, if any, learns of
+// every piece.
 struct ReplicationTreeSource {
     std::function<std::vector<std::uint8_t>(std::uint64_t offset, std::size_t limit)> records{};
     std::function<std::vector<std::uint8_t>(std::uint64_t position, std::uint64_t offset, std::size_t limit)> content{};
+    ReplicationTreeReport report{};
 };
 
 // Makes `tree` complete in the member's private storage or throws. It also

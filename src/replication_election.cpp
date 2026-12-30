@@ -75,6 +75,9 @@ struct Peer {
     // The last entry that its tables have, as it reported.
     std::uint64_t applied = 0;
     MemberVersions versions{};
+    // How far its copy is, as it said with its last receipt, and when that was.
+    std::optional<ElectionCopy> copy{};
+    Time copy_heard{};
     // It granted its vote in the running election.
     bool voted = false;
     // It answered in this round of heartbeats.
@@ -258,6 +261,11 @@ struct ReplicationElection::State {
     // The leader's last offer that appends alone cannot satisfy.
     std::optional<ElectionDirectory> wanted{};
     bool installing = false;
+    // The copy that this member needs or takes. `moved` is the time of its last bytes,
+    // or of the first moment when it was needed.
+    ElectionCopy copy{};
+    Time copy_moved{};
+    bool copy_running = false;
     // See CatchUpTarget.
     std::optional<std::uint64_t> catch_up_target{};
 
@@ -878,7 +886,7 @@ struct ReplicationElection::State {
     void Want(const ElectionRequest& request) {
         const auto position = request.previous;
         const DirectoryLogSnapshot base{.entry = {position, *request.snapshot}, .prefix = request.prefix};
-        if (CheckBase(base, request.commit)) wanted = ElectionDirectory{leader, Hard().term, position};
+        if (CheckBase(base, request.commit)) Need(ElectionDirectory{leader, Hard().term, position});
     }
 
     // The same for a member that has no directory of the group yet. The copy must
@@ -888,7 +896,24 @@ struct ReplicationElection::State {
     void WantFirst(const ElectionRequest& request) {
         if (request.commit < membership.admitted) return;
         if (wanted && wanted->leader == leader && wanted->term == Hard().term) return;
-        wanted = ElectionDirectory{leader, Hard().term, {request.term, request.commit}};
+        Need(ElectionDirectory{leader, Hard().term, {request.term, request.commit}});
+    }
+
+    void Need(const ElectionDirectory& directory) {
+        if (!copy_running && !WantsDirectory()) {
+            copy = {};
+            copy_moved = now();
+        }
+        wanted = directory;
+    }
+    static std::chrono::milliseconds Between(Time then, Time later) {
+        return std::max(std::chrono::duration_cast<std::chrono::milliseconds>(later - then), std::chrono::milliseconds(0));
+    }
+    std::optional<ElectionCopy> Copying() const {
+        if (!enabled || (!copy_running && !WantsDirectory())) return std::nullopt;
+        auto report = copy;
+        report.idle = Between(copy_moved, now());
+        return report;
     }
 
     // How many of these entries fit into the backlog of the applying thread.
@@ -1141,6 +1166,7 @@ struct ReplicationElection::State {
             peer->stalled = peer->in_flight = peer->empty = peer->held = false;
             peer->fresh = true;
             peer->steady.reset();
+            peer->copy.reset();
             // One that is away can return with another program.
             if (peer->instance.empty()) peer->versions = {};
         }
@@ -1377,6 +1403,7 @@ void ReplicationElection::FinishInstall() {
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     s.installing = false;
+    s.copy_running = false;
     s.ResetDeadline();
 }
 
@@ -1434,7 +1461,23 @@ void ReplicationElection::InstallDirectory(const ElectionDirectory& source, cons
         inventory = s.log.inventory_digest();
         const std::array<crypto::Sha256Digest, 1U> keep{snapshot.tree.digest};
         PruneReplicationTrees(s.root, keep, /*reuse=*/true);
+        s.copy.state = "copying";
+        s.copy.bytes = s.copy.files = 0U;
+        s.copy.total_bytes = snapshot.tree.content_bytes;
+        s.copy.total_files.reset();
+        s.copy_running = true;
     }
+    // Declared before every lock below, so it takes the mutex after they are gone.
+    struct Try {
+        State& s;
+        bool complete = false;
+        ~Try() {
+            if (complete) return;
+            const std::lock_guard end(s.mutex);
+            s.copy.state = "waiting";
+            s.copy_running = false;
+        }
+    } attempt{s};
     // The switch needs the inventory after the tables have closed, and only another
     // installation replaces it. So a damaged one is refused before the transfer, and
     // again after it, because that can take long.
@@ -1455,6 +1498,7 @@ void ReplicationElection::InstallDirectory(const ElectionDirectory& source, cons
         s.installing = false;
         s.ResetDeadline();
     };
+    s.copy.state = "installing";
     lock.unlock();
     try {
         pause();
@@ -1478,8 +1522,33 @@ void ReplicationElection::InstallDirectory(const ElectionDirectory& source, cons
         InstallElectionDirectory(s.root, s.manifest, s.log, snapshot);
         s.Rebase(record);
     });
+    attempt.complete = true;
     s.ResetDeadline();
     s.changed.notify_all();
+}
+
+void ReplicationElection::NoteCopyPreparing() {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    s.copy.state = "preparing";
+}
+
+void ReplicationElection::NoteCopyFailed() {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    s.copy.state = "waiting";
+    ++s.copy.failed_tries;
+}
+
+void ReplicationElection::NoteCopied(const ReplicationTreeProgress& progress) {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    // The first report of a try has no bytes. It alone is no movement, or a try that
+    // fails again and again would look like one that goes on.
+    if (progress.bytes > s.copy.bytes || progress.files > s.copy.files) s.copy_moved = s.now();
+    s.copy.bytes = progress.bytes;
+    s.copy.files = progress.files;
+    s.copy.total_files = progress.total_files;
 }
 
 ElectionStatus ReplicationElection::Status() const {
@@ -1511,6 +1580,7 @@ ElectionStatus ReplicationElection::Status() const {
     if (!s.enabled) return status;
     status.durable = s.log.durable();
     status.applied_durable = s.log.applied();
+    status.copy = s.Copying();
     if (s.role != Role::kLeader) return status;
     for (const auto& [identity, peer] : s.peers) {
         const auto* const member = s.Known(identity);
@@ -1523,6 +1593,10 @@ ElectionStatus ReplicationElection::Status() const {
         entry.applied = peer->applied;
         entry.needs_snapshot = peer->empty || peer->probe < s.boundaries.front().position.index;
         entry.versions = peer->versions;
+        if (peer->copy) {
+            entry.copy = peer->copy;
+            entry.copy->idle += State::Between(peer->copy_heard, s.now());
+        }
     }
     std::ranges::sort(status.peers, [](const auto& first, const auto& second) {
         return std::tie(first.member, first.identity) < std::tie(second.member, second.identity);
@@ -1573,6 +1647,8 @@ void ReplicationElection::SetPeerInstance(const MemberIdentity& identity, std::s
     // A closed connection says nothing about the member's program.
     if (!instance_id.empty()) peer.versions = versions;
     if (peer.instance != instance_id) {
+        // Another run of the member begins its copy anew.
+        if (!instance_id.empty()) peer.copy.reset();
         peer.instance = std::move(instance_id);
         ++peer.sequence;
         peer.matched = peer.confirmed = peer.announced = 0;
@@ -1765,6 +1841,16 @@ std::optional<ElectionRequest> ReplicationElection::Request(const MemberIdentity
 
 ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::string_view instance_id,
     const ElectionRequest& request) {
+    auto reply = Answer(sender, instance_id, request);
+    if (request.vote) return reply;
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    reply.copy = s.Copying();
+    return reply;
+}
+
+ElectionReply ReplicationElection::Answer(const MemberIdentity& sender, std::string_view instance_id,
+    const ElectionRequest& request) {
     auto& s = *state_;
     std::unique_lock lock(s.mutex);
     if (!request.vote) s.WaitForLog(lock);
@@ -1910,6 +1996,8 @@ void ReplicationElection::Observe(const MemberIdentity& identity, const Election
     }
     if (s.role != Role::kLeader) return;
     peer.applied = reply.applied;
+    peer.copy = reply.copy;
+    peer.copy_heard = s.now();
     // Every other member has at least the entry of its first copy.
     const auto* const member = s.Known(identity);
     peer.empty = !reply.accepted && reply.index == 0U && member->admitted > 1U;

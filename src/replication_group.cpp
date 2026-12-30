@@ -31,6 +31,7 @@
 #include "replication_indexes.hpp"
 #include "replication_log_segments.hpp"
 #include "replication_metrics.hpp"
+#include "replication_transfer.hpp"
 #include "replication_tree.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
@@ -922,8 +923,10 @@ std::string HandleReplicationRpc(ReplicationElection& election, const MemberReco
             request.entries = ReplicationLogSegments::DecodeBatch({raw.begin(), raw.end()}, rpc.previous_index);
     }
     const auto result = election.Receive(sender.identity, rpc.instance, request);
+    std::string copy;
+    const auto copy_fields = result.copy ? AppendCopyFields(copy, *result.copy) : 0U;
     std::string reply;
-    Protocol::AppendMapHeader(reply, rpc.vote ? 4U : 5U);
+    Protocol::AppendMapHeader(reply, rpc.vote ? 4U : 5U + copy_fields);
     Protocol::AppendBulk(reply, "term");
     Protocol::AppendInteger(reply, result.term);
     Protocol::AppendBulk(reply, rpc.vote ? "granted" : rpc.transfer ? "accepted" : "matched");
@@ -935,6 +938,7 @@ std::string HandleReplicationRpc(ReplicationElection& election, const MemberReco
     if (!rpc.vote) {
         Protocol::AppendBulk(reply, "applied");
         Protocol::AppendInteger(reply, result.applied);
+        reply += copy;
     }
     return reply;
 }
@@ -983,6 +987,12 @@ class ReplyMap {
         if (value) Protocol::AppendInteger(body_, *value);
         else Protocol::AppendNull(body_);
     }
+    // NULL without a map.
+    void Map(std::string_view key, const ReplyMap* map) {
+        Key(key);
+        if (map != nullptr) map->AppendTo(body_);
+        else Protocol::AppendNull(body_);
+    }
     void Array(std::string_view key, const std::vector<ReplyMap>& items) {
         Key(key);
         Protocol::AppendArrayHeader(body_, items.size());
@@ -1029,6 +1039,22 @@ std::vector<ReplyMap> MemberMaps(const GroupMembers& group, const Selects& selec
         if (learners) map.Flag("wants_vote", member->wants_vote);
     }
     return maps;
+}
+
+void AddCopy(ReplyMap& map, const std::optional<ElectionCopy>& copy) {
+    if (!copy) {
+        map.Map("copy", nullptr);
+        return;
+    }
+    ReplyMap fields;
+    fields.Text("state", copy->state);
+    fields.Number("bytes", copy->bytes);
+    fields.Known("total_bytes", copy->total_bytes);
+    fields.Number("files", copy->files);
+    fields.Known("total_files", copy->total_files);
+    fields.Number("failed_tries", copy->failed_tries);
+    fields.Number("idle_ms", static_cast<std::uint64_t>(copy->idle.count()));
+    map.Map("copy", &fields);
 }
 
 std::vector<ReplyMap> ChangeMaps(const std::vector<ElectionChange>& changes) {
@@ -1090,6 +1116,7 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
         map.Number("applied_index", view.applied);
         map.Number("durable_index", status.durable);
         map.Number("applied_durable_index", status.applied_durable);
+        AddCopy(map, status.copy);
         std::vector<ReplyMap> progress;
         for (const auto& peer : status.peers) {
             auto& entry = progress.emplace_back();
@@ -1102,6 +1129,7 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
             const bool known = peer.versions.entry_version != 0U;
             entry.Known("entry_version", known ? std::optional(peer.versions.entry_version) : std::nullopt);
             entry.Known("known_features", known ? std::optional(peer.versions.known_features) : std::nullopt);
+            AddCopy(entry, peer.copy);
         }
         map.Array("progress", progress);
         if (status.failures_tolerated) map.Number("failures_tolerated", *status.failures_tolerated);
