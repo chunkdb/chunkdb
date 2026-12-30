@@ -368,7 +368,7 @@ void RecordRules() {
         records.cluster->extensions.push_back({2U, {}});
     });
     refused("marked as unknown", [](auto& records) {
-        records.unknown.emplace(std::pair(std::uint16_t{6U}, Bytes{}), Bytes{});
+        records.unknown.emplace(std::pair(std::uint16_t{6U}, TextKey("eu")), Bytes{});
     });
 
     refused("more than 512 open changes", [](auto& records) {
