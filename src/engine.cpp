@@ -1611,6 +1611,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         {"block_value_lookup"},
         {"channel_binding", 9},
         {"connection_controls", 7},
+        {"explain"},
         {"failover"},
         {"feed_progress", 3},
         {"feed_transactions"},

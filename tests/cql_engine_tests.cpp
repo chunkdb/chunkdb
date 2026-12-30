@@ -363,6 +363,7 @@ void TestHello() {
         "area_copy",
         "area_writes",
         "block_value_lookup",
+        "explain",
         "failover",
         "feed_transactions",
         "read_positions",

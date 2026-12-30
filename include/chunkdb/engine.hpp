@@ -775,9 +775,10 @@ class CommandEngine {
         TxnOverlayCharge& charge);
     [[nodiscard]] const ChunkState* TxnAreaOverlay(SessionTxnTable& table, ChunkStore& store, ChunkCoord coord,
         std::optional<ChunkState>& scratch, TxnOverlayCharge& charge);
+    // With `explain`, the line of an EXPLAIN, reports the plan and reads nothing.
     [[nodiscard]] std::string GetBlocksByValue(SessionState& session, const cql::GetBlockValues& get,
         std::span<const std::optional<std::string>> parameters,
-        const std::function<void(std::size_t)>* reserve_reply);
+        const std::function<void(std::size_t)>* reserve_reply, std::optional<std::string_view> explain);
     // Read the private view without publishing a dependency.
     [[nodiscard]] BlockReadMetadata TxnGetBlock(const SessionTxnTable& table, ChunkStore& store, TxnBlockKey key);
     // GET BLOCK prepares its reply from the pending observation before the decision.

@@ -12,6 +12,7 @@ The `features` array of the HELLO reply lists these names. Look a name up by val
 | `block_value_lookup` | [Block lookups by value](secondary-indexes.md#block-lookups-by-value) |
 | `channel_binding` | [Logins bound to their TLS connection](transport-and-greeting.md) |
 | `connection_controls` | [SHOW CONNECTIONS, CANCEL and KILL CONNECTION](session-controls.md) |
+| `explain` | [EXPLAIN](secondary-indexes.md#explain) |
 | `failover` | [PROMOTE TABLE and replication roles](manual-promotion.md) |
 | `feed_progress` | [`progress` pushes](watch-and-durable-slots.md) |
 | `feed_transactions` | [`txn` and `txn_tables` in pushes](watch-and-durable-slots.md) |
