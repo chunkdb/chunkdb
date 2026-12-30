@@ -1511,7 +1511,7 @@ void TestSynchronousWrites(const std::string& binary) {
         while (connect(leader())->Command(line).value != "OK") assert(std::chrono::steady_clock::now() < until);
     };
     const auto verifier = [](const std::string& password) {
-        return scram::FormatVerifier(scram::MakeVerifier(password, crypto::RandomBytes(16U), scram::kMinIterations));
+        return scram::FormatVerifier(test::PrepareLoginVerifier(password, crypto::RandomBytes(16U), scram::kMinIterations));
     };
     change("CREATE USER IF NOT EXISTS app VERIFIER '" + verifier("first") + "'");
     change("GRANT READ ON t TO app");
