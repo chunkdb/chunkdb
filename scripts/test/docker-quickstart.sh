@@ -474,8 +474,9 @@ run_checked docker logs "$container"
 if (($(grep -oF 'Generated password: ' "$run_out" | wc -l) != 1)); then
   fail "restart generated a new bootstrap password"
 fi
-run_checked docker exec "$container" id -u
-if [[ "$(trim "$(<"$run_out")")" == 0 ]]; then
-  fail "container runs as root"
+# Volumes and Kubernetes depend on these numbers.
+run_checked docker exec "$container" sh -c 'echo "$(id -u):$(id -g)"'
+if [[ "$(trim "$(<"$run_out")")" != 999:999 ]]; then
+  fail "container does not run as 999:999"
 fi
 passed+=("single bootstrap password and non-root runtime")
