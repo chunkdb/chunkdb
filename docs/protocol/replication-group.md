@@ -91,7 +91,7 @@ A server with the state `waiting` or `joining`, or with the role `joining`, does
 ```
 
 - The code is that of every failed login, so a client that does not know the reason treats it as one. The password can be right, so go on with the next member and do not ask for another password.
-- A name that the server does not have can fail as often as it likes, and no source address is banned. After `--auth-ban-failures` failures under one name that it has, the server takes no login under that name from that address for `--auth-ban-ms`, also not with the right password. The reply stays the same, because another one would tell which names exist. The audit log has the reason `banned`.
+- A name that the server does not have can fail as often as it likes, and no source address is banned. After `--auth-ban-failures` failures from one address under names that the server has, all of them together, it takes no login under any of these names from that address for `--auth-ban-ms`, also not with the right password. The reply stays the same, because another one would tell which names exist. The audit log has the reason `banned`.
 - The limit of failures for one connection holds for all names. A login that began before the first copy was complete ends in the same way. These failures count for nothing once the server has the users of the group.
 
 The login of a member is no login of a user and keeps its own replies and its ban.

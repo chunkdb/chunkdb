@@ -50,7 +50,7 @@ A failure adds `error_code`. A failed login also adds `reason`:
 |---|---|
 | `wrong_password` | The password proof is wrong. |
 | `unknown_user` | No user has that name. |
-| `banned` | The source address is banned, or the name for that address on a server [without the users of its group](../protocol/replication-group.md#logins-before-the-first-copy). |
+| `banned` | The source address is banned, or banned for the names that the server has, on a server [without the users of its group](../protocol/replication-group.md#logins-before-the-first-copy). |
 | `no_user` | HELLO names no user. |
 | `invalid_user_name` | The user field is not a valid name. |
 | `invalid_login` | The login line, its options or its frames are invalid, or a member of a replication group dials a server that is in no group or cannot read its peer secret. |

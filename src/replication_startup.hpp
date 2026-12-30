@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -251,8 +252,11 @@ using FirstAdministrator = std::pair<std::string, scram::Verifier>;
 // Turns a directory without a server, empty or not, into a group of itself. It
 // opens it as a standalone one for the first administrator and the features that a
 // group needs, and then seals it. The next call goes on after a crash.
-// `converting` is that of SealReplicationGroup.
+// `converting` is that of SealReplicationGroup. `users_secret` goes into a new users
+// file. A server that has shown salts already gives the one behind them, or the first
+// administrator would be the only name that keeps its salt. Otherwise it is random.
 void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstAdministrator>& administrator,
-    const ReplicationStartupRequest& request, const std::function<void()>& converting = {});
+    const ReplicationStartupRequest& request, const std::function<void()>& converting = {},
+    const std::optional<std::array<std::uint8_t, 32>>& users_secret = std::nullopt);
 
 }  // namespace chunkdb

@@ -1004,8 +1004,8 @@ std::string CommandEngine::AuthFailureKey(
     const SessionState& session, std::string_view user, bool known, bool early) const {
     if (session.remote_address.empty() || config_.max_auth_failures_per_ip == 0) return {};
     auto key = SourceAddressKey(session.remote_address);
-    // No address has a space.
-    if (early) key.append(" ").append(known ? user : std::string_view{});
+    // No address has a space, and no user has this name of a member.
+    if (early) key.append(" ").append(user == cql::kPeerLogin ? user : known ? "users" : "others");
     return key;
 }
 

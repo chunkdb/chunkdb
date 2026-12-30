@@ -747,7 +747,7 @@ void LoginsBeforeTheCopyAreNoFailures() {
     for (unsigned int i = 0U; i < 5U; ++i) Expect(attempt("admin", "secret"), early);
     assert(attempt("helper", "secret").starts_with('%') && banned() == 0U);
     // Two guesses for the name that is there. Then even the right password gets the reply
-    // of every other name, only from that address and only for that name.
+    // of every other name, only from that address.
     for (unsigned int i = 0U; i < 2U; ++i) Expect(attempt("helper", std::nullopt), early);
     Expect(attempt("helper", "secret"), early);
     Expect(attempt("helper", std::nullopt), early);

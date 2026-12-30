@@ -683,9 +683,9 @@ class CommandEngine {
     [[nodiscard]] bool WithoutGroupUsers() const noexcept;
     // What the failures of a login count for: its source address, or nothing if that
     // has no limit. `early`: the login began on a server without the users of its
-    // group. It then counts for its name there and never for the address, so it keeps
-    // nobody out later. Names that this server does not have share one count that
-    // limits nothing.
+    // group. The names that this server has then share one count for the address, which
+    // limits guesses as elsewhere, but only there, so it keeps nobody out later. All
+    // other names share a count that limits nothing, so that they take the same time.
     [[nodiscard]] std::string AuthFailureKey(const SessionState& session, std::string_view user, bool known, bool early) const;
     // The end of the ban, if there is one now.
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> AuthBan(const std::string& failure_key);
