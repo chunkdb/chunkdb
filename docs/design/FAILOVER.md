@@ -6,8 +6,8 @@ The server replicates tables asynchronously, promotes a follower table by hand, 
 | --- | --- |
 | Table replication with [WATCH REPLICATION](REPLICATION_FEED.md) and [APPLY](REPLICATION_APPLY.md) | Works on standalone servers |
 | `PROMOTE TABLE` | Works on standalone servers |
-| [Managed groups](../reference/server/replication-group.md): bootstrap, directory log, directory transfer, elections, membership | Works |
-| [Application writes with a quorum](#synchronous-writes) | Works with `--replication-sync-writes on`. Without it every member refuses them. |
+| [Managed groups](../reference/server/replication-group.md): creation, bootstrap, directory log, directory transfer, elections, membership | Works |
+| [Application writes with a quorum](#synchronous-writes) | Works in a group from `--replication-create`, and with `--replication-sync-writes on` in a bootstrapped one. Without either every member refuses them. |
 | `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, users and grants in such a group | Works |
 | Renames, indexes, slots, migrations and features in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
 
@@ -41,9 +41,16 @@ Go, JS and the CLI support ordered endpoint lists, authenticated HELLO and table
 
 [Operating a group](../reference/server/replication-group.md) gives the steps, [the protocol](../protocol/replication-group.md) the statements, and [the storage format](../storage-format/replication-membership.md) the files.
 
+### Creation
+
+`--replication-create` makes a group of one from a stopped directory. The group ID and the member identity are random, so two directories never make the same group, also not from one backup. The directory then has the same files as a bootstrapped one, with elections and synchronous writes from the start.
+With a peer list a server first asks every listed one, because a second group beside the first would split the data. It creates only if all of them answer without a group and agree on the list. The answers name one creator: a server with tables, then the lower member ID.
+An answer can be older than a restart of its server with other flags. So the creator first tells everyone that it creates, and then asks all of them once more. Of two servers that both do this, at least one sees the other and steps back.
+A creator that stops before its decision is durable asks again at the next start. After the decision it is a member and asks nobody. Meanwhile the others get no answer from it and wait.
+
 ### Bootstrap
 
-All members start from byte-identical copies of one stopped directory. The genesis digest covers that copy.
+All members of a bootstrapped group start from byte-identical copies of one stopped directory. The genesis digest covers that copy.
 The first start stores the digest, the group ID, the local member ID and the roster in a synced decision before it publishes the membership. The directory then has the feature `quorum_failover` and never serves standalone writes again.
 A roster entry binds a member ID to an endpoint. The roster is the list of members before the first election. From then on every election record in the log names all members with their identities and endpoints, and the newest one counts. No statement adds a member yet, so a learner that joins later must already be in the roster.
 An interrupted bootstrap keeps the directory fenced and resumes from its decision.
@@ -65,7 +72,7 @@ A snapshot names the tables by a digest. The files travel separately in pieces o
 
 ### Elections
 
-- A leader sends a heartbeat every 200 ms. Each voter waits a random time between 5 and 10 heartbeats before it campaigns.
+- A leader sends a heartbeat every 200 ms. Each voter waits a random time between 5 and 10 heartbeats before it campaigns. The only voter of a group campaigns at once.
 - A member syncs a new term, and its vote, before it answers. It votes once in a term.
 - A vote goes only to a candidate whose durable log is at least as new, by the term of the last entry and then the index.
 - A candidate needs a majority of its configuration. During a membership change it needs a majority of the old and of the new voters.

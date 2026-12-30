@@ -66,6 +66,7 @@
 #include "returning.hpp"
 #include "statement_control.hpp"
 #include "replication_push.hpp"
+#include "replication_startup.hpp"
 #include "replication_group.hpp"
 #include "replication_election.hpp"
 #include "replication_members.hpp"
@@ -1468,6 +1469,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::AlterReplicationGroup>(statement) ||
            std::holds_alternative<cql::ReplicationRpc>(statement) ||
            std::holds_alternative<cql::ReplicationHello>(statement) ||
+           std::holds_alternative<cql::ReplicationProbe>(statement) ||
            std::holds_alternative<cql::ReplicationFetch>(statement) ||
            std::holds_alternative<cql::ShowAppliedCatalog>(statement) ||
            std::holds_alternative<cql::ReloadTls>(statement) || std::holds_alternative<cql::Ping>(statement) ||
@@ -1478,7 +1480,20 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 // What a connection between members of a replication group runs.
 [[nodiscard]] bool PeerStatement(const cql::Statement& statement) {
     return std::holds_alternative<cql::Ping>(statement) || std::holds_alternative<cql::ReplicationHello>(statement) ||
+           std::holds_alternative<cql::ReplicationProbe>(statement) ||
            std::holds_alternative<cql::ReplicationRpc>(statement) || std::holds_alternative<cql::ReplicationFetch>(statement);
+}
+
+// What a server runs that has no replication group yet. Its catalog is an empty
+// stand-in, so nothing may read, change or back up that.
+[[nodiscard]] bool WaitingStatement(const cql::Statement& statement) {
+    return std::holds_alternative<cql::Ping>(statement) || std::holds_alternative<cql::ReplicationProbe>(statement) ||
+           std::holds_alternative<cql::ShowReplicationGroup>(statement);
+}
+
+[[nodiscard]] std::string RefusedWhileWaiting() {
+    return Protocol::Error("INVALID_ARGUMENT", "this server has no replication group yet; SHOW REPLICATION GROUP says "
+        "what it waits for", {{"reason", "replication_fenced"}});
 }
 
 [[nodiscard]] std::string ReservedForPeers() {
@@ -1963,6 +1978,7 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             },
             [&](const cql::ReplicationRpc& rpc) { info.verb = rpc.vote ? "REPLICATION VOTE" : "REPLICATION APPEND"; },
             [&](const cql::ReplicationHello&) { info.verb = "REPLICATION HELLO"; info.audit_event = "replication_hello"; },
+            [&](const cql::ReplicationProbe&) { info.verb = "REPLICATION PROBE"; },
             [&](const cql::ReplicationFetch&) { info.verb = "REPLICATION FETCH"; },
             [&](const cql::ShowAppliedCatalog&) { info.verb = "SHOW APPLIED CATALOG"; },
             [&](const cql::ShowConnections&) { info.verb = "SHOW CONNECTIONS"; },
@@ -2435,6 +2451,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
         return request;
     }
     if (PeerConnection(session) && !PeerStatement(parsed.statement)) return reject(ReservedForPeers());
+    if (config_.waiting && !WaitingStatement(parsed.statement)) return reject(RefusedWhileWaiting());
     // The table as it is now: the one the session last used may have been
     // dropped and created again with other columns or chunk sizes.
     // A table the user has no right on reads as one that does not exist. The
@@ -2715,6 +2732,7 @@ std::string CommandEngine::ExecuteStatement(
                     std::to_string(parameters.size()));
         }
         if (PeerConnection(session) && !PeerStatement(parsed.statement)) return ReservedForPeers();
+        if (config_.waiting && !WaitingStatement(parsed.statement)) return RefusedWhileWaiting();
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
             if (!AvailableReadOnly(parsed.statement)) {
                 if (const auto* group = catalog_->replication_group()) {
@@ -5034,7 +5052,26 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireMonitor(session);
                     std::string reply;
-                    AppendReplicationGroup(reply, catalog_->replication_group(), ReplicationGroupReply::kShow);
+                    if (config_.waiting) config_.waiting->AppendStatus(reply);
+                    else AppendReplicationGroup(reply, catalog_->replication_group(), ReplicationGroupReply::kShow);
+                    return reply;
+                },
+                [&](const cql::ReplicationProbe&) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!session.peer_login)
+                        return Protocol::Error("AUTH_FAILED", "a probe requires a login with the peer secret",
+                            {{"reason", "peer_required"}});
+                    std::string reply;
+                    if (config_.waiting) {
+                        config_.waiting->AppendProbe(reply);
+                        return reply;
+                    }
+                    const auto* group = catalog_->replication_group();
+                    const auto directory = ReadDataDirManifest(catalog_->data_dir());
+                    if (!group || !group->membership || !directory)
+                        return Protocol::Error("INVALID_ARGUMENT", "this server is in no replication group",
+                            {{"reason", "replication_fenced"}});
+                    AppendReplicationProbe(reply, *group, directory->features.incompat);
                     return reply;
                 },
                 [&](const cql::AlterReplicationGroup& change) {

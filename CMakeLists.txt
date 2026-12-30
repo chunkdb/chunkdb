@@ -219,6 +219,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/replication_members.cpp
     src/replication_peer_secret.cpp
     src/replication_snapshot.cpp
+    src/replication_startup.cpp
     src/replication_tree.cpp
     src/replication_transfer.cpp
 )
@@ -937,6 +938,13 @@ if(CHUNKDB_BUILD_TESTS)
     add_test(NAME replication_peers COMMAND chunkdb_replication_peers_test)
     set_tests_properties(replication_peers PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_startup_test tests/replication_startup_tests.cpp)
+    target_link_libraries(chunkdb_replication_startup_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_startup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_startup COMMAND chunkdb_replication_startup_test)
+    chunkdb_add_crash_test(replication_startup_crash chunkdb_replication_startup_test --crash)
+    set_tests_properties(replication_startup replication_startup_crash PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
     target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_writes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1068,6 +1076,9 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_writes_process COMMAND chunkdb_server_process_test --replication-sync-writes
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_writes_process PROPERTIES TIMEOUT 180)
+            add_test(NAME replication_create_process COMMAND chunkdb_server_process_test --replication-create
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_create_process PROPERTIES TIMEOUT 240)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1724,6 +1735,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_members_test
         chunkdb_replication_member_list_test
         chunkdb_replication_peers_test
+        chunkdb_replication_startup_test
         chunkdb_replication_writes_test
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
@@ -1890,6 +1902,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_members
         replication_member_list
         replication_peers
+        replication_startup
         replication_writes
         replication_changes
         replication_backup

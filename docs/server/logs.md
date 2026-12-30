@@ -6,6 +6,7 @@ The server writes a log to standard output and, with `--audit-log`, an audit log
 
 The server log goes to standard output. `--log-level` sets the lowest level written.
 The INFO line `ready to accept connections` is written out as soon as the server accepts connections, also to a pipe or file; its `port` field names the port it listens on.
+A server that waits for its [replication group](../reference/server/replication-group.md#create-a-group) writes that line for the wait and again when it serves. In between, the INFO line `waiting for the replication group` has the `reason` and the `detail` each time they change.
 
 A writer refreshes a heartbeat file in its data directory. The log reports the first failed refresh at WARN, a heartbeat older than five seconds at ERROR, again every 30 seconds while it stays old, and its recovery at WARN.
 

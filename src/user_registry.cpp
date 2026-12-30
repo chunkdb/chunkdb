@@ -76,6 +76,22 @@ void RequireUserManager(const Users& users) {
 
 }  // namespace
 
+Users FirstUsers(const std::string& name, scram::Verifier verifier, const std::array<std::uint8_t, 32>& secret) {
+    RequireName(name);
+    Users created;
+    created.secret = secret;
+    created.users[name] = User{
+        .verifier = std::move(verifier),
+        .manages_users = true,
+        .grants = {{kEveryTable, Right::kAdmin}},
+    };
+    return created;
+}
+
+UserRegistry::UserRegistry(Users users) : read_only_(true), users_(std::move(users)) {
+    Publish(PreparePublication(std::make_shared<const Users>(users_)));
+}
+
 UserRegistry::UserRegistry(
     std::filesystem::path data_dir,
     std::optional<std::pair<std::string, scram::Verifier>> first_admin,
@@ -111,14 +127,7 @@ UserRegistry::UserRegistry(
             "the data directory has no users: set CHUNKDB_ADMIN_USER and CHUNKDB_ADMIN_PASSWORD (or "
             "--admin-user and --admin-password-file) for the first start, or run with --auth none");
     }
-    RequireName(first_admin->first);
-    Users created;
-    created.secret = secret;
-    created.users[first_admin->first] = User{
-        .verifier = std::move(first_admin->second),
-        .manages_users = true,
-        .grants = {{kEveryTable, Right::kAdmin}},
-    };
+    auto created = FirstUsers(first_admin->first, std::move(first_admin->second), secret);
     auto published = PreparePublication(std::make_shared<const Users>(created));
     WriteUsersFile(data_dir_, created);
     users_ = std::move(created);

@@ -1,6 +1,6 @@
 # Server flags
 
-`chunkdb_server --help` (or `-h`) lists the accepted options. `--background-maintenance`, `--foreground-relaxed-checkpoints`, `--shared-durability-log`, `--no-shared-durability-log`, `--read-only`, `--print-replication-genesis`, `--convert-shared-durability-log` and help take no value. Other flags take the next argument as their value.
+`chunkdb_server --help` (or `-h`) lists the accepted options. `--background-maintenance`, `--foreground-relaxed-checkpoints`, `--shared-durability-log`, `--no-shared-durability-log`, `--read-only`, `--print-replication-genesis`, `--convert-shared-durability-log`, `--replication-create` and help take no value. Other flags take the next argument as their value.
 
 Numeric flags take decimal digits. Values must be positive unless a row permits zero. `--cache-max-bytes`, `--feed-total-bytes`, `--txn-history-total-bytes` and `--min-free-disk-bytes` accept 0 through 2^60.
 
@@ -9,7 +9,7 @@ Numeric flags take decimal digits. Values must be positive unless a row permits 
 | Flag | Default | Meaning and bounds |
 |---|---|---|
 | `--host` | `127.0.0.1` | Bind address. |
-| `--port` | `4242` | TCP port, 0–65535; 0 listens on a free port the system picks, which the `port` field of the INFO line `ready to accept connections` names. |
+| `--port` | `4242` | TCP port, 0–65535; 0 listens on a free port the system picks, which the `port` field of the INFO line `ready to accept connections` names. A server that waits for its replication group keeps this port when it serves. |
 | `--listen-uri` | unset | `chunk://host:port/` or `chunks://host:port/`. Sets address, port and TLS at this point in argument order. The port defaults to 4242 within the URI and 0 picks a free port. Credentials are refused and the path is ignored. Enclose IPv6 literals in brackets, as in `chunk://[::1]:4242/`. |
 | `--workers` | CPU thread count, or 4 if unknown | Number of ordinary statement workers. Handshakes, partial requests and stalled replies use I/O pollers. BACKUP STREAM releases its worker after preparing the copy. |
 | `--worker-recv-spin-us` | `0` | On POSIX, spend up to 200 µs probing for input before blocking on an active plaintext connection. Two fast follow-up reads qualify it, and queued work takes priority. Spinning uses CPU while waiting. TLS, transactions and watch streams use their ordinary paths. Windows accepts zero. See [Performance measurement method](PERFORMANCE.md#measurement-method). |
@@ -63,18 +63,22 @@ A successful login from a source address clears the failures of its own user nam
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `--replication-member` | unset | This server's member ID in its group, in table-name syntax. With `--replication-bootstrap` one of the IDs in that file. |
+| `--replication-endpoint` | unset | The `chunks://host:port/` URI at which the other members and clients reach this server. A member cannot change it. |
+| `--replication-create` | off | Make the data directory a new group with this server as its only member. With `--replication-peers` it does so only if every listed server answers, none has a group, and this one is first. Needs the first administrator if the directory has no users. |
+| `--replication-peers` | unset | Up to 64 comma-separated endpoints where the server looks for its group. Give every server the same list. It can include the server itself. |
+| `--replication-group` | unset | Group ID of 32 lowercase hexadecimal digits. The server accepts no other group and creates none. |
 | `--print-replication-genesis` | off | Take the exclusive writer lock on an initialized, stopped standalone directory, settle its catalog baseline if needed, print its genesis SHA-256, and exit. |
 | `--replication-bootstrap` | unset | Path to the common bootstrap file. Supply with `--replication-member` on the first start. |
-| `--replication-member` | unset | Local member ID from that file. Supply with `--replication-bootstrap`. |
-| `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes. Requires the peer secret file. |
+| `--replication-elections` | `off` | Set to `on` to run elections and replicate membership changes in a bootstrapped group. Requires the peer secret file. A group from `--replication-create` always has elections and synchronous writes. |
 | `--replication-sync-writes` | `off` | Set to `on` to take writes on the elected leader and acknowledge them once a majority has them durable. Requires elections. The first start with it changes the directory for good, and later starts need only elections. |
 | `--replication-quorum-timeout-ms` | 5000 | The longest wait of a synchronous write for its chunks, and then for the majority, and of a table change for another one, from 100 to 60000 milliseconds. |
 | `--replication-log-retain-bytes` | 268435456 | Payload of applied log entries kept in memory and on disk for members that are away, at least 1048576. A member that missed more takes a copy of the leader's directory. The leader keeps up to twice this while another member reads one. |
-| `--replication-peer-secret-file` | unset | The secret that all members of the group share, of at least 16 bytes. The first line is sent and accepted, an optional second line is also accepted, and the rest is ignored. The server reads the file again at each login. Requires elections. On Linux and macOS only its owner may have access. If root owns the file, its group may also read it, as with mode 0440. [Change the secret](reference/server/replication-group.md#change-the-peer-secret) |
-| `--replication-peer-ca-file` | system trust store | CA certificates for TLS verification of peer endpoints. Requires elections. |
+| `--replication-peer-secret-file` | unset | The secret that all members of the group share, of at least 16 bytes. The first line is sent and accepted, an optional second line is also accepted, and the rest is ignored. The server reads the file again at each login. Requires elections, or a server that creates, looks for or belongs to a group without a bootstrap file, which cannot start without it. On Linux and macOS only its owner may have access. If root owns the file, its group may also read it, as with mode 0440. [Change the secret](reference/server/replication-group.md#change-the-peer-secret) |
+| `--replication-peer-ca-file` | system trust store | CA certificates for TLS verification of peer endpoints. Requires the same as the secret. |
 | `--convert-shared-durability-log` | off | With `--print-replication-genesis`, take an exclusive serving lease as well and convert existing shared-log tables to native WAL before printing the digest. Stop the writer and all independent readers first. Rerun with both flags if interrupted. A later WAL archive needs a [new destination](storage-format/shared-durability-log.md#native-wal-conversion). |
 
-Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only` or WAL archiving. The server validates TLS before publishing or recovering membership. Without `--replication-elections on`, managed members serve reads with writes and elections fenced. With `--replication-sync-writes on`, set `--workers` above the number of concurrent writers, since each waiting write occupies a worker. [Bootstrap a group](reference/server/replication-group.md)
+Managed startup takes the exclusive writer lock, requires `--auth scram` and a `chunks://` listener with a valid certificate and key, and uses the existing user registry. Start without `--read-only` or WAL archiving. The server validates TLS before publishing or recovering membership. A member ignores `--replication-create` and `--replication-peers`, and its ID, endpoint and group must agree with the other flags, so the same command serves every start. In a bootstrapped group without `--replication-elections on`, managed members serve reads with writes and elections fenced. With synchronous writes, set `--workers` above the number of concurrent writers, since each waiting write occupies a worker. [Create a group](reference/server/replication-group.md#create-a-group)
 
 ## TLS
 

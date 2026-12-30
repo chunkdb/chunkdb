@@ -1643,6 +1643,10 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     }
     config_.replication_transport_check = {};
     const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
+    // Only the server settles this one, before it opens the catalog.
+    if (group_decision && group_decision->founders.empty())
+        throw std::runtime_error("the creation of a replication group is not finished; start chunkdb_server with "
+            "--replication-peer-secret-file on this directory");
     if (directory.replication_membership) {
         if (!replication_serving_lease_ || !process_lock_ || activation)
             throw std::runtime_error("replication recovery requires exclusive admission and settled features");

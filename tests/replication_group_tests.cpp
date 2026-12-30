@@ -207,7 +207,7 @@ DataDirManifest WriteDecision(const std::filesystem::path& root, const Replicati
     auto manifest = *ReadDataDirManifest(root);
     manifest.replication_membership.reset();
     manifest.replication_term_vote.reset();
-    std::vector<std::uint8_t> decision{'C', 'K', 'R', 'G', 1U, 0U, 0U, 0U};
+    std::vector<std::uint8_t> decision{'C', 'K', 'R', 'G', 2U, 0U, 1U, 0U};
     decision.insert(decision.end(), manifest.data_dir_id.begin(), manifest.data_dir_id.end());
     const auto bytes = EncodeReplicationMembership(membership);
     decision.insert(decision.end(), bytes.begin(), bytes.end());

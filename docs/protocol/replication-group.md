@@ -5,6 +5,7 @@
 | State | Fields |
 |---|---|
 | `standalone` | `state` only |
+| `waiting` | `state`, `writes_fenced` and `elections_fenced` both true, `member_id`, `endpoint`, `reason` and `detail`. See [A server without a group](#a-server-without-a-group) |
 | `bootstrap_required` | `state`, `writes_fenced` and `elections_fenced` both true, and an empty `voters` array |
 | `bootstrapped` | `state`, both fence booleans, `group_id`, `member_id`, `identity`, `genesis`, unsigned `configuration_index`, `voters`, unsigned `commit_term` and `commit_index`, and unsigned `term` |
 
@@ -29,6 +30,27 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 | `durable_index`, `applied_durable_index` | SHOW with `synchronous` only. Unsigned ends of the synced local log and of the entries that the tables hold durably. |
 | `progress` | SHOW with `synchronous` only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, and boolean `needs_snapshot`. `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
 | `failures_tolerated` | SHOW on a `synchronous` leader only. Unsigned number of voters that can fail now before writes stop. It counts voters that are connected and at most 1,024 entries behind, less the majority. During a joint change the smaller set decides. |
+
+## A server without a group
+
+A server that looks for its group has the state `waiting`. It advertises `quorum_failover`, and the map `replication.group` of its final HELLO has the same fields as SHOW, so a client or a readiness check can tell it from a standalone server there. `replication.role` is `unknown` and `read_only` is true. Every statement except `PING` and `SHOW REPLICATION GROUP` receives `INVALID_ARGUMENT reason=replication_fenced`. The connection ends when the server starts to serve.
+
+`reason` is one of the words below. `detail` is a text for people and can change.
+
+| `reason` | Meaning |
+|---|---|
+| `starting` | The first answers are on their way. |
+| `no_group` | The server creates no group, and no listed server that answers is in one. |
+| `peer_unreachable` | A listed server does not answer. It could have a group, so nobody creates one. |
+| `peer_list_differs` | A listed server has another peer list. |
+| `peer_endpoint` | A listed server has another endpoint than the list says. |
+| `equal_names` | Two servers have the same member ID. |
+| `several_with_tables` | More than one directory has tables. |
+| `other_creator` | Another server creates the group. |
+| `creating` | This server creates the group. |
+| `group_found` | A listed server is in a group. |
+| `group_mismatch` | A listed server is in another group than the one that `--replication-group` names. |
+| `several_groups` | The listed servers are in different groups. |
 
 ## Membership writes
 
@@ -86,7 +108,15 @@ A write with an [ID](request-ids.md) can be repeated on the serving leader after
 
 ## Peer sessions
 
-The members of a group are no users. A member logs in over TLS with SCRAM channel binding, the name `chunkdb.peer` and the first line of its [peer secret](../reference/server/replication-group.md#change-the-peer-secret) as the password. A login without the binding receives `AUTH_REQUIRED reason=channel_binding`, and a wrong secret `AUTH_FAILED`. A server that cannot read its own secret answers `INTERNAL reason=peer_secret`. A server that runs without elections has no secret and answers `INVALID_ARGUMENT reason=replication_fenced` to HELLO, which does not count towards a ban of the source address. The session of a member has no rights and no limits, and it runs only the statements below and `PING`. Other CQL receives `INVALID_ARGUMENT reason=peer_connection`.
+The members of a group are no users. A member logs in over TLS with SCRAM channel binding, the name `chunkdb.peer` and the first line of its [peer secret](../reference/server/replication-group.md#change-the-peer-secret) as the password. A login without the binding receives `AUTH_REQUIRED reason=channel_binding`, and a wrong secret `AUTH_FAILED`. A server that cannot read its own secret answers `INTERNAL reason=peer_secret`. A server that runs without elections and looks for no group has no secret and answers `INVALID_ARGUMENT reason=replication_fenced` to HELLO, which does not count towards a ban of the source address. The session of a member has no rights and no limits, and it runs only the statements below and `PING`. Other CQL receives `INVALID_ARGUMENT reason=peer_connection`.
+
+Before a server has a group, it asks others with a statement that needs only this login.
+
+```sql
+REPLICATION PROBE
+```
+
+The reply is a map. `state` is `waiting`, `creating` or `member`, and `member_id` and `endpoint` are those of the server that answers. A server without a group adds the booleans `create` and `tables`, which say whether it may create the group and whether its directory has tables, and `peers`. That is SHA-256 in hex over the ASCII domain `chunkdb replication peer list v1` and, for each endpoint of its list and its own, sorted and without repeats, the length in decimal digits, a colon and the endpoint in its compared form. A server that says `creating` has decided to create the group and asks everyone once more before it does. A member adds `group_id`, `genesis`, `leader_id` and `leader_endpoint`, both empty while unknown, and the unsigned `features` of its directory. The session of a user receives `AUTH_FAILED reason=peer_required`.
 
 The peer then opens a control session with the statement below. The first three arguments are quoted CQL text literals.
 

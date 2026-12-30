@@ -92,7 +92,7 @@ ChunkServer::ChunkServer(ServerConfig config, std::shared_ptr<CommandEngine> eng
     if (!engine_) {
         throw std::invalid_argument("engine must not be null");
     }
-    if (engine_->catalog_->replication_group() && (!engine_->config_.require_auth || !config_.tls_enabled))
+    if ((engine_->catalog_->replication_group() || engine_->config_.waiting) && (!engine_->config_.require_auth || !config_.tls_enabled))
         throw std::invalid_argument("managed replication requires SCRAM authentication and a TLS listener");
     if (config_.max_line_bytes == 0) {
         throw std::invalid_argument("max_line_bytes must be > 0");
