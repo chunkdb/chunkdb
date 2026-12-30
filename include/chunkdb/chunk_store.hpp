@@ -791,6 +791,8 @@ enum class TxnConflictReason {
     kSnapshotBusy,
     // The range of the transaction went to another group.
     kRangeMoved,
+    // The range of the transaction is being handed over.
+    kRangeFrozen,
 };
 
 [[nodiscard]] const char* TxnConflictReasonName(TxnConflictReason reason) noexcept;

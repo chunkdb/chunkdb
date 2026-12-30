@@ -89,12 +89,16 @@ class RangeRoutes {
 
     [[nodiscard]] const RangeRecords& records() const noexcept { return *records_; }
     [[nodiscard]] bool Sharded(const std::string& table) const { return records_->tables.contains(table); }
-    // The ranges of a sharded table that this group reads, in ascending order.
+    // The ranges of a sharded table that did not end here, in ascending order. The
+    // group has a part of the table in each of them.
+    [[nodiscard]] std::vector<RangeId> Held(const std::string& table) const;
+    // Those of them that this group reads.
     // `group` is the ID of the group: records of another one own nothing here.
     [[nodiscard]] std::vector<RangeId> Readable(const std::string& table, const StoreId& group) const;
     // The only range that answers. Throws RangeRefusedError: range_required
     // without a range or a chunk, cross_range for chunks of several ranges,
-    // range_moved for a range that ended, range_not_here for the rest, and
+    // range_moved for a range that ended, range_not_here for the rest, also for one
+    // that comes back to this group and does not serve yet, and
     // range_frozen for a write that has to wait.
     [[nodiscard]] RangeId Find(const std::string& table, const StoreId& group, const NamedChunks& chunks,
         std::optional<RangeId> range, bool writes) const;

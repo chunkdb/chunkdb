@@ -2435,7 +2435,7 @@ const RangeRoutes* CommandEngine::RoutesOf(SessionState& session) const {
 }
 
 void CommandEngine::RouteStatement(SessionState& session, const cql::Parsed& parsed) {
-    session.route = {};
+    if (session.route.sharded) session.route = {};
     auto* const txn = session.transaction.get();
     const auto* const routes = RoutesOf(session);
     if (routes == nullptr && (txn == nullptr || !txn->range)) [[likely]] return;
@@ -2485,12 +2485,11 @@ void CommandEngine::RouteStatement(SessionState& session, const cql::Parsed& par
         return;
     }
 
-    // The size of a chunk, which each part knows.
+    // The size of a chunk, which each part of the present table knows.
     const auto shape_of = [&](const std::string& name) {
-        const auto* const held = session.table.get();
-        const auto part = held != nullptr && held->part() != nullptr && held->table_name() == name
-            ? session.table : catalog_->FindPart(name);
-        return part ? std::optional(part->shape()) : std::nullopt;
+        for (const auto range : routes->Held(name))
+            if (const auto part = catalog_->FindPart(name, range)) return std::optional(part->shape());
+        return std::optional<GeometryConfig>{};
     };
     NamedChunks chunks;
     if (use.kind == TableUse::Kind::kRange) {
@@ -2498,6 +2497,10 @@ void CommandEngine::RouteStatement(SessionState& session, const cql::Parsed& par
         const auto source = use.other == nullptr ? shape : shape_of(*use.other);
         if (shape && source) {
             chunks = ChunksOf(parsed.statement, *shape, *source);
+            if (chunks.box) session.route.chunks.emplace(chunks.box->first, chunks.box->last);
+            session.route.shape = *shape;
+            if (use.other != nullptr) session.route.source = *use.other;
+            session.route.source_shape = *source;
         } else if (!use.range) {
             throw RangeRefusedError("range_not_here", "this group has no range of table '" + *use.table +
                 "'; nothing was read or written. Load the map of the ranges and try again");
@@ -2550,6 +2553,24 @@ std::shared_ptr<Table> CommandEngine::RequireRoutedPart(SessionState& session, c
     throw RangeRoutes::Refusal(routes->records(), catalog_->replication_group()->membership.group, range, /*writes=*/false);
 }
 
+void CommandEngine::RequireRoutedChunks(const SessionState& session, const std::string& name, const Table& table) {
+    const auto& route = session.route;
+    if (!route.range) [[likely]] return;
+    const auto* const part = table.part();
+    if (part == nullptr || part->range != *route.range || table.table_name() != name)
+        throw std::logic_error("a statement got another table than the part of its range");
+    if (!route.chunks) return;
+    const auto& known = route.source == name ? route.source_shape : route.shape;
+    const auto& held = table.shape();
+    if (known.dims != held.dims || known.chunk_width_blocks != held.chunk_width_blocks ||
+            known.chunk_height_blocks != held.chunk_height_blocks || known.chunk_depth_blocks != held.chunk_depth_blocks)
+        throw RangeRefusedError("range_not_here", "table '" + name +
+            "' was dropped and created again while the statement began; nothing was read or written. Try again");
+    if (!part->box.Contains(RangeBox{route.chunks->first, route.chunks->second}))
+        throw RangeRefusedError("cross_range", "the statement has a chunk outside range " + std::to_string(part->range) +
+            " of table '" + name + "'; nothing was read or written");
+}
+
 std::string CommandEngine::DescribeSharded(SessionState& session, const std::string& name) const {
     const auto part = catalog_->FindPart(name);
     RecheckRight(session, name, Right::kRead);
@@ -2562,6 +2583,7 @@ std::string CommandEngine::DescribeSharded(SessionState& session, const std::str
 std::shared_ptr<Table> CommandEngine::RequireNamedTable(SessionState& session, const std::string& name, Right needed) const {
     AfterTableRightCheck(name);
     auto table = session.route.range ? RequireRoutedPart(session, name) : catalog_->Require(name);
+    RequireRoutedChunks(session, name, *table);
     RecheckRight(session, name, needed);
     return table;
 }
@@ -2581,6 +2603,7 @@ Table::Lease CommandEngine::AcquireNamedTable(SessionState& session, const std::
         session.table = find();
     }
     if (auto lease = session.table->Acquire(); lease.has_value()) {
+        RequireRoutedChunks(session, name, *session.table);
         if (needed) RecheckRight(session, name, *needed);
         return std::move(*lease);
     }
@@ -2591,6 +2614,7 @@ Table::Lease CommandEngine::AcquireNamedTable(SessionState& session, const std::
     if (!lease.has_value()) {
         throw not_found();
     }
+    RequireRoutedChunks(session, name, *session.table);
     if (needed) RecheckRight(session, name, *needed);
     return std::move(*lease);
 }
@@ -3601,9 +3625,6 @@ std::string CommandEngine::ExecuteStatement(
                     const auto append = [&](const std::string& name) {
                         const auto part = ParsePartName(name);
                         const auto& shown = part ? part->first : name;
-                        const auto* const routes = part ? RoutesOf(session) : nullptr;
-                        if (part && (routes == nullptr || !routes->Reads(part->second, catalog_->replication_group()->membership.group)))
-                            return;
                         if (!monitor) AfterTableRightCheck(name);
                         const auto table = catalog_->Require(name);
                         if (!monitor) RecheckRight(session, shown, Right::kRead);
@@ -3616,13 +3637,33 @@ std::string CommandEngine::ExecuteStatement(
                     if (show.table && !session.route.sharded) {
                         if (!monitor) RequireRight(session, *show.table, Right::kRead);
                         append(*show.table);
+                    } else if (show.table) {
+                        // An empty list says that the ranges here have no slot, so it
+                        // needs a range.
+                        const auto& group = catalog_->replication_group()->membership.group;
+                        const auto routes = catalog_->Routes();
+                        const auto ranges = routes->Sharded(*show.table) ? routes->Readable(*show.table, group) : std::vector<RangeId>{};
+                        if (ranges.empty())
+                            throw RangeRefusedError("range_not_here", "this group serves no range of table '" + *show.table +
+                                "', so it does not know the slots there. Load the map of the ranges and ask another group");
+                        for (const auto range : ranges) {
+                            try {
+                                append(PartName(*show.table, range));
+                            } catch (const TableNotFoundError&) {
+                                throw RangeRoutes::Refusal(*catalog_->Ranges(), group, range, /*writes=*/false);
+                            }
+                        }
                     } else {
                         const auto tables = catalog_->List();
+                        // After the list, so each part in it has its range here.
+                        const auto routes = std::ranges::any_of(tables, [](const TableInfo& info) { return info.part != nullptr; })
+                            ? catalog_->Routes() : nullptr;
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kAfterSlotTablesListed, {});
                         for (const auto& info : tables) {
                             const auto shown = info.part ? ParsePartName(info.name).value().first : info.name;
-                            if (show.table && shown != *show.table) continue;
+                            // A copy has the slots of its source.
+                            if (info.part && !routes->Reads(info.part->range, catalog_->replication_group()->membership.group)) continue;
                             if (!monitor && !RightOnTable(session, shown)) continue;
                             try {
                                 append(info.name);
@@ -5202,7 +5243,7 @@ std::string CommandEngine::ExecuteStatement(
                     if (info != nullptr && session.transaction != nullptr && session.transaction->writer != nullptr) {
                         info->chunks = session.transaction->written_chunks;
                         if (!session.transaction->multiple_writers)
-                            info->table = session.transaction->writer->table->name();
+                            info->table = session.transaction->writer->table->table_name();
                     }
                     return TxnCommit(session);
                 },
@@ -5961,7 +6002,10 @@ Table::Lease CommandEngine::LeaseTxnEntry(const SessionTransaction& txn, const S
 
 Table::Lease CommandEngine::TxnLease(SessionState& session, const std::string& table) {
     auto& txn = *session.transaction;
-    return LeaseTxnEntry(txn, TxnTable(txn, table));
+    const auto& entry = TxnTable(txn, table);
+    auto lease = LeaseTxnEntry(txn, entry);
+    RequireRoutedChunks(session, table, *entry.table);
+    return lease;
 }
 
 Table::Lease CommandEngine::WriteLease(SessionState& session, const std::string& table, std::string_view verb) {
@@ -6884,6 +6928,7 @@ std::pair<std::vector<CatalogTxnLease>, std::size_t> CommandEngine::LeaseCopyTab
         if (!txn) return {.table = RequireNamedTable(session, name, right), .snapshot = nullptr};
         const auto& entry = TxnTable(*txn, name);
         if (entry.unavailable) std::rethrow_exception(entry.unavailable);
+        RequireRoutedChunks(session, name, *entry.table);
         return {.table = entry.table, .snapshot = entry.snapshot.get()};
     };
     const std::array<CatalogTxnParticipant, 2U> participants{
@@ -7668,10 +7713,10 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
             try {
                 return CommitReplicated(session, *replicated, std::move(tables), TxnRemaining(*txn), request);
             } catch (const RangeRefusedError& error) {
-                // A frozen range can still take the same transaction. One that went
-                // away never does, and its new owner has other snapshots.
-                if (error.busy()) throw;
-                throw TransactionConflictError(TxnConflictReason::kRangeMoved, error.what());
+                // The transaction is gone in both cases, so the client runs all of it
+                // again: here later, or at the new owner.
+                throw TransactionConflictError(error.busy() ? TxnConflictReason::kRangeFrozen : TxnConflictReason::kRangeMoved,
+                    error.what());
             }
         }();
         if (!decision) return NullReply();

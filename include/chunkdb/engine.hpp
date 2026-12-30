@@ -436,10 +436,16 @@ struct SessionState {
     };
     RangeView ranges{};
     // Of the running statement on a sharded table: the range that answers it, or
-    // nothing if it shows the table itself.
+    // nothing if it shows the table itself. With coordinates also the smallest box
+    // around its chunks, and the chunk sizes that gave this box: of the table, and
+    // of `source`, the other table that a COPY reads.
     struct RangeRoute {
         bool sharded = false;
         std::optional<std::uint64_t> range{};
+        std::optional<std::pair<ChunkCoord, ChunkCoord>> chunks{};
+        GeometryConfig shape{};
+        std::string source{};
+        GeometryConfig source_shape{};
     };
     RangeRoute route{};
 };
@@ -686,6 +692,10 @@ class CommandEngine {
     void BindTransaction(SessionState& session, SessionTransaction& txn, std::uint64_t range);
     // The part of the range that the statement goes to.
     [[nodiscard]] std::shared_ptr<Table> RequireRoutedPart(SessionState& session, const std::string& name) const;
+    // The last look before the statement uses the part that it leased: the part has
+    // the range and all chunks of the route. The table can have been dropped and made
+    // again with chunks of another size since then.
+    static void RequireRoutedChunks(const SessionState& session, const std::string& name, const Table& table);
     // DESCRIBE of a sharded table without a range.
     [[nodiscard]] std::string DescribeSharded(SessionState& session, const std::string& name) const;
     // Login (engine.cpp): HELLO 3 [USER <name> $1], then AUTH $1.

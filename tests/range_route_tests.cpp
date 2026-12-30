@@ -8,16 +8,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "catalog_feed.hpp"
 #include "chunkdb/engine.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "cql.hpp"
 #include "range_change.hpp"
@@ -235,6 +240,21 @@ void TheRangeOfChunks() {
     moved.successors = {{6U, kOther, moved.box}};
     refresh();
     Expect(refusal(at(0, -5, 7, -1)), "range_moved range=4 next=" + next(6U, kOther, "chunks://b.example:4242/"));
+    // It comes back from that group with a later change. Until it serves here, range 6
+    // would send the client to it and range 4 to range 6.
+    auto& back = add(7U, south, RangeState::kImporting, 6U, 3U);
+    refresh();
+    Expect(refusal(at(0, -5, 7, -1)), "range_not_here");
+    back.state = RangeState::kServing;
+    refresh();
+    assert(find(at(0, -5, 7, -1)) == 7U);
+    // A copy that is older than the end of the range does not hold up the client.
+    back.state = RangeState::kImporting;
+    back.change = 1U;
+    refresh();
+    Expect(refusal(at(0, -5, 7, -1)), "range_moved range=4 next=" + next(6U, kOther, "chunks://b.example:4242/"));
+    records.ranges.erase(7U);
+    refresh();
     Expect(refusal(nothing), "range_not_here");
 
     // A restored group owns nothing, and a map can have no range here.
@@ -295,11 +315,12 @@ std::vector<std::string> Writes(std::int64_t first, std::int64_t last) {
 }
 
 struct Fixture {
-    Cluster group{};
+    Cluster group;
     Leader leader;
     Session session;
 
-    Fixture() : leader((group.Elect(0U, 1U), Of(group, 0U, 1U))), session(group.catalogs[0]) {
+    explicit Fixture(const std::vector<std::string>& seeding = {})
+        : group(3U, 0U, seeding), leader((group.Elect(0U, 1U), Of(group, 0U, 1U))), session(group.catalogs[0]) {
         MakeCluster(leader);
         assert(AddTable(leader, "world"));
         assert(AddTable(leader, "extra"));
@@ -365,6 +386,13 @@ struct Fixture {
             [](const RangeRecords& records) { return FinishImport(records, kLower, AnswerAbout(records, kFirst, kSplit)); });
         assert(changed);
     }
+    // Both halves stay here, in new parts that begin empty.
+    void Split() {
+        PlanTheSplit(leader);
+        BeginImports(leader);
+        assert(Freeze(leader));
+        HandOverAll(leader);
+    }
     void Move() {
         PlanTheMove();
         assert(Freeze(leader));
@@ -376,6 +404,154 @@ struct Fixture {
 std::vector<std::string> Together(std::vector<std::string> first, const std::vector<std::string>& second) {
     first.insert(first.end(), second.begin(), second.end());
     return first;
+}
+
+// Every read of a chunk whose first block has `value`, in the range with it. No
+// other part has this value.
+void ExpectValue(Fixture& f, std::int64_t chunk, RangeId range, std::uint64_t value, const std::vector<std::uint64_t>& others) {
+    const auto block = At(chunk * 4);
+    const auto number = std::to_string(value);
+    const auto run = [&](const std::string& line) { return f.Run(line); };
+    Expect(run("GET BLOCK " + block + " FROM world"), Row(value));
+    Expect(run("GET BLOCKS (" + block + ") FROM world"), "*1\r\n" + Row(value));
+    const auto sum = "%2\r\n" + Pair("sum(n)", ":" + number + "\r\n") + Pair("count(n)", ":1\r\n");
+    for (const auto& area : {"CHUNK " + At(chunk), "AREA " + At(chunk) + " TO " + At(chunk, 1),
+             "AREA AROUND " + At(chunk) + " RADIUS 2 WITHIN " + At(chunk) + " TO " + At(chunk),
+             "BLOCKS " + block + " TO " + block})
+        Expect(run("AGGREGATE " + area + " FROM world SUM(n), COUNT(n)"), sum);
+    for (const auto& area : {"GET AREA " + At(chunk) + " TO " + At(chunk) + " FROM world",
+             "GET BLOCKS " + block + " TO " + block + " FROM world"}) {
+        ExpectPart(run(area + " WHERE n = " + number).substr(0U, 4U), "*1\r\n");
+        for (const auto other : others) Expect(run(area + " WHERE n = " + std::to_string(other)), "*0\r\n");
+    }
+    assert(run("GET CHUNK " + At(chunk) + " FROM world").starts_with('$'));
+    const auto row = "*3\r\n:" + std::to_string(chunk) + "\r\n:0\r\n:";
+    for (const auto& where : {" AREA " + At(chunk) + " TO " + At(chunk), " RANGE " + std::to_string(range),
+             " BLOCKS " + block + " TO " + block})
+        ExpectPart(run("SCAN CHUNKS FROM world" + where), Pair("chunks", "*1\r\n" + row));
+    const auto lookup = "GET BLOCKS FROM world RANGE " + std::to_string(range) + " WHERE n = ";
+    ExpectPart(run(lookup + number + " ALLOW SCAN"), ":" + number + "\r\n");
+    for (const auto other : others) ExpectPart(run(lookup + std::to_string(other) + " ALLOW SCAN"), Pair("rows", "*0\r\n"));
+    ExpectPart(run("CHECK TABLE world CHUNK " + At(chunk)), Pair("chunks", ":1\r\n") + Pair("damaged", "*0\r\n"));
+    ExpectPart(run("SHOW TABLE STATS world RANGE " + std::to_string(range)), Pair("present_blocks", ":1\r\n"));
+    Expect(run("BEGIN"), "+OK\r\n");
+    Expect(run("GET BLOCK " + block + " FROM world"), Row(value));
+    Expect(run("AGGREGATE CHUNK " + At(chunk) + " FROM world SUM(n), COUNT(n)"), sum);
+    ExpectFine("COMMIT", run("COMMIT"));
+}
+
+// Three parts have other values in the same chunks, and each read has to find the
+// right one.
+void EachRangeHasItsOwnValues() {
+    Fixture f;
+    ExpectFine("a write", f.Run("SET BLOCK 0 0 IN world n = 91"));
+    ExpectValue(f, 0, kFirst, 91U, {11U, 22U});
+    ExpectFine("a write", f.Run("DELETE BLOCK 0 0 FROM world"));
+    ExpectFine("a write", f.Run("SET BLOCK 32 0 IN world n = 92"));
+    ExpectValue(f, kBorder, kFirst, 92U, {11U, 22U});
+    ExpectFine("a write", f.Run("SET BLOCK 0 0 IN world n = 91"));
+    f.Split();
+    Expect(f.Run("GET BLOCKS (0 0), (4 0) FROM world"), "*2\r\n_\r\n_\r\n");
+    ExpectFine("a write", f.Run("SET BLOCK 0 0 IN world n = 11"));
+    ExpectFine("a write", f.Run("SET BLOCK 32 0 IN world n = 22"));
+    ExpectFine("a write", f.Run("SET BLOCK 32 0 IN extra n = 33"));
+    ExpectValue(f, 0, kLower, 11U, {22U, 33U, 91U, 92U});
+    ExpectValue(f, kBorder, kUpper, 22U, {11U, 33U, 91U, 92U});
+    Expect(f.Run("GET BLOCK 32 0 FROM extra"), Row(33U));
+    // A copy reads and writes the parts of one range.
+    ExpectFine("a copy", f.Run("COPY BLOCKS 32 0 TO 32 0 FROM extra INTO world AT 33 0"));
+    Expect(f.Run("GET BLOCKS (32 0), (33 0) FROM world"), "*2\r\n" + Row(22U) + Row(33U));
+    Expect(f.Run("GET BLOCK 1 0 FROM world"), "_\r\n");
+    ExpectFine("a move", f.Run("MOVE BLOCKS 33 0 TO 33 0 IN world AT 34 0"));
+    Expect(f.Run("GET BLOCKS (33 0), (34 0) FROM world"), "*2\r\n_\r\n" + Row(33U));
+    // The same on another member.
+    f.group.CatchUp(0U, 1U);
+    Session follower(f.group.catalogs[1]);
+    Expect(follower.Run("GET BLOCK 0 0 FROM world"), Row(11U));
+    Expect(follower.Run("AGGREGATE CHUNK 8 0 FROM world SUM(n)"), "%1\r\n" + Pair("sum(n)", ":55\r\n"));
+}
+
+const std::vector<std::string> kWide{"CREATE TABLE wide (n u16) CHUNK 8 x 8"};
+
+// A range that ended keeps its part of a dropped table. A new table of the name has
+// chunks of another size, and nothing may take the old size.
+void ATableIsMadeAgain() {
+    Fixture f(kWide);
+    ExpectFine("a write", f.Run("SET BLOCK 40 0 IN world n = 91"));
+    f.Split();
+    PublishTheSplit(f.leader);
+    ExpectFine("a write", f.Run("SET BLOCK 40 0 IN world n = 92"));
+    assert(RemoveTable(f.leader, "world"));
+    ExpectPart(f.Run("GET BLOCK 40 0 FROM world"), "-ERR NO_TABLE ");
+    assert(f.group.catalogs[0]->Find(PartName("world", kFirst)) && !f.group.catalogs[0]->FindPart("world"));
+    assert(AddTable(f.leader, "world", "wide"));
+    ExpectPart(f.Run("DESCRIBE world"), Pair("chunk", "*2\r\n:8\r\n:8\r\n"));
+    const auto plan = f.session.engine->PlanPayload(f.session.state, "SET CHUNK 0 0 IN world $1\r\n");
+    const auto same = f.session.engine->PlanPayload(f.session.state, "SET CHUNK 0 0 IN wide $1\r\n");
+    assert(plan.plan == CommandEngine::PayloadPlan::kParameters && plan.parameter_limits == same.parameter_limits);
+    // Block 40 is in chunk 5 now, and was in chunk 10 of the other half.
+    Expect(f.Run("GET BLOCK 40 0 FROM world"), "_\r\n");
+    ExpectFine("a write", f.Run("SET BLOCK 40 0 IN world n = 7"));
+    ExpectFine("a write", f.Run("SET BLOCK 64 0 IN world n = 8"));
+    Expect(f.Run("GET BLOCK 40 0 FROM world"), Row(7U));
+    ExpectPart(f.Run("SCAN CHUNKS FROM world RANGE 2"), Pair("chunks", "*1\r\n*3\r\n:5\r\n:0\r\n:"));
+    ExpectPart(f.Run("SCAN CHUNKS FROM world RANGE 3"), Pair("chunks", "*1\r\n*3\r\n:8\r\n:0\r\n:"));
+    Expect(f.Run("AGGREGATE BLOCKS 40 0 TO 63 0 FROM world SUM(n)"), "%1\r\n" + Pair("sum(n)", ":7\r\n"));
+    f.Refused({"GET BLOCKS 40 0 TO 64 0 FROM world"}, "INVALID_ARGUMENT", "range_moved");
+}
+
+// Stops one statement after it chose its range and before it takes the part.
+struct Gate final : CommandEngineTestHook {
+    std::promise<void> reached;
+    std::promise<void> opened;
+    void Run(Point point, std::string_view table) override {
+        if (point != Point::kAfterTableRightCheck || table != "world" || std::exchange(passed, true)) return;
+        reached.set_value();
+        opened.get_future().wait();
+    }
+    bool passed = false;
+};
+
+void ARangeChangesBeforeTheLease() {
+    const auto between = [](Fixture& f, const std::string& line, const std::function<void()>& change) {
+        Session session(f.group.catalogs[0]);
+        // It has the part of the range already, as after an earlier statement.
+        ExpectFine("a read", session.Run("GET BLOCK 40 0 FROM world"));
+        Gate gate;
+        session.engine->SetHookForTests(&gate);
+        auto reply = std::async(std::launch::async, [&] { return session.Run(line); });
+        gate.reached.get_future().wait();
+        change();
+        gate.opened.set_value();
+        auto text = reply.get();
+        session.engine->SetHookForTests(nullptr);
+        return text;
+    };
+    const std::vector<std::string> reads{"GET BLOCK 40 0 FROM world", "AGGREGATE BLOCKS 40 0 TO 41 0 FROM world SUM(n)"};
+    for (const auto& read : reads) {
+        Fixture f(kWide);
+        ExpectFine("a write", f.Run("SET BLOCK 40 0 IN world n = 91"));
+        const auto reply = between(f, read, [&] {
+            f.Split();
+            PublishTheSplit(f.leader);
+            DropTheOldRange(f.leader);
+        });
+        ExpectError(reply, "INVALID_ARGUMENT", "range_moved");
+    }
+    for (const auto& read : reads) {
+        Fixture f(kWide);
+        f.Split();
+        PublishTheSplit(f.leader);
+        ExpectFine("a write", f.Run("SET BLOCK 40 0 IN world n = 91"));
+        // Chunk 10 of the upper half becomes chunk 5 of the lower one.
+        const auto reply = between(f, read, [&] {
+            assert(RemoveTable(f.leader, "world"));
+            assert(AddTable(f.leader, "world", "wide"));
+            ExpectFine("a write", f.Run("SET BLOCK 40 0 IN world n = 7"));
+        });
+        ExpectError(reply, "INVALID_ARGUMENT", "range_not_here");
+        Expect(f.Run("GET BLOCK 40 0 FROM world"), Row(7U));
+    }
 }
 
 void StatementsFollowTheirRange() {
@@ -518,7 +694,8 @@ void ATransactionHasOneRange() {
     assert(Freeze(f.leader));
     const auto unchanged = f.group[0].Status().last;
     Expect(run(reader, "GET BLOCK 0 0 FROM world"), Row(2U));
-    ExpectError(run(writer, "COMMIT"), "BUSY", "range_frozen");
+    ExpectError(run(writer, "COMMIT"), "CONFLICT", "range_frozen");
+    ExpectPart(run(writer, "COMMIT"), "no transaction is open");
     assert(f.group[0].Status().last == unchanged);
     // What a transaction writes is private until COMMIT.
     Expect(run(writer, "BEGIN"), "+OK\r\n");
@@ -591,10 +768,18 @@ void TheTableIsShownAsOne() {
 
     // Two parts here, and one sample.
     f.PlanTheMove();
-    const auto metrics = f.Run("SHOW METRICS");
-    assert(Count(metrics, "chunkdb_checkpoints_total{table=\"world\"}") == 1U);
-    assert(Count(metrics, "chunkdb_table_fenced{table=\"world\"} 0") == 1U);
-    ExpectAbsent(metrics, "world.");
+    const auto samples = [&](const std::string& table) {
+        const auto metrics = f.Run("SHOW METRICS");
+        ExpectAbsent(metrics, "world.");
+        assert(Count(metrics, "chunkdb_table_fenced{table=\"" + table + "\"} 0") == 1U);
+        return Count(metrics, "chunkdb_checkpoints_total{table=\"" + table + "\"}");
+    };
+    // The name sorts between "world" and its parts.
+    f.leader.pump([&] {
+        f.group.catalogs[0]->ChangeDirectory(CatalogChange::kTable, f.group.Writes(0U).ServingTerm(),
+            [&] { (void)f.group.catalogs[0]->Create("world-x", GeometryConfig{}, {}); });
+    });
+    assert(samples("world") == 1U && samples("world-x") == 1U && samples("extra") == 1U);
 
     f.group.CatchUp(0U, 1U);
     // A new part is no change of the table.
@@ -621,6 +806,67 @@ void TheTableIsShownAsOne() {
     ExpectPart(removed, Bulk("third"));
 }
 
+// A plain table can take the name of a sharded one that left a part behind.
+void AnOldPartIsNotCounted() {
+    Fixture f;
+    ExpectFine("a write", f.Run("SET BLOCK 0 0 IN world n = 91"));
+    f.Split();
+    PublishTheSplit(f.leader);
+    assert(RemoveTable(f.leader, "world"));
+    Expect(f.Run("CREATE TABLE world (n u16)"), "+OK\r\n");
+    ExpectFine("a write", f.Run("SET BLOCK 0 0 IN world n = 1"));
+    Expect(f.Run("GET BLOCK 0 0 FROM world"), Row(1U));
+    const auto metrics = f.Run("SHOW METRICS");
+    assert(Count(metrics, "chunkdb_table_open_transactions{table=\"world\"} 0") == 1U);
+    assert(Count(metrics, "chunkdb_table_fenced{table=\"world\"} 0") == 1U);
+    const auto tables = f.Run("SHOW TABLES");
+    assert(Count(tables, Bulk("world")) == 1U);
+}
+
+// "No slots" is an answer about ranges that this group serves.
+void AnEmptyListOfSlotsNeedsARange() {
+    Fixture f;
+    Expect(f.Run("SHOW SLOTS ON world"), "*0\r\n");
+    f.PlanTheMove();
+    assert(Freeze(f.leader));
+    Expect(f.Run("SHOW SLOTS ON world"), "*0\r\n");
+    f.HandOverTheRange();
+    f.Refused({"SHOW SLOTS ON world"}, "INVALID_ARGUMENT", "range_not_here");
+    Expect(f.Run("SHOW SLOTS"), "*0\r\n");
+}
+
+void TheLogNamesTheTable() {
+    Fixture f;
+    std::mutex mutex;
+    std::vector<std::string> lines;
+    SetLogSinkForTests([&](const std::string& line) {
+        const std::lock_guard lock(mutex);
+        lines.push_back(line);
+    });
+    EngineConfig config;
+    config.require_auth = false;
+    config.txn_max_duration = 60s;
+    config.slow_statement_ms = 1U;
+    CommandEngine engine(config, f.group.catalogs[0]);
+    SessionState state;
+    const auto run = [&](std::string_view line) { return engine.Execute(state, std::string(line) + "\r\n"); };
+    assert(run("HELLO 3").starts_with('%'));
+    Expect(run("BEGIN"), "+OK\r\n");
+    ExpectFine("a private write", run("SET BLOCK 0 0 IN world n = 1"));
+    // It has to take longer than the threshold.
+    auto commit = std::async(std::launch::async, [&] { return run("COMMIT"); });
+    f.group.AwaitPending(0U, 1U);
+    std::this_thread::sleep_for(5ms);
+    f.group.Commit(0U, 1U);
+    ExpectFine("COMMIT", commit.get());
+    ResetLogSinkForTests();
+    const std::lock_guard lock(mutex);
+    assert(std::ranges::any_of(lines, [](const auto& line) {
+        return line.find("statement=COMMIT") != std::string::npos && line.find("table=world ") != std::string::npos;
+    }));
+    assert(std::ranges::none_of(lines, [](const auto& line) { return line.find("world.") != std::string::npos; }));
+}
+
 void AWatchStaysInItsRange() {
     Fixture f;
     Session early(f.group.catalogs[0]);
@@ -641,10 +887,16 @@ int main() {
     EveryStatementIsDecided();
     ChunksOfStatements();
     TheRangeOfChunks();
+    EachRangeHasItsOwnValues();
+    ATableIsMadeAgain();
+    ARangeChangesBeforeTheLease();
     StatementsFollowTheirRange();
     WhatNeedsAnotherStatement();
     ATransactionHasOneRange();
     TheTableIsShownAsOne();
+    AnOldPartIsNotCounted();
+    AnEmptyListOfSlotsNeedsARange();
+    TheLogNamesTheTable();
     AWatchStaysInItsRange();
     return 0;
 }

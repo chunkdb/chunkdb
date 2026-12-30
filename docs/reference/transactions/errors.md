@@ -7,6 +7,7 @@ A conflicting COMMIT closes the transaction. If an earlier statement conflicts, 
 | CONFLICT reason=chunk_changed | A COMMIT with writes finds a block that differs from its snapshot, or a newer revision of a chunk the transaction depends on as a whole. | Retry from BEGIN. |
 | CONFLICT reason=duration | The transaction is older than `--txn-max-duration-ms`. The next statement reports it, including PING, DESCRIBE and COMMIT. A request with an ID also gets it after waiting that long for the running request with the same ID. | Shorten the transaction. Repeat a request with an ID unchanged. |
 | CONFLICT reason=history_limit | Earlier chunk states exceed the history budget. | Retry promptly. |
+| CONFLICT reason=range_frozen | The [range](../tables/range-statements.md#transactions) of the transaction is being handed over at COMMIT. | Retry from BEGIN. |
 | CONFLICT reason=range_moved | The [range](../tables/range-statements.md#transactions) of the transaction went to another group. | Run it again at the new owner. |
 | CONFLICT reason=snapshot_busy | The table was busy or its revision advanced during capture. | Retry from BEGIN. |
 | CONFLICT reason=table_changed | The table is not in the snapshot, or it has been dropped, renamed, swapped or altered since. | Refresh the schema and retry. |

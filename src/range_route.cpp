@@ -287,6 +287,13 @@ const RangeRoutes::Map* RangeRoutes::MapOf(const std::string& table) const {
     return found == maps_.end() ? nullptr : &found->second;
 }
 
+std::vector<RangeId> RangeRoutes::Held(const std::string& table) const {
+    std::vector<RangeId> ranges;
+    if (const auto* const map = MapOf(table))
+        for (const auto& [id, _] : map->live) ranges.push_back(id);
+    return ranges;
+}
+
 std::vector<RangeId> RangeRoutes::Readable(const std::string& table, const StoreId& group) const {
     std::vector<RangeId> ranges;
     if (const auto* const map = MapOf(table); map != nullptr && Owns(*records_, group))
@@ -343,9 +350,11 @@ RangeId RangeRoutes::Find(const std::string& table, const StoreId& group, const 
     for (const auto& ended : map->ended)
         if (!crosses(*ended.second) && (last == nullptr || ended.second->change > last->second->change)) last = &ended;
     if (last != nullptr) {
-        // They came back to this group, which does not serve them yet.
+        // They come back to this group with the same change or a later one, perhaps
+        // over a third group that would send the client here again.
         for (const auto& [id, held] : map->live)
-            if (!held->readable() && !crosses(*held) && held->parent == last->first) throw Refusal(*records_, group, id, writes);
+            if (!held->readable() && !crosses(*held) && held->change >= last->second->change)
+                throw Refusal(*records_, group, id, writes);
         throw Moved(*records_, last->first, *last->second);
     }
     // A box is never merged with another one. A copy can still be cancelled, so

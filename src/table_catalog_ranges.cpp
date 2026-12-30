@@ -30,6 +30,7 @@
 #include "feature_flags.hpp"
 #include "file_permissions.hpp"
 #include "migration_unit.hpp"
+#include "range_route.hpp"
 #include "range_store.hpp"
 #include "replication_group.hpp"
 #include "replication_write_entry.hpp"
@@ -77,10 +78,12 @@ std::uint64_t TableCatalog::PublishedRoutes() const noexcept { return ranges_->r
 std::shared_ptr<const RangeRoutes> TableCatalog::Routes() const { return ranges_->Routes(); }
 
 std::shared_ptr<Table> TableCatalog::FindPart(const std::string& table) const {
-    const std::shared_lock lock(tables_mutex_);
-    const auto found = tables_.lower_bound(table + ".");
-    return found != tables_.end() && found->second->part() != nullptr && found->second->table_name() == table
-        ? found->second : nullptr;
+    if (RoutesVersion() == 0U) return nullptr;
+    const auto routes = Routes();
+    if (!routes->Sharded(table)) return nullptr;
+    for (const auto range : routes->Held(table))
+        if (auto part = FindPart(table, range)) return part;
+    return nullptr;
 }
 
 std::shared_ptr<Table> TableCatalog::FindPart(const std::string& table, std::uint64_t range) const {

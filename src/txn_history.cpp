@@ -33,6 +33,8 @@ thread_local std::vector<const void*> g_thread_chunk_locks;
             return "the table was busy during transaction snapshot capture";
         case TxnConflictReason::kRangeMoved:
             return "the range of the transaction went to another group";
+        case TxnConflictReason::kRangeFrozen:
+            return "the range of the transaction is being handed over";
     }
     return "transaction conflict";
 }
@@ -53,6 +55,8 @@ const char* TxnConflictReasonName(TxnConflictReason reason) noexcept {
             return "snapshot_busy";
         case TxnConflictReason::kRangeMoved:
             return "range_moved";
+        case TxnConflictReason::kRangeFrozen:
+            return "range_frozen";
     }
     return "unknown";
 }

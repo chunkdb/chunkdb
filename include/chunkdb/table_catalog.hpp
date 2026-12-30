@@ -904,8 +904,9 @@ class TableCatalog {
     [[nodiscard]] std::shared_ptr<Table> Find(std::string_view name) const;
     // The serving table whose epoch (store id) is `epoch`, or null.
     [[nodiscard]] std::shared_ptr<Table> FindByEpoch(const StoreId& epoch) const;
-    // Any part of a sharded table that this member has, or null. Each of them has
-    // the same columns and the same options.
+    // A part of a sharded table that this member has, or null. Each of them has the
+    // same columns, options and chunk size. A range that ended can keep a part of
+    // an earlier table with this name, so its parts do not count.
     [[nodiscard]] std::shared_ptr<Table> FindPart(const std::string& table) const;
     // The part of a range, or null.
     [[nodiscard]] std::shared_ptr<Table> FindPart(const std::string& table, std::uint64_t range) const;

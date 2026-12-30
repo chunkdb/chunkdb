@@ -18,7 +18,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | CANCELLED | The statement was stopped before it applied. | `connection_killed`; always `applied=false` |
 | CHECK_FAILED | A CHECK constraint is false. Nothing changed. | `check` names the constraint. |
 | CONDITION_FAILED | The IF condition refused a block write. | `current` is the chunk version. |
-| CONFLICT | The transaction ended without writing. | `chunk_changed`, `duration`, `history_limit`, `range_moved`, `snapshot_busy`, `table_changed` |
+| CONFLICT | The transaction ended without writing. | `chunk_changed`, `duration`, `history_limit`, `range_frozen`, `range_moved`, `snapshot_busy`, `table_changed` |
 | DISK_FULL | There is no room for the write. | `min_free_disk`, `max_disk_bytes`, `disk_full`; see [Disk-full replies](disk-full.md) |
 | INTERNAL | The server could not run the statement. The server log has the cause. | `index_ddl_committed`, `index_recovery_required`, `peer_secret`, `slot_watch_failed`, `transaction_recovery`, `watch_feed_failed` |
 | INVALID_ARGUMENT | The statement cannot run as sent, or the server's configuration rules it out. | See [INVALID_ARGUMENT reasons](#invalid_argument-reasons). |

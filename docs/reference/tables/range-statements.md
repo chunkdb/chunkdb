@@ -23,11 +23,11 @@ RANGE with coordinates checks that the chunks are in that range. The `epoch`, `r
 
 DESCRIBE without RANGE shows the table: its columns, sizes, options and indexes, with `map` for the name of the map and null for `epoch` and `revision`. With RANGE it adds `range` and has the values of that range.
 
-SHOW TABLES lists a sharded table once. SHOW SLOTS, SHOW TABLE STATS, SHOW STATUS and the reply of BACKUP show each range that the member has, with its number in `range`. In the metrics a table has one sample, the sum of what this member has.
+SHOW TABLES lists a sharded table once. SHOW SLOTS, SHOW TABLE STATS, SHOW STATUS and the reply of BACKUP show each range that the member has, with its number in `range`. SHOW SLOTS ON a sharded table is refused with `range_not_here` if the group serves no range of it. In the metrics a table has one sample, the sum of what this member has.
 
 ## Transactions
 
-A transaction uses one range, or tables that are not sharded. Its first statement on a sharded table with coordinates or RANGE binds it to that range. The snapshot then has the tables of the map in this range only. DESCRIBE without RANGE binds nothing. If the range moves to another group before COMMIT, the transaction ends with `CONFLICT reason=range_moved` and has written nothing.
+A transaction uses one range, or tables that are not sharded. Its first statement on a sharded table with coordinates or RANGE binds it to that range. The snapshot then has the tables of the map in this range only. DESCRIBE without RANGE binds nothing. If the range moves to another group before COMMIT, the transaction ends with `CONFLICT reason=range_moved` and has written nothing. COMMIT during a hand-over ends it with `CONFLICT reason=range_frozen`.
 
 ## Statements that do not work
 
@@ -42,9 +42,10 @@ Each of these replies means that nothing was read or written.
 | INVALID_ARGUMENT `reason=range_required` | The statement has neither coordinates nor RANGE. | Name the range. |
 | INVALID_ARGUMENT `reason=cross_range` | The chunks lie in several ranges, outside the range of the statement, or outside that of the transaction. | Send one statement for each range. If your map has them in one range, it is old. |
 | INVALID_ARGUMENT `reason=range_moved` | The range was divided or went to another group. | Put the ranges in `next` in its place and send the statement to them. |
-| INVALID_ARGUMENT `reason=range_not_here` | The group does not have the range, or does not serve it yet. | Read the map again and retry after a pause. |
+| INVALID_ARGUMENT `reason=range_not_here` | The group does not have the range, or does not serve it yet, or the table was dropped and created again while the statement began. | Read the map again and retry after a pause. |
 | INVALID_ARGUMENT `reason=not_sharded` | RANGE follows the name of a table that is not sharded. | Leave out RANGE. |
 | BUSY `reason=range_frozen` | A write meets a range that is being handed over. `range` names it. Reads go on. | Send the write again. |
+| CONFLICT `reason=range_frozen` | COMMIT meets a range that is being handed over. The transaction is gone. | Run the transaction again. |
 | CONFLICT `reason=range_moved` | The range of the transaction went to another group. | Run the transaction again there. |
 
 `range_moved` has these fields:
