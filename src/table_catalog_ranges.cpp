@@ -36,6 +36,7 @@
 #include "range_route.hpp"
 #include "range_store.hpp"
 #include "replication_group.hpp"
+#include "replication_metrics.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "statement_control.hpp"
@@ -141,6 +142,41 @@ void TableCatalog::RequireOwnRanges(const RangeRecords& records) const {
         throw RangeRefusedError("range_not_here", "this group is a copy that owns no ranges yet; nothing was changed");
 }
 
+void TableCatalog::RequireClusterGroup() const {
+    if (!managed_writes_)
+        throw std::invalid_argument("a cluster needs a replication group with the feature 'range_parts'");
+}
+
+void TableCatalog::CreateCluster(const std::string& name, bool if_not_exists) {
+    RequireClusterGroup();
+    if (!IsValidTableName(name)) throw std::invalid_argument("a group has a name with the syntax of a table name");
+    GroupRecord own;
+    own.name = name;
+    // The voters first, because a client begins with the first one.
+    for (const bool voter : {true, false})
+        for (const auto& member : ViewReplicationGroup(*replication_group_).members.members)
+            if (member.voter == voter) own.endpoints.push_back(member.endpoint);
+    const auto id = NewStoreId();
+    (void)ChangeParts([&](const RangeRecords& records) {
+        return MakeCluster(records, id, replication_group_->membership.group, own, if_not_exists);
+    });
+}
+
+void TableCatalog::CreateRangeMap(const std::string& map, std::uint8_t dims, bool if_not_exists) {
+    RequireClusterGroup();
+    if (!IsValidTableName(map)) throw std::invalid_argument("invalid map name");
+    (void)ChangeParts([&](const RangeRecords& records) {
+        if (records.cluster) RequireOwnRanges(records);
+        return AddRangeMap(records, map, dims, if_not_exists);
+    });
+}
+
+std::shared_ptr<const RangeRecords> TableCatalog::OwnCluster() const {
+    auto records = Ranges();
+    if (!replication_group_ || !records->cluster || records->cluster->group != replication_group_->membership.group) return nullptr;
+    return records;
+}
+
 FollowedRanges TableCatalog::RangesAfter(const RangeEntry& entry) const {
     auto held = ranges_->Followed();
     // A restart makes its last change again, and later entries can have changed the
@@ -169,7 +205,7 @@ bool TableCatalog::ChangeParts(const RangeStep& step, const PartSource& source, 
         RecordReplicatedMigration(config_.data_dir, record.ledger_count, RecordOf(record));
         return true;
     }
-    const auto next = std::make_shared<const RangeRecords>(std::move(*made));
+    const auto next = std::make_shared<const RangeRecords>(WithMapVersion(*before, std::move(*made)));
     const auto old_parts = PartsOf(*before);
     const auto new_parts = PartsOf(*next);
     if (new_parts.size() > kMaxGroupParts && new_parts.size() > old_parts.size())

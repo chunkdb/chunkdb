@@ -20,6 +20,7 @@ See [Users and rights](USERS.md) for access, [compatibility](COMPATIBILITY.md#pr
 - <a name="backup-stream"></a>[Backup stream](protocol/backup-stream.md)
 - <a name="manual-promotion"></a>[Manual promotion](protocol/manual-promotion.md)
 - [Replication group membership, peer admission, elections and directory transfer](protocol/replication-group.md)
+- [Clusters and range maps](protocol/cluster.md)
 - [Read positions and AFTER](protocol/read-positions.md)
 - <a name="wal-archive-restore"></a>[WAL archive restore](protocol/wal-archive-restore.md)
 - <a name="parameters"></a>[Parameters](protocol/parameters.md)

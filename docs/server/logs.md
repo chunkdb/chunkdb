@@ -41,6 +41,7 @@ These events are recorded:
 | `create_slot`, `drop_slot` | Durable feed slot statements. |
 | `apply_catalog` | APPLY CATALOG. |
 | `alter_replication_group` | ALTER REPLICATION GROUP. |
+| `create_cluster`, `create_range_map` | CREATE CLUSTER and CREATE RANGE MAP. |
 | `cancel`, `kill_connection` | CANCEL and KILL CONNECTION, with the connection they name. |
 
 Every line has `time_ms` (UTC milliseconds since the Unix epoch), `connection` (an identifier unique within the server process), `event`, `user`, `peer` and `ok`.

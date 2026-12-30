@@ -987,6 +987,12 @@ class TableCatalog {
     using PartSource = std::function<StoreId(const std::string& table, RangeId range)>;
     [[nodiscard]] bool ChangeParts(const RangeStep& step, const PartSource& source = {},
         const MigrationRequest* migration = nullptr);
+    // CREATE CLUSTER and CREATE RANGE MAP, inside ChangeDirectory with kParts on the leader.
+    void CreateCluster(const std::string& name, bool if_not_exists);
+    void CreateRangeMap(const std::string& map, std::uint8_t dims, bool if_not_exists);
+    // The records of the cluster that this group belongs to. Null without one, and for a
+    // restored group, which has those of the group that it is a copy of.
+    [[nodiscard]] std::shared_ptr<const RangeRecords> OwnCluster() const;
     // A statement on sharded tables or a migration of them, inside ChangeDirectory on
     // the leader (table_catalog_definitions.cpp). It changes the definition in the
     // range records and, in the same entry, every part that this group has. False if
@@ -1312,6 +1318,8 @@ class TableCatalog {
     // Ends the builds of an index of the table, of this name or of any, and waits for
     // the end of their statement. Whether there was one.
     bool EndShardedBuilds(const RangeRecords& records, const std::string& table, const std::string* index) const;
+    // Throws std::invalid_argument on a server without a replication group.
+    void RequireClusterGroup() const;
     // Throws RangeRefusedError for a group that owns no ranges, such as a restored one.
     void RequireOwnRanges(const RangeRecords& records) const;
     // The records after the definition entry that this thread makes, or later ones that

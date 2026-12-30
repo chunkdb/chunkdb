@@ -1319,6 +1319,25 @@ void TestMembershipStatements() {
     ExpectError("ALTER REPLICATION GROUP TRANSFER LEADERSHIP TO 'b' AT CONFIGURATION 3", "expected the end of the statement");
 }
 
+void TestClusterStatements() {
+    const auto cluster = Get<cql::CreateCluster>("CREATE CLUSTER GROUP 'west'");
+    assert(cluster.group == "west" && !cluster.if_not_exists);
+    assert(Get<cql::CreateCluster>("create cluster if not exists group 'west'").if_not_exists);
+    ExpectError("CREATE CLUSTER", "GROUP");
+    ExpectError("CREATE CLUSTER GROUP west", "expected a quoted group name");
+    const auto map = Get<cql::CreateRangeMap>("CREATE RANGE MAP IF NOT EXISTS terrain DIMENSIONS 3");
+    assert(map.map == "terrain" && map.dims == 3U && map.if_not_exists);
+    ExpectError("CREATE RANGE MAP terrain", "DIMENSIONS");
+    ExpectError("CREATE RANGE MAP terrain DIMENSIONS 1", "a map has 2 or 3 dimensions");
+    ExpectError("CREATE RANGE MAP terrain DIMENSIONS 4", "a number of dimensions");
+    (void)Get<cql::ShowCluster>("SHOW CLUSTER");
+    const auto named = Get<cql::ShowRangeMap>("SHOW RANGE MAP terrain");
+    assert(named.map == "terrain" && named.table.empty());
+    const auto table = Get<cql::ShowRangeMap>("SHOW RANGE MAP FOR world");
+    assert(table.map.empty() && table.table == "world");
+    ExpectError("SHOW RANGE MAP", "a map name");
+}
+
 }  // namespace
 
 void TestHelloOptions() {
@@ -1416,6 +1435,7 @@ int main() {
     }
     TestPeerStatements();
     TestMembershipStatements();
+    TestClusterStatements();
     TestChunkModelCoordinates();
     TestGroupWrites();
     TestCopyStatements();

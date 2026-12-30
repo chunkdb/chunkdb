@@ -49,6 +49,21 @@ class RangeStepRefusedError : public std::runtime_error {
     const char* reason_;
 };
 
+// The records with a new cluster whose maps are in this group. A repeat with the same
+// name returns nothing if it may. These two throw TableArgumentError with cluster_exists,
+// no_cluster, not_map_group, map_exists or range_limit.
+[[nodiscard]] std::optional<RangeRecords> MakeCluster(const RangeRecords& records, const StoreId& cluster, const StoreId& group,
+    const GroupRecord& own, bool if_not_exists);
+// On the map group: a new map with one range over all coordinates, which this group has.
+[[nodiscard]] std::optional<RangeRecords> AddRangeMap(const RangeRecords& records, const std::string& map, std::uint8_t dims,
+    bool if_not_exists);
+// Throws TableArgumentError with no_cluster or not_map_group unless this group has the maps.
+void RequireMapGroup(const RangeRecords& records);
+// The map version counts every change of what clients read from the map group: its groups,
+// maps and tables. A client never goes back, so the leader passes each step of the
+// records through this one before it stages the entry.
+[[nodiscard]] RangeRecords WithMapVersion(const RangeRecords& before, RangeRecords after);
+
 // On the map group. A split keeps the lower part on the group of the range.
 // They always return new records, and throw std::invalid_argument for a split or
 // a move that changes nothing.

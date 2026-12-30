@@ -69,6 +69,7 @@ A second HELLO receives PROTOCOL. A complete second HELLO leaves an authenticate
 | `idle_timeout_ms` | Configured idle timeout in milliseconds. |
 | `limits` | Map of area, transaction, watch, returning, expression, message and request ID bounds. |
 | `replication` | Map holding the local `role` and Boolean `read_only`. Managed directories also include `group` with the [replication group status](replication-group.md). |
+| `cluster` | Only on a member of a cluster. The [cluster and the group that has its maps](cluster.md#hello). |
 
 The `limits` map encodes `max_area_chunks`, `max_area_response_bytes`, `txn_max_written_chunks`, `txn_max_read_chunks`, `max_watches`, `max_returning_rows` (65536), `max_expression_nodes` (256), `max_message_bytes` (16384), `request_id_window_ms`, and `request_id_max_bytes`, in that order. The last two bound how long and in how many bytes the results of [request IDs](request-ids.md) stay known.
 

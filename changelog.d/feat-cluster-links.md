@@ -1,0 +1,1 @@
+- Add `CREATE CLUSTER` and `CREATE RANGE MAP`, which begin a cluster in a replication group with the feature `range_parts`, so that `CREATE TABLE ... IN MAP` can make sharded tables. `SHOW CLUSTER` and `SHOW RANGE MAP` say what a member knows about its cluster, and HELLO has the feature `range_maps` and the map `cluster`. A cluster has one group in this version. (#490)

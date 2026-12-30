@@ -21,6 +21,7 @@ The `features` array of the HELLO reply lists these names. Look a name up by val
 | `messages` | [PUBLISH](messages.md) |
 | `ordered_versions` | [Chunk versions ordered by commit within a table epoch](read-metadata.md) |
 | `protocol_foundation` | [HELLO options and structured errors](transport-and-greeting.md) |
+| `range_maps` | [CREATE RANGE MAP, SHOW RANGE MAP and SHOW CLUSTER](cluster.md) |
 | `read_metadata` | [WITH VERSION and WITH SCHEMA](read-metadata.md) |
 | `read_only_transactions` | [BEGIN READ ONLY](transactions.md) |
 | `read_positions` | [AFTER and the option `positions`](read-positions.md) |

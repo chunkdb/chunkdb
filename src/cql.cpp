@@ -1621,6 +1621,25 @@ class Parser {
                 }
                 return create;
             }
+            if (Accept("cluster")) {
+                CreateCluster create;
+                create.if_not_exists = IfNotExists();
+                Expect("group");
+                if (Peek().kind != TokenKind::kText) Fail(Peek().column, "expected a quoted group name");
+                create.group = Take().text;
+                return create;
+            }
+            if (Accept("range")) {
+                Expect("map");
+                CreateRangeMap create;
+                create.if_not_exists = IfNotExists();
+                create.map = Name("a map name");
+                Expect("dimensions");
+                const auto column = Peek().column;
+                create.dims = static_cast<std::uint8_t>(Unsigned("a number of dimensions", 3U));
+                if (create.dims < 2U) Fail(column, "a map has 2 or 3 dimensions");
+                return create;
+            }
             if (Accept("user")) {
                 CreateUser create;
                 create.if_not_exists = IfNotExists();
@@ -1989,6 +2008,14 @@ class Parser {
                 return stats;
             }
             if (Accept("status")) return ShowStatus{};
+            if (Accept("cluster")) return ShowCluster{};
+            if (Accept("range")) {
+                Expect("map");
+                ShowRangeMap show;
+                if (Accept("for")) show.table = Name("a table name");
+                else show.map = Name("a map name");
+                return show;
+            }
             if (Accept("replication")) {
                 Expect("group");
                 return ShowReplicationGroup{};

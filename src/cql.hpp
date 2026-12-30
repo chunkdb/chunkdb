@@ -487,6 +487,23 @@ struct SwapTables {
 struct ShowMetrics {};
 struct ShowStatus {};
 struct ShowReplicationGroup {};
+// Makes this replication group the one that has the maps of a new cluster.
+struct CreateCluster {
+    // The name of this group in the cluster.
+    std::string group{};
+    bool if_not_exists = false;
+};
+struct CreateRangeMap {
+    std::string map{};
+    std::uint8_t dims = 2U;
+    bool if_not_exists = false;
+};
+struct ShowCluster {};
+struct ShowRangeMap {
+    std::string map{};
+    // FOR: the map of this table, and no name of a map.
+    std::string table{};
+};
 struct AlterReplicationGroup {
     enum class Change { kAdd, kRemove, kReplace, kTransfer };
     Change change = Change::kAdd;
@@ -734,6 +751,10 @@ using Statement = std::variant<
     ShowMetrics,
     ShowStatus,
     ShowReplicationGroup,
+    CreateCluster,
+    CreateRangeMap,
+    ShowCluster,
+    ShowRangeMap,
     AlterReplicationGroup,
     ReplicationRpc,
     ReplicationHello,
