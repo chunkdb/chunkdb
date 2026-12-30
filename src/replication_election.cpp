@@ -37,7 +37,8 @@ struct Boundary {
     crypto::Sha256Digest prefix{};
     // Shared by all boundaries between two changes of the members.
     Members members{};
-    // SHA-256 of the users file.
+    // SHA-256 of the users file after every entry through this one, applied
+    // here or not. An election record repeats it.
     crypto::Sha256Digest users{};
 };
 
@@ -83,6 +84,23 @@ ReplicationDirectoryLog OpenLog(const std::filesystem::path& root, const DataDir
         throw std::invalid_argument("elections require a fully replayed log");
     log->Confirm();
     return std::move(*log);
+}
+
+// The digest of the users file at the base of the log. A log that starts at
+// its genesis names it in the first entry that has one, because the file can
+// be further by now. Nothing if no entry names it.
+std::optional<crypto::Sha256Digest> UsersAtBase(const ReplicationDirectoryLog& log) {
+    const auto named = [](const DirectoryLogEntry& entry) -> std::optional<crypto::Sha256Digest> {
+        if (IsElectionEntry(entry)) return DecodeMembersEntry(entry).users;
+        const auto digests = UsersDigestsOf(entry);
+        return digests ? std::optional(digests->before) : std::nullopt;
+    };
+    const auto& base = log.snapshot().entry;
+    if (base.position.index != 0U)
+        if (auto users = named(base)) return users;
+    for (const auto& entry : log.entries())
+        if (auto users = named(entry)) return users;
+    return std::nullopt;
 }
 
 }  // namespace
@@ -163,7 +181,8 @@ struct ReplicationElection::State {
         const auto& base = log.snapshot();
         Boundary first;
         first.position = base.entry.position;
-        first.users = crypto::Sha256Of(*registry);
+        const auto stored = crypto::Sha256Of(*registry);
+        first.users = UsersAtBase(log).value_or(stored);
         first.members = std::make_shared<const GroupMembers>(FoundingMembers(membership));
         if (first.position.index) {
             first.prefix = log.base_prefix();
@@ -181,6 +200,7 @@ struct ReplicationElection::State {
                 Take(record, &next);
             } else if (IsTableEntry(entry)) {
                 if (!synchronous) throw std::invalid_argument("a write entry requires synchronous writes");
+                FollowUsers(entry, &next.users);
             } else {
                 if (entry.position.index > committed)
                     throw std::invalid_argument("cannot elect with an unverified legacy suffix");
@@ -192,6 +212,9 @@ struct ReplicationElection::State {
         }
         if (committed != log.applied() || At(committed).prefix != log.applied_prefix() || Last().term > Hard().term)
             throw std::invalid_argument("election log and durable member state disagree");
+        // The applied entries made this file, so another one was put there.
+        if (At(committed).users != stored)
+            throw std::invalid_argument("chunkdb.users differs from the users of the replication log");
         SyncPeers();
         if (!enabled) return;
         if (synchronous) {
@@ -1187,6 +1210,7 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
             if (!s.synchronous) return reject();
             // An entry this version cannot apply must not count as stored.
             CheckTableEntry(entry);
+            FollowUsers(entry, &end.users);
         } else {
             const auto record = s.Decode(entry, end.users);
             CheckMembersTransition(record, entry.position, *end.members, matched);
@@ -1369,15 +1393,22 @@ std::string_view ReplicationElection::ApplicationFence(std::uint64_t session_ter
 std::string_view ReplicationElection::StageWrite(std::uint64_t session_term, std::vector<std::uint8_t> payload,
     DirectoryLogPosition& position) {
     const auto digest = crypto::Sha256Of(payload);
+    DirectoryLogEntry entry{{}, std::move(payload)};
+    const auto users = UsersDigestsOf(entry);
     auto& s = *state_;
     std::lock_guard lock(s.mutex);
     if (const auto reason = s.ApplicationFence(session_term); !reason.empty()) return reason;
     if (s.Last().index == std::numeric_limits<std::uint64_t>::max()) return "log_exhausted";
     const DirectoryLogPosition next{s.Hard().term, s.Last().index + 1U};
     Boundary after = s.boundaries.back();
-    after.position = next;
-    after.prefix = ExtendDirectoryLogPrefix(after.prefix, next, payload.size(), digest);
-    s.StageEntry({next, std::move(payload)}, std::move(after));
+    if (users) {
+        if (users->before != after.users)
+            throw std::runtime_error("replication election: the users of this member are not those of its log");
+        after.users = users->after;
+    }
+    after.position = entry.position = next;
+    after.prefix = ExtendDirectoryLogPrefix(after.prefix, next, entry.payload.size(), digest);
+    s.StageEntry(std::move(entry), std::move(after));
     position = next;
     return {};
 }

@@ -307,7 +307,7 @@ CommandEngine::CommandEngine(
     if (config_.users) {
         if (!std::filesystem::equivalent(config_.users->data_dir(), catalog_->data_dir()))
             throw std::invalid_argument("users belong to another data directory");
-        config_.users->SetMigrationHealth(catalog_->migration_health());
+        catalog_->AttachUsers(config_.users);
     }
     if (config_.max_auth_failures == 0) {
         throw std::invalid_argument("max_auth_failures must be > 0");
@@ -328,16 +328,11 @@ CommandEngine::CommandEngine(
         [this](const CatalogScope& scope) { return ReadCatalog(scope); }, catalog_->feed_buffer_bytes(),
         std::make_unique<CatalogClock>(catalog_->data_dir(), mode, [this] { return CatalogDigest(); }));
     if (const auto* group = catalog_->replication_group(); group && group->writes) {
-        // Definitions that another member decided reach the catalog watches
-        // of this one too.
-        group->writes->ObserveDefinitions(this, [feed = catalog_feed_](const std::string& table, bool before) {
-            if (before) {
-                feed->Begin();
-                return;
-            }
-            CatalogScope scope{.tables = {}, .all_tables = table.empty()};
-            if (!table.empty()) scope.tables.push_back(table);
-            feed->Refresh(scope, {});
+        // Definitions and users that another member decided reach the catalog
+        // watches of this one too.
+        group->writes->ObserveDefinitions(this, [feed = catalog_feed_](const ChangedDefinitions& changed, bool before) {
+            if (before) feed->Begin();
+            else feed->Refresh(CatalogScope{.tables = changed.tables, .all_tables = changed.all}, {});
         });
     }
 }
@@ -1179,6 +1174,11 @@ CommandEngine::PayloadRequest CommandEngine::PlanAfter(SessionState& session, st
         if (!refused) admit();
         return request;
     }
+    auto text = statement;
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.remove_suffix(1U);
+    const auto parsed = cql::Parse(text);
+    // The log names both tables of a copy. Its parameters belong to the source.
+    if (const auto* copy = std::get_if<cql::CopyArea>(&parsed.statement)) named.table = copy->source;
     // The table here can be older than the one the statement is meant for, or
     // not exist yet. So its definition neither refuses the statement nor
     // bounds the frames that hold its values. Missing rights still do.
@@ -1188,9 +1188,6 @@ CommandEngine::PayloadRequest CommandEngine::PlanAfter(SessionState& session, st
             !RightOnTable(session, named.table)) return request;
     }
     constexpr std::size_t kBytes = kVarMaxChunkBytesLimit + static_cast<std::size_t>(kMaxColumnsPerTable) * 8U;
-    auto text = statement;
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.remove_suffix(1U);
-    const auto parsed = cql::Parse(text);
     request.parameter_limits.resize(parsed.parameters, 0U);
     std::size_t total = 0U;
     for (const auto limit : request.parameter_limits)

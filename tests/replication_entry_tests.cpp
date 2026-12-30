@@ -23,6 +23,8 @@
 #include "replication_directory_log.hpp"
 #include "replication_log_entry.hpp"
 #include "replication_write_entry.hpp"
+#include "scram.hpp"
+#include "users.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -404,8 +406,15 @@ void ChangeLimits() {
     assert(Refuses<std::invalid_argument>([&] { (void)EncodeChangeEntry(large); }));
 }
 
+Bytes UserRecord(const std::string& name) {
+    User user;
+    user.verifier = scram::MakeVerifier("secret", Bytes(16U, 7U), scram::kMinIterations);
+    user.grants["t"] = Right::kRead;
+    return EncodeUserRecord(name, user);
+}
+
 // A member stores only what it can apply. Until a statement uses the other
-// parts, that is the change of one table.
+// parts, that is the change of one table, of users, or a DROP with users.
 void MembersStoreOnlyWhatTheyApply() {
     const auto stores = [](const ChangeEntry& entry) {
         const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
@@ -421,8 +430,28 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores({.version_floor = 50U, .tables = {drop}}));
 
     assert(!stores(Sample()));
+    // Its records are no users.
     for (const auto& part : Parts())
         if (part.tables.empty()) assert(!stores(part));
+    ChangeEntry users;
+    auto& changed = users.users.emplace();
+    changed.before = {1U};
+    changed.after = {2U};
+    changed.users.resize(2U);
+    changed.users[0].name = "alice";
+    changed.users[0].record = UserRecord("alice");
+    changed.users[1].name = "bob";
+    assert(stores(users));
+    // A right of a later version in the flags of the user.
+    auto unknown = users;
+    unknown.users->users[0].record->front() |= 0x80U;
+    assert(!stores(unknown));
+    auto with_drop = users;
+    with_drop.version_floor = 50U;
+    with_drop.tables = {drop};
+    assert(stores(with_drop));
+    with_drop.tables = {create};
+    assert(!stores(with_drop));
     // Another part beside the table.
     for (const auto& part : Parts()) {
         if (!part.tables.empty()) continue;
@@ -443,6 +472,41 @@ void MembersStoreOnlyWhatTheyApply() {
     steps.schema_after = 4U;
     assert(!stores({.tables = {steps}}));
     assert(stores({.version_floor = 50U, .tables = {create}}));
+}
+
+// The digest of the users moves only at an entry that changes them, and that
+// entry has to start from it.
+void EntriesCarryTheUsersOn() {
+    UsersPatch patch;
+    patch.before = {1U};
+    patch.after = {2U};
+    patch.users.resize(2U);
+    patch.users[0].name = "alice";
+    patch.users[0].record = UserRecord("alice");
+    patch.users[1].name = "bob";
+    ChangeEntry change;
+    change.users = MakeChangeUsers(patch);
+    assert(change.users->users[0].record && !change.users->users[1].record);
+    const auto back = UsersPatchOf(*change.users);
+    assert(back == patch);
+    const DirectoryLogEntry logged{{1U, 2U}, EncodeChangeEntry(change)};
+    const auto digests = UsersDigestsOf(logged).value();
+    assert(digests.before == patch.before && digests.after == patch.after);
+    auto users = patch.before;
+    FollowUsers(logged, &users);
+    assert(users == patch.after);
+    assert(Refuses<std::runtime_error>([&] { FollowUsers(logged, &users); }) && users == patch.after);
+
+    ChangeEntry other;
+    other.version_floor = 5U;
+    other.tables.push_back({.action = ChangeTable::Action::kDrop, .epoch = Epoch(1U), .name = "t"});
+    const DirectoryLogEntry drop{{1U, 3U}, EncodeChangeEntry(other)};
+    const DirectoryLogEntry progress{{1U, 4U}, {'C', 'K', 'M', 'S'}};
+    for (const auto* const entry : {&drop, &progress}) {
+        assert(!UsersDigestsOf(*entry));
+        FollowUsers(*entry, &users);
+        assert(users == patch.after);
+    }
 }
 
 // The entries of other tables go on beside a change.
@@ -571,6 +635,7 @@ int main() {
         ChangesRefuseInvalidEntries();
         ChangeLimits();
         MembersStoreOnlyWhatTheyApply();
+        EntriesCarryTheUsersOn();
     ChangesNameTheirTables();
         SlotProgressCodec();
         SlotProgressInTheLog();

@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "chunkdb/chunk_store.hpp"
+#include "replication_election.hpp"
 #include "replication_log_entry.hpp"
 
 namespace chunkdb {
@@ -85,11 +86,20 @@ class ReadWaits {
         // Of an unconfirmed wait: the leadership it belongs to.
         std::uint64_t term = 0U;
         bool confirmed = true;
+        // It ends with the confirmation and needs no entry.
+        bool leadership_only = false;
         // The entry, or the round while unconfirmed. Then a number of its own.
         std::pair<std::uint64_t, std::uint64_t> key{};
         // Runs once at the end, without any lock, unless Enter found the end
         // already. The owner can have left by then.
         std::function<void()> notify{};
+
+        // Before Enter: a quorum has to answer this round first.
+        void Ask(const ElectionRead& read) {
+            term = read.term;
+            confirmed = false;
+            key.first = read.round;
+        }
     };
     using Queue = std::map<std::pair<std::uint64_t, std::uint64_t>, std::shared_ptr<Wait>>;
 
@@ -99,6 +109,8 @@ class ReadWaits {
     // The caller holds the mutex that orders these calls with the changes of
     // `applied`, the last entry that the tables have.
     void Enter(const std::shared_ptr<Wait>& wait, std::uint64_t applied);
+    // The number of unconfirmed waits.
+    [[nodiscard]] std::size_t Confirming() const;
     // Tells the unconfirmed waits so far from later ones. 0 without any.
     [[nodiscard]] std::uint64_t Unconfirmed() const;
     // A quorum confirmed the leadership in `term` for every round through

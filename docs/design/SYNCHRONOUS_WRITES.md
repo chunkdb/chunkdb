@@ -99,13 +99,17 @@ A configuration change can overlap writes. A proposal needs no earlier configura
 
 `SET BLOCK`, `DELETE BLOCK`, `SET CHUNK` and `COMMIT` of a write run on the leader with all their forms. `SET` and `DELETE` over an area or a block range and `SET CHUNKS` claim every chunk they select, evaluate all of them under the chunk locks and put the changed ones in one entry with one revision. A failed condition of one chunk refuses the statement. A conditional write is an ordinary entry, since the condition is decided under the claim. Expiry runs on the leader and commits each chunk like a write. Reads, transactions that only read, `WATCH`, `SHOW COMMIT`, `CHECK TABLE` and `FLUSH WAL` run on every member. [Replies](../protocol/replication-group.md#synchronous-writes)
 
-[Table definitions](#table-definitions) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
+[Table definitions](#table-definitions) and [users](#users-and-grants) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
+
+A statement can find nothing to do: a repeated `GRANT`, an `IF EXISTS` or `IF NOT EXISTS` that applies, a value that is there already, or a condition that fails. It stages no entry, so no quorum has seen it. An old leader that does not know of the next one would answer from an old state. The leader therefore begins a round of contact after it has looked, and answers once a quorum has answered requests from after that. A member answers only while it has voted for no later leader, so the round needs no clock. Without it the statement gets `stale_term`, `not_leader` or `no_quorum`.
+
+The right of a user is checked again when a statement stages its entry. It can have waited for a chunk, a table or its turn, and a `REVOKE` or `DROP USER` that was acknowledged meanwhile counts. A refusal there gives the claims back and stages nothing.
 
 `NextChunkVersion` refuses a managed table, so a local mutation path that was not converted fails before it writes anything.
 
 ## Reads
 
-A read on the leader sees every write acknowledged before it. A leader cut off from its group can serve older reads until its election timeout makes it step down. For that long it can also answer a write that changes nothing from the same older state, since such a write stages no entry. A read on a follower sees a committed prefix. Such reads contact no peer. A statement behind `AFTER` can require a position on any member, or on the leader the latest state that a quorum confirms. [Read positions](READ_POSITIONS.md)
+A read on the leader sees every write acknowledged before it. A leader cut off from its group can serve older reads until its election timeout makes it step down. A read on a follower sees a committed prefix. Such reads contact no peer. A statement behind `AFTER` can require a position on any member, or on the leader the latest state that a quorum confirms. [Read positions](READ_POSITIONS.md)
 
 ## Costs
 
@@ -133,9 +137,25 @@ Entries find their tables by epoch. The name in an entry is the one that the tab
 
 `DROP TABLE` raises the version floor in `chunkdb.manifest`. The vote is in the same file, so the election writes both under its lock.
 
+## Users and grants
+
+`CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` are entries of the same kind. A later version could compute another result from the statement, so the entry holds the result itself: the complete record of each changed user, or its removal, and the digests of `chunkdb.users` before and after.
+
+1. The statement waits for its place behind other changes, checks the right of its user again, because an earlier change can have taken it away, and plans the new file from the present one. A refusal up to this point is definite. A statement that changes nothing, such as a repeated `GRANT`, stages no entry and [asks a quorum](#statements-and-replies) before it answers.
+2. It stages the entry and waits as a table definition does. Logins and checks of rights go on meanwhile with the users from before.
+3. In its turn it writes the marker, replaces the file and shows the new users to every open session. The other members do the same from their own file and the entry. The digest before must match the file, or the member stops, because its users are others.
+
+The entry of a `DROP TABLE` also takes away the grants on exactly this name, so a later table of the name inherits none. Grants on a prefix and on `*` stay. The table goes first and the grants second, and a restart between them finds the table gone and finishes the grants.
+
+An election record repeats the digest of the users file. It is the digest that the log reached before the record, not that of the local file, because a new leader writes its record while changes of users can still wait for their application. Each member follows the digest through its log, also within one append that has a change of users and the next record. A change that does not start from the digest reached is refused before it is stored. After the redo of a start the file must have the digest of the applied position, or the member does not start. A file that was edited or restored by hand is found this way.
+
+A right that was revoked on the leader still works on another member until that member applies the entry, and a new password can fail there for the same time.
+
+The users of a copy and of a backup are those of its cut. A member that installs a copy cannot tell a user with a new password from another user of the same name, so it ends the open sessions of a user that has no verifier in common with the one before.
+
 ## The change marker
 
-A compaction or a change of a definition is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then and their writes are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
+A compaction, a change of a definition or a change of users is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then and their writes are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
 
 The marker stays until the next change. It says that its entry is committed, that every change before it is finished, and that the earlier writes of its tables are durable. A member that failed therefore begins no other change before its restart. A marker at or below the applied position says nothing more. A restart follows four rules:
 
@@ -158,7 +178,7 @@ The tables cannot tell all of this. Two changes of an option can leave the same 
 
 A leader whose log no longer has what a peer misses offers the members at its base instead of entries. The peer then asks for a snapshot on a separate connection. The leader does not send its live files, which change with every write. It makes a private copy:
 
-1. Wait until no backup links files on this member and no change of a table runs. Then pin every table and hold application between two entries. If a table changes or the set of tables is another one by then, release everything and start again. Otherwise take the backup cut of every table, its slots, the last transaction ID and the retained results of request IDs, all at one applied index. Statements go on planning meanwhile, and their entries wait.
+1. Wait until no backup links files on this member and no change of a table runs. Then pin every table and hold application between two entries. If a table changes or the set of tables is another one by then, release everything and start again. Otherwise take the backup cut of every table, its slots, the users, the last transaction ID and the retained results of request IDs, all at one applied index. Statements go on planning meanwhile, and their entries wait.
 2. Resume application. The backup keeps its cut by itself: it links images, WALs and [feed archives](../storage-format/feed-archives.md), leaves out later frames, and holds back checkpoints of a table until its files are linked.
 3. Describe the copied tables as a tree of files with their digests, and serve it [in pieces](../protocol/replication-group.md#fetch-a-table-tree).
 

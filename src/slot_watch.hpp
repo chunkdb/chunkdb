@@ -21,6 +21,7 @@
 
 namespace chunkdb {
 class ChunkServer;
+class IdleIo;
 class ServerByteBudget;
 class FeedIo;
 class StatementControl;
@@ -131,6 +132,7 @@ struct FeedDeliveryTestAccess {
     // Holds `bytes` of the SHOW CONNECTIONS output reserve.
     static std::shared_ptr<void> ReserveListingReplyCredit(ChunkServer& server, std::size_t bytes);
     static std::shared_ptr<ServerByteBudget> BlockSyntaxBudget(ChunkServer& server);
+    static std::shared_ptr<IdleIo> Transport(ChunkServer& server);
     // For a connection the I/O thread holds idle; nullopt when it is gone.
     static std::optional<std::size_t> RequestLineCapacity(ChunkServer& server, std::uint64_t id);
   private:

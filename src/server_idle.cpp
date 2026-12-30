@@ -554,6 +554,22 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
     // Behind AFTER the tables here can bound no frame, so the limits can be
     // far above what the frames hold.
     const bool by_length = login || (!discard && plan.after != nullptr);
+    // Waits in line for payload_credit_bytes in all. Only on the I/O thread.
+    const auto queue_for_credit = [&] {
+        (connection.control_request ? control_waiters_ : data_waiters_).push_back(connection.weak_from_this());
+        if (!connection.control_request) data_waiter_count_.fetch_add(1U, std::memory_order_release);
+        connection.waiting_credit = true;
+        // The server's wait is not the client's lateness: the frame
+        // deadline starts again when the credit is granted.
+        connection.input_deadline.reset();
+        connection.credit_deadline = now() + std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+        if constexpr (Measure) {
+            framing.Finish();
+            if (const auto& timing = connection.request_timing) timing->PayloadCreditQueued();
+        }
+        if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
+            hook->Run(FeedDeliveryTestHook::Point::kAfterPayloadCreditQueued, connection.session.connection_id);
+    };
     if (discard || plan.plan == CommandEngine::PayloadPlan::kParameters) {
         if (!connection.framing_started) {
             if (!by_length && !connection.payload_credit && !connection.waiting_credit) {
@@ -582,20 +598,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
                     connection.payload_credit = data_credit_->TryAcquire(connection.payload_credit_bytes);
                     if (!connection.payload_credit) return true;
                 } else {
-                    (connection.control_request ? control_waiters_ : data_waiters_).push_back(connection.weak_from_this());
-                    if (!connection.control_request) data_waiter_count_.fetch_add(1U, std::memory_order_release);
-                    connection.waiting_credit = true;
-                    // The server's wait is not the client's lateness: the frame
-                    // deadline starts again when the credit is granted.
-                    connection.input_deadline.reset();
-                    connection.credit_deadline = now() +
-                        std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
-                    if constexpr (Measure) {
-                        framing.Finish();
-                        if (const auto& timing = connection.request_timing) timing->PayloadCreditQueued();
-                    }
-                    if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
-                        hook->Run(FeedDeliveryTestHook::Point::kAfterPayloadCreditQueued, connection.session.connection_id);
+                    queue_for_credit();
                     return true;
                 }
             }
@@ -613,6 +616,8 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         }
     }
     if (connection.frames) {
+        // Its credit is not granted yet, so no body may be kept.
+        if (connection.waiting_credit) return true;
         // A readable socket or buffered bytes can be served after the frame's
         // deadline. Check it before Consume can finish the frame or renew it.
         if (!login && connection.input_deadline && (connection.read_ready || !connection.pending.empty()) &&
@@ -624,11 +629,20 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         const auto charged = [&] { return by_length ? connection.payload_credit_bytes : std::numeric_limits<std::size_t>::max(); };
         bool complete = connection.frames->Consume(connection.pending, LineBytes(connection), charged());
         while (!complete && by_length && connection.frames->kept_bytes() > connection.payload_credit_bytes) {
-            if (!ChargeInput(connection, login ? *login_credit_ : *data_credit_)) {
-                // Unread frames follow the line, so the refused request closes.
-                ReplyTerminalInputError(connection, Protocol::Error("BUSY",
-                    login ? "login input byte budget is full" : "input byte budget is full",
-                    {{"reason", "input_budget"}}));
+            if (login) {
+                if (!ChargeInput(connection, *login_credit_)) {
+                    // Unread frames follow the line, so the refused request closes.
+                    ReplyTerminalInputError(connection,
+                        Protocol::Error("BUSY", "login input byte budget is full", {{"reason", "input_budget"}}));
+                    return true;
+                }
+            } else if (data_waiter_count_.load(std::memory_order_acquire) != 0U || !ChargeInput(connection, *data_credit_)) {
+                // Nobody passes a request that waits longer. A worker leaves
+                // the line to the I/O thread.
+                if (!worker) {
+                    connection.payload_credit_bytes = connection.frames->kept_bytes();
+                    queue_for_credit();
+                }
                 return true;
             }
             complete = connection.frames->Consume(connection.pending, LineBytes(connection), charged());
@@ -1435,6 +1449,9 @@ bool IdleIo::HoldWaitingRead(ServerConnection& connection) {
     bytes = std::max(bytes, kMinReadWaitBytes);
     auto credit = bytes <= kReadWaitBytes ? read_wait_credit_->TryAcquire(bytes) : nullptr;
     if (!credit) return false;
+    // The parsed form is part of a cache that all statements share. The worker
+    // that goes on parses the line again.
+    connection.payload.parsed_block.reset();
     connection.read_credit = std::move(credit);
     connection.line_credit.reset();
     connection.payload_credit.reset();

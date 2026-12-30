@@ -355,12 +355,12 @@ void AnAnswerCountsWithoutTheApplyingThread() {
     auto read = Start(leader, "AFTER LATEST WITHIN 60000 GET BLOCK 0 0 FROM t");
     Waits::AwaitRead(group.Writes(0U));
     assert(group.Deliver(0U, 1U));
-    group.Writes(0U).ConfirmReads();
     Expect(read.get(), Row(1U));
     // Even if nobody does, the end of the wait finds it.
     read = Start(leader, "AFTER LATEST WITHIN 3000 GET BLOCK 0 0 FROM t");
     Waits::AwaitRead(group.Writes(0U));
-    assert(group.Deliver(0U, 1U));
+    const auto request = group[0].Request(Id("b")).value();
+    group[0].Observe(Id("b"), request, group[1].Receive(Id("a"), group[0].instance, request));
     Expect(read.get(), Row(1U));
 }
 

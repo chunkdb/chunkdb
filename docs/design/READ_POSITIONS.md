@@ -24,6 +24,8 @@ The commit index that the leader reads then covers every write acknowledged befo
 
 The thread that brings an answer lets the waiting statements go on, because the applying thread can wait for a disk or for a change of a table. A worker looks once more before it refuses a statement with `no_quorum`.
 
+A statement of the leader that found nothing to do waits for its round in the same way, only without the last step: [it has read the tables already](SYNCHRONOUS_WRITES.md#statements-and-replies). Its reply has the position of what it found.
+
 A wait belongs to one term. If the leadership ends, it is refused, even if the same member leads again.
 
 ## Waiting
@@ -36,7 +38,7 @@ The I/O thread looks at the socket of a waiting statement without taking input. 
 
 The wait comes before the publication gate of the member. An installation of the leader's directory waits for all holders of that gate, and it can be just what the statement waits for.
 
-If the member can be behind the position, the table definitions here can be older than the statement expects. They then neither refuse it before the wait nor bound the frames that hold its values. The limits of tags, IDs and messages stay, and so do missing rights. Each frame is charged by the length that its header gives. The statement is checked against the tables when it runs.
+If the member can be behind the position, the table definitions here can be older than the statement expects. They then neither refuse it before the wait nor bound the frames that hold its values. The limits of tags, IDs and messages stay, and so do missing rights. Each frame is charged by the length that its header gives and waits for its credit in the same line as other statements. The statement is checked against the tables when it runs.
 
 ## A change of a table
 

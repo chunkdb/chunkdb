@@ -116,6 +116,11 @@ void ReadWaits::End(Queue& queue, Queue::iterator wait, std::string_view refusal
     changed_.notify_all();
 }
 
+std::size_t ReadWaits::Confirming() const {
+    std::lock_guard lock(mutex_);
+    return unconfirmed_.size();
+}
+
 std::uint64_t ReadWaits::Unconfirmed() const {
     std::lock_guard lock(mutex_);
     return unconfirmed_.empty() ? 0U : next_;
@@ -132,7 +137,7 @@ ReadWaits::Queue ReadWaits::Confirm(std::uint64_t mark, std::uint64_t term, std:
         if (wait.term != term) {
             End(unconfirmed_, item, "not_leader", ended);
         } else if (committed && wait.key.first <= round) {
-            if (*committed <= applied) {
+            if (wait.leadership_only || *committed <= applied) {
                 End(unconfirmed_, item, {}, ended);
                 continue;
             }

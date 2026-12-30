@@ -6,12 +6,16 @@
 // the test moves step by step.
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -26,9 +30,13 @@
 #include "replication_cluster.hpp"
 #include "replication_reads.hpp"
 #include "replication_writes.hpp"
+#include "replication_peer_secret.hpp"
+#include "replication_receiver.hpp"
 #include "server_credit.hpp"
+#include "server_feed.hpp"
 #include "server_idle.hpp"
 #include "server_slots_test_utils.hpp"
+#include "server_socket.hpp"
 #include "tls_test_utils.hpp"
 #include "user_registry.hpp"
 
@@ -36,14 +44,22 @@ namespace chunkdb {
 struct ReplicationWritesTestAccess {
     static bool AnyRead(const ReplicationWrites& writes) { return writes.reads_->any(); }
 };
-struct FeedDeliveryTestAccess {
+std::shared_ptr<IdleIo> FeedDeliveryTestAccess::Transport(ChunkServer& server) { return server.IdleIoHandle(); }
+std::shared_ptr<ServerByteBudget> FeedDeliveryTestAccess::BlockSyntaxBudget(ChunkServer& server) {
+    return Transport(server)->block_syntax_budget_;
+}
+struct IdleTransportTestAccess {
     using Pool = std::shared_ptr<server_detail::ConnectionByteBudget>;
     static constexpr std::size_t kWaits = IdleIo::kReadWaitBytes;
     static constexpr std::size_t kOneWait = IdleIo::kMinReadWaitBytes;
-    static Pool Waits(ChunkServer& server) { return server.IdleIoHandle()->read_wait_credit_; }
-    static Pool Lines(ChunkServer& server) { return server.IdleIoHandle()->data_line_credit_; }
-    static Pool Input(ChunkServer& server) { return server.IdleIoHandle()->data_credit_; }
-    static Pool Output(ChunkServer& server) { return server.IdleIoHandle()->data_output_credit_; }
+    static Pool Waits(ChunkServer& server) { return FeedDeliveryTestAccess::Transport(server)->read_wait_credit_; }
+    static Pool Lines(ChunkServer& server) { return FeedDeliveryTestAccess::Transport(server)->data_line_credit_; }
+    static Pool Input(ChunkServer& server) { return FeedDeliveryTestAccess::Transport(server)->data_credit_; }
+    static Pool Output(ChunkServer& server) { return FeedDeliveryTestAccess::Transport(server)->data_output_credit_; }
+    // Of lines that are not read to their end.
+    static Pool NewLines(ChunkServer& server) { return FeedDeliveryTestAccess::Transport(server)->line_credit_; }
+    static std::size_t QueuedForInput(ChunkServer& server) { return FeedDeliveryTestAccess::Transport(server)->data_waiter_count_.load(); }
+    static bool ClientGone(ServerConnection& connection) { return IdleIo::ClientGone(connection); }
 };
 }  // namespace chunkdb
 
@@ -54,7 +70,7 @@ using chunkdb::slot_socket_test::Client;
 using chunkdb::slot_socket_test::DescribeReply;
 using chunkdb::slot_socket_test::Field;
 using chunkdb::slot_socket_test::Reply;
-using Access = chunkdb::FeedDeliveryTestAccess;
+using Access = chunkdb::IdleTransportTestAccess;
 constexpr std::size_t kLineBytes = 67108864U;
 constexpr std::size_t kDataBytes = 2147483648U;
 
@@ -72,13 +88,14 @@ void Await(const char* what, Condition&& condition) {
 
 class Server {
   public:
-    Server(Cluster& group, std::size_t member) {
+    Server(Cluster& group, std::size_t member, std::shared_ptr<const chunkdb::PeerSecret> secret = {}) {
         auto users = std::make_shared<chunkdb::UserRegistry>(
-            group.Path(member), std::nullopt, std::array<std::uint8_t, 32>{}, true);
+            group.Path(member), std::nullopt, std::array<std::uint8_t, 32>{});
         const auto verifier = users->Find("admin")->verifier;
         (void)chunkdb::test::PrepareLoginVerifier("secret", verifier.salt, verifier.iterations);
         chunkdb::EngineConfig engine;
         engine.users = std::move(users);
+        engine.peer_secret = std::move(secret);
         engine.txn_max_duration = 60s;
         chunkdb::ServerConfig config;
         config.port = 0;
@@ -116,6 +133,7 @@ class Server {
         thread_.join();
     }
     chunkdb::ChunkServer& operator*() const { return *server_; }
+    [[nodiscard]] std::uint16_t port() const { return server_->port(); }
 
     std::unique_ptr<Client> Connect(bool positions = false, std::string_view user = "admin") const {
         auto client = std::make_unique<Client>(server_->port(), true);
@@ -182,6 +200,15 @@ std::vector<std::string> Queued(Client& client) {
 
 bool Waiting(const Cluster& group, std::size_t member) {
     return chunkdb::ReplicationWritesTestAccess::AnyRead(group.Writes(member));
+}
+
+// The connection of the only statement that waits.
+std::string AwaitOneWait(const Cluster& group, std::size_t member, Client& client) {
+    // From here on it is queued for good, and not only until a worker takes it.
+    Await("a statement to wait", [&] { return Waiting(group, member); });
+    std::vector<std::string> ids;
+    Await("its connection", [&] { return (ids = Queued(client)).size() == 1U; });
+    return ids.front();
 }
 
 void AwaitFree(const char* what, const Access::Pool& pool, std::size_t bytes) {
@@ -258,15 +285,15 @@ void AWaitEndsWithItsClient() {
     const Server server(group, 2U);
     const auto other = server.Connect();
     const auto line = After(kBeyond, "GET BLOCK 0 0 FROM t");
+    std::string id;
     const auto wait = [&] {
         auto client = server.Connect();
         client->Line(line);
-        Await("the statement to wait", [&] { return Queued(*other).size() == 1U && Waiting(group, 2U); });
+        id = AwaitOneWait(group, 2U, *other);
         return client;
     };
     auto client = wait();
-    assert(chunkdb::slot_socket_test::Boolean(
-        Field(other->Command("KILL CONNECTION " + Queued(*other).front()), "killed")));
+    assert(chunkdb::slot_socket_test::Boolean(Field(other->Command("KILL CONNECTION " + id), "killed")));
     ExpectError(client->Read(), "ERR CANCELLED applied=false reason=connection_killed");
     assert(chunkdb::replication_test::Throws([&] { (void)client->Read(); }) && !Waiting(group, 2U));
 
@@ -319,7 +346,7 @@ void WaitsAreBoundedApartFromOthers() {
     ExpectError(clients[2]->Command(line), "ERR BUSY reason=read_wait_budget");
     assert(clients[2]->Command("GET BLOCK 0 0 FROM t").type == '*');
     clients[0].reset();
-    Await("room for a wait", [&] { return Queued(*other).size() == 1U; });
+    AwaitFree("room for a wait", Access::Waits(*server), Access::kOneWait);
     clients[2]->Line(line);
     Await("the third statement to wait", [&] { return Queued(*other).size() == 2U; });
 }
@@ -343,6 +370,270 @@ void FramesAreChargedByTheirLength() {
     ExpectError(reader->Command("GET BLOCK 0 0 FROM t"), "ERR NO_TABLE");
 }
 
+// The copy waits because its source may get the column first. The reader has
+// rights on the source alone, under its own name.
+void ACopyIsPlannedByItsSource() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    const Server server(group, 2U);
+    const auto reader = server.Connect(false, "reader");
+    const auto copy = [](std::string_view source) {
+        return chunkdb::test::LineWithFrame(After(kBeyond, "COPY AREA 0 0 TO 0 0 FROM " + std::string(source) +
+            " INTO other AT 0 0 WHERE extra = $1", 50U), std::string(8U, '\0'));
+    };
+    reader->Send(copy("words"));
+    ExpectError(reader->Read(), "reason=position_timeout");
+    reader->Send(copy("t"));
+    ExpectError(reader->Read(), "ERR NO_TABLE");
+}
+
+// Frames behind AFTER wait in the line of all other statements.
+void FramesQueueForTheirCredit() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    const Server server(group, 2U);
+    const auto input = Access::Input(*server);
+    const auto first = server.Connect();
+    const auto second = server.Connect();
+    constexpr std::size_t kFrame = 2097152U;
+    auto taken = input->TryAcquire(kDataBytes - kFrame / 2U);
+    assert(taken);
+    const auto line = After(kBeyond, "SET BLOCK 0 0 IN t n = $1", 50U);
+    first->Send(line + "\r\n$" + std::to_string(kFrame) + "\r\n");
+    Await("the large frame to queue", [&] { return Access::QueuedForInput(*server) == 1U; });
+    // There is room for this one, but it came later.
+    second->Send(chunkdb::test::LineWithFrame(line, std::string(8U, '\0')));
+    Await("the small frame to queue", [&] { return Access::QueuedForInput(*server) == 2U; });
+    taken.reset();
+    ExpectError(second->Read(), "reason=position_timeout");
+    first->Send(std::string(kFrame, '\0') + "\r\n");
+    ExpectError(first->Read(), "reason=position_timeout");
+    AwaitFree("the input credit", input, kDataBytes);
+}
+
+void AWaitLeavesTheSyntaxCache() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    const Server server(group, 2U);
+    const auto client = server.Connect();
+    const auto other = server.Connect();
+    client->Send(chunkdb::test::LineWithFrame(After(kBeyond, "SET BLOCK 0 0 IN t n = $1"), std::string(8U, '\0')));
+    const auto id = AwaitOneWait(group, 2U, *other);
+    assert(chunkdb::FeedDeliveryTestAccess::BlockSyntaxBudget(*server)->used() == 0U);
+    // The line still runs without its parsed form.
+    assert(chunkdb::slot_socket_test::Boolean(Field(other->Command("CANCEL " + id), "cancelled")));
+    ExpectError(client->Read(), "ERR CANCELLED applied=false");
+    client->Send(chunkdb::test::LineWithFrame(After(kBeyond, "SET BLOCK 0 0 IN t n = $1", 50U), std::string(8U, '\0')));
+    ExpectError(client->Read(), "reason=position_timeout");
+}
+
+// The statement gave its line credit up, and there is none for the next line.
+void ThePipelineWaitsForLineCredit() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    chunkdb::replication_test::Session writer(group.catalogs[0]);
+    (void)group.Write(0U, 1U, writer, "SET BLOCK 0 0 IN t n = 22");
+    const auto position = group.Writes(0U).Reached();
+    const Server server(group, 2U);
+    const auto client = server.Connect();
+    client->Send(After(position, "GET BLOCK 0 0 FROM t") + "\r\nPING\r\n");
+    Await("the statement to wait", [&] { return Waiting(group, 2U); });
+    Access::Pool pool = Access::NewLines(*server);
+    std::shared_ptr<chunkdb::server_detail::ConnectionByteBudget::Credit> taken;
+    Await("the line credit", [&] { return (taken = pool->TryAcquire(16777216U)) != nullptr; });
+    group.CatchUp(0U, 2U);
+    assert(client->Read().type == '*');
+    assert(!client->Ready(500ms));
+    taken.reset();
+    ExpectPong(*client);
+}
+
+chunkdb::server_detail::SocketHandle ListenHere() {
+    chunkdb::slot_socket_test::InitializeSockets();
+    return chunkdb::server_detail::CreateListenSocket("127.0.0.1", 0U);
+}
+
+std::uint16_t PortOf(chunkdb::server_detail::SocketHandle socket) {
+    return static_cast<std::uint16_t>(chunkdb::server_detail::ListenSocketPort(socket));
+}
+
+// The end of a client without TLS. A group takes none, so this calls the check.
+void APlainClientLeaves() {
+    namespace sockets = chunkdb::server_detail;
+    const auto listener = ListenHere();
+    for (const bool speaks : {false, true}) {
+        auto client = std::make_unique<Client>(PortOf(listener));
+        chunkdb::ServerConnection connection;
+        connection.socket = accept(listener, nullptr, nullptr);
+        assert(connection.socket != sockets::kInvalidSocket);
+        std::string error;
+        assert(sockets::SetSocketNonBlocking(connection.socket, true, &error));
+        connection.read_watched = true;
+        assert(!Access::ClientGone(connection) && connection.read_watched);
+        if (speaks) {
+            // Its input hides what comes after, and stays unread.
+            client->Send("x");
+            Await("input", [&] { return Access::ClientGone(connection) || !connection.read_watched; });
+            char byte{};
+            assert(!connection.read_watched && recv(connection.socket, &byte, 1, 0) == 1 && byte == 'x');
+        } else {
+            client.reset();
+            Await("the end of the client", [&] { return Access::ClientGone(connection); });
+        }
+        sockets::CloseSocket(connection.socket);
+        connection.socket = sockets::kInvalidSocket;
+    }
+    sockets::CloseSocket(listener);
+}
+
+// Stands at an endpoint that must be known before its server listens. Once
+// armed it holds a connection back that carries a large append.
+class Relay {
+  public:
+    Relay() : listener_(ListenHere()) {}
+    ~Relay() {
+        stopped_ = true;
+        if (acceptor_.joinable()) acceptor_.join();
+        for (auto& pump : pumps_) pump.join();
+        for (const auto socket : sockets_) chunkdb::server_detail::CloseSocket(socket);
+        chunkdb::server_detail::CloseSocket(listener_);
+    }
+    Relay(const Relay&) = delete;
+    Relay& operator=(const Relay&) = delete;
+
+    [[nodiscard]] std::string Uri() const { return "chunks://127.0.0.1:" + std::to_string(PortOf(listener_)) + "/"; }
+    void Start(std::uint16_t target) {
+        acceptor_ = std::thread([this, target] { Accept(target); });
+    }
+    void Arm(bool armed) { armed_ = armed; }
+    [[nodiscard]] unsigned int held() const { return held_.load(); }
+    [[nodiscard]] unsigned int connections() const { return connections_.load(); }
+
+  private:
+    using Socket = chunkdb::server_detail::SocketHandle;
+    static constexpr std::size_t kLarge = 32768U;
+
+    bool Readable(Socket socket) const {
+        int error = 0;
+        while (!stopped_) {
+            const auto result = chunkdb::server_detail::WaitForSocketReady(socket, true, false, 50ms, &error);
+            if (result != chunkdb::server_detail::SocketWaitResult::kTimeout) return true;
+        }
+        return false;
+    }
+    void Accept(std::uint16_t target) {
+        while (Readable(listener_)) {
+            const auto client = accept(listener_, nullptr, nullptr);
+            if (client == chunkdb::server_detail::kInvalidSocket) continue;
+            sockets_.push_back(client);
+            const auto server = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockets_.push_back(server);
+            const auto address = chunkdb::slot_socket_test::Address(target);
+            if (connect(server, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+                (void)chunkdb::server_detail::ShutdownSocket(client);
+                continue;
+            }
+            pumps_.emplace_back([this, client, server] { Pump(client, server, true); });
+            pumps_.emplace_back([this, client, server] { Pump(server, client, false); });
+            ++connections_;
+        }
+    }
+    void Pump(Socket from, Socket to, bool request) {
+        std::array<char, 4096> bytes{};
+        std::size_t seen = 0U;
+        while (Readable(from)) {
+            const auto count = static_cast<int>(recv(from, bytes.data(), static_cast<int>(bytes.size()), 0));
+            if (count <= 0) break;
+            if (request && armed_) seen += static_cast<std::size_t>(count);
+            if (seen > kLarge) {
+                ++held_;
+                while (armed_ && !stopped_) std::this_thread::sleep_for(1ms);
+                seen = 0U;
+            }
+            int sent = 0;
+            while (sent < count) {
+                const auto part = static_cast<int>(send(to, bytes.data() + sent, count - sent, 0));
+                if (part <= 0) break;
+                sent += part;
+            }
+            if (sent < count) break;
+        }
+        (void)chunkdb::server_detail::ShutdownSocket(from);
+        (void)chunkdb::server_detail::ShutdownSocket(to);
+    }
+
+    const Socket listener_;
+    std::atomic<bool> stopped_{false};
+    std::atomic<bool> armed_{false};
+    std::atomic<unsigned int> held_{0U};
+    std::atomic<unsigned int> connections_{0U};
+    std::thread acceptor_{};
+    // Of the acceptor, until it ended.
+    std::vector<std::thread> pumps_{};
+    std::vector<Socket> sockets_{};
+};
+
+// A talks to B with the threads of a running server, and nothing applies its
+// log. So only the thread that gets the answer of B can let a read go on: the
+// first connection, or the second one while a large append blocks the first.
+void WhoeverGetsTheAnswerConfirms() {
+    Relay relay;
+    Cluster group(3U, 0U, {"CREATE TABLE large (n u32) CHUNK 128 x 128"},
+        {"chunks://127.0.0.1:1/", relay.Uri(), "chunks://127.0.0.1:2/"});
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 1U);
+    const auto path = group.temp.path() / "secret";
+    std::ofstream(path) << "a-secret-of-this-group\n";
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    const auto secret = std::make_shared<const chunkdb::PeerSecret>(path.string());
+    const Server server(group, 1U, secret);
+    relay.Start(server.port());
+    auto workers = chunkdb::StartElectionWorkers(group.Group(0U),
+        {secret, (group.temp.path() / "test-cert.pem").string()}, group.Path(0U),
+        [](const chunkdb::ElectionDirectory&, chunkdb::ReceivedSnapshot&, const chunkdb::ReplicationTreeStager&) {});
+    chunkdb::replication_test::Session reader(group.catalogs[0]);
+    chunkdb::replication_test::Session writer(group.catalogs[0]);
+    const auto start = [&] {
+        return std::async(std::launch::async,
+            [&] { return reader.Run("AFTER LATEST WITHIN 60000 GET BLOCK 0 0 FROM t"); });
+    };
+    // A wait that only its end confirms takes much longer.
+    auto read = start();
+    assert(read.wait_for(30s) == std::future_status::ready);
+    chunkdb::replication_test::Expect(read.get(), chunkdb::replication_test::Row(1U));
+
+    Await("both connections", [&] { return relay.connections() >= 2U; });
+    relay.Arm(true);
+    auto write = std::async(std::launch::async,
+        [&] { return writer.Run("SET BLOCKS 0 0 TO 127 127 IN large n = pos_x WHERE NOT EXISTS"); });
+    group.AwaitPending(0U, 1U);
+    (void)group[0].SyncLog();
+    Await("the append to block", [&] { return relay.held() != 0U; });
+    read = start();
+    Await("the read to wait", [&] { return Waiting(group, 0U); });
+    // The second connection speaks once the append is a heartbeat old by the
+    // clock of A. In all the clock moves by less than an election takes.
+    for (unsigned int i = 0U; i < 3U && read.wait_for(0s) != std::future_status::ready; ++i) {
+        group.ahead += std::chrono::duration_cast<chunkdb::ElectionClock::duration>(300ms).count();
+        (void)read.wait_for(10s);
+    }
+    assert(read.wait_for(0s) == std::future_status::ready);
+    chunkdb::replication_test::Expect(read.get(), chunkdb::replication_test::Row(1U));
+
+    relay.Arm(false);
+    Await("the write", [&] {
+        (void)group.Writes(0U).Step();
+        return write.wait_for(1ms) == std::future_status::ready;
+    });
+    assert(write.get().starts_with('%'));
+    for (auto& worker : workers) worker.request_stop();
+    workers.clear();
+}
+
 }  // namespace
 
 int main() {
@@ -352,5 +643,11 @@ int main() {
     AStopEndsEveryWait();
     WaitsAreBoundedApartFromOthers();
     FramesAreChargedByTheirLength();
+    ACopyIsPlannedByItsSource();
+    FramesQueueForTheirCredit();
+    AWaitLeavesTheSyntaxCache();
+    ThePipelineWaitsForLineCredit();
+    APlainClientLeaves();
+    WhoeverGetsTheAnswerConfirms();
     return 0;
 }

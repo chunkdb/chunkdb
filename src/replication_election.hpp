@@ -152,7 +152,8 @@ struct ElectionProgress {
     friend bool operator==(const ElectionProgress&, const ElectionProgress&) = default;
 };
 
-// A read of the latest state (docs/design/READ_POSITIONS.md).
+// A leader that has to know that it still leads, for a read of the latest state
+// (docs/design/READ_POSITIONS.md) or for a statement that found nothing to do.
 struct ElectionRead {
     std::uint64_t term = 0;
     std::uint64_t round = 0;
