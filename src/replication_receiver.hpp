@@ -3,12 +3,14 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "replication_election.hpp"
 #include "replication_peer_secret.hpp"
+#include "replication_startup.hpp"
 #include "replication_transfer.hpp"
 
 namespace chunkdb {
@@ -18,6 +20,11 @@ struct ReplicationPeerCredentials {
     std::shared_ptr<const PeerSecret> secret{};
     std::string ca_file{};
 };
+
+// Asks the server at `endpoint` whether it is in a group or waits for one. What
+// goes wrong is in the answer.
+[[nodiscard]] ReplicationProbeAnswer ProbeReplicationPeer(const std::string& endpoint,
+    const ReplicationPeerCredentials& credentials, std::stop_token stop);
 
 // Installs a complete directory from the elected leader, with a stager that
 // fetches its tables.

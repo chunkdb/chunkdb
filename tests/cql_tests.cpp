@@ -1247,6 +1247,8 @@ void TestPeerStatements() {
     const auto hello = Get<cql::ReplicationHello>("REPLICATION HELLO 'g' 'i' 's' $1", 1U);
     assert(hello.group == "g" && hello.identity == "i" && hello.genesis == "s" && hello.member.index == 1U);
     ExpectError("REPLICATION HELLO 'g' 'i' 's' 'r'", "takes a parameter");
+    (void)Get<cql::ReplicationProbe>("REPLICATION PROBE");
+    ExpectError("REPLICATION PROBE 'g'", "column 19");
     const std::string digest(64U, '0');
     const auto append = "REPLICATION APPEND 'i' 3 2 7 '" + digest + "' 6";
     const auto beat = Get<cql::ReplicationRpc>(append);

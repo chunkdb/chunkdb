@@ -1880,6 +1880,7 @@ class Parser {
                 if (Accept("offset")) fetch.offset = Unsigned("a snapshot byte offset", limit);
                 return fetch;
             }
+            if (Accept("probe")) return ReplicationProbe{};
             const bool vote = Accept("vote");
             if (vote || Accept("append")) {
                 ReplicationRpc rpc;

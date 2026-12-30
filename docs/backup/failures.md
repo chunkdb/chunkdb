@@ -29,6 +29,7 @@ It exits with 0 on success, 1 on a failure, 2 for invalid arguments and 3 when p
 
 - `--area` naming split revisions: choose an area that holds every chunk of those commits, or add `--allow-split`.
 - `--table` naming split transactions: restore the whole backup, or add `--allow-split`.
+- `--check` with a full temporary directory: set `TMPDIR` to a directory with space for the whole unpacked stream.
 - A stopped stream restore: run it again with the same destination. The tool reports and removes abandoned inputs in `.chunkdb.backup-input.*` after checking their ownership. A running restore keeps its input.
 - A reported copy it cannot verify, or one in `.chunkdb.restore.*`: stop all restores and inspect the path. Remove only a copy you have identified as abandoned.
 

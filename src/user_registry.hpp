@@ -28,6 +28,12 @@ namespace chunkdb {
 // Whether `name` can name a user: [a-z_][a-z0-9_]*, at most 63 bytes.
 [[nodiscard]] bool IsValidUserName(std::string_view name) noexcept;
 
+// The users of a new directory: one who manages users, with ADMIN on `*`.
+// `secret` derives the salts of unknown users. Throws std::invalid_argument for a
+// bad name.
+[[nodiscard]] Users FirstUsers(const std::string& name, scram::Verifier verifier,
+    const std::array<std::uint8_t, 32>& secret);
+
 class UserRegistry {
   public:
     // Opens the users of `data_dir`. A directory without chunkdb.users gets
@@ -41,6 +47,9 @@ class UserRegistry {
         const std::array<std::uint8_t, 32>& secret,
         bool read_only = false,
         UserAdmissionClock admission_clock = {});
+    // Users in memory alone, for a server that waits for its replication group.
+    // They belong to no directory, and every change is refused.
+    explicit UserRegistry(Users users);
 
     [[nodiscard]] std::optional<User> Find(const std::string& name) const;
     // A user with its incarnation: a number assigned when the registry

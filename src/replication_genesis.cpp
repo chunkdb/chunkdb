@@ -65,13 +65,21 @@ struct CutName {
     bool intent = false;
 };
 
-std::vector<CutName> CutNames(const std::filesystem::path& root) {
+// With `native`, refuses tables that still have to be converted from the shared
+// log.
+std::vector<CutName> CutNames(const std::filesystem::path& root, bool native = true) {
     std::vector<CutName> entries;
     for (auto it = std::filesystem::recursive_directory_iterator(root);
             it != std::filesystem::recursive_directory_iterator(); ++it) {
         const auto relative = it->path().lexically_relative(root);
+        // Other entries of a volume root, such as lost+found, are not part of the
+        // group. They can be unreadable, and they change on their own.
+        if (relative.parent_path().empty() && !IsDataDirEntryName(relative.string())) {
+            it.disable_recursion_pending();
+            continue;
+        }
         const auto type = it->symlink_status().type();
-        if (relative.parent_path().parent_path() == "tables") {
+        if (native && relative.parent_path().parent_path() == "tables") {
             if (relative.filename() == kNativeWalConversionFileName)
                 BadCut("native WAL conversion is pending; rerun with --convert-shared-durability-log", it->path());
             if (relative.filename() == kSharedDurabilityDirectory)
@@ -401,6 +409,11 @@ void ReplicationGenesis::ConvertSharedLogs(const std::filesystem::path& root, co
         std::filesystem::remove(pending);
         SyncDirectoryPath(path);
     }
+}
+
+void ReplicationGenesis::CheckFiles(const std::filesystem::path& root) {
+    for (const auto& entry : CutNames(root, false))
+        if (!entry.directory) (void)SharedFileHandle(root / entry.name, true);
 }
 
 crypto::Sha256Digest ReplicationGenesis::Digest(const std::filesystem::path& root,

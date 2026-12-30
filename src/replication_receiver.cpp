@@ -31,6 +31,9 @@ using Clock = std::chrono::steady_clock;
 
 // For a connection to the leader with the snapshot metadata, and for each piece.
 constexpr std::chrono::seconds kSourceTimeout{30};
+// For the connection, the login and the answer to a probe.
+constexpr std::chrono::seconds kProbeTimeout{5};
+constexpr std::size_t kMaxControlReplyBytes = 65536U;
 
 [[noreturn]] void Refuse(std::string_view detail) {
     throw std::runtime_error("replication transfer: " + std::string(detail));
@@ -284,9 +287,9 @@ class PeerSource {
     bool answered_ = false;
 };
 
-ChunkConnectionOptions PeerOptions(const MemberRecord& peer, const ReplicationPeerCredentials& credentials,
+ChunkConnectionOptions PeerOptions(const std::string& endpoint, const ReplicationPeerCredentials& credentials,
     std::size_t max_reply_bytes) {
-    auto uri = ParseConnectionUri(peer.endpoint);
+    auto uri = ParseConnectionUri(endpoint);
     uri.user = cql::kPeerLogin;
     return {.uri = std::move(uri), .password = [secret = credentials.secret] { return secret->Sent(); },
         .tls_ca_file = credentials.ca_file, .channel_binding = true, .max_reply_bytes = max_reply_bytes,
@@ -314,7 +317,7 @@ void RunPeers(std::stop_token stop, const ReplicationGroup& group, const Replica
         try {
             for (const auto& [peer, since] : peers.members) {
                 if (workers.contains(peer.identity)) continue;
-                const auto options = PeerOptions(peer, credentials, 65536U);
+                const auto options = PeerOptions(peer.endpoint, credentials, kMaxControlReplyBytes);
                 std::vector<std::jthread> threads;
                 if (election.synchronous())
                     threads.emplace_back([&group, peer = peer, options](std::stop_token token) {
@@ -365,7 +368,7 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
             const WinsockSession sockets;
 #endif
             if (!leader) Refuse("the leader is no member of the group any more");
-            PeerSource source(PeerOptions(*leader, credentials, kReplicationPieceBytes + 65536U),
+            PeerSource source(PeerOptions(leader->endpoint, credentials, kReplicationPieceBytes + kMaxControlReplyBytes),
                 PeerHelloStatement(membership, election.Self()),
                 [&](const ChunkReplyMap& greeting) {
                     if (!SamePeer(greeting, membership, *leader))
@@ -403,6 +406,23 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
 }
 
 }  // namespace
+
+ReplicationProbeAnswer ProbeReplicationPeer(const std::string& endpoint, const ReplicationPeerCredentials& credentials,
+    std::stop_token stop) {
+    try {
+#ifdef _WIN32
+        const WinsockSession sockets;
+#endif
+        const auto deadline = Clock::now() + kProbeTimeout;
+        ChunkConnection peer(PeerOptions(endpoint, credentials, kMaxControlReplyBytes), deadline, stop);
+        return ReadProbeReply(endpoint, peer.QueryMap("REPLICATION PROBE", deadline, stop));
+    } catch (const std::exception& error) {
+        ReplicationProbeAnswer answer;
+        answer.endpoint = endpoint;
+        answer.failure = error.what();
+        return answer;
+    }
+}
 
 std::vector<std::jthread> StartElectionWorkers(const ReplicationGroup& group,
     const ReplicationPeerCredentials& credentials, const std::filesystem::path& root, ElectionDirectoryInstall install) {

@@ -68,6 +68,7 @@ struct User;
 class ReadRightCheck;
 struct PendingLogin;
 class PeerSecret;
+class ReplicationWaiting;
 struct MemberRecord;
 struct ReplicationSnapshotStream;
 struct ReplicationPushValue;
@@ -118,6 +119,10 @@ struct EngineConfig {
     // Admits the other members of the replication group, which are no users.
     // Null outside a group with elections.
     std::shared_ptr<const PeerSecret> peer_secret{};
+    // Set while the server has no replication group yet. The catalog is then an
+    // empty stand-in, `users` need not belong to it, and the engine takes only the
+    // statements about the group.
+    std::shared_ptr<const ReplicationWaiting> waiting{};
     // Failed logins that close a connection; failed logins from one source
     // address that ban it (0: no bans), and for how long.
     std::size_t max_auth_failures = 5;
