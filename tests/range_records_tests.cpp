@@ -430,7 +430,7 @@ void RecordRules() {
     });
     refused("more than 65536 unknown records", [](auto& records) {
         for (std::uint32_t i = 0U; i <= kMaxUnknownRangeRecords; ++i)
-            records.unknown.emplace(std::pair(std::uint16_t{8U}, Bytes{static_cast<std::uint8_t>(i >> 16U),
+            records.unknown.emplace(std::pair(std::uint16_t{40U}, Bytes{static_cast<std::uint8_t>(i >> 16U),
                 static_cast<std::uint8_t>(i >> 8U), static_cast<std::uint8_t>(i)}), Bytes{});
     });
     refused("more than 16384 ranges", [](auto& records) {
@@ -576,16 +576,21 @@ void Definitions() {
 
     // A part adds its own fields to the largest definition.
     const auto large = [&](std::size_t bytes) {
-        auto wide = table.definition.manifest();
+        const auto& narrow = table.definition.manifest();
+        auto wide = narrow;
         wide.schema = AddColumn(wide.schema, Column{.id = wide.schema.next_column_id, .name = "wide",
             .type = {.kind = ColumnKind::kBytes, .size = kMaxVariableValueBytes}, .has_default = true,
             .default_value = Bytes(bytes, std::uint8_t{1U})});
+        AlignManifestSchemaDomains(&wide, narrow.schema, narrow.chunk_schema.value());
         return SharedDefinition(table.id, wide, {});
     };
     const auto room = kStoreManifestMaxSize - SharedDefinition::kPartManifestBytes;
-    const auto most = room - (large(1U).manifest_bytes().size() - 1U);
+    // The columns have the default, and so does the step in their history that added it.
+    const auto least = large(1U).manifest_bytes().size();
+    const auto each = large(2U).manifest_bytes().size() - least;
+    const auto most = 1U + (room - least) / each;
     auto full = large(most).manifest();
-    assert(large(most).manifest_bytes().size() == room);
+    assert(large(most).manifest_bytes().size() <= room && large(most).manifest_bytes().size() + each > room);
     Refused<std::invalid_argument>("take at most", [&] { (void)large(most + 1U); });
     full.store_id = Id(4U);
     full.features.incompat |= TableScopedFeatures(kKnownFeatures).incompat | kFeatureRangeParts;
@@ -647,7 +652,7 @@ void Growth() {
     auto after = before;
     after.cluster->extensions.push_back({9U, {1U}});
     after.maps.at("terrain").extensions.push_back({1U, {2U, 3U}});
-    after.unknown.emplace(std::pair(std::uint16_t{8U}, TextKey("eu")), Bytes{4U});
+    after.unknown.emplace(std::pair(std::uint16_t{40U}, TextKey("eu")), Bytes{4U});
     const auto entry = DecodeRangeEntry(EncodeRangeEntry(MakeRangeEntry(before, after)));
     const auto applied = ApplyRangeEntry(before, entry);
     assert(applied == after);

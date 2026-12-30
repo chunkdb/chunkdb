@@ -173,8 +173,10 @@ void OneEntryChangesAllParts() {
     f.group.Crash(1U);
     f.group.CatchUp(0U, 1U);
     f.ExpectEqualParts();
-    Expect(Session(f.group.catalogs[1]).Run("GET BLOCKS (0 0), (32 0) FROM world COLUMNS n, y"),
-        "*2\r\n*2\r\n:1\r\n:7\r\n*2\r\n:50\r\n:7\r\n");
+    // One read is in one range.
+    Session member(f.group.catalogs[1]);
+    Expect(member.Run("GET BLOCKS (0 0) FROM world COLUMNS n, y"), "*1\r\n*2\r\n:1\r\n:7\r\n");
+    Expect(member.Run("GET BLOCKS (32 0) FROM world COLUMNS n, y"), "*1\r\n*2\r\n:50\r\n:7\r\n");
 }
 
 void ASlotIsInEveryRange() {
@@ -746,9 +748,11 @@ void AnEntryHasTheDefinitionOnce() {
     f.Makes(1U, kCreate);
     f.Split();
     const auto records = f.group.catalogs[0]->Ranges();
-    auto manifest = Record(*records).definition.manifest();
+    const auto& before = Record(*records).definition.manifest();
+    auto manifest = before;
     manifest.schema = AddColumn(manifest.schema, Column{.id = manifest.schema.next_column_id, .name = "x",
         .type = {.kind = ColumnKind::kUnsigned, .size = 8U}, .nullable = true, .default_value = {}}, true);
+    AlignManifestSchemaDomains(&manifest, before.schema, before.chunk_schema.value());
     manifest.geometry.block_bits = FixedBitsPerBlock(manifest.schema);
     auto after = *records;
     auto& table = after.tables.at("world");
