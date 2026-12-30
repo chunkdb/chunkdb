@@ -2,7 +2,7 @@
 
 Begin with `HELLO 3`. A server rejects an unsupported protocol version before executing statements. See [Transport and greeting](../protocol/transport-and-greeting.md), [HELLO capabilities](../protocol/hello-features.md) and [CQL](../CQL.md).
 
-Check for HELLO capability `block_value_lookup` before sending GET BLOCKS FROM ... WHERE or ALLOW SCAN. Rectangular GET BLOCKS WHERE uses coordinate scanning when the session leaves `block_value_lookup` off and the request omits ALLOW SCAN. For rectangles covering more than 16 chunks, either setting `block_value_lookup=true` or sending ALLOW SCAN lets the server select a qualifying index. ALLOW SCAN permits coordinate fallback when a usable index plan is unavailable or reaches a page bound. See [Rectangular block selections](../reference/chunks/chunk-statements.md#arguments).
+Check for HELLO capability `block_value_lookup` before sending GET BLOCKS FROM ... WHERE or ALLOW SCAN, and `explain` before sending [EXPLAIN](../reference/blocks/explain.md). Rectangular GET BLOCKS WHERE uses coordinate scanning when the session leaves `block_value_lookup` off and the request omits ALLOW SCAN. For rectangles covering more than 16 chunks, either setting `block_value_lookup=true` or sending ALLOW SCAN lets the server select a qualifying index. ALLOW SCAN permits coordinate fallback when a usable index plan is unavailable or reaches a page bound. See [Rectangular block selections](../reference/chunks/chunk-statements.md#arguments).
 
 The Go, JavaScript and CLI packages version independently. Use a client that speaks protocol 3 and supports the statements and reply forms your application needs. A 2.0 server only understands capabilities it implements.
 

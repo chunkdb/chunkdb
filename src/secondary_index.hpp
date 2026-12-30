@@ -20,6 +20,7 @@
 #include "chunkdb/chunk_layout.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/geometry.hpp"
+#include "chunkdb/schema.hpp"
 #include "chunkdb/types.hpp"
 #include "crypto.hpp"
 #include "shared_file_input.hpp"
@@ -62,6 +63,9 @@ struct IndexEntry {
 // prefix key is then zero-padded to IndexPrefixKeyBytes(prefix).
 void AppendVarIndexKey(std::span<const std::uint8_t> value, std::uint32_t prefix, std::vector<std::uint8_t>* key);
 [[nodiscard]] bool IsPrefixIndexKey(std::span<const std::uint8_t> key, std::uint32_t prefix) noexcept;
+// The value a key of `column` stands for. A text or bytes value longer than
+// the index's prefix comes back cut, so text may end inside a character.
+[[nodiscard]] ColumnValue IndexKeyValue(const Column& column, std::span<const std::uint8_t> key);
 // The entries of one chunk state for the column at `column_index` of
 // `layout`, ordered: one per present block with a value, none for NULL, NaN
 // or an absent block. A text or bytes column that cannot be NULL holds the
