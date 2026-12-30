@@ -1229,7 +1229,8 @@ if(CHUNKDB_BUILD_TESTS)
     add_dependencies(chunkdb_exporter_test chunkdb_exporter chunkdb_server)
     foreach(suite IN LISTS CHUNKDB_EXPORTER_TESTS)
         add_test(NAME ${suite} COMMAND chunkdb_exporter_test $<TARGET_FILE:chunkdb_exporter> $<TARGET_FILE:chunkdb_server> ${suite})
-        set_tests_properties(${suite} PROPERTIES TIMEOUT 300 LABELS "smoke")
+        # It counts on an idle timeout of half a second.
+        set_tests_properties(${suite} PROPERTIES TIMEOUT 300 LABELS "smoke" RUN_SERIAL ON)
     endforeach()
 
     if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
@@ -1267,7 +1268,7 @@ if(CHUNKDB_BUILD_TESTS)
     # instrumentation can make the progressing full suite exceed 180 seconds.
     set_tests_properties(feed_watch PROPERTIES TIMEOUT 300 LABELS "smoke")
     # A listen that unexpectedly succeeds would otherwise wait forever.
-    # These two count on short server deadlines, so no other test runs beside them.
+    # It counts on short server deadlines, so no other test runs beside it.
     set_tests_properties(server_integration PROPERTIES TIMEOUT 300 RUN_SERIAL ON)
 
     add_executable(chunkdb_feed_completed_prefix_reader_test tests/feed_completed_prefix_reader_tests.cpp)
