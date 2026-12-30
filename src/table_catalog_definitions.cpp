@@ -224,11 +224,6 @@ bool TableCatalog::ChangesSharded(const MigrationRequest& request) const {
     return sharded;
 }
 
-void TableCatalog::RequireOwnRanges(const RangeRecords& records) const {
-    if (!records.cluster || records.cluster->group != replication_group_->membership.group)
-        throw RangeRefusedError("range_not_here", "this group is a copy that owns no ranges yet; nothing was changed");
-}
-
 bool TableCatalog::ChangeSharded(const MigrationRequest& change, UserRegistry* users) {
     RequireWritable("ALTER TABLE");
     if (!managed_writes_)
