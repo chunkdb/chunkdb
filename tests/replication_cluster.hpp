@@ -127,7 +127,8 @@ struct Cluster {
     std::vector<ElectionClock::duration> slow{};
     // What the program of each member says about itself in a greeting.
     std::vector<MemberVersions> programs;
-    ReplicationWriteOptions options{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U};
+    ReplicationWriteOptions options{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U, .handover_time = 60s,
+        .handover_pause = 60s};
     std::vector<std::shared_ptr<TableCatalog>> catalogs{};
 
     // The last `learners` members start without a vote. `seeding` runs in the

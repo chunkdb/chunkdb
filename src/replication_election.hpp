@@ -61,6 +61,9 @@ struct ElectionRequest {
     ElectionClock::time_point sent{};
     // Local only. The last round of reads that began before this request.
     std::uint64_t reads = 0;
+    // The leader, whose log ends at `previous` and is committed through there, asks
+    // the receiver to campaign at once.
+    bool transfer = false;
 };
 
 // A member of the election whose catalog is older than the leader's asks for
@@ -100,6 +103,8 @@ struct ElectionStatus {
     // Name of the member that got the vote, or its identity in hex if it left.
     std::string voted_for{};
     std::string_view role{};
+    // The leader, or the member that this one handed the leadership to, until it is
+    // known who won.
     std::string leader{};
     std::string leader_endpoint{};
     DirectoryLogPosition last{};
@@ -185,6 +190,41 @@ struct ElectionFollowers {
     // The members besides the leader, with or without a vote, that are
     // connected and close to its log. Whoever leaves this list is not waited for.
     std::vector<MemberIdentity> following{};
+};
+
+// Whom a leader chose to take its place, or why nobody can.
+struct ElectionSuccessor {
+    MemberIdentity identity{};
+    std::string member{};
+    std::string endpoint{};
+    // The caller named this leader itself. No handover began.
+    bool self = false;
+    std::string_view refusal{};
+};
+
+// How far a handover has come, as the member that was the leader sees it.
+struct ElectionHandover {
+    enum class State {
+        // This member still leads in its term, and the successor has not answered.
+        kWaiting,
+        // The same, and the successor said no.
+        kRefused,
+        // The same, and the connection to the successor ended after the question.
+        kSilent,
+        // This member leads no more. No entry of a later leader is committed here.
+        kOpen,
+        // Another member leads: the start of its term is committed here.
+        kMoved,
+        // This member was elected again.
+        kKept
+    };
+    State state = State::kWaiting;
+    // The successor may have got the question.
+    bool asked = false;
+    // Of the leader after the move.
+    std::string leader{};
+    std::string leader_endpoint{};
+    std::uint64_t term = 0;
 };
 
 // What the group answers to a server that asks to join.
@@ -307,6 +347,37 @@ class ReplicationElection {
     // While this member scans a table for a change from the log, it lets others
     // campaign first: as a leader it could take no write before the scan ends.
     void DelayCampaign(bool delay);
+    // This server is about to stop. It starts no election any more and takes no
+    // leadership that is offered to it, but it still votes, and a leader goes on.
+    void StopCampaigning();
+
+    // Who could take the place of this leader: the voter `name`, or the one with the
+    // most of the log and of the tables that is not in `tried`. It has to be connected
+    // and close behind in both. The members must not be changing. Only a leader that
+    // `leaves` with that change hands over in the middle of it, to a voter that stays.
+    [[nodiscard]] ElectionSuccessor ChooseSuccessor(std::uint64_t session_term, const std::optional<std::string>& name,
+        const std::vector<MemberIdentity>& tried, bool leaves) const;
+    // The same, and begins a handover to it. The members do not change until
+    // EndHandover. One handover at a time, and the caller sees to that.
+    [[nodiscard]] ElectionSuccessor BeginHandover(std::uint64_t session_term, const std::optional<std::string>& name,
+        const std::vector<MemberIdentity>& tried, bool leaves);
+    // Until the tables of the successor have this entry and no change of a table runs
+    // there before it. False if that did not happen in time, or it does not follow or
+    // this member does not lead any more.
+    [[nodiscard]] bool AwaitSuccessor(std::uint64_t applied, ElectionClock::time_point deadline, std::stop_token stop);
+    // The caller stages nothing any more. The successor is asked to campaign as soon
+    // as it has the end of the log. Terms and votes alone decide what comes of it.
+    void AskSuccessor();
+    // Waits until the state is another one than `seen`.
+    [[nodiscard]] ElectionHandover AwaitHandover(ElectionHandover::State seen, ElectionClock::time_point deadline,
+        std::stop_token stop);
+    // Asks the successor no more. False, and nothing changed, if it may have been asked.
+    [[nodiscard]] bool CancelHandover();
+    void EndHandover();
+    // This leader loses its vote with a change of the members that others are ready
+    // for. For a while it lets another voter lead first, so that no write ends with an
+    // unknown outcome. Then the change goes on without that.
+    [[nodiscard]] bool WantsSuccessor() const;
     [[nodiscard]] std::optional<ElectionRequest> Request(const MemberIdentity& peer);
     [[nodiscard]] ElectionReply Receive(const MemberIdentity& peer, std::string_view instance_id,
         const ElectionRequest& request);
@@ -384,8 +455,9 @@ class ReplicationElection {
     // covers once the log holds more than `retain_bytes` of payload.
     void RecordApplied(std::uint64_t index, std::uint64_t retain_bytes,
         std::uint64_t hold = std::numeric_limits<std::uint64_t>::max());
-    // The tables have this entry, durably or not.
-    void NoteApplied(std::uint64_t index);
+    // The applying thread has passed this entry. The tables have everything through
+    // `complete`, durably or not, which is less while a change of a table runs.
+    void NoteApplied(std::uint64_t index, std::uint64_t complete);
     // A member that cannot apply a committed entry leaves the group.
     void Fence() noexcept;
 

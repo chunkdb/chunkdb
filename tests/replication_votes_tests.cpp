@@ -33,6 +33,9 @@ constexpr auto kBeat = kReplicationHeartbeat;
 // learner gets its vote, and how long one learner waits for another.
 constexpr auto kSilence = 10 * kBeat;
 constexpr auto kPairing = 150 * kBeat;
+// How long a leader that loses its vote waits for another leader. No thread of these
+// servers hands over, so it steps down after that.
+constexpr auto kLeaving = 5 * kSilence;
 // Time for a vote whose wait is over: the trial, the joint entry and the final one.
 constexpr auto kSoon = kSilence + 10 * kBeat;
 
@@ -415,6 +418,8 @@ void TheReplacedMemberLeads() {
     group.Bring("x", "c");
     assert(group.Leader() == "c" && group.Voters() == "abc" && group.Learners() == "x");
     group.Pass(kSoon);
+    assert(group.Leader() == "c" && group.Voters() == "abc");
+    group.Pass(kLeaving);
     assert(group["c"].Status().role == "removed" && group.Voters("c") == "abx");
     group.Elect("a");
     group.Pass(2 * kBeat);
@@ -663,6 +668,8 @@ void ALeavingLeaderDies() {
         group.Write();
         assert(group.Leader() == "c");
         const auto before = group.Status().last;
+        group.Pass(kLeaving);
+        assert(group.Status().last == before);
         for (unsigned int i = 0U; i < 20U && group.Status().last == before; ++i) group.Pass(kBeat);
         Reach(group, "c", step, {"a", "b", "x"});
         group.Kill("c");

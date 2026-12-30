@@ -119,7 +119,7 @@ void EndWithParent() {
 }
 
 // What a test with several servers does now, so that a timeout says where it was.
-void Step(const std::string& text) {
+[[maybe_unused]] void Step(const std::string& text) {
     std::fprintf(stderr, "step: %s\n", text.c_str());
     std::fflush(stderr);
 }
@@ -2187,6 +2187,193 @@ void TestSlotsOverTheNetwork(const std::string& binary) {
     }
 }
 
+// Writers go on while the leadership moves by a statement and with a stop of the
+// leader. Each adds one to its own number and repeats a write with the same ID until it
+// is acknowledged, so a lost or a repeated write shows in the sum. Prints how long
+// nobody got an answer.
+void TestHandoverOverTheNetwork(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    using Clock = std::chrono::steady_clock;
+    constexpr std::size_t kWriters = 3U;
+    CreatedServers servers(binary);
+    const std::vector<std::size_t> all{0U, 1U, 2U};
+    const auto until = Clock::now() + std::chrono::seconds(240);
+    const auto pause = [&] {
+        assert(Clock::now() < until);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    };
+    const auto name = [&](std::size_t i) { return servers.Path(i).filename().string(); };
+    // Writes that wait must not keep the statements of this test out, and a slow
+    // machine gets more time than an operator would.
+    const std::vector<std::string> more{"--workers", "6", "--replication-handover-ms", "20000"};
+    const auto start = [&](std::size_t i, std::vector<std::string> flags) {
+        flags.insert(flags.end(), more.begin(), more.end());
+        servers.Start(i, flags);
+    };
+    start(0U, servers.Options(0U, true, {}));
+    (void)servers.Await(0U, "writes_fenced", "f");
+    servers.Connect(0U)->Ok("CREATE TABLE t (n u32) CHUNK 4 x 4");
+    const auto place = [](std::size_t writer) { return std::to_string(4U * writer) + " 0"; };
+    for (std::size_t i = 0U; i < kWriters; ++i)
+        ExpectType(servers.Connect(0U)->Command("SET BLOCK " + place(i) + " IN t n = 0"), ':');
+    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) start(i, servers.Options(i, false, all));
+
+    // 0 for a server that does not run.
+    std::array<std::atomic<std::uint16_t>, 3U> ports{};
+    for (const auto i : all) ports.at(i) = servers.Server(i).port();
+    // A new session on the leader, or none for now.
+    const auto connect = [&]() -> std::pair<std::size_t, std::unique_ptr<Client>> {
+        for (const auto i : all) {
+            const auto port = ports.at(i).load();
+            if (port == 0U) continue;
+            try {
+                auto client = CreatedServers::ConnectTo(port);
+                if (!Boolean(Field(client->Command("SHOW REPLICATION GROUP"), "writes_fenced"))) return {i, std::move(client)};
+            } catch (const std::runtime_error&) {
+                // It stops or starts. The next look finds another one.
+            }
+        }
+        return {all.size(), nullptr};
+    };
+    // The leader once every member has its vote and can be missed.
+    const auto complete = [&] {
+        for (;; pause()) {
+            const auto [at, client] = connect();
+            if (!client) continue;
+            try {
+                const auto status = client->Command("SHOW REPLICATION GROUP");
+                if (Field(status, "voters").items.size() == 3U && Field(status, "incoming_voters").items.empty() &&
+                        !Boolean(Field(status, "writes_fenced")) && Number(Field(status, "failures_tolerated")) == 1U)
+                    return std::pair(at, Number(Field(status, "term")));
+            } catch (const std::runtime_error&) {
+                // The leader left. Another one has the answer.
+            }
+        }
+    };
+
+    std::mutex mutex;
+    Clock::time_point last{};
+    Clock::duration gap{};
+    std::uint64_t acknowledged = 0U;
+    std::atomic<std::size_t> unknown{0U};
+    std::array<std::uint64_t, kWriters> made{};
+    // Ends only after an acknowledgement, so the numbers are exact then.
+    const auto write = [&](const std::stop_token& stop, std::size_t writer) {
+        std::unique_ptr<Client> client;
+        for (bool done = false; !done || !stop.stop_requested();) {
+            assert(Clock::now() < until);
+            done = false;
+            try {
+                if (!client) client = connect().second;
+                if (!client) continue;
+                client->Send(test::LineWithFrame("SET BLOCK " + place(writer) + " IN t n = n + 1 ID $1",
+                    "w" + std::to_string(writer) + "-" + std::to_string(made.at(writer))));
+                const auto reply = client->Read();
+                done = reply.type == ':';
+                if (reply.value.find("OUTCOME_UNKNOWN") != std::string::npos) unknown.fetch_add(1U);
+            } catch (const std::runtime_error&) {
+                // The connection is gone, and the next leader knows whether it was made.
+            }
+            if (!done) {
+                client.reset();
+                continue;
+            }
+            ++made.at(writer);
+            const std::lock_guard lock(mutex);
+            const auto now = Clock::now();
+            if (acknowledged++ != 0U) gap = std::max(gap, now - last);
+            last = now;
+        }
+    };
+    std::vector<std::jthread> writers;
+    const auto load = [&] {
+        acknowledged = 0U;
+        gap = {};
+        for (std::size_t i = 0U; i < kWriters; ++i)
+            writers.emplace_back([&write, i](std::stop_token stop) { write(stop, i); });
+    };
+    const auto count = [&] {
+        const std::lock_guard lock(mutex);
+        return acknowledged;
+    };
+    const auto go_on = [&] {
+        const auto target = count() + 30U;
+        while (count() < target) pause();
+    };
+    const auto report = [&](const std::string& what) {
+        const std::lock_guard lock(mutex);
+        std::printf("%s: longest time without an acknowledged write %lld ms\n", what.c_str(),
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(gap).count()));
+        std::fflush(stdout);
+        gap = {};
+    };
+    // A process is forked with one thread only.
+    const auto rest = [&] {
+        for (auto& writer : writers) (void)writer.request_stop();
+        writers.clear();
+    };
+
+    auto [at, term] = complete();
+    std::uint64_t moves = 0U;
+    load();
+    go_on();
+    for (unsigned int round = 0U; round < 3U; ++round) {
+        const auto target = (complete().first + 1U) % all.size();
+        Step("transfer to server " + std::to_string(target));
+        report("before the transfer");
+        // A repeat is harmless, also after a lost connection.
+        for (bool moved = false; !moved; pause()) {
+            const auto client = connect().second;
+            if (!client) continue;
+            try {
+                const auto reply = client->Command("ALTER REPLICATION GROUP TRANSFER LEADERSHIP TO '" + name(target) + "'");
+                moved = reply.type == '%' && Field(reply, "leader_id").value == name(target) &&
+                    Field(reply, "leader_endpoint").value == servers.Endpoint(target);
+            } catch (const std::runtime_error&) {
+                // Ask whoever leads now.
+            }
+        }
+        ++moves;
+        go_on();
+        report("transfer");
+    }
+    for (unsigned int round = 0U; round < 2U; ++round) {
+        const auto leader = complete().first;
+        Step("stop the leader, server " + std::to_string(leader));
+        report("before the stop");
+        auto& server = servers.Server(leader);
+        ports.at(leader) = 0U;
+        server.Signal(SIGTERM);
+        while (server.Alive()) pause();
+        const auto output = server.Output();
+        const int ended = server.exit_status();
+        if (!WIFEXITED(ended) || WEXITSTATUS(ended) != 0 ||
+                output.find("another member leads, so this one can stop") == std::string::npos)
+            throw std::runtime_error("the leader did not hand over before it stopped:\n" + output);
+        ++moves;
+        go_on();
+        report("planned stop");
+        rest();
+        start(leader, servers.Tls());
+        ports.at(leader) = servers.Server(leader).port();
+        load();
+    }
+    go_on();
+    std::tie(at, std::ignore) = complete();
+    rest();
+    const auto status = servers.Connect(at)->Command("SHOW REPLICATION GROUP");
+    // If no other election came between, then every write had a definite outcome.
+    if (Number(Field(status, "term")) == term + moves) assert(unknown.load() == 0U);
+    const auto end = Number(Field(status, "commit_index"));
+    for (const auto i : all) {
+        while (Number(Field(servers.Connect(i)->Command("SHOW REPLICATION GROUP"), "applied_index")) < end) pause();
+        for (std::size_t writer = 0U; writer < kWriters; ++writer)
+            ExpectSameReply(servers.Connect(i)->Command("GET BLOCK " + place(writer) + " FROM t"),
+                {'*', "1", {{':', std::to_string(made.at(writer)), {}}}});
+    }
+}
+
 // A server stops between its admission and its first copy, and another one with the
 // same member ID and its own endpoint takes the place. The first one learns it when
 // it comes back, although nobody connects to it any more.
@@ -3467,6 +3654,11 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--replication-slots") {
         TestSlotsOverTheNetwork(argv[2]);
         std::puts("replicated slot test passed");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-handover") {
+        TestHandoverOverTheNetwork(argv[2]);
+        std::puts("replication group handover test passed");
         return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-votes") {

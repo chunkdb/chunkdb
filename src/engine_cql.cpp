@@ -2014,7 +2014,9 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
                 info.verb = "ALTER REPLICATION GROUP";
                 info.audit_event = "alter_replication_group";
             },
-            [&](const cql::ReplicationRpc& rpc) { info.verb = rpc.vote ? "REPLICATION VOTE" : "REPLICATION APPEND"; },
+            [&](const cql::ReplicationRpc& rpc) {
+                info.verb = rpc.vote ? "REPLICATION VOTE" : rpc.transfer ? "REPLICATION TRANSFER" : "REPLICATION APPEND";
+            },
             [&](const cql::ReplicationHello&) { info.verb = "REPLICATION HELLO"; info.audit_event = "replication_hello"; },
             [&](const cql::ReplicationProbe&) { info.verb = "REPLICATION PROBE"; },
             [&](const cql::ReplicationJoin&) { info.verb = "REPLICATION JOIN"; info.audit_event = "replication_join"; },
@@ -5245,6 +5247,32 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("INVALID_ARGUMENT", "membership changes require elections",
                             {{"reason", "replication_fenced"}});
                     using Change = cql::AlterReplicationGroup::Change;
+                    if (change.change == Change::kTransfer) {
+                        if (!group->writes)
+                            return Protocol::Error("INVALID_ARGUMENT", "a transfer requires synchronous writes",
+                                {{"reason", "replication_fenced"}});
+                        HandoverRequest asked;
+                        asked.term = session.replication_term;
+                        asked.target = change.successor;
+                        auto result = group->writes->HandOver(asked, session.backup_cancelled);
+                        if (result.state == HandoverResult::State::kUnknown)
+                            return Protocol::Error("OUTCOME_UNKNOWN", "another member was asked to lead and no new leader "
+                                "is known yet; look at SHOW REPLICATION GROUP on the members", {{"stage", "replication_transfer"}});
+                        if (result.state == HandoverResult::State::kFailed)
+                            return Protocol::Error("INVALID_ARGUMENT", result.detail, {{"reason", result.reason}});
+                        // Another voter won. A repeat there can still move it to the target.
+                        if (change.successor && result.leader != *change.successor)
+                            throw ReplicationWriteRefused("not_leader", std::move(result.leader), std::move(result.endpoint));
+                        std::string reply;
+                        Protocol::AppendMapHeader(reply, 3U);
+                        Protocol::AppendBulk(reply, "leader_id");
+                        Protocol::AppendBulk(reply, result.leader);
+                        Protocol::AppendBulk(reply, "leader_endpoint");
+                        Protocol::AppendBulk(reply, result.endpoint);
+                        Protocol::AppendBulk(reply, "term");
+                        Protocol::AppendInteger(reply, result.term);
+                        return reply;
+                    }
                     using Kind = MembershipChange::Kind;
                     MembershipChange asked;
                     asked.kind = change.change == Change::kAdd ? Kind::kAdd

@@ -466,16 +466,20 @@ struct ShowMetrics {};
 struct ShowStatus {};
 struct ShowReplicationGroup {};
 struct AlterReplicationGroup {
-    enum class Change { kAdd, kRemove, kReplace };
+    enum class Change { kAdd, kRemove, kReplace, kTransfer };
     Change change = Change::kAdd;
+    // Empty for a transfer.
     std::string member{};
-    // REPLACE ... WITH: the learner that takes the vote.
+    // REPLACE ... WITH: the learner that takes the vote. TRANSFER ... TO: the next
+    // leader, or absent for the best one.
     std::optional<std::string> successor{};
     // AT CONFIGURATION: the configuration index that the sender has seen.
     std::optional<std::uint64_t> configuration{};
 };
 struct ReplicationRpc {
     bool vote = false;
+    // The leader asks the receiver to campaign at once.
+    bool transfer = false;
     std::string instance{};
     std::uint64_t term = 0;
     std::uint64_t previous_term = 0;

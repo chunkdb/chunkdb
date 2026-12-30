@@ -161,13 +161,46 @@ ALTER REPLICATION GROUP ADD MEMBER 'd'
 ALTER REPLICATION GROUP REMOVE MEMBER 'c'
 ```
 
-Keep majorities of the old and the new voters reachable during the transition. The leader refuses a change with `would_lose_quorum` if the voters that are connected and at most 1,024 entries behind would be no majority of the new set. It does not remove itself. Stop it first, so that another member leads, and send the statement there. A removed member leaves the list, shows `role` as `removed` once it reaches another member, and cannot return. Stop it, and do not start its directory again. A server that has not yet heard that the group admitted it asks again after its removal and gets a new place, so stop it before you remove it. Editing the bootstrap file cannot grant voting rights or introduce a member.
+Keep majorities of the old and the new voters reachable during the transition. The leader refuses a change with `would_lose_quorum` if the voters that are connected and at most 1,024 entries behind would be no majority of the new set. It does not remove itself. [Move the leadership](#move-the-leadership) first and send the statement to the new leader. A removed member leaves the list, shows `role` as `removed` once it reaches another member, and cannot return. Stop it, and do not start its directory again. A server that has not yet heard that the group admitted it asks again after its removal and gets a new place, so stop it before you remove it. Editing the bootstrap file cannot grant voting rights or introduce a member.
 
 A script can decide from a list of members that changes meanwhile. End ADD, REMOVE or REPLACE with the `configuration_index` from SHOW, and the leader refuses the change with `configuration_changed` if the members are others by now. So a repeat after an unknown outcome does nothing twice.
 
 ```sql
 ALTER REPLICATION GROUP REMOVE MEMBER 'c' AT CONFIGURATION 1841
 ```
+
+## Move the leadership
+
+Send this to the leader to let another voter lead, for example before work on its machine:
+
+```sql
+ALTER REPLICATION GROUP TRANSFER LEADERSHIP TO 'b'
+```
+
+Without `TO` the leader chooses the voter that has the most of the log. The reply names the new leader once a majority has elected it. Repeat the statement if the reply gets lost. A member that already leads answers with the same map.
+
+- The leader waits for a running change of a table and for the writes on their way. New writes wait meanwhile. They are then refused with the name of the new leader and were not applied, so a client can send them again there. No acknowledged write is lost, and none is made twice.
+- The other member must have a vote, be connected and be at most 1,024 entries behind.
+- `transfer_failed` means that the old leader goes on. `CREATE INDEX` and slot watches end with `not_leader` when the leadership moves. Start them again on the new leader.
+
+A leader that is to be replaced by another member hands over by itself before it loses its vote. [Reply and errors](../../protocol/replication-group.md#leadership-transfer)
+
+## Restart the members one by one
+
+Use this for an upgrade, new flags or work on a machine. A group of three takes writes all the time.
+
+1. Find the leader and check that `failures_tolerated` is at least 1 with `SHOW REPLICATION GROUP`.
+2. Stop a follower with SIGTERM, start it again, and wait until `failures_tolerated` on the leader is back at its old value. Do the same with every other follower.
+3. Stop the leader with SIGTERM last. It hands over first and then stops. Its log says `another member leads, so this one can stop` with the new leader and the time that it took. To choose the next leader yourself, move the leadership before the stop.
+4. Start it again and wait as before.
+
+The leader waits up to [`--replication-handover-ms`](../../SERVER_FLAGS.md#replication-group) for the handover and stops in any case after that. The others then elect a leader as after a crash, 1 to 2 seconds after its last heartbeat. A second signal stops it at once. Give the process manager a longer limit than this flag, because the server still finishes its own work after the handover. These parts have no limit of their own:
+
+- the sync of the tables at the end, which depends on the disk,
+- a change of a table that the group has decided and that this member has begun, for example `COMPACT TOMBSTONES` of a large table,
+- the switch to a copy of the leader's directory.
+
+A scan for an index ends with the stop, and the next start makes the index. If the process manager kills the server meanwhile, nothing is lost. The next start applies the log again.
 
 ## Change the peer secret
 

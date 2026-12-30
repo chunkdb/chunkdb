@@ -50,6 +50,41 @@ struct ReplicationWriteOptions {
     std::uint64_t retain_bytes = 256ULL * 1024ULL * 1024ULL;
     // How long a member keeps an index that the leader does not ask for.
     std::chrono::milliseconds index_idle{10000};
+    // The longest handover that a statement asks for.
+    std::chrono::milliseconds handover_time{5000};
+    // The longest part of a handover in which new writes wait.
+    std::chrono::milliseconds handover_pause{2000};
+};
+
+struct HandoverRequest {
+    // The term of the caller, in which this member has to lead.
+    std::uint64_t term = 0U;
+    // The next leader, or absent for the best one.
+    std::optional<std::string> target{};
+    // Replaces ReplicationWriteOptions::handover_time.
+    std::optional<std::chrono::milliseconds> time{};
+    // This leader loses its vote with the change of the members that is under way.
+    bool leaves = false;
+};
+
+struct HandoverResult {
+    enum class State {
+        // The member below leads. That is this one if the caller named it, and it can be
+        // another one than the target if that lost the election.
+        kMoved,
+        // Nothing changed for good, and this member leads.
+        kFailed,
+        // A member was asked to lead, and nobody is known to have been elected.
+        kUnknown
+    };
+    State state = State::kFailed;
+    // Of a failure, for a program and for people: string literals.
+    std::string_view reason{};
+    std::string_view detail{};
+    // After a move.
+    std::string leader{};
+    std::string endpoint{};
+    std::uint64_t term = 0U;
 };
 
 // A staged write whose decision this statement did not see.
@@ -323,8 +358,25 @@ class ReplicationWrites {
     // The slots thread's work: puts the acknowledged positions of all tables, and
     // with `check_limits` the slots over their size limit, into one entry and waits
     // until it is decided. Whether it staged one. A statement that needs a table
-    // for itself waits for that entry as for a write.
+    // for itself waits for that entry as for a write. Does nothing while a handover
+    // does the same.
     bool StageSlotProgress(bool check_limits);
+    // Lets another voter lead. No change of a whole table and no cut of a copy runs
+    // then. New writes wait for a moment, those on their way end with their result, and
+    // the positions of the slots go into the log. Then the next leader gets the end of
+    // the log and is asked to campaign. A write that waited goes on here if that fails.
+    // Otherwise it is refused, like every one after it, and was not applied. Returns once
+    // the start of the next term is committed here, or at the end of the time. `stop`
+    // ends every wait. Throws ReplicationWriteRefused if this member does not lead in
+    // that term.
+    [[nodiscard]] HandoverResult HandOver(const HandoverRequest& request, std::stop_token stop = {});
+    // Before a planned stop of the server. A leader hands over, and nobody elects this
+    // member any more. Returns after `limit` at the latest, or after `stop`, and the
+    // server can stop then whatever came of it. The log says what that was.
+    void LeaveLeadership(std::chrono::milliseconds limit, std::stop_token stop = {}) noexcept;
+    // The slots thread's work too: a leader whose vote goes to another member hands over
+    // first. Whether it did.
+    bool YieldLeadership(std::stop_token stop = {});
     // Returns once `reached` is true after an entry with slot positions. `reached`
     // can lease a table. Throws the refusal when this term is over or the wait
     // limit has passed.
@@ -471,8 +523,41 @@ class ReplicationWrites {
         bool active = false;
         ~ClaimHold() { Release(); }
         void Release() noexcept;
+        // The entry has the claims now.
+        void Pass() noexcept;
     };
     void Claim(ClaimHold& hold, std::uint64_t session_term, std::chrono::steady_clock::time_point deadline);
+    // A request with claims was staged or given up.
+    void EndPlanning() noexcept;
+    // Keeps new writes waiting. It ends with the term too.
+    class WritePause {
+      public:
+        // Nothing if the term is over.
+        WritePause(ReplicationWrites& owner, std::uint64_t term);
+        ~WritePause() { End(); }
+        WritePause(const WritePause&) = delete;
+        WritePause& operator=(const WritePause&) = delete;
+        void End() noexcept;
+        // Nobody writes here any more, and the applying thread is about to notice that.
+        // The writers wait for it, because it tells them who leads.
+        void LeaveToTerm() noexcept { active_ = false; }
+
+      private:
+        ReplicationWrites& owner_;
+        bool active_ = false;
+    };
+    // Waits until no write is on its way and no entry is undecided. False after the
+    // term, the deadline or the stop.
+    [[nodiscard]] bool AwaitQuiet(std::uint64_t term, std::chrono::steady_clock::time_point deadline, std::stop_token stop);
+    // StageSlotProgress for the owner of slot_stage_. It stops waiting for the entry at
+    // the deadline.
+    [[nodiscard]] bool StageSlots(bool check_limits,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
+    // One successor. Nothing if this member leads on and another one can be asked;
+    // `detail` then has the reason.
+    [[nodiscard]] std::optional<HandoverResult> TrySuccessor(std::uint64_t term, std::uint64_t settled,
+        std::chrono::steady_clock::time_point deadline, const std::stop_token& ended, const std::stop_token& stop,
+        std::string_view& detail);
     [[nodiscard]] std::size_t CollectChunks(const std::shared_ptr<Table>& table, std::vector<ChunkCoord> chunks,
         std::uint64_t term);
     [[nodiscard]] std::size_t SweepTable(const std::shared_ptr<Table>& table, std::uint64_t term);
@@ -552,6 +637,12 @@ class ReplicationWrites {
 
     mutable std::mutex mutex_;
     WriteClaims claims_{};
+    // See WritePause.
+    bool paused_ = false;
+    // The same for a thread that ends its planning without the mutex.
+    std::atomic<bool> pausing_{false};
+    // Requests that entered the claims and have no entry yet, also those for no chunk.
+    std::atomic<std::size_t> planning_{0U};
     std::map<std::uint64_t, std::shared_ptr<PendingWrite>> pending_{};
     std::set<std::pair<std::string, std::string>> pending_requests_{};
     std::condition_variable_any requests_changed_{};
@@ -622,6 +713,8 @@ class ReplicationWrites {
     // The log keeps what follows a copy for a while.
     std::atomic<std::uint64_t> hold_{std::numeric_limits<std::uint64_t>::max()};
 
+    // One thread at a time stages slot positions.
+    WriteGate slot_stage_;
     std::mutex slots_mutex_;
     std::condition_variable_any acks_arrived_{};
     std::atomic<bool> acks_waiting_{false};

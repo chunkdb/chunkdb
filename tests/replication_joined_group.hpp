@@ -121,7 +121,8 @@ class JoinedGroup {
         election->seed = 10U + static_cast<unsigned char>(label.front());
         config.replication_elections = std::move(election);
         config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(
-            ReplicationWriteOptions{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U});
+            ReplicationWriteOptions{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U, .handover_time = 60s,
+                .handover_pause = 60s});
         servers_[label] = std::make_unique<JoinedServer>(std::move(config));
         labels_[servers_.at(label)->Identity()] = label;
         Link();
@@ -202,13 +203,14 @@ class JoinedGroup {
         if (answered) sender.Election().Observe(receiver.Identity(), *request, reply);
         return reply.accepted;
     }
-    // Every leader syncs its log and sends once to each other member, and all apply
-    // what is committed.
+    // Every leader syncs its log and sends once to each other member, a candidate asks
+    // for the votes, and all apply what is committed.
     void Turn() {
         Link();
         const auto labels = Running();
         for (const auto& from : labels) {
-            if ((*this)[from].Status().role != "leader") continue;
+            const auto role = (*this)[from].Status().role;
+            if (role != "leader" && role != "candidate") continue;
             Sync(from);
             for (const auto& to : labels) (void)Deliver(from, to);
         }

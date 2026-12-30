@@ -31,6 +31,7 @@
 #include "txn_block_deltas.hpp"
 #include "txn_requests.hpp"
 #include "users.hpp"
+#include "wait_test_hook.hpp"
 #include "wal_replay.hpp"
 #include "wal_writer.hpp"
 
@@ -423,7 +424,7 @@ std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGrou
         return std::nullopt;
     }
     // The entry owns the claims now, whatever this statement does.
-    hold.active = false;
+    hold.Pass();
     Await(*commit.pending);
     finish_edits(commit.tables, commit.decision);
     return std::move(commit.decision);
@@ -431,8 +432,25 @@ std::optional<CommitGroupDecision> ReplicationWrites::Commit(std::vector<TxnGrou
 
 void ReplicationWrites::ClaimHold::Release() noexcept {
     if (!std::exchange(active, false)) return;
-    std::lock_guard lock(owner.mutex_);
-    owner.claims_.Leave(*request);
+    {
+        std::lock_guard lock(owner.mutex_);
+        owner.claims_.Leave(*request);
+    }
+    owner.EndPlanning();
+}
+
+void ReplicationWrites::ClaimHold::Pass() noexcept {
+    active = false;
+    owner.EndPlanning();
+}
+
+void ReplicationWrites::EndPlanning() noexcept {
+    planning_.fetch_sub(1U);
+    // Whoever waits set the flag before it read the number, so one of both sees the
+    // other. A write without a handover takes no lock for this.
+    if (!pausing_.load()) return;
+    std::lock_guard lock(mutex_);
+    room_.notify_all();
 }
 
 void ReplicationWrites::Claim(ClaimHold& hold, std::uint64_t session_term, Clock::time_point deadline) {
@@ -443,9 +461,12 @@ void ReplicationWrites::Claim(ClaimHold& hold, std::uint64_t session_term, Clock
         Refuse("not_leader");
     }
     const auto stop = StatementStopToken();
+#ifdef CHUNKDB_FAILPOINTS
+    if (paused_) WaitTestHook::Notify(WaitTestHook::Point::kWritePause);
+#endif
     if (!room_.wait_until(lock, stop, deadline, [&] {
             return serving_term_ != session_term ||
-                (pending_.size() < kMaxPendingEntries && pending_bytes_ < kMaxPendingBytes);
+                (!paused_ && pending_.size() < kMaxPendingEntries && pending_bytes_ < kMaxPendingBytes);
         }) || serving_term_ != session_term) {
         const bool lost = serving_term_ != session_term;
         lock.unlock();
@@ -454,6 +475,7 @@ void ReplicationWrites::Claim(ClaimHold& hold, std::uint64_t session_term, Clock
     }
     claims_.Enter(claims);
     hold.active = true;
+    planning_.fetch_add(1U);
     const bool granted = claims->changed.wait_until(lock, stop, deadline,
         [&] { return claims->discarded || claims_.Granted(*claims); });
     if (granted && !claims->discarded) return;
@@ -570,6 +592,8 @@ void ReplicationWrites::LoseLeadership(std::string_view reason) noexcept {
         std::lock_guard lock(mutex_);
         serving_term_ = 0U;
         serving_now_.store(0U, std::memory_order_release);
+        paused_ = false;
+        pausing_.store(false);
         for (auto& item : pending_) Finish(*item.second, PendingWrite::State::kUnknown, reason);
         pending_.clear();
         claims_.Discard();
@@ -698,7 +722,242 @@ void ReplicationWrites::NoteSlotAck() noexcept {
     acks_arrived_.notify_all();
 }
 
+ReplicationWrites::WritePause::WritePause(ReplicationWrites& owner, std::uint64_t term) : owner_(owner) {
+    std::lock_guard lock(owner_.mutex_);
+    if (owner_.serving_term_ != term) return;
+    active_ = true;
+    owner_.paused_ = true;
+    owner_.pausing_.store(true);
+}
+
+void ReplicationWrites::WritePause::End() noexcept {
+    if (!std::exchange(active_, false)) return;
+    std::lock_guard lock(owner_.mutex_);
+    owner_.paused_ = false;
+    owner_.pausing_.store(false);
+    owner_.room_.notify_all();
+}
+
+bool ReplicationWrites::AwaitQuiet(std::uint64_t term, Clock::time_point deadline, std::stop_token stop) {
+    std::unique_lock lock(mutex_);
+    const bool quiet = room_.wait_until(lock, std::move(stop), deadline, [&] {
+        return serving_term_ != term || (planning_.load() == 0U && pending_.empty());
+    });
+    return quiet && serving_term_ == term;
+}
+
+HandoverResult ReplicationWrites::HandOver(const HandoverRequest& request, std::stop_token stop) {
+    constexpr std::string_view kFailedReason = "transfer_failed";
+    RequireLeader(request.term);
+    const auto deadline = Clock::now() + request.time.value_or(options_.handover_time);
+    // The statement can only be cancelled before another member is asked.
+    std::stop_source either;
+    const auto forward = [&] { (void)either.request_stop(); };
+    const std::stop_callback statement(StatementStopToken(), forward);
+    const std::stop_callback other(stop, forward);
+    const auto ended = either.get_token();
+    const auto fail = [](std::string_view reason, std::string_view detail) {
+        HandoverResult failed;
+        failed.reason = reason;
+        failed.detail = detail;
+        return failed;
+    };
+    const auto refuse = [&](std::string_view reason) {
+        if (reason == "unknown_member") return fail(reason, "the group has no member with this ID");
+        if (reason == "invalid_membership") return fail(reason, "this member has no vote, so it cannot lead");
+        if (reason == "membership_pending") return fail(reason, "a change of the members is not complete yet");
+        if (reason == kFailedReason)
+            return fail(reason, request.target ? "the member is away or too far behind; this member still leads"
+                : "no other voter is connected and close behind; this member still leads");
+        Refuse(reason);
+    };
+
+    std::vector<MemberIdentity> tried;
+    // Answers a request that cannot succeed before this waits for anything. The members
+    // may change while it waits, and another handover may run.
+    const auto first = election_->ChooseSuccessor(request.term, request.target, tried, request.leaves);
+    if (first.self) {
+        // A repeat of a transfer that succeeded. An old leader must not say so.
+        ConfirmLeadership(request.term);
+        HandoverResult own;
+        own.state = HandoverResult::State::kMoved;
+        own.leader = first.member;
+        own.endpoint = first.endpoint;
+        own.term = request.term;
+        return own;
+    }
+    if (!first.refusal.empty()) return refuse(first.refusal);
+    if (!exclusive_.Enter(ended, deadline)) {
+        CheckStatementCancellation();
+        return fail(kFailedReason,
+            "a change of a table or a copy of the directory did not end in time; this member still leads");
+    }
+    // Also for the only handover at a time.
+    const WriteGate::Hold exclusive(exclusive_);
+    if (ServingTerm() != request.term) Refuse("not_leader");
+    struct End {
+        ReplicationElection& election;
+        ~End() { election.EndHandover(); }
+    };
+    const End end{*election_};
+    // No change of a whole table comes after this entry.
+    const auto settled = election_->Status().last.index;
+    std::string_view detail;
+    for (;;) {
+        const auto next = election_->BeginHandover(request.term, request.target, tried, request.leaves);
+        if (next.refusal == kFailedReason && !tried.empty()) return fail(kFailedReason, detail);
+        if (!next.refusal.empty()) return refuse(next.refusal);
+        if (auto result = TrySuccessor(request.term, settled, deadline, ended, stop, detail)) return std::move(*result);
+        tried.push_back(next.identity);
+    }
+}
+
+std::optional<HandoverResult> ReplicationWrites::TrySuccessor(std::uint64_t term, std::uint64_t settled,
+    Clock::time_point deadline, const std::stop_token& ended, const std::stop_token& stop, std::string_view& detail) {
+    using State = ElectionHandover::State;
+    // A statement that was cancelled and a term that is over have their own answer.
+    const auto gave_up = [&](std::string_view reason) {
+        CheckStatementCancellation();
+        if (ServingTerm() != term) Refuse(Failed() ? "replication_fenced" : "not_leader");
+        detail = reason;
+        return std::optional<HandoverResult>();
+    };
+    // Writes go on during this wait. A change of a table that still runs there would
+    // keep the next leader from taking any.
+    if (!election_->AwaitSuccessor(settled, deadline, ended))
+        return gave_up("the other member did not catch up in time; this member still leads");
+
+    WritePause pause(*this, term);
+    const auto limit = std::min(deadline, Clock::now() + options_.handover_pause);
+    WriteGate::Hold stage;
+    const bool quiet = [&] {
+        if (!AwaitQuiet(term, limit, ended) || !slot_stage_.Enter(ended, limit)) return false;
+        stage = WriteGate::Hold(slot_stage_);
+        // A consumer that never rests gets a few changes again, as after every change of
+        // the leader. It must not hold up the writers for that.
+        const auto enough = Clock::now() + (limit - Clock::now()) / 2;
+        try {
+            while (StageSlots(/*check_limits=*/false, limit) && Clock::now() < enough) {}
+        } catch (const ReplicationWriteRefused&) {
+            // Without the names, as for background work. The answer below has them.
+            return false;
+        }
+        return AwaitQuiet(term, limit, ended);
+    }();
+    if (!quiet) return gave_up("the writes on their way did not end in time; this member still leads");
+
+    // From here a stop cannot say that nothing happened.
+    EnterStatementDecision();
+    election_->AskSuccessor();
+    auto seen = election_->AwaitHandover(State::kWaiting, limit, stop);
+    if (seen.state == State::kWaiting || seen.state == State::kRefused || seen.state == State::kSilent) pause.End();
+    else pause.LeaveToTerm();
+    stage.Release();
+    if (seen.state == State::kWaiting && election_->CancelHandover()) {
+        detail = "the other member did not get the end of the log in time; this member still leads";
+        return std::nullopt;
+    }
+    // The question is out. The answer, or a new term, can still come.
+    while (seen.state == State::kWaiting || seen.state == State::kSilent || seen.state == State::kOpen) {
+        auto next = election_->AwaitHandover(seen.state, deadline, stop);
+        if (next.state == seen.state) break;
+        seen = std::move(next);
+    }
+    HandoverResult result;
+    switch (seen.state) {
+        case State::kRefused:
+            detail = "the other member stops or changes a table and did not take over; this member still leads";
+            return std::nullopt;
+        case State::kKept:
+            result.reason = "transfer_failed";
+            result.detail = "the other member lost the election; this member leads again";
+            return result;
+        case State::kMoved:
+            result.state = HandoverResult::State::kMoved;
+            result.leader = std::move(seen.leader);
+            result.endpoint = std::move(seen.leader_endpoint);
+            result.term = seen.term;
+            return result;
+        case State::kWaiting:
+        case State::kSilent:
+        case State::kOpen:
+            break;
+    }
+    // Without the question this leader lost its quorum.
+    if (seen.state == State::kOpen && !seen.asked) Refuse("no_quorum");
+    result.state = HandoverResult::State::kUnknown;
+    return result;
+}
+
+void ReplicationWrites::LeaveLeadership(std::chrono::milliseconds limit, std::stop_token stop) noexcept {
+    const auto began = Clock::now();
+    const auto deadline = began + limit;
+    const auto spent = [&] {
+        return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count());
+    };
+    const auto stays = [&](std::string_view why) {
+        LogMessage(LogLevel::kWarn, LogComponent::kServer,
+            "the leader stops without a handover; the others elect a leader after its last heartbeat",
+            {{"reason", std::string(why)}, {"duration_ms", spent()}});
+    };
+    try {
+        election_->StopCampaigning();
+        const auto over = [&] { return stop.stop_requested() || Clock::now() >= deadline; };
+        auto progress = election_->Progress();
+        // It can have won just now and still apply what its log inherited. The
+        // applying thread opens the term after a progress, so this looks again soon.
+        while (!Failed() && progress.enabled && progress.leading && !Serves(progress.term) && !over())
+            progress = election_->WaitForProgress(progress, std::min(deadline, Clock::now() + std::chrono::milliseconds(10)), stop);
+        if (Failed() || !progress.enabled || !progress.leading) return;
+        HandoverRequest request;
+        request.term = progress.term;
+        request.leaves = true;
+        HandoverResult result;
+        for (;;) {
+            request.time = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+            result = HandOver(request, stop);
+            // A change of the members ends with a commit.
+            if (result.reason != "membership_pending" || over()) break;
+            progress = election_->WaitForProgress(progress, deadline, stop);
+        }
+        if (result.state == HandoverResult::State::kFailed) return stays(result.detail);
+        if (result.state == HandoverResult::State::kUnknown) return stays("no other member was elected in time");
+        LogMessage(LogLevel::kInfo, LogComponent::kServer, "another member leads, so this one can stop",
+            {{"leader_id", result.leader}, {"term", std::to_string(result.term)}, {"duration_ms", spent()}});
+    } catch (const std::exception& error) {
+        stays(error.what());
+    }
+}
+
+bool ReplicationWrites::YieldLeadership(std::stop_token stop) {
+    const auto term = ServingTerm();
+    if (term == 0U || !election_->WantsSuccessor()) return false;
+    HandoverRequest request;
+    request.term = term;
+    request.leaves = true;
+    const auto result = HandOver(request, std::move(stop));
+    if (result.state != HandoverResult::State::kMoved) {
+        LogMessage(LogLevel::kWarn, LogComponent::kServer,
+            "this leader loses its vote and did not hand over yet", {{"reason",
+                result.state == HandoverResult::State::kUnknown ? "no other member was elected in time" : std::string(result.detail)}});
+        return false;
+    }
+    LogMessage(LogLevel::kInfo, LogComponent::kServer, "another member leads, because this one loses its vote",
+        {{"leader_id", result.leader}, {"term", std::to_string(result.term)}});
+    return true;
+}
+
 bool ReplicationWrites::StageSlotProgress(bool check_limits) {
+    if (!slot_stage_.Enter({}, Clock::now())) {
+        // A handover takes them, and this thread looks again after it.
+        acks_waiting_.store(true);
+        return false;
+    }
+    const WriteGate::Hold stage(slot_stage_);
+    return StageSlots(check_limits);
+}
+
+bool ReplicationWrites::StageSlots(bool check_limits, std::optional<Clock::time_point> deadline) {
     // It holds leases, as a statement does, and no gate of an installation.
     const BackgroundScope background;
     // Before the positions are read, so that a later acknowledgement counts for
@@ -805,6 +1064,12 @@ bool ReplicationWrites::StageSlotProgress(bool check_limits) {
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_SLOTS_AFTER_STAGE_ONCE");
     std::unique_lock lock(mutex_);
     const auto decided = [&] { return pending->state != PendingWrite::State::kWaiting; };
+    if (deadline) {
+        // The caller waits for every entry anyway. A statement on one of the tables
+        // still finds this one undecided.
+        (void)pending->done.wait_until(lock, *deadline, decided);
+        return true;
+    }
     if (!pending->done.wait_for(lock, options_.quorum_timeout, decided)) {
         // Without a quorum the tables open for statements again, as after a write
         // that stopped waiting. The positions stay in this one entry.
@@ -826,10 +1091,8 @@ void ReplicationWrites::AwaitSlotProgress(std::uint64_t term, const std::functio
             seen = slot_rounds_;
         }
         if (reached()) return;
-        if (!Serves(term)) {
-            RequireLeader(term);
-            Refuse("not_leader");
-        }
+        // The consumer goes on at the next leader, which this names if it is known.
+        if (!Serves(term)) Refuse(Failed() ? "replication_fenced" : "not_leader");
         std::unique_lock lock(slots_mutex_);
         const bool moved = slots_moved_.wait_until(lock, stop, deadline, [&] { return slot_rounds_ != seen; });
         lock.unlock();
@@ -1206,16 +1469,19 @@ void ReplicationWrites::EndTableChange(std::exception_ptr failure) noexcept {
     } catch (const std::exception& error) {
         Fail(error);
     }
+    std::uint64_t passed = 0U;
     {
         std::lock_guard lock(mutex_);
         if (!Failed()) {
             // The applying thread went on with other tables meanwhile.
-            applied_.store(passed_, std::memory_order_release);
+            passed = passed_;
+            applied_.store(passed, std::memory_order_release);
             CompleteLocked(change_->position);
         }
         change_.reset();
         change_done_.notify_all();
     }
+    election_->NoteApplied(passed, passed);
     dirty_changed_.notify_all();
     NoteTables();
 }
@@ -1320,7 +1586,6 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         NoteDirty(tables, entry.payload.size());
     }
     cursor_ = entry.position;
-    election_->NoteApplied(entry.position.index);
     {
         std::lock_guard lock(mutex_);
         passed_ = entry.position.index;
@@ -1330,6 +1595,7 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         if (!change_) applied_.store(entry.position.index, std::memory_order_release);
         if (!change_ || change_->position != entry.position) CompleteLocked(entry.position);
     }
+    election_->NoteApplied(entry.position.index, Applied());
     if (changes) dirty_changed_.notify_all();
     return true;
 }
@@ -1507,7 +1773,7 @@ std::size_t ReplicationWrites::CollectChunks(const std::shared_ptr<Table>& table
             entry.revision = NextRevision(store, entry.chunks.size());
             pending = StagePayload(EncodeMaintenanceEntry(entry), hold.request, std::nullopt, term);
         }
-        hold.active = false;
+        hold.Pass();
         Await(*pending);
         collected += entry.chunks.size();
     }
@@ -1873,6 +2139,7 @@ void ReplicationWrites::RunSlots(std::stop_token stop) {
         if (check_limits) next_limits = now + kSlotLimitInterval;
         next_entry = now + kSlotEntryInterval;
         try {
+            if (YieldLeadership(stop)) continue;
             (void)StageSlotProgress(check_limits);
         } catch (const ReplicationWriteRefused&) {
             // Without a quorum they wait. After the term nobody needs them.

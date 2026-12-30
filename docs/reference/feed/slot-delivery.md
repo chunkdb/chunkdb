@@ -19,7 +19,7 @@ In a [replication group](../server/replication-group.md) with synchronous writes
 
 The leader puts the accepted ACKs of all slots into one log entry, at most every 100 ms. A position counts once a majority has the entry and the leader has applied it. Until then SHOW SLOTS shows the old `acked`. UNWATCH, a takeover and a member rebalance answer after that. An ACK never delays a write.
 
-When the leadership moves, the old leader ends its slot watches with `INVALID_ARGUMENT reason=not_leader` and closes the connection. It drops ACKs that are in no entry yet. Connect to the new leader and WATCH the slot again. Members of a group join again, as after a restart.
+When the leadership moves, the old leader ends its slot watches with `INVALID_ARGUMENT reason=not_leader` and closes the connection. It drops ACKs that are in no entry yet. Before a [transfer or a planned stop](../server/replication-group.md#move-the-leadership) it puts the ACKs that it has into the log, so only changes with a later ACK come again. Connect to the new leader and WATCH the slot again. Members of a group join again, as after a restart.
 
 **Repeated delivery:** a slot sends every change at least once. After a restart, a lost connection, a takeover or a new leader it continues after the last position that SHOW SLOTS reported as `acked`. Later changes come again, also when you had sent an ACK for them. That position never goes back, and no committed change is left out.
 
