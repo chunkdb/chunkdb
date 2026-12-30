@@ -381,8 +381,8 @@ jobs:
         timeout-minutes: 5
         run: |
           df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
+          # The build fills the disk only near its end, so it does not wait for this.
+          sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
 
       - name: Checkout
         uses: actions/checkout@v5
@@ -416,7 +416,7 @@ jobs:
 
       - name: Smoke Tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: ctest --test-dir build-asan-ubsan -L smoke -E '^server_integration$' --verbose
+        run: ctest --test-dir build-asan-ubsan -L smoke -E '^server_integration$' --parallel "$(getconf _NPROCESSORS_ONLN)" --output-on-failure
       - name: ccache statistics
         if: always()
         uses: ./.github/actions/ccache-stats
@@ -452,6 +452,7 @@ jobs:
           cmake -S . -B build-tsan
           -DCMAKE_BUILD_TYPE=Debug
           -DCHUNKDB_BUILD_TESTS=ON
+          -DCHUNKDB_SHARED_CORE=ON
           -DCHUNKDB_WITH_TLS=OFF
           -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
@@ -469,7 +470,7 @@ jobs:
           test -n "$names"
           shard=$(printf '%s\n' "$names" | awk -v shard=${{ matrix.shard }} 'NR % 2 == shard % 2' | paste -sd'|' -)
           echo "shard ${{ matrix.shard }} of 2: $(printf '%s\n' "$names" | awk -v shard=${{ matrix.shard }} 'NR % 2 == shard % 2' | wc -l) of $(printf '%s\n' "$names" | wc -l) tests"
-          ctest --test-dir build-tsan -L smoke -R "^($shard)$" --verbose
+          ctest --test-dir build-tsan -L smoke -R "^($shard)$" --parallel "$(getconf _NPROCESSORS_ONLN)" --output-on-failure
       - name: ccache statistics
         if: always()
         uses: ./.github/actions/ccache-stats
@@ -514,8 +515,8 @@ jobs:
         env:
           # Keep concurrency modest for the storage and server tests.
           CTEST_PARALLEL_LEVEL: '2'
-          # Debug the original run so an intermittent abort keeps its caller stack.
-          CMAKE_BUILD_TYPE: Debug
+          # Function names and lines are enough for the stack of an intermittent abort. Full debug information makes the build much longer.
+          CXXFLAGS: -g1
           CHUNKDB_TXN_CONCURRENCY_GDB: 'ON'
           NINJA_STATUS: '[%f/%t, %r running, %es] '
         run: |
