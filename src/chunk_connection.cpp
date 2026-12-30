@@ -497,6 +497,17 @@ std::optional<std::string> ServerSignature(const Value& hello) {
     return std::nullopt;
 }
 
+void AddGreetingValues(const Value& map, const std::string& prefix, ChunkReplyMap& values) {
+    for (std::size_t i = 0; i + 1U < map.children.size(); i += 2U) {
+        const auto& value = map.children[i + 1U];
+        auto name = prefix + map.children[i].text;
+        if (value.type == '%') AddGreetingValues(value, name + '.', values);
+        else if (value.children.empty() && value.type != '*' &&
+                !values.emplace(std::move(name), ChunkReplyField{value.type, value.text}).second)
+            throw std::runtime_error("invalid HELLO reply");
+    }
+}
+
 }  // namespace
 
 ChunkConnection::ChunkConnection(const ChunkConnectionOptions& options, Clock::time_point deadline, std::stop_token stop)
@@ -523,6 +534,7 @@ ChunkConnection::ChunkConnection(const ChunkConnectionOptions& options, Clock::t
         const auto hello = state_->Read();
         state_->CheckDeadline();
         if (hello.type != '%') Refused(hello, "HELLO refused");
+        AddGreetingValues(hello, {}, greeting_);
         return;
     }
     const std::string password = options.password ? options.password() : ReadPasswordFile(options.password_file);
@@ -540,6 +552,7 @@ ChunkConnection::ChunkConnection(const ChunkConnectionOptions& options, Clock::t
     if (ServerSignature(hello) != final_message.server_signature) {
         throw std::runtime_error("the server did not prove that it knows the password verifier");
     }
+    AddGreetingValues(hello, {}, greeting_);
 }
 
 ChunkConnection::~ChunkConnection() = default;
