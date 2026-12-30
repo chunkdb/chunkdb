@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -155,6 +156,8 @@ struct PendingWrite {
     std::optional<std::pair<std::string, std::string>> request{};
     std::size_t bytes = 0U;
     bool exclusive = false;
+    // Tables that the applying thread needs open for an entry without claims.
+    std::set<StoreId> tables{};
     State state = State::kWaiting;
     std::string_view reason{};
     std::condition_variable done{};
@@ -225,7 +228,8 @@ struct ChangedDefinitions {
 // durable mutex, the apply gate, the maintenance gates of tables,
 // table leases, claims, chunk locks, the order mutex, this object's mutex, that
 // of the index builds, the election's mutex. No disk or network wait holds one of
-// the last five. The
+// the last five. The mutex of the slot acknowledgements comes after the records of
+// a table's slots, and no other lock follows it. The
 // applying thread waits under its gate for a change of a table, and that change
 // for the pins, so nobody waits for the apply gate with pins while such a
 // change runs. An installation and Stop first stop a change that only scans. An
@@ -302,6 +306,25 @@ class ReplicationWrites {
 
     // Applies what is ready and follows leadership. Whether it did anything.
     bool Step();
+    // Whether this member accepts writes in this term. Cheap enough for every
+    // step of a slot watch, which ends with the term.
+    [[nodiscard]] bool Serves(std::uint64_t term) const noexcept {
+        return term != 0U && serving_now_.load(std::memory_order_acquire) == term;
+    }
+    // Throws the refusal of a watch whose term is over. The caller has no lease.
+    [[noreturn]] void RefuseSlotWatch() const { Refuse("not_leader"); }
+    // A slot has an acknowledgement for the log. The caller can hold the lock of
+    // its records.
+    void NoteSlotAck() noexcept;
+    // The slots thread's work: puts the acknowledged positions of all tables, and
+    // with `check_limits` the slots over their size limit, into one entry and waits
+    // until it is decided. Whether it staged one. A statement that needs a table
+    // for itself waits for that entry as for a write.
+    bool StageSlotProgress(bool check_limits);
+    // Returns once `reached` is true after an entry with slot positions. `reached`
+    // can lease a table. Throws the refusal when this term is over or the wait
+    // limit has passed.
+    void AwaitSlotProgress(std::uint64_t term, const std::function<bool()>& reached);
     // Waits until no change of a whole table runs beside the applying thread.
     // False if `stop` ended the wait.
     bool AwaitTableChange(std::stop_token stop = {});
@@ -403,7 +426,7 @@ class ReplicationWrites {
     // Puts a payload into the log, under the order mutex.
     [[nodiscard]] std::shared_ptr<PendingWrite> StagePayload(std::vector<std::uint8_t> payload,
         std::shared_ptr<WriteClaims::Request> claims, const std::optional<CommitRequestBinding>& request,
-        std::uint64_t session_term, bool exclusive = false);
+        std::uint64_t session_term, bool exclusive = false, std::set<StoreId> tables = {});
     // Returns once this member applied the entry. Throws the unknown outcome.
     void Await(PendingWrite& pending);
     [[noreturn]] static void ThrowUnknown(bool waiting, std::string_view reason);
@@ -485,6 +508,7 @@ class ReplicationWrites {
     static void ApplyEntry(TableCatalog& catalog, const WriteEntry& entry, bool redo,
         std::vector<WriteClaims::Key>* emptied = nullptr);
     static void ApplyCollection(TableCatalog& catalog, const MaintenanceEntry& entry);
+    static void ApplySlotProgress(TableCatalog& catalog, const SlotProgressEntry& entry);
     // Also after a restart: they change nothing where their effect is there.
     static void ApplyCompaction(TableCatalog& catalog, const MaintenanceEntry& entry, const Mark& mark);
     [[nodiscard]] static bool ApplyDefinition(TableCatalog& catalog, const ChangeEntry& entry, const Mark& mark,
@@ -500,6 +524,7 @@ class ReplicationWrites {
     void RunApply(std::stop_token stop);
     void RunDurable(std::stop_token stop);
     void RunBackground(std::stop_token stop);
+    void RunSlots(std::stop_token stop);
 
     TableCatalog& catalog_;
     const std::shared_ptr<ReplicationElection> election_;
@@ -526,6 +551,8 @@ class ReplicationWrites {
     std::size_t pending_bytes_ = 0U;
     // The term this member accepts writes in, 0 while it does not.
     std::uint64_t serving_term_ = 0U;
+    // The same for readers without the mutex.
+    std::atomic<std::uint64_t> serving_now_{0U};
     // Chunks that entries of this term emptied, by table epoch.
     std::set<WriteClaims::Key> emptied_{};
     // More of them than the set holds, or none seen yet: read every table.
@@ -585,6 +612,16 @@ class ReplicationWrites {
     std::stop_source copy_stop_{};
     // The log keeps what follows a copy for a while.
     std::atomic<std::uint64_t> hold_{std::numeric_limits<std::uint64_t>::max()};
+
+    std::mutex slots_mutex_;
+    std::condition_variable_any acks_arrived_{};
+    std::atomic<bool> acks_waiting_{false};
+    // Entries with slot positions that this member applied, and ends of a term.
+    std::uint64_t slot_rounds_ = 0U;
+    std::condition_variable_any slots_moved_{};
+    // The last position of an entry that had no room for all of them, for the
+    // thread that stages them. The next entry goes on after it.
+    std::optional<std::tuple<StoreId, std::string, std::uint16_t>> slot_cursor_{};
 
     std::mutex observers_mutex_;
     std::map<const void*, DefinitionObserver> observers_{};

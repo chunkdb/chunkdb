@@ -18,15 +18,19 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <source_location>
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1620,9 +1624,14 @@ class CreatedServers {
     // The server made its own verifier, so no key is prepared for it.
     [[nodiscard]] std::unique_ptr<chunkdb::slot_socket_test::Client> Connect(std::size_t i,
         chunkdb::slot_socket_test::Reply* hello = nullptr) {
+        return ConnectTo(servers_.at(i)->port(), hello);
+    }
+    // For a thread that runs while another one stops and starts servers.
+    [[nodiscard]] static std::unique_ptr<chunkdb::slot_socket_test::Client> ConnectTo(std::uint16_t port,
+        chunkdb::slot_socket_test::Reply* hello = nullptr) {
         using namespace chunkdb;
         using namespace chunkdb::slot_socket_test;
-        auto client = std::make_unique<Client>(servers_.at(i)->port(), true);
+        auto client = std::make_unique<Client>(port, true);
         const auto login = scram::StartClientLogin("admin", scram::NewNonce());
         client->Send(test::HelloUserBytes(login, "admin"));
         const auto first = client->Read();
@@ -1947,6 +1956,180 @@ void TestIndexesOverTheNetwork(const std::string& binary) {
     assert(servers.Connect(1U)->Command("DROP INDEX idx ON t").value.find("reason=not_leader") != std::string::npos);
     servers.Connect(0U)->Ok("DROP INDEX idx ON t");
     agree("no_index");
+}
+
+// A consumer of a slot follows the leadership of three servers while a client
+// writes. The first leader dies, and the second one sleeps through its election.
+// Every acknowledged write arrives, and the position of the slot never goes back.
+void TestSlotsOverTheNetwork(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    CreatedServers servers(binary);
+    const std::vector<std::size_t> all{0U, 1U, 2U};
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+    const auto pause = [&] {
+        assert(std::chrono::steady_clock::now() < until);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    };
+    servers.Start(0U, servers.Options(0U, true, {}));
+    (void)servers.Await(0U, "writes_fenced", "f");
+    servers.Connect(0U)->Ok("CREATE TABLE t (n u32) CHUNK 4 x 4");
+    servers.Connect(0U)->Ok("CREATE SLOT 's' ON t PARTITIONS 4");
+    for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) servers.Start(i, servers.Options(i, false, all));
+    // A member that follows can also get its vote without the statement.
+    while (Field(servers.Connect(0U)->Command("SHOW REPLICATION GROUP"), "voters").items.size() != 3U) {
+        for (const char* const name : {"b", "c"})
+            (void)servers.Connect(0U)->Command("ALTER REPLICATION GROUP ADD MEMBER '" + std::string(name) + "'");
+        pause();
+    }
+
+    // 0 for a server that does not run.
+    std::array<std::atomic<std::uint16_t>, 3U> ports{};
+    for (const auto i : all) ports.at(i) = servers.Server(i).port();
+    // A new session on the leader, or none for now.
+    const auto connect = [&]() -> std::pair<std::size_t, std::unique_ptr<Client>> {
+        for (const auto i : all) {
+            const auto port = ports.at(i).load();
+            if (port == 0U) continue;
+            try {
+                auto client = CreatedServers::ConnectTo(port);
+                if (!Boolean(Field(client->Command("SHOW REPLICATION GROUP"), "writes_fenced"))) return {i, std::move(client)};
+            } catch (const std::runtime_error&) {
+                // It stops or starts. The next look finds another one.
+            }
+        }
+        return {all.size(), nullptr};
+    };
+    std::mutex mutex;
+    std::set<std::uint64_t> written;
+    unsigned int n = 0U;
+    const auto write = [&](std::stop_token stop) {
+        std::unique_ptr<Client> client;
+        for (++n; !stop.stop_requested(); ++n) {
+            try {
+                if (!client) client = connect().second;
+                if (!client) continue;
+                const auto reply = client->Command("SET BLOCK " + std::to_string(4U * (n % 64U)) + " 0 IN t n = " + std::to_string(n));
+                if (reply.type != ':') {
+                    client.reset();
+                    continue;
+                }
+                const std::lock_guard lock(mutex);
+                written.insert(Number(reply));
+            } catch (const std::runtime_error&) {
+                client.reset();
+            }
+        }
+    };
+    std::jthread writer(write);
+    const auto stop_writer = [&] {
+        (void)writer.request_stop();
+        writer.join();
+    };
+
+    std::unique_ptr<Client> consumer;
+    std::size_t at = all.size();
+    std::uint64_t acked = 0U;
+    std::uint64_t sent = 0U;
+    std::set<std::uint64_t> seen;
+    std::string end;
+    const auto attach = [&] {
+        for (;; pause()) {
+            std::tie(at, consumer) = connect();
+            if (!consumer) continue;
+            try {
+                const auto slots = consumer->Command("SHOW SLOTS ON t");
+                if (slots.type != '*') continue;
+                const auto position = Number(Field(slots.items.at(0U), "acked"));
+                assert(position >= acked);
+                acked = position;
+                if (consumer->Command("WATCH t SLOT 's'").type == '%') return;
+            } catch (const std::runtime_error&) {
+                // The leader left again.
+            }
+        }
+    };
+    // Reads one event and acknowledges it. False once the watch has ended.
+    const auto step = [&] {
+        assert(std::chrono::steady_clock::now() < until);
+        try {
+            const auto event = consumer->Read();
+            if (event.type != '>') {
+                end = event.value;
+                return false;
+            }
+            const auto& kind = event.items.at(0U).value;
+            if (kind != "change" && kind != "progress") return true;
+            const auto revision = Number(event.items.at(2U));
+            if (kind == "change") seen.insert(revision);
+            consumer->Line("ACK " + std::to_string(revision));
+            sent = revision;
+            return true;
+        } catch (const std::runtime_error& error) {
+            end = error.what();
+            return false;
+        }
+    };
+    const auto more = [&] {
+        const auto target = seen.size() + 50U;
+        while (seen.size() < target)
+            if (!step()) attach();
+    };
+    attach();
+    more();
+
+    const auto first = at;
+    ports.at(first) = 0U;
+    servers.Server(first).Kill();
+    while (step()) {}
+    attach();
+    assert(at != first);
+    more();
+    // A process is forked with one thread only.
+    stop_writer();
+    servers.Start(first, servers.Tls());
+    (void)servers.Await(first, "role", "follower");
+    ports.at(first) = servers.Server(first).port();
+    writer = std::jthread(write);
+    more();
+
+    // The others elect a leader meanwhile. When the old one wakes, it ends the
+    // watch and names the new one.
+    const auto second = at;
+    const auto port = ports.at(second).exchange(0U);
+    servers.Server(second).Signal(SIGSTOP);
+    while (!connect().second) pause();
+    servers.Server(second).Signal(SIGCONT);
+    while (step()) {}
+    if (end.find("reason=not_leader leader_id=") == std::string::npos)
+        throw std::runtime_error("the watch of the old leader ended with: " + end);
+    ports.at(second) = port;
+    attach();
+    more();
+
+    stop_writer();
+    // Writes without an answer can arrive too.
+    while (!std::ranges::includes(seen, written))
+        if (!step()) attach();
+    // UNWATCH answers once the group has the last position.
+    for (;;) {
+        try {
+            consumer->Line("UNWATCH");
+            auto reply = consumer->Read();
+            while (reply.type == '>') reply = consumer->Read();
+            if (reply.type == '+') break;
+        } catch (const std::runtime_error&) {
+            // A new leader has to answer it.
+        }
+        attach();
+        sent = 0U;
+    }
+    for (const auto i : all) {
+        const auto position = [&] {
+            return Number(Field(CreatedServers::ConnectTo(ports.at(i))->Command("SHOW SLOTS ON t").items.at(0U), "acked"));
+        };
+        while (position() < std::max(sent, acked)) pause();
+    }
 }
 
 // A server stops between its admission and its first copy, and another one with the
@@ -2934,6 +3117,11 @@ int main(int argc, char** argv) {
         TestALostPlaceIsNoticed(argv[2]);
         TestIndexesOverTheNetwork(argv[2]);
         std::puts("replication group join test passed");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-slots") {
+        TestSlotsOverTheNetwork(argv[2]);
+        std::puts("replicated slot test passed");
         return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-sync-writes") {

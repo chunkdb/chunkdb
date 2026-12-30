@@ -415,8 +415,8 @@ Bytes UserRecord(const std::string& name) {
 }
 
 // A member stores only what it can apply. Until a statement uses the other
-// parts, that is the change of one table, of names, of users or of features, or a
-// DROP or a rename with users.
+// parts, that is the change of one table, of names, of one slot, of users or of
+// features, or a DROP or a rename with users.
 void MembersStoreOnlyWhatTheyApply() {
     const auto stores = [](const ChangeEntry& entry) {
         const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
@@ -432,9 +432,11 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores({.version_floor = 50U, .tables = {drop}}));
 
     assert(!stores(Sample()));
-    // Its records are no users.
-    for (const auto& part : Parts())
-        if (part.tables.empty()) assert(stores(part) == (!part.names.empty() || part.features != 0U));
+    // Its records are no users and no slots, and only the drop of a slot has none.
+    for (const auto& part : Parts()) {
+        const bool drops_slot = !part.slots.empty() && part.slots.front().action == ChangeSlot::Action::kDrop;
+        if (part.tables.empty()) assert(stores(part) == (!part.names.empty() || part.features != 0U || drops_slot));
+    }
     ChangeEntry users;
     auto& changed = users.users.emplace();
     changed.before = {1U};
@@ -506,6 +508,60 @@ void MembersStoreOnlyWhatTheyApply() {
     assert(stores(features) && FeaturesOf(changing) == 0U);
     features.features = kFeatureWriteTags;
     assert(!stores(features));
+}
+
+// The record of a slot is a whole slot file without positions, and a member
+// reads it before it stores the entry.
+void MembersStoreOnlySlotsTheyRead() {
+    const auto stores = [](const ChangeEntry& entry) {
+        const DirectoryLogEntry logged{{1U, 1U}, EncodeChangeEntry(entry)};
+        return !Refuses<std::runtime_error>([&] { CheckTableEntry(logged); });
+    };
+    FeedSlotRecord record;
+    record.name = "s";
+    record.written = 40U;
+    record.filters.no_before = true;
+    record.owner = "alice";
+    record.partitions.assign(3U, FeedSlotPartition{40U, false});
+    ChangeEntry create;
+    auto& slot = create.slots.emplace_back();
+    slot.epoch = Epoch(4U);
+    slot.name = "s";
+    slot.position = 41U;
+    slot.record = EncodeSlotRecord(slot.epoch, 2U, record);
+    assert(stores(create));
+    const auto read = DecodeSlotRecord(slot).value();
+    assert(read.name == "s" && read.owner == "alice" && read.filters == record.filters && read.written == 0U);
+    assert(read.partitions.size() == 3U && read.partitions[2].written == 0U);
+
+    const auto refuses = [&](const auto& change) {
+        auto damaged = create;
+        change(damaged);
+        return !stores(damaged);
+    };
+    assert(refuses([](ChangeEntry& e) { e.slots[0].name = "other"; }));
+    assert(refuses([](ChangeEntry& e) { e.slots[0].epoch = Epoch(5U); }));
+    assert(refuses([](ChangeEntry& e) { e.slots[0].record.back() ^= 1U; }));
+    assert(refuses([](ChangeEntry& e) { e.features = kFeatureMessages; }));
+    assert(refuses([](ChangeEntry& e) {
+        auto second = e.slots[0];
+        second.epoch = Epoch(5U);
+        e.slots.push_back(second);
+    }));
+    FeedSlotRecords records;
+    records.epoch = slot.epoch;
+    records.durable_watermark = 40U;
+    records.slots.push_back(record);
+    assert(refuses([&](ChangeEntry& e) { e.slots[0].record = SerializeFeedSlotRecords(records); }));
+
+    // A new owner is a record with the name and the owner.
+    auto owner = create;
+    owner.slots[0].action = ChangeSlot::Action::kOwner;
+    owner.slots[0].position = 0U;
+    assert(stores(owner));
+    record.owner.reset();
+    owner.slots[0].record = EncodeSlotRecord(slot.epoch, 2U, record);
+    assert(!stores(owner));
 }
 
 // The digest of the users moves only at an entry that changes them, and that
@@ -654,13 +710,22 @@ void SlotProgressCodec() {
     assert(Refuses<std::invalid_argument>([&] { (void)EncodeSlotProgressEntry(large); }));
 }
 
-// Slot progress belongs to the entries of tables, and no member can apply it
-// yet.
+// Slot progress belongs to the entries of tables.
 void SlotProgressInTheLog() {
     const DirectoryLogEntry logged{{3U, 5U}, EncodeSlotProgressEntry(Progress())};
     assert(IsSlotProgressEntry(logged) && IsTableEntry(logged) && !IsDefinitionEntry(logged) && !IsWriteEntry(logged) &&
         !IsMaintenanceEntry(logged));
-    assert(Refuses<std::runtime_error>([&] { CheckTableEntry(logged); }));
+    CheckTableEntry(logged);
+    auto damaged = logged;
+    damaged.payload.push_back(0U);
+    assert(Refuses<std::runtime_error>([&] { CheckTableEntry(damaged); }));
+    // The parts of an entry as its writer counts them.
+    auto bytes = kSlotProgressHeaderBytes;
+    for (const auto& table : Progress().tables) {
+        bytes += SlotProgressTableBytes(table.name);
+        for (const auto& at : table.positions) bytes += SlotProgressBytes(at);
+    }
+    assert(bytes == logged.payload.size());
     const crypto::Sha256Digest prefix{9U};
     assert(ExtendDirectoryLogPrefix(prefix, logged) == ExtendDirectoryLogPrefix(prefix, logged.position,
         logged.payload.size(), crypto::Sha256Of(logged.payload)));
@@ -675,6 +740,7 @@ int main() {
         ChangesRefuseInvalidEntries();
         ChangeLimits();
         MembersStoreOnlyWhatTheyApply();
+        MembersStoreOnlySlotsTheyRead();
         EntriesCarryTheUsersOn();
     ChangesNameTheirTables();
         SlotProgressCodec();

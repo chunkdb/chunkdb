@@ -645,7 +645,7 @@ ChunkStore::ChunkStore(StoreConfig config)
         // Recover the primary's exact position on a follower. Ordinary tables
         // raise their clocks to the local floors after recovering all revisions.
         if (RevisionsFromLog()) {
-            StartFollowerClock();
+            StartFollowerClock(slots ? slots->durable_watermark : 0U);
         } else {
             RaiseVersionClockToFloor();
         }

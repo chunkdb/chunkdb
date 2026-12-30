@@ -179,6 +179,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/table_catalog_migrations.cpp
     src/table_catalog_restore.cpp
     src/table_catalog_features.cpp
+    src/table_catalog_slots.cpp
     src/table_swap_guard.cpp
     src/migrations_records.cpp
     src/migrations_apply.cpp
@@ -1011,6 +1012,14 @@ if(CHUNKDB_BUILD_TESTS)
     # About 60 children, 21 of them with a group of three.
     set_tests_properties(replication_renames_crash PROPERTIES TIMEOUT 600)
 
+    add_executable(chunkdb_replication_slots_test tests/replication_slots_tests.cpp)
+    target_link_libraries(chunkdb_replication_slots_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_slots_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_slots COMMAND chunkdb_replication_slots_test)
+    chunkdb_add_crash_test(replication_slots_crash chunkdb_replication_slots_test --crash)
+    set_tests_properties(replication_slots PROPERTIES TIMEOUT 300)
+    set_tests_properties(replication_slots_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_replication_indexes_test tests/replication_indexes_tests.cpp)
     target_link_libraries(chunkdb_replication_indexes_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_indexes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1123,6 +1132,9 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_join_process COMMAND chunkdb_server_process_test --replication-join
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_join_process PROPERTIES TIMEOUT 240)
+            add_test(NAME replication_slots_process COMMAND chunkdb_server_process_test --replication-slots
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_slots_process PROPERTIES TIMEOUT 240)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1796,6 +1808,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_users_test
         chunkdb_replication_features_test
         chunkdb_replication_renames_test
+        chunkdb_replication_slots_test
         chunkdb_replication_indexes_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
@@ -1967,6 +1980,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_users
         replication_features
         replication_renames
+        replication_slots
         replication_indexes
         migrations_engine
         feed_slot_records

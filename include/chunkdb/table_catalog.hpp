@@ -71,6 +71,8 @@ struct FeedSlotStatus;
 class FeedSlotGroup;
 struct FeedExcessPool;
 struct FeedSlotAckState;
+struct FeedSlotRecord;
+struct SlotLeadership;
 
 // Conventional table name for callers that explicitly create it.
 inline constexpr std::string_view kDefaultTableName = "default";
@@ -401,7 +403,8 @@ class Table : public std::enable_shared_from_this<Table> {
     // `owner` is recorded with a new slot. With `owner_given`, an existing
     // slot that IF NOT EXISTS keeps must have that owner too. `partitions`
     // is 1 for a slot without partitions, or 2 to 256; an existing slot that
-    // IF NOT EXISTS keeps must have as many.
+    // IF NOT EXISTS keeps must have as many. The log of a replication group
+    // changes the slots of its tables, so there TableCatalog has both statements.
     [[nodiscard]] FeedSlot CreateFeedSlot(std::string_view name, bool if_not_exists = false, const FeedSlotFilters& filters = {},
         std::optional<std::string> owner = std::nullopt, bool owner_given = false, std::uint32_t partitions = 1U);
     void DropFeedSlot(std::string_view name, bool if_exists = false);
@@ -463,8 +466,20 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] std::unique_ptr<FeedSubscription> SubscribeFeed(const FeedOptions& options, bool slot);
     void ReleaseFeed(const std::shared_ptr<ChangeFeed>& feed);
     void SetReplicationCapture(ChunkStore& store, bool enabled);
+    // `leadership` is that of the leader of a replication group, or null. Claims
+    // of an earlier term end here.
     [[nodiscard]] std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> ClaimFeedSlot(std::string_view name, const FeedOptions& options,
-        bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {});
+        bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {},
+        const SlotLeadership* leadership = nullptr);
+    // The parts of CREATE SLOT that change nothing. The slot that a statement
+    // asks for, without a position.
+    [[nodiscard]] static FeedSlotRecord NewFeedSlot(std::string_view name, const FeedSlotFilters& filters,
+        std::optional<std::string> owner, std::uint32_t partitions);
+    // The slot that has the name, or nothing. Throws if it is another one than
+    // the statement asks for.
+    [[nodiscard]] std::optional<FeedSlot> KeepsFeedSlot(const FeedSlotRecord& wanted, bool owner_given);
+    // Throws if the open or closed store cannot take the slot.
+    void RequireNewFeedSlot(const ChunkStore& store, const FeedSlotRecord& wanted) const;
     [[nodiscard]] FeedSlotStatus ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim,
         SlotWatch* ready_slot = nullptr);
     [[nodiscard]] FeedSlot ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim);
@@ -474,6 +489,9 @@ class Table : public std::enable_shared_from_this<Table> {
         const std::function<void(std::size_t)>& reserve = {});
     // Binds an unowned slot or authorizes the claim against its recorded owner.
     [[nodiscard]] std::string BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
+        const std::function<void(std::string_view)>& authorize_owner);
+    // The recorded owner, authorized, or nothing for a slot without one.
+    [[nodiscard]] std::optional<std::string> ClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
         const std::function<void(std::string_view)>& authorize_owner);
     void StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
     bool TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
@@ -650,6 +668,8 @@ class Table : public std::enable_shared_from_this<Table> {
     // from an earlier writer cannot qualify an ACK against this one.
     std::optional<StoreId> slot_member_incarnation_{};
     std::uint64_t next_slot_member_generation_ = 1U;
+    // The term of the leader that the claims and groups belong to.
+    std::uint64_t slot_term_ = 0U;
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<std::atomic<std::size_t>> slot_continuation_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
@@ -750,13 +770,18 @@ class TableCatalog {
     // `revision` meanwhile.
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
-    // A change of a table, of table names, of users or of features, with the
-    // grants that go or move with a table, from the log of a replication group.
+    // A change of a table, of table names, of a slot, of users or of features,
+    // with the grants that go or move with a table, from the log of a replication
+    // group.
     // Changes nothing where a restart finds the change done. False if `stop` ended
     // a scan or the wait for one. The table is then as before.
     [[nodiscard]] bool ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop = {});
     void ApplyReplicatedUsers(const ChangeEntry& entry);
     void ApplyReplicatedNames(const ChangeEntry& entry);
+    // The change of one slot on every member (table_catalog_slots.cpp). The
+    // caller holds the DDL mutex. `admit` is the last check of the leader, on the
+    // closed table.
+    void MakeSlotChange(const std::shared_ptr<Table>& table, ChangeEntry entry, const std::function<void(ChunkStore&)>& admit = {});
     // ENABLE FEATURE on the leader of a group (table_catalog_features.cpp). False
     // if the directory and every table have the feature.
     [[nodiscard]] bool EnableReplicatedFeature(const FeatureDefinition& feature);
@@ -861,6 +886,20 @@ class TableCatalog {
     // replication group with synchronous writes takes it on the leader of
     // `session_term` only, as one entry of its log.
     void ChangeDirectory(CatalogChange kind, std::uint64_t session_term, const std::function<void()>& change);
+    // CREATE SLOT and DROP SLOT on this very table, also when it has another name
+    // by then (table_catalog_slots.cpp). In a group they run inside
+    // ChangeDirectory. The arguments are those of Table::CreateFeedSlot.
+    void CreateFeedSlot(const std::shared_ptr<Table>& table, std::string_view name, bool if_not_exists,
+        const FeedSlotFilters& filters, std::optional<std::string> owner, bool owner_given, std::uint32_t partitions);
+    void DropFeedSlot(const std::shared_ptr<Table>& table, std::string_view name, bool if_exists);
+    // Gives the slot of a new watch its first owner, or authorizes the watch
+    // against the recorded one, which it returns. In a group the owner goes
+    // through the log.
+    [[nodiscard]] std::string BindFeedSlotOwner(SlotWatch& watch, const std::shared_ptr<Table>& table,
+        std::uint64_t session_term, const std::function<void(std::string_view)>& authorize_owner);
+    // What a slot watch needs of the leader of a group in this term. Null without
+    // synchronous writes.
+    [[nodiscard]] std::shared_ptr<const SlotLeadership> LeadSlots(std::uint64_t session_term) const;
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;

@@ -39,6 +39,7 @@
 #include "crypto.hpp"
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
+#include "feed_slots.hpp"
 #include "replication_cluster.hpp"
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
@@ -657,12 +658,62 @@ void ARestoredBackupBecomesAnotherGroup() {
     ExpectVerified(restored);
 }
 
+// A slot goes on in the new group where it was. A server of its own can have
+// given a revision that no chunk has, and the group does not give it again: the
+// slot would miss that write. After a restore the next watch starts with resync.
+void ADirectoryKeepsItsSlots() {
+    const test::ScopedTempDir temp{"chunkdb-create"};
+    const auto root = temp.path() / "first";
+    Populate(root);
+    std::uint64_t acked = 0U;
+    {
+        const auto catalog = std::make_shared<TableCatalog>(Standalone(root));
+        Session session(catalog);
+        Expect(session.Run("CREATE SLOT 's' ON t"), "+OK\r\n");
+        Expect(session.Run("ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "+OK\r\n");
+        const auto table = catalog->Require("t");
+        {
+            const auto lease = table->Acquire();
+            acked = lease->store().CompletedRevision().value();
+            FeedSlotTestAccess::Slots(lease->store()).Sync(acked);
+        }
+        table->AdvanceFeedSlot("s", {table->store_id(), acked});
+    }
+    const auto check = [&](const std::filesystem::path& directory, bool restored) {
+        const auto catalog = std::make_shared<TableCatalog>(MemberConfig(directory));
+        const auto& group = *catalog->replication_group();
+        group.writes->Start();
+        while (group.writes->ServingTerm() == 0U) {
+            group.election->Tick();
+            std::this_thread::yield();
+        }
+        const auto slots = catalog->Require("t")->ListFeedSlots(true);
+        assert(slots.size() == 1U && !slots.front().lost && slots.front().resync == restored);
+        assert(restored || slots.front().position.revision == acked);
+        Session session(catalog);
+        assert(Revision(session.Run("SET BLOCK 2 0 IN t n = 8")) > slots.front().position.revision);
+    };
+    Create(root);
+    check(root, false);
+    ExpectVerified(root);
+
+    const auto backup = temp.path() / "backup";
+    {
+        const auto catalog = std::make_shared<TableCatalog>(MemberConfig(root));
+        (void)catalog->BackupTo(backup, {});
+    }
+    const auto restored = temp.path() / "restored";
+    RestoreBackup(backup, restored);
+    Create(restored, "b");
+    check(restored, true);
+    ExpectVerified(restored);
+}
+
 void OtherDirectoriesAreRefused() {
     const test::ScopedTempDir temp{"chunkdb-create"};
     const auto refuse = [&](const std::string& name, const std::string& statement, std::string_view detail) {
         const auto root = temp.path() / name;
-        if (name == "slot") Older(root);
-        else Populate(root);
+        Populate(root);
         {
             Session session(std::make_shared<TableCatalog>(Standalone(root)));
             Expect(session.Run(statement), "+OK\r\n");
@@ -672,7 +723,6 @@ void OtherDirectoriesAreRefused() {
         assert(ReadDataDirManifest(root)->features.incompat == before && OpensStandalone(root));
         assert(!std::filesystem::exists(root / kUsersFileName));
     };
-    refuse("slot", "CREATE SLOT 's' ON t", "drop the feed slots of table 't'");
     refuse("follower", "CREATE TABLE f (n u16) CHUNK 4 x 4 WITH follower = '0123456789abcdef0123456789abcdef'",
         "table 'f' is a follower");
 }
@@ -925,6 +975,7 @@ int main(int argc, char** argv) {
     AnEmptyDirectoryBecomesAGroup();
     APopulatedDirectoryBecomesAGroup();
     ARestoredBackupBecomesAnotherGroup();
+    ADirectoryKeepsItsSlots();
     OtherDirectoriesAreRefused();
     ForeignFilesStayOut();
     AnUnusableTableChangesNothing();

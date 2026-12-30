@@ -585,7 +585,7 @@ void ATransactionEndsWithItsTable() {
 }
 
 // A rename keeps the position of a slot, and a swap marks the slots of both
-// tables. No statement creates a slot in a group yet, so B has one of its own.
+// tables.
 void SlotsFollowTheirTable() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -594,7 +594,9 @@ void SlotsFollowTheirTable() {
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 2"));
     Expect(group.Write(0U, 1U, s, "ALTER TABLE t SET checkpoint_updates = 77"), "+OK\r\n");
     group.CatchUp(0U, 1U);
-    const auto created = group.catalogs[1]->Require("t")->CreateFeedSlot("s").position;
+    Expect(group.Write(0U, 1U, s, "CREATE SLOT 's' ON t"), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    const auto created = group.catalogs[1]->Require("t")->ListFeedSlots(true).front().position;
     assert(created.revision == group.Position(1U, "t"));
     const auto slot = [&](const std::string& table) {
         const auto slots = group.catalogs[1]->Require(table)->ListFeedSlots(true);

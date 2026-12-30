@@ -17,6 +17,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
 #include "feature_flags.hpp"
+#include "feed_slots.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "statement_control.hpp"
@@ -346,6 +347,25 @@ bool ChunkStore::ApplyManagedCollection(const MaintenanceEntry& entry) {
         throw std::logic_error("a replicated collection names a table this member does not manage");
     ThrowIfDurabilityPoisoned();
     ReserveReplicatedRevision(entry.last_revision());
+    // A tombstone hides what its chunk was before the frames of the live WAL,
+    // and the archive of a slot needs that. A repeat finds it there.
+    if (feed_slots_->ArchiveRequired()) {
+        const ScopedDurabilitySync sync(durability_sync_state_.get());
+        for (const auto& member : entry.chunks) {
+            const auto chunk = GetOrLoadRegularChunk(member.coord);
+            std::unique_lock lock(chunk->mutex);
+            AwaitChunkFilesLocked(lock, *chunk);
+            if (!chunk->written || chunk->version != member.version ||
+                    ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))
+                continue;
+            const std::shared_lock maintenance(backup_maintenance_mutex_, std::try_to_lock);
+            if (!maintenance.owns_lock()) return false;
+            FlushWalBatch(member.coord, chunk, /*force_sync=*/false);
+            const std::lock_guard publish(checkpoint_publish_mutex_);
+            (void)feed_slots_->PrepareArchive(member.coord);
+        }
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_COLLECT_AFTER_ARCHIVE_BASE_ONCE");
+    }
     std::pmr::vector<TxnStage::Target> targets;
     targets.reserve(entry.chunks.size());
     for (std::size_t i = 0U; i < entry.chunks.size(); ++i)

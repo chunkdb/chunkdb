@@ -13,6 +13,20 @@ When a manual slot watch ends after losing access or exceeding an ACK or output 
 After a crash, changes can repeat.
 Store the applied position atomically with your own output to prevent duplicate effects.
 
+## In a replication group
+
+In a [replication group](../server/replication-group.md) with synchronous writes every member keeps each slot, its positions and the history that they need. Only the leader delivers a slot. `WATCH ... SLOT`, CREATE SLOT and DROP SLOT on another member receive `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint`. SHOW SLOTS works on every member.
+
+The leader puts the accepted ACKs of all slots into one log entry, at most every 100 ms. A position counts once a majority has the entry and the leader has applied it. Until then SHOW SLOTS shows the old `acked`. UNWATCH, a takeover and a member rebalance answer after that. An ACK never delays a write.
+
+When the leadership moves, the old leader ends its slot watches with `INVALID_ARGUMENT reason=not_leader` and closes the connection. It drops ACKs that are in no entry yet. Connect to the new leader and WATCH the slot again. Members of a group join again, as after a restart.
+
+**Repeated delivery:** a slot sends every change at least once. After a restart, a lost connection, a takeover or a new leader it continues after the last position that SHOW SLOTS reported as `acked`. Later changes come again, also when you had sent an ACK for them. That position never goes back, and no committed change is left out.
+
+The leader measures the history of each slot once a second. When a slot passes its `slot_max_bytes`, all members lose it at the same log entry. The history of released positions can stay on disk for about 30 seconds longer, because each member removes it only after its own slot file has the position. A member that is behind keeps more. Leave room for that on every member.
+
+CREATE SLOT, DROP SLOT and the first owner of a slot are changes of the table. They wait for statements that use it, and close it until a majority has the change.
+
 ## Large changes
 
 Each watch queues output within its share, the table's `feed_buffer_bytes` divided among the table's watches.

@@ -21,7 +21,6 @@
 #include "cql.hpp"
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
-#include "feed_slot_records.hpp"
 #include "migrations_records.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
@@ -618,10 +617,6 @@ void RequireGroupTables(const std::filesystem::path& root, bool complete) {
         if (!table) Bad("table '" + name + "' has no manifest");
         if (table->follower)
             Bad("table '" + name + "' is a follower, and a group has none; promote or drop it first");
-        // The position and the archive of a slot are local, so a new leader
-        // would not have them.
-        const auto slots = ReadFeedSlotRecords(entry.path(), table->store_id, table->geometry.dims);
-        if (slots && !slots->slots.empty()) Bad("drop the feed slots of table '" + name + "' first");
         constexpr auto needed = kFeatureCommitGroups | kFeatureTableLineage;
         if (complete && (table->features.incompat & needed) != needed)
             Bad("table '" + name + "' lacks commit_groups or table_lineage");

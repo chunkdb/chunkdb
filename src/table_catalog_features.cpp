@@ -125,7 +125,7 @@ bool TableCatalog::ChangeFeatures(const ChangeEntry& entry, bool decided) {
         if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
         store->StopMaintenanceThread();
         // A restart takes every write before the decision for durable.
-        store->WalBarrier();
+        store->MakeAppliedDurable();
     }
     const std::lock_guard operations(operations_mutex_);
     migration_health_->Check();

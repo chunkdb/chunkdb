@@ -4,7 +4,7 @@ A replication group whose members run with `--replication-sync-writes on` takes 
 
 ## Enabling it
 
-`--replication-sync-writes on` requires `--replication-elections on`. On its first start with the flag a member goes through ordinary managed admission, reads every byte of its tables against the common genesis, refuses follower tables and feed slots, and durably records the mode in the root manifest. That happens before any write can change a table, so members always start from the same tables. From then on the mode is part of the directory: the genesis inventory no longer describes the tables, startup needs elections but not the flag, and older binaries refuse the directory. No log entry is needed for the switch. A member advertises the mode in its peer HELLO, and a leader takes writes only while a quorum of the latest configuration has advertised it. A member without the mode refuses a write entry. `ADD MEMBER` requires an advertised mode. A member with the mode that misses entries takes a [copy of the leader's directory](#copying-the-directory), also when only election records are missing.
+`--replication-sync-writes on` requires `--replication-elections on`. On its first start with the flag a member goes through ordinary managed admission, reads every byte of its tables against the common genesis, refuses follower tables, and durably records the mode in the root manifest. That happens before any write can change a table, so members always start from the same tables. From then on the mode is part of the directory: the genesis inventory no longer describes the tables, startup needs elections but not the flag, and older binaries refuse the directory. No log entry is needed for the switch. A member advertises the mode in its peer HELLO, and a leader takes writes only while a quorum of the latest configuration has advertised it. A member without the mode refuses a write entry. `ADD MEMBER` requires an advertised mode. A member with the mode that misses entries takes a [copy of the leader's directory](#copying-the-directory), also when only election records are missing.
 
 ## Log version 4
 
@@ -99,7 +99,7 @@ A configuration change can overlap writes. A proposal needs no earlier configura
 
 `SET BLOCK`, `DELETE BLOCK`, `SET CHUNK` and `COMMIT` of a write run on the leader with all their forms. `SET` and `DELETE` over an area or a block range and `SET CHUNKS` claim every chunk they select, evaluate all of them under the chunk locks and put the changed ones in one entry with one revision. A failed condition of one chunk refuses the statement. A conditional write is an ordinary entry, since the condition is decided under the claim. Expiry runs on the leader and commits each chunk like a write. Reads, transactions that only read, `WATCH`, `SHOW COMMIT`, `CHECK TABLE` and `FLUSH WAL` run on every member. [Replies](../protocol/replication-group.md#synchronous-writes)
 
-[Table definitions](#table-definitions), [index definitions](#index-definitions), [users](#users-and-grants), [names](#renames-and-swaps) and [features](#features) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
+[Table definitions](#table-definitions), [index definitions](#index-definitions), [slots](#slots), [users](#users-and-grants), [names](#renames-and-swaps) and [features](#features) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
 
 A statement can find nothing to do: a repeated `GRANT`, an `IF EXISTS` or `IF NOT EXISTS` that applies, a value that is there already, or a condition that fails. It stages no entry, so no quorum has seen it. An old leader that does not know of the next one would answer from an old state. The leader therefore begins a round of contact after it has looked, and answers once a quorum has answered requests from after that. A member answers only while it has voted for no later leader, so the round needs no clock. Without it the statement gets `stale_term`, `not_leader` or `no_quorum`.
 
@@ -117,7 +117,7 @@ A write waits for the slower of the local sync and the fastest quorum of round t
 
 ## Collection and compaction
 
-A standalone server replaces an empty chunk with a tombstone at its next checkpoint. A member with the mode keeps an empty image instead, and the leader decides the collection for all. It notes the chunks that entries of its term emptied, and it reads the coordinate index of every table once when its term begins. After each durable applied position a background thread claims up to 256 of these chunks, checks that they are still empty and stages one maintenance entry with their deletions. Every member publishes the tombstones with one sync for each coordinate log and one inventory, and then removes the files. The log holds the deletions, so their WALs need no sync. A member that remembers another deletion of a chunk keeps its own.
+A standalone server replaces an empty chunk with a tombstone at its next checkpoint. A member with the mode keeps an empty image instead, and the leader decides the collection for all. It notes the chunks that entries of its term emptied, and it reads the coordinate index of every table once when its term begins. After each durable applied position a background thread claims up to 256 of these chunks, checks that they are still empty and stages one maintenance entry with their deletions. Every member publishes the tombstones with one sync for each coordinate log and one inventory, and then removes the files. The log holds the deletions, so their WALs need no sync. A member that remembers another deletion of a chunk keeps its own. In a table with [slots](#slots) each member first writes the archive base of such a chunk, because the tombstone hides what the chunk was before its live WAL.
 
 `COMPACT TOMBSTONES` closes its table, and the applying thread needs the table for earlier entries. The statement therefore collects the empty chunks, closes the table on the leader and only then stages its entry. When the applying thread reaches the entry, it hands the turn to the waiting statement, which already owns the table, and goes on with other tables. A statement that finds an undecided entry of a write that stopped waiting gets `no_quorum`. The other members compact beside their applying thread. A compaction rewrites the coordinate logs and opens the table again. Unlike a standalone server it checkpoints no chunk for that, because the first frame onto a deleted chunk has all its columns. Only WALs from before the group in a table with chunk columns are checked for it. All of them use one bound and one revision. A compaction that would not raise the deletion floor stages nothing. The earlier writes of the table are durable before the [marker](#the-change-marker) of the compaction on every member.
 
@@ -146,6 +146,36 @@ Entries find their tables by epoch. The name in an entry is the one that the tab
 | After the commit, in the statement's turn | The statement finishes. |
 
 The entry of an index change has the resulting manifest, and a member takes only the index definitions from it. A member uses a scan for this index that it has prepared, or scans first while reads go on, and closes the table only for the cut. A dropped index closes the table for a reopen. A scan keeps its table pinned, so every change that closes the table first stops a scan for an index there. The installation of a directory stops all scans, also that of an entry which the member applies, because the new directory has the effect of the entry. If the installation is given up, the member makes the change again. The end of a server stops such a scan too, and the next start makes the change from the log. Only a build at a reopen runs to its end.
+
+## Slots
+
+Every member has the slots of a table, their positions and the archive that these need, so any of them can go on as the leader. Only the leader delivers a slot.
+
+**Changes.** `CREATE SLOT`, `DROP SLOT` and the first owner of a slot are entries like a change of a table, and the table is closed for them on every member. A new slot takes a revision of the table, which no write has, and starts there. An acknowledgement for an earlier slot of the same name is therefore always below it. Each member makes its own archive baseline at the entry: it checkpoints the chunks that have a WAL, so that the history of the slot begins with new files.
+
+**Frontier.** A member applies an entry only when its own log and a quorum have it durably. The frontier of the slots is thus the applied revision, and a slot delivers a change without a sync of the table. A restart applies the entry again if the WAL lost it.
+
+**Positions.** A consumer acknowledges in the memory of the leader. A thread of the leader collects the acknowledgements of all tables and stages them as one [entry](../storage-format/replication-log.md#slot-progress-entries), at most every 100 ms. So ten small entries a second carry any number of consumers, and a consumer that acknowledges every change costs the writers nothing more. A slot whose partitions moved together takes one position. The thread keeps a lease of each table in the entry until the entry is applied, as a writer does. No statement can close the table, or replace the slot by another one of its name, in between. Without a quorum it gives the leases up after the wait limit, and a statement on the table then gets `no_quorum`. It stages no second entry before the first one is decided.
+
+An applied position is in memory. A member writes its slot files when it makes its tables durable, after their WALs, because a file must not name a position above the frames that the table still has. Until then the log keeps the entry. The thread that applies entries never waits for this file, nor for the removal of archive files.
+
+**Retention.** Each member removes an archived segment once all positions in its own slot file are past it, since a restart goes on from this file. That is never less than the committed positions need. Only the leader compares the archive with `slot_max_bytes`, once a second, because the archives of two members differ. It puts the loss into the same kind of entry, after the acknowledgements that it has, and all members lose the slot there. A dropped column loses the slots that show it on every member by itself.
+
+**Before other changes.** `ALTER TABLE`, a rename, a swap, an index, a feature, a compaction and a change of another slot make the applied positions durable together with the writes of their tables, before the [marker](#the-change-marker). A reopened table reads its slots from their file, and a restart passes over entries from before a finished change.
+
+**A new leader.** A slot watch belongs to one term. When the term ends, the leader ends the watch with `not_leader` and drops acknowledgements that are in no entry. An entry in flight is kept or replaced by the next leader, as every entry. The next leader takes slot watches after it has applied everything that its log inherited, so it knows every committed position and has every committed change. The consumer continues after the last committed position. Claims, groups of members and takeovers are in the memory of the leader and start anew.
+
+| Failure | What the consumer gets |
+|---|---|
+| Acknowledgement accepted, no entry yet | The changes again |
+| Entry staged, not on a quorum | The changes again, or not, as the next leader decides |
+| Entry committed, slot file not written | Nothing again. The log brings the position back |
+| Member with the slot in a copied directory leads | Its history came with the [copy](#copying-the-directory) |
+| Archive above `slot_max_bytes` | `SLOT_LOST`, on every member |
+
+An entry for each acknowledgement was rejected, because it would double the entries of a busy group. Delivery by any member was rejected, because two members could not keep one consumer apart without another round trip for each change.
+
+`--replication-create` accepts a directory that has slots. A server of its own can have acknowledged a revision that no chunk holds, such as that of a change of columns. Every member starts the revisions of a table above the frontier in its slot file, so no later leader gives such a revision to a write that the slot would miss.
 
 ## Users and grants
 
@@ -200,12 +230,12 @@ A group always has `chunk_model`, `commit_groups`, `catalog_revision`, `feature_
 
 ## The change marker
 
-A compaction, a change of a definition, a rename, a swap, a change of users or of features is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then and their writes are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
+A compaction, a change of a definition, a rename, a swap, a change of a slot, of users or of features is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then, and their writes and slot positions are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
 
-The marker stays until the next change. It says that its entry is committed, that every change before it is finished, and that the earlier writes of its tables are durable. A member that failed therefore begins no other change before its restart. A marker at or below the applied position says nothing more. A restart follows four rules:
+The marker stays until the next change. It says that its entry is committed, that every change before it is finished, and that the earlier writes and slot positions of its tables are durable. A member that failed therefore begins no other change before its restart. A marker at or below the applied position says nothing more. A restart follows four rules:
 
 1. The log must hold the entry of the marker with that term and digest, or the member does not start.
-2. A change before the marker is finished, and the redo skips it together with the earlier writes of its tables. It still keeps the results of request IDs. An `ALTER` and a compaction give their revision to the table again, because no chunk holds it and a new leader must not give it twice.
+2. A change before the marker is finished, and the redo skips it together with the earlier writes and slot positions of its tables. It still keeps the results of request IDs. An `ALTER`, a new slot and a compaction give their revision to the table again, because no chunk holds it and a new leader must not give it twice.
 3. The marked change can be done, half done or not begun. The redo applies it again and leaves finished steps alone.
 4. A change after the marker never began. The redo applies it if it is committed.
 

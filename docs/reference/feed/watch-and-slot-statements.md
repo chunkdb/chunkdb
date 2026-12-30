@@ -22,7 +22,7 @@ bounds := cx0 cy0 [cz0] TO cx1 cy1 [cz1]
 
 ## Arguments
 
-- Slot and member names use quoted `[a-z_][a-z0-9_]*`, 1 through 63 bytes.
+- Slot and member names use quoted `[a-z_][a-z0-9_]*`, 1 through 63 bytes. CREATE SLOT refuses names that begin with `chunkdb_`, which are reserved for the server.
 - `AREA`: inclusive chunk-coordinate rectangle or cuboid with exactly the table's active axes; transactions are clipped to it.
 - `AREA ..., AREA ...`: WATCH and CREATE SLOT take up to 64 areas with the same axes and keep a chunk inside any of them; WATCH SLOT accepts areas only when they are the slot's areas, in any order and with repeats.
 - `WATCH AREA`: replaces the areas of a streaming ordinary table watch without SLOT and takes the same areas as WATCH.
@@ -98,6 +98,8 @@ While a watch is open the connection takes only UNWATCH, WATCH AREA and, on a sl
 ACK, UNWATCH and WATCH AREA count toward the user's [`statements_per_sec`](../users/user-statements.md) limit. A refused one receives RATE_LIMITED between pushes, has no effect and leaves the watch open.
 WATCH, ACK, UNWATCH, CREATE SLOT, DROP SLOT and SHOW SLOTS do not run inside a transaction.
 After ordinary UNWATCH, the subscription is removed and its configured history linger begins before success returns.
+
+In a replication group the leader takes CREATE SLOT, DROP SLOT and WATCH with SLOT, and every member has the slots. See [In a replication group](slot-delivery.md#in-a-replication-group).
 
 See [Slot delivery and ACKs](slot-delivery.md) for the durable frontier, `--slot-sync-ms`, the ACK bound and ACK persistence.
 

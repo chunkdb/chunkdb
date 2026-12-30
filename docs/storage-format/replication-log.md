@@ -67,12 +67,12 @@ An entry of a statement that changes definitions begins with `CKMD`, version `2`
 | 1, header | 1 | Creation time in Unix milliseconds or 0 (`u64`), version floor or 0 (`u64`), user or empty (text) |
 | 2, table | 0 to 64, by epoch | Change (`u16`: 1 creates, 2 alters, 3 drops), aspects of an ALTER (`u16`: bit 0 columns, checks and options, bit 1 indexes), epoch (16 bytes), revision of an ALTER (`u64`), schema version before and after an ALTER (`u64` each), name (text), length (`u32`) and bytes of the resulting [table manifest](table-manifest.md), empty for a DROP |
 | 3, name | 0 to 2, by epoch | Epoch (16 bytes), old name and new name (text). Two tables exchange their names |
-| 4, slot | 0 to 64, by epoch and name | Epoch (16 bytes), change (`u16`: 1 creates, 2 drops, 3 sets the owner), position (`u64`), name (text), length (`u32`) and bytes of a [`chunkdb.slots`](feed-slots.md) image with this slot alone, empty for a drop |
+| 4, slot | 0 to 64, by epoch and name | Epoch (16 bytes), change (`u16`: 1 creates, 2 drops, 3 sets the owner), position (`u64`), name (text), length (`u32`) and bytes of a [`chunkdb.slots`](feed-slots.md) image with this slot alone and all positions 0, empty for a drop. For a new owner the slot has only its name and the owner |
 | 5, users | 0 or 1 | SHA-256 of [`chunkdb.users`](users.md) before and after (32 bytes each), count (`u32`), then each user by name: name (text), flag (`u8`: 1 for a record, 0 for a removed user), length (`u32`) and bytes of the user's complete record as it follows the name in that file |
 | 6, migration | 0 or 1 | Count of [ledger](named-migrations.md) records before this one (`u32`), application time in Unix milliseconds (`u64`), name and user (text), length (`u32`) and bytes of the statement |
 | 7, features | 0 or 1 | Incompatible [feature bits](feature-flags.md) to set (`u32`), nonzero |
 
-Fields that a table's change does not use are 0. The schema versions are equal when only options or indexes change. The position of a slot change is the table revision that it takes, or 0. A new slot starts at that revision, so a creation always has one. A slot that one statement drops and creates again has only the creation.
+Fields that a table's change does not use are 0. The schema versions are equal when only options or indexes change. The position of a slot change is the table revision that it takes, or 0. A new slot starts at that revision, so a creation always has one. The other two changes take none. A slot that one statement drops and creates again has only the creation.
 
 The version floor lies above every version of a table that is dropped or renamed. An entry with such a change always has one. Each member raises the version floor of its [data directory](data-directory-manifest.md) to it before the name is free. A member also records exactly this floor as the [name floor](table-manifest.md) of a table that takes a new name.
 
@@ -80,7 +80,7 @@ A created table has exactly its manifest on every member. An ALTER takes from it
 
 The digests of the users section are those of the whole file. The digest before is that of the file as it is, also in an older version, and must equal the one that the log reached before the entry. The digest after is that of the current encoding.
 
-CREATE TABLE, ALTER TABLE and DROP TABLE write the header and one table section without the index aspect. A DROP adds the users section if a user has a grant on the table. A user statement writes the header and the users section. ALTER TABLE ... RENAME TO writes the header and one name section, and the users section if a user has a grant on the old name. SWAP TABLES writes the header and two name sections. ENABLE FEATURE writes the header and the features section with one bit. It can have the bits of `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `slot_partitions`, `messages`, `secondary_indexes`, `write_tags` and `catalog_apply`. A member with an unknown bit in the entry refuses to append it. CREATE INDEX and DROP INDEX write an ALTER with the index aspect alone. A member refuses to append an entry with any other part or with both aspects, because it cannot apply one.
+CREATE TABLE, ALTER TABLE and DROP TABLE write the header and one table section without the index aspect. A DROP adds the users section if a user has a grant on the table. A user statement writes the header and the users section. ALTER TABLE ... RENAME TO writes the header and one name section, and the users section if a user has a grant on the old name. SWAP TABLES writes the header and two name sections. ENABLE FEATURE writes the header and the features section with one bit. It can have the bits of `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `slot_partitions`, `messages`, `secondary_indexes`, `write_tags` and `catalog_apply`. A member with an unknown bit in the entry refuses to append it. CREATE INDEX and DROP INDEX write an ALTER with the index aspect alone. CREATE SLOT, DROP SLOT and the first owner of a slot write the header and one slot section. A member refuses to append an entry with any other part or with both aspects, because it cannot apply one.
 
 ## Slot progress entries
 
@@ -93,7 +93,9 @@ An entry that moves the positions of slots begins with `CKMS`, version `1` (`u16
 | 3 | Position count (`u32`), nonzero |
 | 4 | Positions, each with the slot name (text), partition (`u16`, `0xffff` for the whole slot), flags (`u16`) and revision (`u64`) |
 
-Tables ascend by epoch, positions by slot name and partition. Flag bit 0 marks a whole slot as lost by its size limit, and only then can the revision be 0. No statement writes this entry yet, and a member refuses to append one.
+Tables ascend by epoch, positions by slot name and partition. Flag bit 0 marks a whole slot as lost by its size limit, and only then can the revision be 0. A position for the whole of a partitioned slot moves each partition that is behind it. A position never goes back, and one for a slot that is gone or lost changes nothing.
+
+The leader writes at most one of these entries every 100 ms, and only when a slot has something to say. Positions that do not fit go into the next one.
 
 ## Prefix digest
 

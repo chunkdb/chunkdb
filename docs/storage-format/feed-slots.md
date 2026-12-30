@@ -40,7 +40,7 @@ An absent slot file starts with no slots. A symlink or reparse point at that nam
 Each area stores the first active signed coordinates followed by the last active coordinates (x, y and, in a three-dimensional table, z); endpoints must be ordered, and a slot's areas are distinct and ordered by their first and then their last coordinates, x before y before z.
 Readers refuse other format tags and any header flags they do not recognize. Writers use tag 4.
 
-Names are unique, 1–63 bytes matching `[a-z_][a-z0-9_]*`; every written revision is at or below the watermark, and epoch matches the table StoreId.
+Names are unique, 1–63 bytes matching `[a-z_][a-z0-9_]*`. CREATE SLOT refuses the prefix `chunkdb_`, which is reserved for slots of the server. Every written revision is at or below the watermark, and epoch matches the table StoreId.
 Owners are user names with the same rule. A slot without an owner records the user of its first authenticated attachment before the watch starts.
 Live watch attachments and takeover reservations are held in memory.
 Lost records remain visible with their loss flag; advancing/watching a lost slot refuses it, and explicit DROP removes it.
@@ -49,5 +49,7 @@ Lost records remain visible with their loss flag; advancing/watching a lost slot
 
 The first slot activation quiesces writers/maintenance/eviction and checkpoints preceding WALs before selecting a durable frontier.
 Each later advance writes the durable watermark through the same atomic slot file replacement. Watches can use the new watermark after file and directory sync complete. See [the frontier pass interval](../durability/slot-handoffs.md#durable-slot-frontier).
+
+A member of a replication group with synchronous writes does not replace the file for its frontier or for each position. The [log](replication-log.md#slot-progress-entries) has both. The member writes the positions that it has applied when it makes the table durable, after the WALs of the table and before each change of the table. The watermark of the file is then the applied revision at some earlier time. A member that opens the table starts its revisions above the watermark.
 
 See [Feed archives](feed-archives.md) for archived checkpoint images and WALs.

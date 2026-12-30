@@ -2371,7 +2371,8 @@ class ChunkStore {
     // when the clock bookkeeping was lost and restarted low.
     void RaiseVersionClockAbove(std::uint64_t revision);
     // A follower's clock starts just above the revision its data holds.
-    void StartFollowerClock();
+    // `slot_frontier` is the highest position that the slot file can hold.
+    void StartFollowerClock(std::uint64_t slot_frontier);
     // The commit identity APPLY gives CommitTransactionImpl.
     struct ReplicatedIdentity {
         std::uint64_t revision = 0U;
@@ -2427,6 +2428,10 @@ class ChunkStore {
     // Makes the revision of the last change that no chunk holds durable, so
     // that a restart reports the same position. One caller at a time.
     void PersistManagedPosition();
+    // WalBarrier before a change that the log decided. A restart then takes every
+    // earlier write and slot position of the table for durable, and a reopened
+    // table reads its slots from their file.
+    void MakeAppliedDurable();
     // The lowest revision a leader can give next, above every one this table
     // or an earlier owner of its name ever reported.
     [[nodiscard]] std::uint64_t ManagedRevisionFloor() const noexcept;
@@ -2984,6 +2989,7 @@ class StoreResources {
 
   private:
     friend class ChunkStore;
+    friend class FeedSlots;
     friend class Table;
     friend class TableCatalog;
     friend struct ExpiryTestAccess;
@@ -3007,6 +3013,9 @@ class StoreResources {
     struct ManagedHooks {
         std::function<bool()> leading{};
         std::function<void(ChunkStore&, TxnGroupEdit&)> commit{};
+        // A slot has an acknowledgement that no log entry has yet. Runs under
+        // the lock of the slot records.
+        std::function<void()> acknowledged{};
     };
     std::shared_ptr<const ManagedHooks> managed_hooks_{};
 

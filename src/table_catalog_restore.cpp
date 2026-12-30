@@ -635,7 +635,7 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
     // A failed barrier stops the swap before it publishes a name floor.
     for (std::size_t i = 0U; i < stores.size(); ++i) {
         try {
-            stores[i]->WalBarrier();
+            stores[i]->MakeAppliedDurable();
             // As in RenameAdmitted.
             if (managed_writes_) stores[i]->PersistManagedPosition();
         } catch (const WriteOutcomeUnknownError& error) {
@@ -929,7 +929,7 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     });
     // Everything acknowledged becomes durable under the old name first.
     try {
-        store->WalBarrier();
+        store->MakeAppliedDurable();
         // A rename takes no revision, so after the reopen only this file has
         // that of the last change or collection of the table.
         if (managed_writes_) store->PersistManagedPosition();

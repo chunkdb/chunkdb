@@ -16,7 +16,7 @@ chunkdb_server --data-dir ./member-a --replication-create --replication-member a
 
 The server gives the group a random ID, elects itself and takes writes. A group of one has one copy of the data, and `SHOW REPLICATION GROUP` reports `failures_tolerated` 0. The same command serves every later start and changes nothing then. The administrator is needed only for a directory without users.
 
-The first start enables the features `feature_activation`, `commit_groups`, `catalog_revision` and `table_lineage` where they are missing, and moves tables with the [shared durability log](../../storage-format/shared-durability-log.md) to native WAL. It first checks the directory and reads every table completely, and it refuses one with a feed slot, a follower table, a damaged table or a file that it cannot read. The directory then stays a standalone one, so correct the cause and start again. After that it reads all data twice more. Files at the top of the directory that chunkdb did not create, such as `lost+found` on a volume, are ignored. If the start is interrupted, run the same command again. Until the server logs `replication group created`, the directory can already be closed to a standalone server.
+The first start enables the features `feature_activation`, `commit_groups`, `catalog_revision` and `table_lineage` where they are missing, and moves tables with the [shared durability log](../../storage-format/shared-durability-log.md) to native WAL. It first checks the directory and reads every table completely, and it refuses one with a follower table, a damaged table or a file that it cannot read. [Slots](../feed/slot-delivery.md#in-a-replication-group) keep their positions and their history. Those of a restored backup start at its cut, and their next watch starts with `resync`. A refused directory stays a standalone one, so correct the cause and start again. After that it reads all data twice more. Files at the top of the directory that chunkdb did not create, such as `lost+found` on a volume, are ignored. If the start is interrupted, run the same command again. Until the server logs `replication group created`, the directory can already be closed to a standalone server.
 
 The port is closed while the directory is converted. For large tables that takes as long as three complete reads, and an interrupted conversion reads the data again. So turn off a liveness check with a short limit for this start, or it stops the server again and again. A termination signal takes effect when the conversion is done.
 
@@ -149,7 +149,7 @@ Keep the data directory intact, including `chunkdb.replication.install`, `.chunk
 
 ## Take writes with a quorum
 
-Drop feed slots before bootstrapping the group. A running group refuses changes of slots. Tables, their names, indexes, users, grants and [features](../tables/feature-activation.md#in-a-replication-group) can change once the group takes writes. Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
+Tables, their names, indexes, slots, users, grants and [features](../tables/feature-activation.md#in-a-replication-group) can change once the group takes writes. Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
 
 ```sh
 chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-secret-file ./peer-secret --replication-sync-writes on

@@ -1561,7 +1561,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 // The rest has no place in a group: it needs a follower table, or changes this
 // directory alone.
 [[nodiscard]] bool ManagedMember(const cql::Statement& statement) {
-    return (AvailableReadOnly(statement) && !std::holds_alternative<cql::Ack>(statement)) ||
+    return AvailableReadOnly(statement) ||
            std::holds_alternative<cql::Begin>(statement) || std::holds_alternative<cql::Watch>(statement) ||
            std::holds_alternative<cql::ShowCommit>(statement) || std::holds_alternative<cql::FlushWal>(statement) ||
            std::holds_alternative<cql::CheckTable>(statement) || std::holds_alternative<cql::Backup>(statement);
@@ -3137,6 +3137,7 @@ std::string CommandEngine::ExecuteStatement(
                             [&](const cql::CreateSlot& slot) {
                                 // Migration slot requests have no partition count.
                                 if (slot.partitions) throw std::invalid_argument("MIGRATE does not take PARTITIONS; create a partitioned slot outside a migration");
+                                RequireUserFeedSlotName(slot.name);
                                 step.kind = MigrationRequest::Kind::kCreateSlot; step.table = slot.table; step.slot = slot.name; step.if_not_exists = slot.if_not_exists;
                                 step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks,
                                                      .channels = slot.channels};
@@ -3293,6 +3294,8 @@ std::string CommandEngine::ExecuteStatement(
                         .member = watch.member,
                     };
                     if (watch.slot) {
+                        // Every member keeps the slot, but only the leader delivers it.
+                        if (const auto* writes = ManagedWrites()) writes->RequireLeader(session.replication_term);
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchUserRecheck, watch.table);
                         const auto* user = config_.require_auth ? CurrentUser(session) : nullptr;
@@ -3308,7 +3311,8 @@ std::string CommandEngine::ExecuteStatement(
                         if (session.reserve_slot_watch && !reservation)
                             return Protocol::Error("BUSY", "maximum slot catch-up workers reached", {{"reason", "slot_worker_limit"}, {"table", watch.table}});
                         auto state = SlotWatch::Create(table, *watch.slot, options, watch.takeover,
-                            config_.require_auth ? session.user : std::string{}, authorize_owner, session.remote_endpoint);
+                            config_.require_auth ? session.user : std::string{}, authorize_owner, session.remote_endpoint,
+                            catalog_->LeadSlots(session.replication_term));
                         // A reply encoding failure must release the claim without publishing the watch.
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchReply, watch.table);
@@ -3318,7 +3322,7 @@ std::string CommandEngine::ExecuteStatement(
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotOwnerBind, watch.table);
                         if (session.watch_right) {
                             ScopedDecisionHook owner_mark(mark_catalog, catalog_refresh.decided);
-                            if (state->BindOwner(authorize_owner) != session.user)
+                            if (catalog_->BindFeedSlotOwner(*state, table, session.replication_term, authorize_owner) != session.user)
                                 session.watch_right->RequireEveryTableAdmin();
                         }
                         if (reservation) reservation->Publish(state);
@@ -3340,10 +3344,14 @@ std::string CommandEngine::ExecuteStatement(
                     const auto table = RequireNamedTable(session, create.table, Right::kAdmin);
                     if (create.if_epoch && table->store_id() != *create.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
-                    catalog_->ChangeDirectory(CatalogChange::kSlot, session.replication_term, [&] {
-                        (void)table->CreateFeedSlot(create.name, create.if_not_exists, SlotFilters(table, create),
+                    RequireUserFeedSlotName(create.name);
+                    const auto change = [&] {
+                        catalog_->CreateFeedSlot(table, create.name, create.if_not_exists, SlotFilters(table, create),
                             SlotOwner(create, config_.require_auth, session.user), create.owner.has_value(), create.partitions.value_or(1U));
-                    });
+                    };
+                    if (ManagedWrites() == nullptr) change();
+                    else change_directory(CatalogChange::kSlot, create.table,
+                        [&] { RequireRight(session, create.table, Right::kAdmin); }, change);
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::DropSlot& drop) {
@@ -3354,8 +3362,10 @@ std::string CommandEngine::ExecuteStatement(
                     // that object even if the catalog name is retargeted.
                     if (drop.if_epoch && table->store_id() != *drop.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
-                    catalog_->ChangeDirectory(CatalogChange::kSlot, session.replication_term,
-                        [&] { table->DropFeedSlot(drop.name, drop.if_exists); });
+                    const auto change = [&] { catalog_->DropFeedSlot(table, drop.name, drop.if_exists); };
+                    if (ManagedWrites() == nullptr) change();
+                    else change_directory(CatalogChange::kSlot, drop.table,
+                        [&] { RequireRight(session, drop.table, Right::kAdmin); }, change);
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::ShowSlots& show) {

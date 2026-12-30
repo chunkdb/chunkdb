@@ -21,7 +21,7 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 |---|---|
 | `role` | Bulk string `follower`, `candidate`, `leader`, `learner`, `joining`, `removed` or `fenced`. `joining` is a learner that has no copy of the leader's directory yet. Voting eligibility uses the latest durable configuration, including a pending change. `removed` means that this log or another member says that the group took this member out. It starts no election any more. |
 | `leader_id`, `leader_endpoint` | Advisory member ID and registered URI, empty while unknown. |
-| `writes_fenced` | False only when the leader can admit managed membership writes. With `mode` `synchronous` it then takes application writes and table definitions too. User, index and slot changes remain fenced. |
+| `writes_fenced` | False only when the leader can admit managed membership writes. With `mode` `synchronous` it then takes application writes, changes of definitions, users and slots, and slot watches too. |
 | `elections_fenced` | True when the election service is disabled or a local failure requires recovery. Learners cannot campaign, and a candidate counts their votes only after its log admits them as voters. |
 | `voted_for` | SHOW only. Member ID of the durable choice in `term`, or an empty string. If that member has left the group, its identity. |
 | `last_term`, `last_index` | SHOW only. Unsigned position of the durable log end, including private uncommitted entries. |
@@ -80,7 +80,7 @@ A member with the role `joining` answers its users in the same way until its fir
 
 ## Synchronous writes
 
-A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `CREATE INDEX`, `DROP INDEX` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
+A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `CREATE INDEX`, `DROP INDEX`, `CREATE SLOT`, `DROP SLOT`, `WATCH` with `SLOT` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
 
 These are the complete replies of a member that is not the leader, of a leader without a quorum, of a leader to a session from an earlier term, and of a write that waited longer than `--replication-quorum-timeout-ms`.
 
@@ -91,7 +91,7 @@ These are the complete replies of a member that is not the leader, of a leader w
 -ERR OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout write outcome unknown: no quorum confirmed it in time; read the data or repeat the write with its ID
 ```
 
-Every `INVALID_ARGUMENT` below is final: the write is not applied and never will be, so it is safe to send again. The connection stays open after each of these replies. Read the code and the fields. The text is for people and can change.
+Every `INVALID_ARGUMENT` below is final: the write is not applied and never will be, so it is safe to send again. The connection stays open after each of these replies, except when `not_leader` [ends an open slot watch](ending-a-watch.md). Read the code and the fields. The text is for people and can change.
 
 | Reply | What a client does |
 |---|---|
@@ -104,11 +104,11 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
 | `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
-| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on a table of `COMPACT TOMBSTONES`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES` or an index statement, or on any table for `ENABLE FEATURE`. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on a table of `COMPACT TOMBSTONES`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, a slot statement or an index statement, or on any table for `ENABLE FEATURE`. |
 | `INVALID_ARGUMENT reason=index_build_in_progress` | Not applied. The leader builds an index of the table, or of any table for a feature that tables have too. Wait for `CREATE INDEX`, or end it with `DROP INDEX`. |
 | `INVALID_ARGUMENT reason=index_build_failed` with `member` | Not applied. This member could not build the index, so no member has it. The server logs have the cause. |
 | `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit, or the records of the users that one statement changes, exceed 20 MiB. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every slot and migration statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every migration statement, or this member failed and needs a restart. |
 | `INVALID_ARGUMENT reason=member_feature` with `feature` | Not applied. The text of `ENABLE FEATURE` names the voters that have not said in this term that they know the feature, and the learners that do not know it. Start or upgrade them and repeat the statement. |
 | `INVALID_ARGUMENT reason=feature_unavailable` with `feature` | Not applied. A group cannot use this feature. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
@@ -120,6 +120,8 @@ A write with an [ID](request-ids.md) can be repeated on the serving leader after
 `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` run on the leader and get the same errors. After an unknown outcome look at `SHOW USERS` on the current leader, or repeat the statement there. A repeated `GRANT`, `REVOKE`, `ALTER USER`, `CREATE USER IF NOT EXISTS` or `DROP USER IF EXISTS` is harmless.
 
 `CREATE INDEX` answers when the log has the index. If the leadership ends during the builds, the reply is `not_leader`. After an unknown outcome look at `DESCRIBE` on the current leader, or repeat the statement there with `IF NOT EXISTS`. For `DROP INDEX` use `IF EXISTS`.
+
+`CREATE SLOT` and `DROP SLOT` answer when the leader has applied their entry. After an unknown outcome look at `SHOW SLOTS` on the current leader, or repeat the statement there with `IF NOT EXISTS` or `IF EXISTS`. A consumer that loses its leader [continues on the next one](../reference/feed/slot-delivery.md#in-a-replication-group).
 
 ## Peer sessions
 

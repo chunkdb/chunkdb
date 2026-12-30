@@ -141,6 +141,14 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         ApplyReplicatedNames(entry);
         return true;
     }
+    if (!entry.slots.empty()) {
+        const auto table = FindByEpoch(entry.slots.front().epoch);
+        if (!table)
+            throw std::runtime_error("a replicated change of slot '" + entry.slots.front().name + "' names an unknown table");
+        const std::lock_guard ddl(table->ddl_mutex_);
+        MakeSlotChange(table, entry);
+        return true;
+    }
     if (entry.tables.empty()) {
         ApplyReplicatedUsers(entry);
         return true;
@@ -203,7 +211,7 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         SyncDirectoryPath(table->dir_);
         auto lease = table->AcquireForApply();
         if (!lease) throw std::runtime_error("table '" + change.name + "' closed under a replicated change");
-        lease->store().WalBarrier();
+        lease->store().MakeAppliedDurable();
         (void)ReplicationWrites::DecideDefinition({}, entry);
         (void)lease->store().ApplyReplicatedProgress(change.revision);
         return true;

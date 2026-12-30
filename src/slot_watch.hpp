@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <list>
 #include <map>
@@ -145,6 +146,19 @@ struct FeedExcessPool {
     std::deque<const SlotWatch*> waiters;  // Guarded by mutex.
 };
 
+// The term of a replication group's leader that a slot watch belongs to. Only the
+// leader delivers a slot, so the watch ends with the term. The callers hold no
+// lease of a table.
+struct SlotLeadership {
+    std::uint64_t term = 0U;
+    // Whether this member still leads in this term.
+    std::function<bool()> serving{};
+    // Throws ReplicationWriteRefused with the leader that this member knows.
+    std::function<void()> refuse{};
+    // Returns once its argument is true after another entry with slot positions.
+    std::function<void(const std::function<bool()>&)> await_progress{};
+};
+
 struct FeedSlotClaim {
     std::string name;
     std::atomic<bool> valid{true};
@@ -177,6 +191,8 @@ struct FeedSlotClaim {
     // themselves stay immutable after member_ready is set.
     bool member_ready = false;
     bool departing = false;
+    // SlotLeadership::term, 0 without a replication group.
+    std::uint64_t term = 0U;
     // Sticky for this generation, including after a second membership change.
     std::atomic<bool> rebalance{false};
     FeedSlotClaim(std::string value, std::uint64_t revision, std::shared_ptr<std::atomic<std::size_t>> bytes,
@@ -246,16 +262,22 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     // owner, and on takeover the user of the replaced watch. `user` is the
     // claim's user; claiming leaves owner binding to BindOwner. `peer` is the
     // "[address]:port" of the watch's client, which SHOW SLOTS reports.
+    // `leadership` is null without a replication group.
     static std::shared_ptr<SlotWatch> Create(std::shared_ptr<Table> table,
         std::string name, FeedOptions options, bool takeover = false, std::string user = {},
-        const std::function<void(std::string_view)>& authorize_owner = {}, std::string peer = {});
+        const std::function<void(std::string_view)>& authorize_owner = {}, std::string peer = {},
+        std::shared_ptr<const SlotLeadership> leadership = {});
     ~SlotWatch();
     [[nodiscard]] FeedPosition position() const noexcept { return start_; }
     [[nodiscard]] const std::string& member_generation() const noexcept { return member_generation_; }
     [[nodiscard]] const std::vector<std::uint16_t>& member_partitions() const noexcept { return options_.partitions; }
     // Returns the recorded owner, binding or authorizing under the records
-    // lock before activation. A failure releases the claim.
-    [[nodiscard]] std::string BindOwner(const std::function<void(std::string_view)>& authorize_owner);
+    // lock before activation. A failure releases the claim. With `change` the
+    // log of a replication group records the first owner: it gets the name of the
+    // slot and the user, and returns when this member has applied that.
+    using OwnerChange = std::function<void(const std::string& slot, const std::string& user)>;
+    [[nodiscard]] std::string BindOwner(const std::function<void(std::string_view)>& authorize_owner,
+        const OwnerChange& change = {});
     [[nodiscard]] std::size_t budget() const noexcept { return options_.buffer_bytes.value_or(table_->FeedBufferBytes()); }
     [[nodiscard]] std::optional<Output> Take(std::size_t room, bool terminal = false);
     void SetQuota(std::size_t bytes);
@@ -405,7 +427,10 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     std::weak_ptr<Notifier> notifier_{};
     std::uint64_t work_token_ = 0U;
     SlotWatch(std::shared_ptr<Table> table, std::shared_ptr<FeedSlotClaim> claim,
-        FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors);
+        FeedPosition start, FeedOptions options, bool resync, std::vector<std::uint64_t> partition_floors,
+        std::shared_ptr<const SlotLeadership> leadership);
+    // Throws ReplicationWriteRefused once the term of the watch is over.
+    void RequireLeadership() const;
     // `filtered`: the source already contains only what this watch sends.
     bool Publish(const std::shared_ptr<const FeedEntry>& entry, bool filtered = false);
     // True when replay needs to restrict entries before budgeting.
@@ -441,6 +466,8 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     void ArchiveReadHook();
     std::shared_ptr<const FeedEntry> ProjectArchiveChange(const FeedArchiveReader::SharedChange& change) const;
     void StageAck(bool wait);
+    // Whether the accepted ACK is persisted. In a replication group the worker
+    // does not wait for the log: false until the entry with the ACK is applied.
     bool FlushAck();
     // True when it published a progress frame, or the merged pushes before it.
     bool Progress(std::uint64_t durable_watermark);
@@ -497,6 +524,7 @@ class SlotWatch : public std::enable_shared_from_this<SlotWatch> {
     const std::shared_ptr<FeedSlotClaim> member_claim_;
     const std::shared_ptr<std::atomic<std::size_t>> table_bytes_;
     const std::shared_ptr<FeedExcessPool> pool_;
+    const std::shared_ptr<const SlotLeadership> leadership_;
     const FeedPosition start_;
     const FeedOptions options_;
     const std::string member_generation_;

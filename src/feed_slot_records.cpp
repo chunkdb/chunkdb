@@ -196,6 +196,11 @@ void RequireValidFeedSlotName(std::string_view name) {
     }
 }
 
+void RequireUserFeedSlotName(std::string_view name) {
+    RequireValidFeedSlotName(name);
+    if (name.starts_with("chunkdb_")) throw std::invalid_argument("slot names that begin with chunkdb_ are reserved for the server");
+}
+
 void RequireFeedSlotRoom(const FeedSlotRecords& records, const FeedSlotRecord& slot) {
     if (records.slots.size() >= kMaxSlots) throw std::out_of_range("a table has at most 1024 slots");
     const bool partition_format = PartitionFormat(records) || !slot.partitions.empty();

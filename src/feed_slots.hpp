@@ -65,6 +65,9 @@ struct FeedSlotAckState {
     // A definite pre-publication failure protects these slots' saved history
     // during the retry window. Both survive a worker restart.
     std::set<std::string, std::less<>> deferred;
+    // The term of the leader that these acknowledgements were given to. 0
+    // without a replication group.
+    std::uint64_t term = 0U;
     std::optional<std::chrono::steady_clock::time_point> retry_until{};
     std::chrono::steady_clock::time_point flushed = std::chrono::steady_clock::now();
     // Only the current worker reads or changes the deadline. Stop joins it
@@ -85,12 +88,14 @@ struct FeedSlotStatus {
 };
 
 // Store-owned state. The table stops its worker before pausing/replacing the
-// feed or the store. Lock order is chunk -> publish -> records; no operation
-// holding records takes a chunk or publish lock.
+// feed or the store. Lock order is chunk -> publish -> files -> records; no
+// operation holding records takes a chunk or publish lock.
 //
-// A table that a replication group manages takes slot positions and losses
-// only from the log. Its frontier is its applied revision, because the log
-// keeps every applied frame, and nothing here syncs a WAL for it.
+// A table that a replication group manages takes its slots, their positions and
+// losses only from the log. Its frontier is its applied revision, because the
+// log keeps every applied frame, and nothing here syncs a WAL for it. The thread
+// that applies the log needs the records, so no file work of such a table holds
+// their lock while the table is open.
 class FeedSlots {
   public:
     // With `wal_archive`, every checkpoint archives its WAL and retention
@@ -119,23 +124,35 @@ class FeedSlots {
     [[nodiscard]] std::string BindOwner(std::string_view name, std::string user,
         const std::function<void(std::string_view)>& authorize_owner);
     void Drop(std::string_view name, bool if_exists = false);
+    // The effect of an entry of the log on a closed table whose WAL and positions
+    // are durable. A restart can repeat it. The new slot starts at `position`, a
+    // revision that nothing else has. `Drop` with `if_exists` is the third one.
+    void CreateDecided(FeedSlotRecord slot, std::uint64_t position);
+    void SetDecidedOwner(std::string_view name, const std::string& owner);
+    // Throws std::out_of_range when the records have no room for this owner.
+    void RequireOwnerRoom(std::string_view name, const std::string& owner) const;
     void Advance(std::string_view name, FeedPosition position);
     void UseAckState(const std::shared_ptr<FeedSlotAckState>& state) noexcept { acknowledgements_ = state; }
     // For the given partitions of a partitioned slot; empty for all of them.
-    void StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions = {});
+    // `term` is that of the leader the acknowledgement was given to. The first one
+    // of a later term discards those of an earlier term.
+    void StageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions = {},
+        std::uint64_t term = 0U);
     // A delivery turn can retry staging after the current records operation.
-    bool TryStageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
+    bool TryStageAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions,
+        std::uint64_t term = 0U);
     // Force a retiring member's accepted position without exposing a newly
     // staged ACK to the background batch before this handoff sees its result.
     bool PersistMemberAck(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
     enum class AckFlush { kIdle, kPublished, kDeferred };
     AckFlush FlushAcks(bool force, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now(),
         bool defer_unpublished = false);
-    // What the leader of a group puts into its log: the acknowledged positions
-    // that the frontier covers, then the slots over their size limit once those
-    // positions apply. Acknowledgements stay pending until ApplyProgress brings
-    // their positions, so a caller that asks again before that gets them again.
-    [[nodiscard]] std::vector<FeedSlotDecision> DecideProgress() const;
+    // What the leader of a group puts into its log: the positions acknowledged in
+    // its term that the frontier covers, then with `check_limits`, which lists the
+    // archive, the slots over their size limit once those positions apply.
+    // Acknowledgements stay pending until ApplyProgress brings their positions, so
+    // a caller that asks again before that gets them again.
+    [[nodiscard]] std::vector<FeedSlotDecision> DecideProgress(std::uint64_t term = 0U, bool check_limits = true) const;
     // Applies decisions of the log to the records in memory. `applied` is the
     // table's revision after every entry before this one. Throws without a
     // change when a decision does not fit this table.
@@ -180,7 +197,8 @@ class FeedSlots {
     [[nodiscard]] const FeedSlotRecord* LookupSlot(std::string_view name) const;
     [[nodiscard]] const FeedSlotRecord& FindSlot(std::string_view name) const;
     [[nodiscard]] const FeedSlotRecord& SlotForAck(std::string_view name, FeedPosition position) const;
-    void StageAckLocked(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions);
+    void StageAckLocked(std::string_view name, FeedPosition position, const std::vector<std::uint16_t>& partitions,
+        std::uint64_t term);
     bool Persist(FeedSlotRecords next, bool rebuild_index = false, bool defer_unpublished = false);
     // The file part of Persist. False when the write was deferred.
     bool WriteRecords(const FeedSlotRecords& next, bool defer_unpublished);
@@ -190,8 +208,8 @@ class FeedSlots {
     [[nodiscard]] std::vector<FeedSlotDecision> DecideAcks() const;
     // Drops acknowledgements that the records cover or cannot take any more.
     void SettleAcks();
-    // Live slots of `records` that retain more than max_bytes_. Also under the
-    // publish lock.
+    // Live slots of `records` that retain more than max_bytes_. Under the publish
+    // lock.
     [[nodiscard]] std::vector<std::string> SlotsOverLimit(const FeedSlotRecords& records) const;
     void AdvanceFrontier(std::uint64_t applied);
     void Run();
@@ -207,6 +225,9 @@ class FeedSlots {
     const bool skip_periodic_flush_;
     bool fast_frontier_;
     std::chrono::milliseconds interval_;
+    // Held for the slot file and the archive of a managed table instead of
+    // mutex_, and before it.
+    mutable std::mutex files_mutex_;
     mutable std::mutex mutex_;
     // Changes to the published records and name index hold both mutexes, in
     // this order. Status readers need only status_mutex_, with no filesystem
@@ -217,7 +238,8 @@ class FeedSlots {
     // vector order except for CREATE and DROP, which publish a new index.
     std::vector<std::size_t> slot_index_{};
     // The lowest live position in the file, or the maximum. Retention goes by
-    // it, because a restart continues from the file. Under mutex_.
+    // it, because a restart continues from the file. Under mutex_. On an open
+    // managed table it changes only under files_mutex_ too.
     std::uint64_t durable_floor_ = std::numeric_limits<std::uint64_t>::max();
     // Applications of decisions that changed records_, and how many of them the
     // file has. Under mutex_.

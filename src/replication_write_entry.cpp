@@ -11,6 +11,7 @@
 
 #include "chunk_store_internal.hpp"
 #include "chunkdb/feed_slots.hpp"
+#include "feed_slot_partitions.hpp"
 #include "replication_directory_log.hpp"
 #include "users.hpp"
 
@@ -656,11 +657,40 @@ std::uint32_t FeaturesOf(const DirectoryLogEntry& entry) {
     return IsDefinitionEntry(entry) ? DecodeChangeEntry(entry.payload).features : 0U;
 }
 
+std::vector<std::uint8_t> EncodeSlotRecord(const StoreId& epoch, std::uint8_t dims, FeedSlotRecord slot) {
+    SetFeedSlotRecordPosition(slot, 0U);
+    FeedSlotRecords image;
+    image.epoch = epoch;
+    image.dims = dims;
+    image.slots.push_back(std::move(slot));
+    return SerializeFeedSlotRecords(image);
+}
+
+std::optional<FeedSlotRecord> DecodeSlotRecord(const ChangeSlot& slot) {
+    if (slot.action == ChangeSlot::Action::kDrop) return std::nullopt;
+    try {
+        auto image = ParseFeedSlotRecords(slot.record, slot.epoch);
+        if (image.slots.size() != 1U || image.slots.front().name != slot.name)
+            Damaged("the record of a slot names another one");
+        auto& record = image.slots.front();
+        if (image.durable_watermark != 0U || record.lost || record.resync)
+            Damaged("the record of a slot has a state of its own");
+        if (slot.action == ChangeSlot::Action::kOwner && !record.owner) Damaged("a change of an owner names none");
+        return std::move(record);
+    } catch (const std::invalid_argument& error) {
+        Damaged(error.what());
+    }
+}
+
 void RequireApplicable(const ChangeEntry& entry) {
-    if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) > 1U || !entry.slots.empty() || entry.migration)
-        Damaged("this version applies only the change of one table, of names, of users and of features");
+    if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) + entry.slots.size() > 1U || entry.migration)
+        Damaged("this version applies only the change of one table, of names, of one slot, of users and of features");
+    if (!entry.slots.empty()) {
+        if (entry.users) Damaged("this version changes a slot only alone");
+        (void)DecodeSlotRecord(entry.slots.front());
+    }
     if (entry.features != 0U) {
-        if (!entry.tables.empty() || !entry.names.empty() || entry.users)
+        if (!entry.tables.empty() || !entry.names.empty() || !entry.slots.empty() || entry.users)
             Damaged("this version enables features only alone");
         // A member without the feature would refuse later entries that need it.
         if (const auto unknown = entry.features & ~kReplicatedFeatures; unknown != 0U)
@@ -800,8 +830,8 @@ bool IsSlotProgressEntry(const DirectoryLogEntry& entry) noexcept {
 }
 
 void CheckTableEntry(const DirectoryLogEntry& entry) {
-    if (IsSlotProgressEntry(entry)) Damaged("this version applies no slot progress");
-    if (IsMaintenanceEntry(entry)) (void)DecodeMaintenanceEntry(entry.payload);
+    if (IsSlotProgressEntry(entry)) (void)DecodeSlotProgressEntry(entry.payload);
+    else if (IsMaintenanceEntry(entry)) (void)DecodeMaintenanceEntry(entry.payload);
     else if (IsDefinitionEntry(entry)) RequireApplicable(DecodeChangeEntry(entry.payload));
     else (void)DecodeWriteEntry(entry.payload);
 }

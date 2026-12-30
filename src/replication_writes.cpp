@@ -19,6 +19,7 @@
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "commit_owner_bootstrap.hpp"
+#include "feed_slots.hpp"
 #include "file_permissions.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_group.hpp"
@@ -55,6 +56,12 @@ constexpr std::size_t kMaxEmptied = 65536U;
 static_assert(kCollectBatch <= kMaxCollectedChunks);
 // A copy that nobody reads for this long goes away.
 constexpr std::chrono::minutes kCopyIdle{10};
+// The acknowledgements of this time share one entry, however many slots,
+// partitions and consumers there are.
+constexpr std::chrono::milliseconds kSlotEntryInterval{100};
+// How often the leader compares each archive with slot_max_bytes. It lists the
+// files of the archive, so an acknowledgement does not cause it.
+constexpr std::chrono::seconds kSlotLimitInterval{1};
 constexpr std::string_view kCopiesName = "replication.copies";
 
 // Set while background work writes. It holds a table lease without the shared
@@ -234,6 +241,7 @@ void ReplicationWrites::Start() {
     threads_.emplace_back([this](std::stop_token stop) { RunApply(std::move(stop)); });
     threads_.emplace_back([this](std::stop_token stop) { RunDurable(std::move(stop)); });
     threads_.emplace_back([this](std::stop_token stop) { RunBackground(std::move(stop)); });
+    threads_.emplace_back([this](std::stop_token stop) { RunSlots(std::move(stop)); });
 }
 
 void ReplicationWrites::Stop() noexcept {
@@ -487,11 +495,12 @@ void ReplicationWrites::Stage(ManagedCommit& commit, const WriteEntry& entry) {
 
 std::shared_ptr<PendingWrite> ReplicationWrites::StagePayload(std::vector<std::uint8_t> payload,
     std::shared_ptr<WriteClaims::Request> claims, const std::optional<CommitRequestBinding>& request,
-    std::uint64_t session_term, bool exclusive) {
+    std::uint64_t session_term, bool exclusive, std::set<StoreId> tables) {
     auto pending = std::make_shared<PendingWrite>();
     pending->claims = std::move(claims);
     pending->bytes = payload.size();
     pending->exclusive = exclusive;
+    pending->tables = std::move(tables);
     if (request) pending->request.emplace(request->user, std::string(request->id.begin(), request->id.end()));
 
     if (stage_check != nullptr) (*stage_check)();
@@ -545,6 +554,7 @@ void ReplicationWrites::LoseLeadership(std::string_view reason) noexcept {
     {
         std::lock_guard lock(mutex_);
         serving_term_ = 0U;
+        serving_now_.store(0U, std::memory_order_release);
         for (auto& item : pending_) Finish(*item.second, PendingWrite::State::kUnknown, reason);
         pending_.clear();
         claims_.Discard();
@@ -558,6 +568,9 @@ void ReplicationWrites::LoseLeadership(std::string_view reason) noexcept {
     }
     // A statement that begins to build an index now sees the term first.
     indexes_->LoseLeadership();
+    std::lock_guard lock(slots_mutex_);
+    ++slot_rounds_;
+    slots_moved_.notify_all();
 }
 
 void ReplicationWrites::OpenSequence(std::uint64_t term) {
@@ -569,6 +582,7 @@ void ReplicationWrites::OpenSequence(std::uint64_t term) {
     next_revision_.clear();
     next_txn_ = catalog_.last_txn_.load() + 1U;
     serving_term_ = term;
+    serving_now_.store(term, std::memory_order_release);
     std::lock_guard background(background_mutex_);
     collect_ = true;
     background_changed_.notify_all();
@@ -639,6 +653,175 @@ void ReplicationWrites::ApplyCollection(TableCatalog& catalog, const Maintenance
     }
 }
 
+void ReplicationWrites::ApplySlotProgress(TableCatalog& catalog, const SlotProgressEntry& entry) {
+    for (const auto& moved : entry.tables) {
+        const auto table = FindTable(catalog, moved.name, moved.epoch);
+        if (!table) throw std::runtime_error("replicated slot positions name the unknown table '" + moved.name + "'");
+        const auto lease = table->AcquireForApply();
+        if (!lease) throw std::runtime_error("table '" + moved.name + "' closed under replicated slot positions");
+        std::vector<FeedSlotDecision> decisions;
+        decisions.reserve(moved.positions.size());
+        for (const auto& at : moved.positions) {
+            FeedSlotDecision decision;
+            decision.name = at.slot;
+            if (at.partition != kWholeSlot) decision.partition = at.partition;
+            decision.position = at.position;
+            decision.lost = at.lost;
+            decisions.push_back(std::move(decision));
+        }
+        // The clock is above every revision of the entries before this one.
+        auto& store = lease->store();
+        store.feed_slots_->ApplyProgress(store.version_clock_.load(std::memory_order_seq_cst) - 1U, decisions);
+    }
+}
+
+void ReplicationWrites::NoteSlotAck() noexcept {
+    if (acks_waiting_.exchange(true)) return;
+    std::lock_guard lock(slots_mutex_);
+    acks_arrived_.notify_all();
+}
+
+bool ReplicationWrites::StageSlotProgress(bool check_limits) {
+    // It holds leases, as a statement does, and no gate of an installation.
+    const BackgroundScope background;
+    // Before the positions are read, so that a later acknowledgement counts for
+    // the next entry.
+    acks_waiting_.store(false);
+    const auto term = ServingTerm();
+    if (term == 0U) return false;
+    std::vector<std::shared_ptr<Table>> tables;
+    {
+        std::shared_lock lock(catalog_.tables_mutex_);
+        for (const auto& [_, table] : catalog_.tables_) tables.push_back(table);
+    }
+    std::ranges::sort(tables, {}, [](const auto& table) { return table->store_id(); });
+
+    struct Moving {
+        std::size_t table = 0U;
+        SlotProgress at{};
+        [[nodiscard]] auto key() const { return std::tie(table, at.slot, at.partition); }
+    };
+    std::vector<Moving> moving;
+    std::map<std::size_t, Table::Lease> leases;
+    bool later = false;
+    for (std::size_t i = 0U; i < tables.size(); ++i) {
+        auto lease = tables[i]->TryAcquire();
+        if (!lease) {
+            later = true;
+            continue;
+        }
+        auto& store = lease->store();
+        // A table that stopped after a failed sync has its own report.
+        if (!store.feed_slots_active_.load(std::memory_order_acquire) ||
+                store.durability_poisoned_.load(std::memory_order_acquire)) continue;
+        auto decisions = store.feed_slots_->DecideProgress(term, check_limits);
+        std::set<std::string> lost;
+        for (const auto& decision : decisions)
+            if (decision.lost) lost.insert(decision.name);
+        for (auto& decision : decisions) {
+            // A lost slot has no position any more.
+            if (!decision.lost && lost.contains(decision.name)) continue;
+            auto& added = moving.emplace_back();
+            added.table = i;
+            added.at.slot = std::move(decision.name);
+            added.at.partition = decision.partition.value_or(kWholeSlot);
+            added.at.lost = decision.lost;
+            added.at.position = decision.lost ? 0U : decision.position;
+        }
+        // Until the entry is applied, no statement can close the table, create a
+        // slot of the same name or wait for its own turn behind this entry.
+        if (!decisions.empty()) leases.emplace(i, std::move(*lease));
+    }
+    if (later) acks_waiting_.store(true);
+    if (moving.empty()) return false;
+
+    std::ranges::sort(moving, [](const Moving& a, const Moving& b) { return a.key() < b.key(); });
+    std::size_t start = 0U;
+    if (slot_cursor_) {
+        const auto after = std::ranges::find_if(moving, [&](const Moving& item) {
+            return std::tie(tables[item.table]->store_id(), item.at.slot, item.at.partition) >
+                std::tie(std::get<0>(*slot_cursor_), std::get<1>(*slot_cursor_), std::get<2>(*slot_cursor_));
+        });
+        start = after == moving.end() ? 0U : static_cast<std::size_t>(after - moving.begin());
+    }
+    slot_cursor_.reset();
+    std::vector<std::size_t> chosen;
+    std::set<StoreId> epochs;
+    std::size_t bytes = kSlotProgressHeaderBytes;
+    for (std::size_t n = 0U; n < moving.size(); ++n) {
+        const auto at = (start + n) % moving.size();
+        const auto& item = moving[at];
+        const auto& epoch = tables[item.table]->store_id();
+        const auto needed = SlotProgressBytes(item.at) +
+            (epochs.contains(epoch) ? 0U : SlotProgressTableBytes(tables[item.table]->name()));
+        if (bytes + needed > kMaxSlotProgressBytes) {
+            const auto& last = moving[chosen.back()];
+            slot_cursor_.emplace(tables[last.table]->store_id(), last.at.slot, last.at.partition);
+            acks_waiting_.store(true);
+            break;
+        }
+        bytes += needed;
+        epochs.insert(epoch);
+        chosen.push_back(at);
+    }
+    std::ranges::sort(chosen);
+    SlotProgressEntry entry;
+    std::map<std::size_t, Table::Lease> held;
+    for (const auto at : chosen) {
+        auto& item = moving[at];
+        if (auto lease = leases.extract(item.table)) {
+            auto& table = entry.tables.emplace_back();
+            table.epoch = tables[item.table]->store_id();
+            table.name = tables[item.table]->name();
+            held.insert(std::move(lease));
+        }
+        entry.tables.back().positions.push_back(std::move(item.at));
+    }
+    leases.clear();
+    std::shared_ptr<PendingWrite> pending;
+    {
+        auto payload = EncodeSlotProgressEntry(entry);
+        std::lock_guard order(order_mutex_);
+        pending = StagePayload(std::move(payload), std::make_shared<WriteClaims::Request>(), std::nullopt, term,
+            /*exclusive=*/false, std::move(epochs));
+    }
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_SLOTS_AFTER_STAGE_ONCE");
+    std::unique_lock lock(mutex_);
+    const auto decided = [&] { return pending->state != PendingWrite::State::kWaiting; };
+    if (!pending->done.wait_for(lock, options_.quorum_timeout, decided)) {
+        // Without a quorum the tables open for statements again, as after a write
+        // that stopped waiting. The positions stay in this one entry.
+        lock.unlock();
+        held.clear();
+        lock.lock();
+        pending->done.wait(lock, decided);
+    }
+    return true;
+}
+
+void ReplicationWrites::AwaitSlotProgress(std::uint64_t term, const std::function<bool()>& reached) {
+    const auto stop = StatementStopToken();
+    const auto deadline = Clock::now() + options_.quorum_timeout;
+    for (;;) {
+        std::uint64_t seen = 0U;
+        {
+            std::lock_guard lock(slots_mutex_);
+            seen = slot_rounds_;
+        }
+        if (reached()) return;
+        if (!Serves(term)) {
+            RequireLeader(term);
+            Refuse("not_leader");
+        }
+        std::unique_lock lock(slots_mutex_);
+        const bool moved = slots_moved_.wait_until(lock, stop, deadline, [&] { return slot_rounds_ != seen; });
+        lock.unlock();
+        if (moved) continue;
+        CheckStatementCancellation();
+        Refuse("no_quorum");
+    }
+}
+
 void ReplicationWrites::ApplyCompaction(TableCatalog& catalog, const MaintenanceEntry& entry, const Mark& mark) {
     const auto table = FindTable(catalog, entry.name, entry.epoch);
     if (!table) throw std::runtime_error("a replicated compaction names the unknown table '" + entry.name + "'");
@@ -679,6 +862,14 @@ ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* cons
                 [&](const ChunkStore* candidate) { return candidate->store_id() == table.epoch; });
             if (store == stores.end()) throw std::logic_error("an altered table takes its revision from its store");
             table.revision = turn.owner().NextRevision(**store);
+        }
+        for (auto& slot : entry.slots) {
+            if (slot.action != ChangeSlot::Action::kCreate) continue;
+            const auto store = std::ranges::find_if(stores,
+                [&](const ChunkStore* candidate) { return candidate->store_id() == slot.epoch; });
+            if (store == stores.end()) throw std::logic_error("a new slot takes its position from its store");
+            // Above every acknowledgement that an earlier slot of the name got.
+            slot.position = turn.owner().NextRevision(**store);
         }
         try {
             return EncodeChangeEntry(entry);
@@ -728,7 +919,8 @@ void ReplicationWrites::Turn::Take(const ChangeScope& scope, const std::function
         std::unique_lock lock(owner_.mutex_);
         const bool undecided = std::ranges::any_of(owner_.pending_, [&](const auto& item) {
             return std::ranges::any_of(item.second->claims->chunks,
-                [&](const auto& claim) { return scope.Contains(claim.first.first); });
+                [&](const auto& claim) { return scope.Contains(claim.first.first); }) ||
+                std::ranges::any_of(item.second->tables, [&](const auto& epoch) { return scope.Contains(epoch); });
         });
         if (undecided) {
             lock.unlock();
@@ -1033,6 +1225,8 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         auto scope = ScopeOf(decoded);
         auto name = !decoded.tables.empty() ? decoded.tables.front().name
             : !decoded.names.empty() ? decoded.names.front().old_name : std::string();
+        if (!decoded.slots.empty())
+            if (const auto table = catalog_.FindByEpoch(decoded.slots.front().epoch)) name = table->name();
         BeginTableChange(entry, std::move(scope), std::move(name),
             [this, definition = std::move(decoded)](const Mark& mark, std::stop_token stop) {
                 const auto changed = ChangedBy(definition);
@@ -1064,6 +1258,14 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
             tables.push_back(maintenance->epoch);
             if (!await(tables)) return false;
             ApplyCollection(catalog_, *maintenance);
+        } else if (IsSlotProgressEntry(entry)) {
+            const auto progress = DecodeSlotProgressEntry(entry.payload);
+            for (const auto& table : progress.tables) tables.push_back(table.epoch);
+            if (!await(tables)) return false;
+            ApplySlotProgress(catalog_, progress);
+            std::lock_guard lock(slots_mutex_);
+            ++slot_rounds_;
+            slots_moved_.notify_all();
         } else {
             const auto write = DecodeWriteEntry(entry.payload);
             for (const auto& table : write.tables)
@@ -1167,7 +1369,7 @@ void ReplicationWrites::MakeTablesDurable(TableCatalog& catalog, const std::set<
                     " closed before its writes were durable");
             continue;
         }
-        lease->store().WalBarrier();
+        lease->store().MakeAppliedDurable();
         lease->store().PersistManagedPosition();
     }
     if (catalog.last_txn_.load() == 0U) return;
@@ -1621,6 +1823,37 @@ void ReplicationWrites::RunBackground(std::stop_token stop) {
     }
 }
 
+void ReplicationWrites::RunSlots(std::stop_token stop) {
+    const BackgroundScope background;
+    auto next_entry = Clock::now();
+    auto next_limits = next_entry + kSlotLimitInterval;
+    while (!stop.stop_requested() && !Failed()) {
+        {
+            std::unique_lock lock(slots_mutex_);
+            (void)acks_arrived_.wait_until(lock, stop, next_limits, [&] { return acks_waiting_.load(); });
+            // More of them arrive until the next entry may follow.
+            (void)acks_arrived_.wait_until(lock, stop, next_entry, [] { return false; });
+        }
+        if (stop.stop_requested()) return;
+        const auto now = Clock::now();
+        const bool check_limits = now >= next_limits;
+        if (check_limits) next_limits = now + kSlotLimitInterval;
+        next_entry = now + kSlotEntryInterval;
+        try {
+            (void)StageSlotProgress(check_limits);
+        } catch (const ReplicationWriteRefused&) {
+            // Without a quorum they wait. After the term nobody needs them.
+            acks_waiting_.store(true);
+        } catch (const std::exception& error) {
+            if (stop.stop_requested()) return;
+            LogMessage(LogLevel::kWarn, LogComponent::kRecovery, "slot positions wait for the next entry",
+                {{"error", error.what()}});
+            acks_waiting_.store(true);
+            next_entry = now + kSlotLimitInterval;
+        }
+    }
+}
+
 void ReplicationWrites::RunDurable(std::stop_token stop) {
     std::unique_lock lock(dirty_mutex_);
     while (!stop.stop_requested() && !Failed()) {
@@ -1814,6 +2047,8 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
             if (begun.Finished(index)) {
                 for (const auto& table : definition.tables)
                     if (table.action == ChangeTable::Action::kAlter) pass(table.epoch, table.revision);
+                for (const auto& slot : definition.slots)
+                    if (slot.position != 0U) pass(slot.epoch, slot.position);
             } else {
                 (void)ApplyDefinition(catalog, definition, mark);
             }
@@ -1827,6 +2062,13 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
             else if (compaction) ApplyCompaction(catalog, maintenance, mark);
             else ApplyCollection(catalog, maintenance);
             tables.insert(maintenance.epoch);
+        } else if (IsSlotProgressEntry(entry)) {
+            auto progress = DecodeSlotProgressEntry(entry.payload);
+            // A change after them made the positions durable. It can have
+            // replaced a slot by another one of the same name.
+            std::erase_if(progress.tables, [&](const auto& table) { return begun.Cover(table.epoch, index); });
+            ApplySlotProgress(catalog, progress);
+            for (const auto& table : progress.tables) tables.insert(table.epoch);
         }
         prefix = ExtendDirectoryLogPrefix(prefix, entry);
         position = entry.position;
