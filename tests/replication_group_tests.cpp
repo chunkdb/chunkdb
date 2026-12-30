@@ -696,6 +696,7 @@ void MembershipCodec() {
     auto confused = membership;
     confused.joined = true;
     confused.admitted = 2U;
+    confused.admitted_by = "chunks://a.example:4242/";
     Reject([&] { (void)EncodeReplicationMembership(confused); }, "a joined member has no bootstrap roster");
 
     // The digest names the group and this member, whoever the others are.
