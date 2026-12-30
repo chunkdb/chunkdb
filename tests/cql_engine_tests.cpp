@@ -362,6 +362,7 @@ void TestHello() {
         "secondary_indexes",
         "area_writes",
         "block_value_lookup",
+        "explain",
         "failover",
         "feed_transactions",
         "replication_apply_group",

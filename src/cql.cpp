@@ -324,7 +324,7 @@ std::string StatementSuggestion(std::string_view word) {
     constexpr auto keywords = std::to_array<std::string_view>({
         "get", "set", "delete", "create", "alter", "drop", "show", "describe", "grant", "revoke",
         "begin", "commit", "rollback", "ping", "flush", "watch", "unwatch", "ack", "backup", "migrate",
-        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check", "promote"});
+        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check", "promote", "explain"});
     std::string_view closest;
     std::size_t best = word.size() < 4U ? 2U : 3U;
     bool tied = false;
@@ -433,12 +433,24 @@ class Parser {
     }
 
     [[nodiscard]] Parsed Statement(std::vector<std::string>* step_texts = nullptr) {
-        Parsed parsed{.statement = ParseStatement(step_texts), .parameters = 0};
+        Parsed parsed{};
+        parsed.explain = Accept("explain");
+        const std::size_t explained = Peek().column;
+        if (parsed.explain && !IsKeyword(Peek(), "get") && !IsKeyword(Peek(), "scan") && !IsKeyword(Peek(), "aggregate"))
+            FailExplain(explained);
+        parsed.statement = ParseStatement(step_texts);
+        if (parsed.explain && !std::holds_alternative<GetArea>(parsed.statement) &&
+            !std::holds_alternative<GetBlockValues>(parsed.statement) && !std::holds_alternative<ScanChunks>(parsed.statement) &&
+            !std::holds_alternative<Aggregate>(parsed.statement)) FailExplain(explained);
         if (Peek().kind != TokenKind::kEnd) {
             Fail(Peek().column, "expected the end of the statement, got " + Quote(Peek()));
         }
         parsed.parameters = ParameterCount(parameters_);
         return parsed;
+    }
+
+    [[noreturn]] static void FailExplain(std::size_t column) {
+        Fail(column, "EXPLAIN takes GET AREA, GET BLOCKS with TO or WHERE, SCAN CHUNKS or AGGREGATE");
     }
 
     [[nodiscard]] ColumnType ColumnTypeOnly() {
@@ -2129,6 +2141,8 @@ class Parser {
                 Fail(1, "BLOCKS with SINCE requires WITH DATA");
             return scan;
         }
+        // MIGRATE reads its steps here too.
+        if (IsKeyword(first, "explain")) Fail(first.column, "EXPLAIN is only the first word of a line");
         throw UnknownCommandError("column " + std::to_string(first.column) + ": unknown statement " +
                                   Quote(first) + StatementSuggestion(first.text));
     }
