@@ -1275,7 +1275,8 @@ void TableCatalog::ReleaseUnit(std::map<std::string, MigrationMember>& members) 
 
 void TableCatalog::PublishUnit(PreparedUnit& unit, const std::function<void(const std::function<void()>&)>& decide) {
     auto& members = unit.members;
-    const auto& migration = unit.images.ledger.back().name;
+    // A statement on sharded tables leaves no record in the ledger.
+    const auto migration = unit.images.ledger.empty() ? std::string() : unit.images.ledger.back().name;
     for (auto& entry : members) {
         auto& member = entry.second;
         if (!member.admitted) continue;

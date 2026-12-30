@@ -789,6 +789,10 @@ void PrepareSplitting(const Leader& leader) {
     MakeCluster(leader);
     assert(AddTable(leader, "world"));
     (void)leader.Write(PartName("world", kFirst), {0, 0, 0});
+    // Copies and backups have a definition that changed.
+    Session session(leader.catalog);
+    for (const std::string line : {"ALTER TABLE world ADD COLUMN x u8 DEFAULT 7", "CREATE SLOT 's' ON world"})
+        leader.pump([&] { Expect(session.Run(line), "+OK\r\n"); });
     PlanTheSplit(leader);
     BeginImports(leader);
     assert(Freeze(leader));
@@ -845,6 +849,7 @@ void CopiesAndBackupsHaveTheRanges() {
         const auto restored = Serve(std::make_shared<TableCatalog>(SingleConfig(root / "restored")));
         const auto kept = restored.catalog->Ranges();
         assert(kept->ranges.size() == records.ranges.size() && PartNames(*restored.catalog).size() == 3U);
+        assert(kept->tables == records.tables && kept->tables.at("world").version == 3U);
         // The ranges belong to the old group until a record says otherwise.
         const bool thawed = restored.Records([](const RangeRecords& held) { return CancelChange(held, kFirst, kSplit); });
         assert(thawed && restored.catalog->Ranges()->ranges.at(kFirst).writable());

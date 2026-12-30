@@ -586,24 +586,22 @@ class Parser {
         return Take().text;
     }
 
-    // Of a sharded table: AT DEFINITION n, or nothing.
-    [[nodiscard]] std::optional<std::uint64_t> DefinitionClause() {
+    // Of a sharded table: AT DEFINITION '...' and ID '...', or nothing.
+    [[nodiscard]] std::optional<StoreId> DefinitionClause() {
         if (!Accept("at")) return std::nullopt;
         Expect("definition");
-        const auto column = Peek().column;
-        const auto version = Unsigned("a definition", std::numeric_limits<std::uint64_t>::max());
-        if (version == 0U) Fail(column, "definitions count from 1");
-        return version;
+        return HexId("AT DEFINITION");
     }
-
-    // Of a sharded table: ID '...', or nothing.
     [[nodiscard]] std::optional<StoreId> TableIdClause() {
         if (!Accept("id")) return std::nullopt;
+        return HexId("ID");
+    }
+    [[nodiscard]] StoreId HexId(const std::string& clause) {
         const auto& token = Peek();
         const auto id = token.kind == TokenKind::kText ? ParseEpochHex(token.text) : std::nullopt;
-        if (!id || *id == StoreId{}) Fail(token.column, "ID requires 32 quoted hex digits, not all of them 0");
+        if (!id || *id == StoreId{}) Fail(token.column, clause + " requires 32 quoted hex digits, not all of them 0");
         Take();
-        return id;
+        return *id;
     }
 
     [[nodiscard]] std::optional<StoreId> IfSlotEpoch() {

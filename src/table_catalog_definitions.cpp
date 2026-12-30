@@ -51,27 +51,40 @@ bool IsOnlyGroup(const RangeRecords& records) {
     return records.cluster->group == records.cluster->map_group && records.groups.size() <= 1U;
 }
 
-// Whether the step is still to be made here. A repeat of the last one is not.
-bool Follows(const MigrationRequest& step, const RangeRecords& records, const TableRecord& table) {
-    if (!step.at_definition) {
-        if (IsOnlyGroup(records)) return true;
-        throw RangeRefusedError("definition_required", "table '" + step.table + "' has ranges in several groups, so the statement "
-            "has to name the definition that it changes: AT DEFINITION " + std::to_string(table.version) + " here; nothing was changed",
-            {{"definition", std::to_string(table.version)}});
-    }
-    if (*step.at_definition == table.version) return true;
-    if (table.version - 1U == *step.at_definition && table.change == step.statement) return false;
-    throw RangeRefusedError("definition_version", "table '" + step.table + "' has definition " + std::to_string(table.version) +
-        " in this group, not " + std::to_string(*step.at_definition) + "; nothing was changed",
-        {{"definition", std::to_string(table.version)}});
+RangeRefusedError OtherDefinition(const char* reason, const std::string& message, const TableRecord& table) {
+    const auto key = StoreIdHex(DefinitionKey(table));
+    return {reason, message + "; this group has definition " + std::to_string(table.version) + " with the key '" + key +
+        "'; nothing was changed", {{"definition", std::to_string(table.version)}, {"key", key}}};
+}
+
+// Groups can join while a statement runs, so this is asked again under the order mutex.
+void RequireKey(const MigrationRequest& step, const RangeRecords& records, const TableRecord& table) {
+    if (step.at_definition || IsOnlyGroup(records)) return;
+    throw OtherDefinition("definition_required", "the cluster has several groups, so a statement on table '" + step.table +
+        "' has to name the definition that it changes with AT DEFINITION", table);
+}
+
+// Whether the statement is still to be made here. A repeat of the last one is not.
+// `first` is its first step on the table.
+bool Follows(const MigrationRequest& first, const crypto::Sha256Digest& statement, const RangeRecords& records,
+    const TableRecord& table) {
+    RequireKey(first, records, table);
+    if (!first.at_definition || *first.at_definition == DefinitionKey(table)) return true;
+    if (table.version != 1U && *first.at_definition == table.previous && table.change == statement) return false;
+    throw OtherDefinition("other_definition", "table '" + first.table + "' does not have the definition '" +
+        StoreIdHex(*first.at_definition) + "' in this group", table);
 }
 
 // A definition while the steps change it.
 struct Work {
     TableRecord record{};
+    // The first step on the table.
+    const MigrationRequest* first = nullptr;
     StoreManifest manifest{};
     FeedSlotRecords slots{};
     std::set<std::string> dropped_slots{};
+    // A repeat changes nothing.
+    bool follows = false;
 };
 
 bool AlterDefinition(const MigrationRequest& step, bool first, StoreManifest& manifest) {
@@ -98,13 +111,13 @@ bool AlterDefinition(const MigrationRequest& step, bool first, StoreManifest& ma
     return true;
 }
 
-bool DropIndexOf(const MigrationRequest& step, StoreManifest& manifest) {
-    if (std::erase_if(manifest.indexes, [&](const auto& index) { return index.name == step.index; }) != 0U) return true;
-    if (step.if_exists) return false;
+void DropIndexOf(const MigrationRequest& step, StoreManifest& manifest) {
+    if (std::erase_if(manifest.indexes, [&](const auto& index) { return index.name == step.index; }) != 0U) return;
+    if (step.if_exists) return;
     throw TableArgumentError("index_not_found", "index '" + step.index + "' does not exist on table '" + step.table + "'");
 }
 
-bool CreateSlotOf(const MigrationRequest& step, const FeatureFlags& features, Work& work) {
+void CreateSlotOf(const MigrationRequest& step, const FeatureFlags& features, Work& work) {
     RequireValidFeedSlotName(step.slot);
     RequireFeature(features, *FindFeature("feed_slots"));
     const auto filters = MigrationSlotFilters(step, work.slots.dims, work.manifest.schema);
@@ -115,11 +128,15 @@ bool CreateSlotOf(const MigrationRequest& step, const FeatureFlags& features, Wo
         if (at->partitions.size() != partitions) throw FeedSlotFiltersError("feed slot partitions differ from existing slot");
         if (step.slot_owner_given && at->owner != step.slot_owner)
             throw FeedSlotFiltersError("feed slot owner differs from existing slot");
-        return false;
+        return;
     }
     // The definition would be the same as before, but the positions would not.
     if (work.dropped_slots.contains(step.slot))
         throw std::invalid_argument("a migration of a sharded table cannot drop slot '" + step.slot + "' and create it again; use two");
+    // Without OWNER it is the user of the session, who can differ between the groups.
+    if (work.first->at_definition && !step.slot_owner_given)
+        throw TableArgumentError("owner_required", "a statement for several groups has to name the OWNER of slot '" + step.slot +
+            "'; nothing was changed");
     RequireUserFeedSlotName(step.slot);
     if (step.slot_owner) RequireValidFeedSlotOwner(*step.slot_owner);
     if (partitions > kMaxFeedSlotPartitions) throw std::invalid_argument("PARTITIONS must be between 1 and 256");
@@ -132,16 +149,15 @@ bool CreateSlotOf(const MigrationRequest& step, const FeatureFlags& features, Wo
     created.partitions.assign(partitions, FeedSlotPartition{0U, false});
     RequireFeedSlotRoom(work.slots, created);
     work.slots.slots.push_back(std::move(created));
-    return true;
 }
 
-bool DropSlotOf(const MigrationRequest& step, Work& work) {
+void DropSlotOf(const MigrationRequest& step, Work& work) {
     RequireValidFeedSlotName(step.slot);
     if (std::erase_if(work.slots.slots, [&](const auto& slot) { return slot.name == step.slot; }) != 0U) {
         work.dropped_slots.insert(step.slot);
-        return true;
+        return;
     }
-    if (step.if_exists) return false;
+    if (step.if_exists) return;
     throw FeedSlotNotFoundError("unknown feed slot: " + step.slot);
 }
 
@@ -224,18 +240,18 @@ bool TableCatalog::CreateSharded(const MigrationRequest& request) {
         TableRecord record;
         record.map = map;
         record.id = request.table_id.value_or(NewStoreId());
-        record.change = request.statement;
         record.definition = SharedDefinition(record.id, StoreManifest{.geometry = given.geometry, .store_id = record.id,
             .options = EncodeTableOptions(given.options),
             .schema = given.schema.value_or(SingleBitsColumnSchema(given.geometry.block_bits)), .chunk_schema = given.chunk_schema}, {});
+        record.change = request.statement;
+        record.created = record.definition.digest();
         if (const auto found = records.tables.find(name); found != records.tables.end()) {
             const auto& held = found->second;
             if (!request.table_id && !request.if_not_exists)
                 throw TableExistsError("table '" + name + "' already exists; use another name or CREATE TABLE IF NOT EXISTS");
             if (held.map != map)
                 throw TableArgumentError("other_map", "table '" + name + "' exists in map '" + held.map + "', not in '" + map + "'");
-            // Later definitions follow the one of this statement.
-            if (request.table_id && (held.id != record.id || (held.version == 1U && held.definition != record.definition)))
+            if (request.table_id && (held.id != record.id || held.created != record.created))
                 throw TableArgumentError("other_table", "the cluster has another table '" + name + "' with the ID '" +
                     StoreIdHex(held.id) + "'; nothing was changed");
             return std::nullopt;
@@ -243,6 +259,9 @@ bool TableCatalog::CreateSharded(const MigrationRequest& request) {
         for (const auto& [other, held] : records.tables)
             if (held.id == record.id)
                 throw TableArgumentError("other_table", "table '" + other + "' has this ID; nothing was changed");
+        if (std::ranges::find(records.dropped_tables, record.id) != records.dropped_tables.end())
+            throw TableArgumentError("table_dropped", "the table with the ID '" + StoreIdHex(record.id) +
+                "' was dropped; a new table needs a new ID; nothing was changed");
         std::optional<std::uint8_t> dims;
         if (const auto found = records.maps.find(map); found != records.maps.end()) dims = found->second.map.dims();
         for (const auto& [_, range] : records.ranges)
@@ -266,6 +285,14 @@ bool TableCatalog::DropSharded(const MigrationRequest& request) {
         const auto found = records.tables.find(request.table);
         // Another table with this name is not the one that goes.
         if (found == records.tables.end() || (request.table_id && found->second.id != *request.table_id)) {
+            if (request.table_id && std::ranges::find(records.dropped_tables, *request.table_id) != records.dropped_tables.end())
+                return std::nullopt;
+            if (request.table_id && request.if_exists) {
+                // A CREATE that comes later than this must not make the table.
+                auto next = records;
+                NoteDroppedTable(next, *request.table_id);
+                return next;
+            }
             if (!request.if_exists)
                 throw TableNotFoundError("table '" + request.table + "'" +
                     (request.table_id ? " with the ID '" + StoreIdHex(*request.table_id) + "'" : std::string()) + " does not exist");
@@ -312,31 +339,36 @@ bool TableCatalog::ChangeDefinitions(const MigrationRequest& request, UserRegist
         }
         const auto [at, added] = tables.try_emplace(step.table);
         auto& work = at->second;
-        if (added) work = {found->second, found->second.definition.manifest(), found->second.definition.slots(), {}};
-        if (!Follows(step, *records, work.record)) continue;
+        if (added) {
+            work = {.record = found->second, .first = &step, .manifest = found->second.definition.manifest(),
+                .slots = found->second.definition.slots()};
+            work.follows = Follows(step, request.statement, *records, work.record);
+        } else if (step.at_definition) {
+            throw std::invalid_argument("only the first step on table '" + step.table + "' names a definition; the others follow it");
+        }
+        if (!work.follows) continue;
         const auto schema = work.manifest.schema;
-        bool changed = false;
         switch (step.kind) {
             case Kind::kAlter:
-                changed = AlterDefinition(step, i == 0U, work.manifest);
-                if (changed && i == 0U) checked = WithStoredValueCheck(step, schema);
+                if (AlterDefinition(step, i == 0U, work.manifest) && i == 0U) checked = WithStoredValueCheck(step, schema);
                 break;
-            case Kind::kDropIndex: changed = DropIndexOf(step, work.manifest); break;
-            case Kind::kCreateSlot: changed = CreateSlotOf(step, root->features, work); break;
-            case Kind::kDropSlot: changed = DropSlotOf(step, work); break;
+            case Kind::kDropIndex: DropIndexOf(step, work.manifest); break;
+            case Kind::kCreateSlot: CreateSlotOf(step, root->features, work); break;
+            case Kind::kDropSlot: DropSlotOf(step, work); break;
             case Kind::kCreate:
             case Kind::kDrop:
             case Kind::kGrant: throw std::logic_error("this step changes no definition");
         }
-        if (!changed) continue;
+    }
+    for (auto& [_, work] : tables) {
+        // All steps make one definition. An option can keep its value.
         SharedDefinition next(work.record.id, work.manifest, work.slots);
-        // An option can keep its value.
         if (next == work.record.definition) continue;
-        work.manifest = next.manifest();
-        work.record.definition = std::move(next);
         if (work.record.version == std::numeric_limits<std::uint64_t>::max()) throw std::overflow_error("a table has too many definitions");
+        work.record.previous = DefinitionKey(work.record);
         ++work.record.version;
-        work.record.change = step.statement;
+        work.record.change = request.statement;
+        work.record.definition = std::move(next);
     }
     std::erase_if(tables, [&](const auto& table) { return table.second.record == records->tables.at(table.first); });
     if (tables.empty() && !request.recorded) return false;
@@ -344,6 +376,7 @@ bool TableCatalog::ChangeDefinitions(const MigrationRequest& request, UserRegist
     const RangeStep follow = [&](const RangeRecords& held) -> std::optional<RangeRecords> {
         auto next = held;
         for (const auto& [name, work] : tables) {
+            RequireKey(*work.first, held, records->tables.at(name));
             RequireQuietMap(held, work.record.map);
             auto& record = next.tables.at(name);
             if (record != records->tables.at(name)) throw std::logic_error("another statement changed table '" + name + "'");

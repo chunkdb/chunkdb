@@ -3,8 +3,8 @@
 ## Syntax
 
 ```text
-CREATE SLOT [IF NOT EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AT DEFINITION n] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user] [PARTITIONS n] [CHANNEL 'name' [, 'name' ...]]
-DROP SLOT [IF EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AT DEFINITION n]
+CREATE SLOT [IF NOT EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AT DEFINITION 'key'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user] [PARTITIONS n] [CHANNEL 'name' [, 'name' ...]]
+DROP SLOT [IF EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AT DEFINITION 'key']
 SHOW SLOTS [ON table] [PREFIX 'name']
 WATCH table [RANGE n] [SLOT 'name'] [PARTITION p [, p ...] | MEMBER 'worker'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER] [CHANNEL 'name' [, 'name' ...]]
 WATCH CATALOG [AFTER epoch revision]

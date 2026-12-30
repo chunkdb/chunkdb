@@ -176,9 +176,10 @@ TableUse TableUseOf(const cql::Statement& statement) {
         [](const cql::ShowSlots& show) {
             return TableUse{.kind = Kind::kTable, .table = show.table ? &*show.table : nullptr, .monitor = true};
         },
-        // The revision is one of a single range.
+        // The revision is one of a single range. It is no write: it waits for the end of a
+        // whole split or move, and not only of a freeze.
         [](const cql::CompactTombstones& compact) {
-            return TableUse{.kind = Kind::kRange, .writes = true, .table = &compact.table, .right = Right::kAdmin,
+            return TableUse{.kind = Kind::kRange, .table = &compact.table, .right = Right::kAdmin,
                 .range = compact.range};
         },
         [&](const cql::AlterTable& alter) {

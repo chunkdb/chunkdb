@@ -23,7 +23,7 @@ COMPACT TOMBSTONES table RANGE n BEFORE revision
 
 RANGE with coordinates checks that the chunks are in that range. The `epoch`, `revision`, `position` and counts in a reply belong to the range and say nothing about other ranges. AFTER in SCAN CHUNKS and GET AREA takes a coordinate, which can lie in another range.
 
-DESCRIBE without RANGE shows the table: its columns, sizes, options and indexes, with `map` for the name of the map, `id` for the table, `definition` for the number of its [definition](#several-groups), and null for `epoch` and `revision`. Every group answers it, also without a range of the table. With RANGE it has `range` and the values of that range.
+DESCRIBE without RANGE shows the table: its columns, sizes, options and indexes, with `map` for the name of the map, `id` for the table, `definition` and `definition_key` for the number and the key of its [definition](#several-groups), and null for `epoch` and `revision`. Every group answers it, also without a range of the table. With RANGE it has `range` and the values of that range.
 
 SHOW TABLES lists a sharded table once. SHOW SLOTS, SHOW TABLE STATS, SHOW STATUS and the reply of BACKUP show each range that the member has, with its number in `range`. SHOW SLOTS ON a sharded table is refused with `range_not_here` if the group serves no range of it. In the metrics a table has one sample, the sum of what this member has.
 
@@ -38,24 +38,32 @@ A sharded table has one definition in the whole cluster: its chunk size, columns
 ```text
 CREATE TABLE [IF NOT EXISTS] table (...) [CHUNK ...] [WITH ...] IN MAP map [ID 'id']
 DROP TABLE [IF EXISTS] table [ID 'id']
-ALTER TABLE table [AT DEFINITION n] ...
-DROP INDEX [IF EXISTS] name ON table [AT DEFINITION n]
-CREATE SLOT [IF NOT EXISTS] 'name' ON table [AT DEFINITION n] ...
-DROP SLOT [IF EXISTS] 'name' ON table [AT DEFINITION n]
+ALTER TABLE table [AT DEFINITION 'key'] ...
+DROP INDEX [IF EXISTS] name ON table [AT DEFINITION 'key']
+CREATE SLOT [IF NOT EXISTS] 'name' ON table [AT DEFINITION 'key'] ...
+DROP SLOT [IF EXISTS] 'name' ON table [AT DEFINITION 'key']
 ```
 
 A statement changes the definition in one group and, in the same step, all parts that this group has, or it changes nothing. A check of stored values, such as ADD CHECK, reads all of these parts first. CREATE SLOT makes a slot with this name in each range, and each has its own positions, partitions and consumers.
 
-CREATE TABLE makes an empty part in each range of the map that the group has. The name has at most 47 bytes. A map has at most 64 tables, and their chunk sizes can differ. A table with three axes can use a map with two, which then does not divide the third axis. Options that the statement does not name have the built-in defaults, not those of the server flags.
+CREATE TABLE makes an empty part in each range of the map that the group has. The name has at most 47 bytes. A map has at most 64 tables, and their chunk sizes can differ. The columns with their history, the options and the indexes of a sharded table take at most 1 MiB less 1 KiB. A table with three axes can use a map with two, which then does not divide the third axis. Options that the statement does not name have the built-in defaults, not those of the server flags.
 
 ### Several groups
 
 Send each statement to every group of the cluster, one statement after another. The second one starts after every group has answered the first one with `OK`.
 
-- `ID` is 32 hexadecimal digits that you draw once for the table. Give the same ID to every group. DROP TABLE removes only the table with this ID, so a late repeat leaves a later table of the name alone. DESCRIBE shows it as `id`.
-- `AT DEFINITION n` names the definition that the statement changes. Definitions count from 1, and DESCRIBE shows the present one as `definition`. A group at `n` makes the change and is then at `n + 1`. A group that is at `n + 1` because of the same statement answers `OK` and does nothing, so you can repeat a statement with the same text. Every other group refuses it with its own number. A statement that changes nothing, such as ADD COLUMN IF NOT EXISTS of a column that exists, leaves the number as it is.
+- `ID` is 32 hexadecimal digits that you draw once for the table. Give the same ID to every group. DROP TABLE removes only the table with this ID, and a repeat answers `OK`. An ID that was dropped never makes a table again, so a late CREATE TABLE does no harm. Each group remembers the last 1,024 dropped IDs. DESCRIBE shows the ID as `id`.
+- `AT DEFINITION` names the definition that the statement changes, by its key of 32 hexadecimal digits. DESCRIBE shows the present one as `definition_key`, and its number, which counts from 1, as `definition`. A group with this key makes the change. A group that has made it already answers `OK` and does nothing, so you can repeat a statement with the same text. Every other group refuses it with its own number and key. A statement that changes nothing, such as ADD COLUMN IF NOT EXISTS of a column that exists, leaves the definition as it is.
+- CREATE SLOT with `AT DEFINITION` has to name the OWNER, because the users of your sessions can differ.
 
 A cluster with more than one group refuses these statements without ID or AT DEFINITION. If one group refuses a change because of its stored values, change these values and repeat the statement there before you send another one. A range moves only between groups that have the same definitions.
+
+### Groups that differ
+
+After each statement the keys of all groups are the same. Compare them before you send the next one.
+
+- A group with a lower number missed statements. Send them to it in their order.
+- Two groups with the same number and different keys got different statements, for example from two tools at once. No statement repairs that, and no range moves between them. Create a new table with a new ID, copy the blocks to it and drop the old one in every group.
 
 ### Changes of ranges
 
@@ -63,7 +71,7 @@ While a range of the map is split or moved, all of these statements get `reason=
 
 ### Migrations
 
-MIGRATE takes these statements as steps, each with its own AT DEFINITION. The first step can change definition 3 and the second one definition 4. A migration changes sharded tables or other tables, not both. It changes at most 64 parts and 64 slots in them. CREATE TABLE ... IN MAP and DROP TABLE of a sharded table are migrations of their own, and a migration cannot drop a slot and create it again.
+MIGRATE takes these statements as steps. The first step on each table names its definition, and the others on the table follow it. All steps together make one new definition. A migration changes sharded tables or other tables, not both. It changes at most 64 parts and 64 slots in them. CREATE TABLE ... IN MAP and DROP TABLE of a sharded table are migrations of their own, and a migration cannot drop a slot and create it again.
 
 ## Statements that do not work
 
@@ -80,10 +88,12 @@ Each of these replies means that nothing was read or written.
 | INVALID_ARGUMENT `reason=range_moved` | The range was divided or went to another group. | Put the ranges in `next` in its place and send the statement to them. |
 | INVALID_ARGUMENT `reason=range_not_here` | The group does not have the range, or does not serve it yet, or the table was dropped and created again while the statement began. | Read the map again and retry after a pause. |
 | INVALID_ARGUMENT `reason=range_busy` | A statement on the whole table, COMPACT TOMBSTONES or the first owner of a slot meets a split or a move in the map. | Repeat it after the end of that change. |
-| INVALID_ARGUMENT `reason=definition_required` | The cluster has several groups, and the statement has no AT DEFINITION. `definition` is the present number. | Name the definition and send the statement to every group. |
-| INVALID_ARGUMENT `reason=definition_version` | The table has another definition here than the statement names. `definition` is the present number. | A group with a lower number misses earlier statements. Send them first. |
+| INVALID_ARGUMENT `reason=definition_required` | The cluster has several groups, and the statement has no AT DEFINITION. `definition` and `key` are the present ones. | Name the definition and send the statement to every group. |
+| INVALID_ARGUMENT `reason=other_definition` | The table has another definition here than the statement names. `definition` and `key` are the present ones. | See [Groups that differ](#groups-that-differ). |
+| INVALID_ARGUMENT `reason=owner_required` | CREATE SLOT has AT DEFINITION and no OWNER. | Name the owner. |
 | INVALID_ARGUMENT `reason=table_id_required` | The cluster has several groups, and CREATE TABLE or DROP TABLE has no ID. | Give every group the same ID. |
-| INVALID_ARGUMENT `reason=other_table` | CREATE TABLE finds another table with the name or the ID. | Use another name, or a new ID. |
+| INVALID_ARGUMENT `reason=other_table` | CREATE TABLE finds another table with the name or the ID, or its own table with another first definition. | Use another name, or a new ID. |
+| INVALID_ARGUMENT `reason=table_dropped` | The table with this ID was dropped. | Draw a new ID. |
 | INVALID_ARGUMENT `reason=range_limit` | The change has more than 64 parts or 64 slots, the group would have more than 1,024 parts, or the records of the ranges would have more than 64 MiB. | Use several migrations, or fewer tables. |
 | INVALID_ARGUMENT `reason=unknown_map` | CREATE TABLE names a map that this group does not know. | Check the name of the map. |
 | INVALID_ARGUMENT `reason=other_map` | CREATE TABLE IF NOT EXISTS finds the table in another map. | Use another name. |

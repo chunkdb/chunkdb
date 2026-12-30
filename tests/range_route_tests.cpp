@@ -82,8 +82,8 @@ void EveryStatementIsDecided() {
     check("DESCRIBE world", Kind::kTable);
     check("DESCRIBE world RANGE 7", Kind::kTable, false, 7U);
     check("SHOW SLOTS ON world", Kind::kTable);
-    check("COMPACT TOMBSTONES world BEFORE 5", Kind::kRange, true);
-    check("COMPACT TOMBSTONES world RANGE 7 BEFORE 5", Kind::kRange, true, 7U);
+    check("COMPACT TOMBSTONES world BEFORE 5", Kind::kRange);
+    check("COMPACT TOMBSTONES world RANGE 7 BEFORE 5", Kind::kRange, false, 7U);
     check("WATCH world RANGE 7 SLOT 's'", Kind::kRange, false, 7U);
     for (const std::string parts : {"ALTER TABLE world DROP COLUMN n", "DROP TABLE IF EXISTS world", "DROP INDEX i ON world",
              "CREATE SLOT 's' ON world", "DROP SLOT 's' ON world", "MIGRATE 'm' ALTER TABLE world DROP COLUMN n"})

@@ -25,6 +25,7 @@ using RangeChangeId = std::uint64_t;
 inline constexpr std::size_t kMaxClusterGroups = 256U;
 inline constexpr std::size_t kMaxRangeMaps = 64U;
 inline constexpr std::size_t kMaxMapTables = 64U;
+inline constexpr std::size_t kMaxDroppedTables = 1024U;
 // A part has the name of its table, a dot and 16 digits, in at most 64 bytes.
 inline constexpr std::size_t kMaxShardedTableName = 47U;
 inline constexpr std::size_t kMaxLocalRanges = 16384U;
@@ -85,12 +86,21 @@ struct TableRecord {
     StoreId id{};
     // Rises by one with each change of the definition.
     std::uint64_t version = 1U;
-    // SHA-256 of the statement that made this version, so that its repeat is known.
+    // DefinitionKey of the version before, or zero for the first one, and SHA-256 of the
+    // statement that made this version from it, so that its repeat is known.
+    StoreId previous{};
     crypto::Sha256Digest change{};
+    // The digest of the first definition, by which a repeat of CREATE TABLE is known.
+    crypto::Sha256Digest created{};
     SharedDefinition definition{};
     RangeExtensions extensions{};
     friend bool operator==(const TableRecord&, const TableRecord&) = default;
 };
+
+// What a statement names after AT DEFINITION: 16 bytes of a digest over the number and
+// the content of the definition. Two groups with the same key have the same table with
+// the same columns, options, indexes and slots.
+[[nodiscard]] StoreId DefinitionKey(const TableRecord& table);
 
 // An open split or move. One target takes the whole box, two divide it.
 struct RangePlan {
@@ -164,11 +174,16 @@ struct RangeRecords {
     std::map<std::string, TableRecord> tables{};
     std::map<RangeChangeId, RangePlan> changes{};
     std::map<RangeId, LocalRange> ranges{};
+    // The IDs of tables that were dropped, the oldest first, so that a late CREATE does
+    // not bring one back.
+    std::vector<StoreId> dropped_tables{};
     // Records of a later version that a member may ignore, by type and key.
     std::map<std::pair<std::uint16_t, std::vector<std::uint8_t>>, std::vector<std::uint8_t>> unknown{};
     friend bool operator==(const RangeRecords&, const RangeRecords&) = default;
 };
 
+// Remembers the ID, in place of the oldest one if there are kMaxDroppedTables.
+void NoteDroppedTable(RangeRecords& records, const StoreId& table);
 // Throws std::invalid_argument unless a group can have these records together.
 void CheckRangeRecords(const RangeRecords& records);
 // SHA-256 of the encoded records, with each definition by its digest. It is the same

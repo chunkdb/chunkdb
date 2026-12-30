@@ -55,9 +55,10 @@ struct MigrationRequest {
     std::optional<std::string> map{};
     // ID '...': the table that a kCreate makes or a kDrop removes.
     std::optional<StoreId> table_id{};
-    // AT DEFINITION n: the definition that the step changes.
-    std::optional<std::uint64_t> at_definition{};
-    // SHA-256 of the statement, by which its repeat is known.
+    // AT DEFINITION '...': the key of the definition that the step changes. Only the
+    // first step on a table can have it.
+    std::optional<StoreId> at_definition{};
+    // SHA-256 of the statement or of all steps, by which a repeat is known.
     crypto::Sha256Digest statement{};
     std::function<bool(const TableSchema&)> columns_if_needed;
     bool chunk_column = false;

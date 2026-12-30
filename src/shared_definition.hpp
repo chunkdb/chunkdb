@@ -18,6 +18,12 @@ namespace chunkdb {
 // the content, which never changes.
 class SharedDefinition {
   public:
+    // A part adds its own fields to the manifest, and to the slots the owners that they
+    // get later. They have to fit in any case, because nothing can refuse the definition
+    // once the log has it.
+    static constexpr std::size_t kPartManifestBytes = 1024U;
+    static constexpr std::size_t kPartSlotBytes = 96U;
+
     // No definition.
     SharedDefinition() = default;
     // Takes from the manifest and the slots what a definition has, and leaves out

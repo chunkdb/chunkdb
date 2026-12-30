@@ -395,11 +395,11 @@ struct DropCheck {
     std::string name;
     bool if_exists = false;
 };
-// AT DEFINITION n after the name of a sharded table: the definition that the statement
-// changes, in this struct and those below.
+// AT DEFINITION '...' after the name of a sharded table: the key of the definition that
+// the statement changes (DefinitionKey), in this struct and those below.
 struct AlterTable {
     std::string table;
-    std::optional<std::uint64_t> at_definition{};
+    std::optional<StoreId> at_definition{};
     std::variant<AddColumn, DropColumn, RenameColumn, AlterColumnType, SetOption, AlterColumnAttribute, RenameTable,
         AddCheck, DropCheck>
         change;
@@ -410,13 +410,13 @@ struct CreateIndex {
     std::string column{};
     bool if_not_exists = false;
     std::uint32_t prefix = 0U;
-    std::optional<std::uint64_t> at_definition{};
+    std::optional<StoreId> at_definition{};
 };
 struct DropIndex {
     std::string table{};
     std::string name{};
     bool if_exists = false;
-    std::optional<std::uint64_t> at_definition{};
+    std::optional<StoreId> at_definition{};
 };
 
 struct DropTable {
@@ -444,14 +444,14 @@ struct CreateSlot {
     std::optional<std::uint32_t> partitions{};
     std::vector<std::string> channels{};
     std::optional<StoreId> if_epoch{};
-    std::optional<std::uint64_t> at_definition{};
+    std::optional<StoreId> at_definition{};
 };
 struct DropSlot {
     std::string name;
     std::string table;
     bool if_exists = false;
     std::optional<StoreId> if_epoch{};
-    std::optional<std::uint64_t> at_definition{};
+    std::optional<StoreId> at_definition{};
 };
 struct ShowSlots {
     std::optional<std::string> table;

@@ -1100,7 +1100,7 @@ void SetCommitTimeDefault(Column& column) {
     const auto& checks = info.schema.checks;
     const bool history = !revision && info.schema.version > 1U;
     Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) +
-        (whole != nullptr ? 3U : info.part ? 2U : 0U) +
+        (whole != nullptr ? 4U : info.part ? 2U : 0U) +
         (checks.empty() ? 0U : 1U) + (info.indexes.empty() && !info.building_index ? 0U : 1U) + (history ? 2U : 0U));
     key("table");
     Protocol::AppendBulk(reply, info.part ? ParsePartName(info.name).value().first : info.name);
@@ -1111,6 +1111,8 @@ void SetCommitTimeDefault(Column& column) {
         Protocol::AppendBulk(reply, StoreIdHex(whole->id));
         key("definition");
         Protocol::AppendInteger(reply, whole->version);
+        key("definition_key");
+        Protocol::AppendBulk(reply, StoreIdHex(DefinitionKey(*whole)));
     } else if (info.part) {
         key("map");
         Protocol::AppendBulk(reply, info.part->map);
@@ -2988,11 +2990,9 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
 
 namespace {
 
-// By which a repeat of a statement on a sharded table is known. `step` counts the steps
-// of a migration from 1.
-crypto::Sha256Digest StatementDigest(std::string_view text, std::uint64_t step = 0U) {
-    std::vector<std::uint8_t> bytes(text.begin(), text.end());
-    WriteLe64(bytes, step);
+// By which a repeat of a statement on a sharded table is known.
+crypto::Sha256Digest StatementDigest(std::string_view text) {
+    const std::vector<std::uint8_t> bytes(text.begin(), text.end());
     return crypto::Sha256Of(bytes);
 }
 
@@ -3429,8 +3429,7 @@ std::string CommandEngine::ExecuteStatement(
                     fill(migration.statement, request);
                     request.then.reserve(migration.then.size());
                     for (const auto& migration_step : migration.then) fill(migration_step, request.then.emplace_back());
-                    request.statement = StatementDigest(migration.text, 1U);
-                    for (std::size_t i = 0U; i < request.then.size(); ++i) request.then[i].statement = StatementDigest(migration.text, i + 2U);
+                    request.statement = StatementDigest(migration.text);
                     // The rights just checked, so the lookup reads no user state.
                     (void)CurrentUser(session);
                     request.require_recorded_access = [require_auth = config_.require_auth, user = session.user_rights](const MigrationRecord& record) {

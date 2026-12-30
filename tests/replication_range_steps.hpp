@@ -113,6 +113,7 @@ inline TableRecord RecordLike(const StoreManifest& manifest, const StoreId& id =
     record.map = "terrain";
     record.id = id;
     record.definition = SharedDefinition(id, manifest, {});
+    record.created = record.definition.digest();
     return record;
 }
 // A definition with one column and 4 x 4 chunks, for records without a directory.

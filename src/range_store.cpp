@@ -168,7 +168,8 @@ void RequireDecidedParts(const RangeRecords& before, const RangeRecords& after, 
         const auto earlier = before.tables.find(name);
         if (earlier == before.tables.end() || earlier->second == table) continue;
         const auto& old = earlier->second;
-        if (table.id != old.id || table.map != old.map || table.version <= old.version || table.definition == old.definition)
+        if (table.id != old.id || table.map != old.map || table.version != old.version + 1U ||
+                table.previous != DefinitionKey(old) || table.created != old.created || table.definition == old.definition)
             throw std::invalid_argument("table '" + name + "' gets a definition that does not follow the one it has");
         if (const auto busy = ChangingRange(after, table.map))
             throw std::invalid_argument("table '" + name + "' changes together with range " + std::to_string(*busy));
@@ -267,6 +268,7 @@ RangeRecords RemoveShardedTable(const RangeRecords& records, const std::string& 
     if (found == records.tables.end()) throw std::invalid_argument("the cluster has no table '" + table + "'");
     RequireQuiet(records, found->second.map);
     auto next = records;
+    NoteDroppedTable(next, found->second.id);
     next.tables.erase(table);
     // A later table of the name does not follow what this one left.
     for (auto& [_, range] : next.ranges) {

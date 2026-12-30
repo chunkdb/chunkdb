@@ -56,10 +56,16 @@ FeedSlotRecords Common(FeedSlotRecords slots, const StoreId& table, std::uint8_t
 SharedDefinition::SharedDefinition(const StoreId& table, StoreManifest manifest, FeedSlotRecords slots) {
     auto content = std::make_shared<Content>();
     content->manifest_bytes = SerializeStoreManifest(Common(std::move(manifest), table));
+    if (content->manifest_bytes.size() > kStoreManifestMaxSize - kPartManifestBytes)
+        throw std::invalid_argument("the columns, options and indexes of a sharded table take at most " +
+            std::to_string(kStoreManifestMaxSize - kPartManifestBytes) + " bytes with the history of the columns");
     content->manifest = ParseStoreManifest(content->manifest_bytes);
     if (const auto reason = UnsupportedSchemaReason(content->manifest.schema); !reason.empty()) throw std::invalid_argument(reason);
     content->slots = Common(std::move(slots), table, content->manifest.geometry.dims);
     if (!content->slots.slots.empty()) content->slot_bytes = SerializeFeedSlotRecords(content->slots);
+    if (content->slot_bytes.size() + kPartSlotBytes * content->slots.slots.size() > kMaxFeedSlotRecordsBytes)
+        throw std::invalid_argument("the slots of a sharded table take at most " + std::to_string(kMaxFeedSlotRecordsBytes) +
+            " bytes, with " + std::to_string(kPartSlotBytes) + " more for each");
     Bytes image;
     WriteLe32(image, static_cast<std::uint32_t>(content->manifest_bytes.size()));
     image.insert(image.end(), content->manifest_bytes.begin(), content->manifest_bytes.end());
