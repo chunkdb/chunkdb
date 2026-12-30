@@ -1115,8 +1115,13 @@ bool ReplicationWrites::StageSlots(bool check_limits, std::optional<Clock::time_
     return true;
 }
 
-void ReplicationWrites::AwaitSlotProgress(std::uint64_t term, const std::function<bool()>& reached) {
-    const auto stop = StatementStopToken();
+void ReplicationWrites::AwaitSlotProgress(std::uint64_t term, const std::function<bool()>& reached,
+    std::stop_token server_stop) {
+    std::stop_source either;
+    const auto forward = [&] { (void)either.request_stop(); };
+    const std::stop_callback statement(StatementStopToken(), forward);
+    const std::stop_callback server(std::move(server_stop), forward);
+    const auto stop = either.get_token();
     const auto deadline = Clock::now() + options_.quorum_timeout;
     for (;;) {
         std::uint64_t seen = 0U;

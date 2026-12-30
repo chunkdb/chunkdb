@@ -167,7 +167,7 @@ class JoinedGroup {
     }
     [[nodiscard]] std::string Leader() const {
         for (const auto& [label, server] : servers_)
-            if (!cut_.contains(label) && server->Status().role == "leader" && server->Writes().ServingTerm() != 0U)
+            if (!cut_.contains(label) && Serves(*server))
                 return label;
         assert(false && "the group has no leader");
         return {};
@@ -250,8 +250,15 @@ class JoinedGroup {
                 if (voter != label && election.Status().role == "candidate") (void)Deliver(label, voter);
         }
         assert(election.Status().role == "leader");
-        for (unsigned int i = 0U; i < 16U && (*this)[label].Writes().ServingTerm() == 0U; ++i) Turn();
-        assert((*this)[label].Writes().ServingTerm() == election.Status().state.term);
+        // A leader of an earlier term still serves that one until it applies.
+        for (unsigned int i = 0U; i < 64U && !Serves((*this)[label]); ++i) Turn();
+        assert(Serves((*this)[label]));
+    }
+
+    // Whether it takes writes as the leader of its present term.
+    [[nodiscard]] static bool Serves(const JoinedServer& server) {
+        const auto status = server.Status();
+        return status.role == "leader" && server.Writes().ServingTerm() == status.state.term;
     }
 
     // Runs a statement on the leader while the group goes on.

@@ -3313,7 +3313,7 @@ std::string CommandEngine::ExecuteStatement(
                             return Protocol::Error("BUSY", "maximum slot catch-up workers reached", {{"reason", "slot_worker_limit"}, {"table", watch.table}});
                         auto state = SlotWatch::Create(table, *watch.slot, options, watch.takeover,
                             config_.require_auth ? session.user : std::string{}, authorize_owner, session.remote_endpoint,
-                            catalog_->LeadSlots(session.replication_term));
+                            catalog_->LeadSlots(session.replication_term, session.backup_cancelled));
                         // A reply encoding failure must release the claim without publishing the watch.
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotWatchReply, watch.table);

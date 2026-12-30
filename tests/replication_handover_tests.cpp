@@ -105,7 +105,7 @@ Result Finish(JoinedGroup& group, std::future<Result>& result) {
 
 // The new leader takes writes.
 void AwaitLeader(JoinedGroup& group, const std::string& label) {
-    for (unsigned int i = 0U; i < 16U && group[label].Writes().ServingTerm() == 0U; ++i) group.Turn();
+    for (unsigned int i = 0U; i < 64U && !JoinedGroup::Serves(group[label]); ++i) group.Turn();
     assert(group.Leader() == label);
 }
 
@@ -301,6 +301,12 @@ void Round(const Cluster& group) {
         while (group.Writes(i).Step()) {}
 }
 
+// Until B has told the leader of this term what its tables have. Nobody hands over to a
+// member that has not.
+void AwaitReport(const Cluster& group) {
+    while (group[0].Status().peers.front().applied == 0U) Round(group);
+}
+
 template <class Result>
 Result Finish(const Cluster& group, std::future<Result>& result) {
     while (!Ready(result)) {
@@ -444,6 +450,7 @@ void TheFirstMessagesDoNotWait() {
 void AChangeOfTheLeaderHasALimit() {
     Cluster group;
     group.Elect(0U, 1U);
+    AwaitReport(group);
     HeldChange held(group.Writes(0U));
     Session s(group.catalogs[0]);
     auto created = Start(s, "CREATE TABLE u (n u16) CHUNK 4 x 4");
@@ -469,6 +476,7 @@ void AnIndexBuildEndsWithTheLeadership() {
     const std::vector<std::string> seeding{"ENABLE FEATURE 'secondary_indexes'"};
     Cluster group(3U, 0U, seeding);
     group.Elect(0U, 1U);
+    AwaitReport(group);
     Session s(group.catalogs[0]);
     const auto term = group.Writes(0U).ServingTerm();
     // No connection passes the offer to the others, so the statement waits for them.
@@ -878,7 +886,7 @@ void HandOverBeforeTheVoteGoes(JoinedGroup& group) {
     assert(group["c"].Election().WantsSuccessor());
     auto yields = std::async(std::launch::async, [&] { return group["c"].Writes().YieldLeadership(); });
     assert(Finish(group, yields));
-    for (unsigned int i = 0U; i < 16U && group["a"].Writes().ServingTerm() == 0U && group["b"].Writes().ServingTerm() == 0U; ++i)
+    for (unsigned int i = 0U; i < 64U && !JoinedGroup::Serves(group["a"]) && !JoinedGroup::Serves(group["b"]); ++i)
         group.Turn();
     assert(group.Leader() != "c" && Term(group, group.Leader()) == term + 1U);
     // The next leader gives X the vote, or finishes the change that has begun.
