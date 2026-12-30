@@ -552,8 +552,7 @@ void OtherStatementsAreRefused() {
     Session follower(group.catalogs[1]);
     const auto last = group[0].Status().last;
     for (const char* const line : {"ALTER TABLE t RENAME TO u", "SWAP TABLES t, other", "CREATE INDEX i ON t (n)",
-             "DROP INDEX i ON t", "CREATE SLOT 's' ON t", "DROP SLOT 's' ON t", "MIGRATE 'm' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4",
-             "ENABLE FEATURE 'feed_slots'"}) {
+             "DROP INDEX i ON t", "CREATE SLOT 's' ON t", "DROP SLOT 's' ON t", "MIGRATE 'm' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"}) {
         ExpectPart(leader.Run(line), "INVALID_ARGUMENT reason=replication_fenced");
         ExpectPart(follower.Run(line), "INVALID_ARGUMENT reason=not_leader leader_id=a");
     }
@@ -568,7 +567,7 @@ const std::vector<std::string>& Idle() {
         "DROP USER IF EXISTS nobody", "ALTER USER reader DROP OLD VERIFIER", "CREATE TABLE IF NOT EXISTS t (n u16) CHUNK 4 x 4",
         "DROP TABLE IF EXISTS nothing", "ALTER TABLE t DROP COLUMN IF EXISTS nothing", "SET BLOCK 0 0 IN t n = 1",
         "SET BLOCK 0 0 IN t n = 2 IF VERSION 0", "DELETE BLOCK 1 0 FROM t", "SET AREA 0 0 TO 0 0 IN t n = n",
-        "COMPACT TOMBSTONES t BEFORE 1"};
+        "COMPACT TOMBSTONES t BEFORE 1", "ENABLE FEATURE 'feed_slots'"};
     return lines;
 }
 

@@ -43,6 +43,7 @@
 #include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_write_entry.hpp"
 #include "table_swap_guard.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
@@ -1426,6 +1427,10 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 const auto stored = chunkdb::ReadUsersFileImage(data_dir);
                 if (users && (!stored || chunkdb::crypto::Sha256Of(*stored) != *users))
                     throw std::runtime_error("chunkdb.users differs from the users that the log names");
+                for (const auto& entry : log->entries())
+                    if (entry.position.index <= log->applied() &&
+                            (chunkdb::FeaturesOf(entry) & ~manifest->features.incompat) != 0U)
+                        throw std::runtime_error("the directory manifest lacks a feature that the log enabled");
                 if (manifest->replication_membership->joined && log->committed() == 0U)
                     Report(counters, false, "replication_copy_pending", replication_log_path,
                         "this member has no tables before it copies the directory of its leader");
@@ -1619,7 +1624,11 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 if (root && manifest) {
                     const auto missing = chunkdb::TableScopedFeatures(root->features).incompat &
                         ~manifest->features.incompat & ~pending_feature;
-                    if (missing != 0U) Report(counters, true, "feature_owner_missing", chunkdb::StoreManifestPath(table),
+                    // The installation of a copy sets the bits of the directory
+                    // first. The next start leads to tables that have them.
+                    const bool member = root->replication_term_vote && root->replication_term_vote->synchronous;
+                    if (missing != 0U) Report(counters, !member, member ? "replication_copy_pending" : "feature_owner_missing",
+                        chunkdb::StoreManifestPath(table),
                         "directory enables missing table-owned bits " + chunkdb::DescribeFeatures({.incompat = missing}));
                 }
             } catch (const std::exception& error) {

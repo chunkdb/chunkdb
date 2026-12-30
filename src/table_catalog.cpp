@@ -1346,6 +1346,101 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
         return nullptr;
     }
     if (admitted) *admitted = true;
+    return TakeStoreLocked(admitted != nullptr);
+}
+
+std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<const std::shared_ptr<Table>> tables) {
+    const auto cancelled = StatementStopToken();
+    CheckStatementCancellation();
+    // The caller holds the lock of the table.
+    const auto wait = [&](Table& table, std::unique_lock<std::mutex>& lock, const auto& ready) {
+        if (table.cv_.wait(lock, cancelled, ready)) return;
+        lock.unlock();
+        CheckStatementCancellation();
+        throw std::logic_error("a statement left the wait for its tables without a stop");
+    };
+    // Tables that this call keeps busy, and those of them that also hold back
+    // the thread that applies a log.
+    std::size_t busy = 0U;
+    std::size_t held = 0U;
+    const auto admit_application = [&] {
+        for (; held != 0U; --held) {
+            auto& table = *tables[held - 1U];
+            {
+                const std::lock_guard lock(table.mutex_);
+                table.application_paused_ = false;
+            }
+            table.cv_.notify_all();
+        }
+    };
+    const auto reopen = [&] {
+        admit_application();
+        for (; busy != 0U; --busy) {
+            auto& table = *tables[busy - 1U];
+            {
+                const std::lock_guard lock(table.mutex_);
+                table.state_.store(table.feed_cleanup_failed_.load(std::memory_order_acquire) ? State::kFailed : State::kOpen,
+                    std::memory_order_seq_cst);
+            }
+            table.cv_.notify_all();
+        }
+    };
+    ScopeExit undo(reopen);
+    while (busy != tables.size()) {
+        auto& table = *tables[busy];
+        table.migration_health_->Check();
+        std::unique_lock lock(table.mutex_);
+        const auto unpinned = [&] {
+            return (table.state_.load(std::memory_order_seq_cst) != State::kBusy && table.backup_pins_ == 0U) ||
+                table.feed_cleanup_failed_.load(std::memory_order_acquire);
+        };
+        if (!unpinned()) {
+            // Nothing waits here for a copy while it closes another table.
+            lock.unlock();
+            reopen();
+            lock.lock();
+            wait(table, lock, unpinned);
+            continue;
+        }
+        if (table.feed_cleanup_failed_.load(std::memory_order_acquire)) throw FeedRecoveryRequiredError();
+        if (table.state_.load(std::memory_order_seq_cst) == State::kGone)
+            throw TableNotFoundError("table '" + table.name_ + "' was dropped");
+        table.state_.store(State::kBusy, std::memory_order_seq_cst);
+        ++busy;
+        lock.unlock();
+        table.cv_.notify_all();
+    }
+    while (held != tables.size()) {
+        auto& table = *tables[held];
+        std::unique_lock lock(table.mutex_);
+        const auto drained = [&] { return table.active_leases_.load(std::memory_order_seq_cst) == 0U; };
+        if (!drained()) {
+            // The writer that has this table can wait for an entry that also
+            // changes one of the others.
+            lock.unlock();
+            admit_application();
+            lock.lock();
+#ifdef CHUNKDB_FAILPOINTS
+            if (!drained()) WaitTestHook::Notify(WaitTestHook::Point::kLeases);
+#endif
+            wait(table, lock, drained);
+            continue;
+        }
+        table.application_paused_ = true;
+        ++held;
+    }
+    std::vector<std::shared_ptr<ChunkStore>> stores;
+    stores.reserve(tables.size());
+    undo.Dismiss();
+    for (const auto& table : tables) {
+        const std::lock_guard lock(table->mutex_);
+        table->application_paused_ = false;
+        stores.push_back(table->TakeStoreLocked(/*admitted=*/false));
+    }
+    return stores;
+}
+
+std::shared_ptr<ChunkStore> Table::TakeStoreLocked(bool admitted) {
     store_->feed_slots_->Stop();
     if (feed_) {
         if (admitted) feed_->RunHook(FeedTestHook::Point::kBeforeLingerPause, 0U);
@@ -1845,6 +1940,8 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     if (writes) {
         // The retained results and the transaction counter came with the cut.
         last_txn_.store(std::max(last_txn_.load(), snapshot.commits.value().last_txn));
+        if ((snapshot.commits->features & kFeatureWriteTags) != 0U)
+            write_tags_enabled_.store(true, std::memory_order_release);
         requests_ = std::make_shared<TxnRequestLedger>(
             config_.data_dir / kTxnRequestsFile, config_.request_id_window, config_.request_id_max_bytes);
         requests_->Load(commit_owner_context_->scope().directory_id);
@@ -1898,7 +1995,7 @@ void TableCatalog::ChangeDirectory(CatalogChange kind, std::uint64_t session_ter
     writes.RequireLeader(session_term);
     // Every kind that no log entry carries yet is refused here and nowhere
     // else.
-    if (kind != CatalogChange::kTable && kind != CatalogChange::kUsers)
+    if (kind != CatalogChange::kTable && kind != CatalogChange::kUsers && kind != CatalogChange::kFeature)
         throw TableArgumentError("replication_fenced", "this statement has no replicated form yet");
     writes.ChangeDefinition(session_term, change);
 }
@@ -4226,6 +4323,7 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     if (feature->incompat == kFeatureQuorumFailover)
         throw FeatureAdmissionError("startup_required", std::string(name),
             "quorum_failover is activated by explicit replication bootstrap at startup");
+    if (managed_writes_) return EnableReplicatedFeature(*feature);
     const bool shared_log = feature->incompat == kFeatureSharedDurabilityLog;
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();

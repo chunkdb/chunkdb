@@ -80,7 +80,7 @@ A created table has exactly its manifest on every member. An ALTER takes from it
 
 The digests of the users section are those of the whole file. The digest before is that of the file as it is, also in an older version, and must equal the one that the log reached before the entry. The digest after is that of the current encoding.
 
-CREATE TABLE, ALTER TABLE and DROP TABLE write the header and one table section without the index aspect. A DROP adds the users section if a user has a grant on the table. A user statement writes the header and the users section. A member can also apply an ALTER with the index aspect alone, but no statement writes one yet. It refuses to append an entry with any other part or with both aspects, because it cannot apply one.
+CREATE TABLE, ALTER TABLE and DROP TABLE write the header and one table section without the index aspect. A DROP adds the users section if a user has a grant on the table. A user statement writes the header and the users section. ENABLE FEATURE writes the header and the features section with one bit. It can have the bits of `feed_slots`, `migrations`, `table_lineage`, `slot_filters`, `feature_activation`, `slot_partitions`, `messages`, `secondary_indexes`, `write_tags` and `catalog_apply`. A member with an unknown bit in the entry refuses to append it. A member can also apply an ALTER with the index aspect alone, but no statement writes one yet. It refuses to append an entry with any other part or with both aspects, because it cannot apply one.
 
 ## Slot progress entries
 

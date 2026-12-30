@@ -38,6 +38,7 @@ class WalArchiver;
 
 struct StoreManifest;
 struct ChangeEntry;
+struct FeatureDefinition;
 class ReplicationGroup;
 struct ReplicationElectionOptions;
 struct ReplicationWriteOptions;
@@ -495,6 +496,15 @@ class Table : public std::enable_shared_from_this<Table> {
         std::chrono::milliseconds feed_linger = std::chrono::milliseconds(30000));
     // Blocks new leases, waits for running ones and hands out the store.
     [[nodiscard]] std::shared_ptr<ChunkStore> BeginExclusive(bool closing = false, std::stop_token cancelled = {}, bool* admitted = nullptr);
+    // The same for every table of one change. None closes while it waits for
+    // another: all serve until no backup has a pin, and then all still take
+    // entries of a replication log until the last lease ends. Otherwise an entry
+    // for a closed table would hold up the whole log, and with it the writers that
+    // have the others. Throws and leaves all of them open if one cannot close.
+    [[nodiscard]] static std::vector<std::shared_ptr<ChunkStore>> BeginExclusiveAll(
+        std::span<const std::shared_ptr<Table>> tables);
+    // The last step of both, under mutex_ with the table busy and no lease.
+    [[nodiscard]] std::shared_ptr<ChunkStore> TakeStoreLocked(bool admitted);
     // Ends BeginExclusive: serving again with `store`, or gone when null.
     void EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& options,
                       bool check_feed_error = false);
@@ -607,7 +617,8 @@ class Table : public std::enable_shared_from_this<Table> {
     using DdlMutex = StatementMutex;
     DdlMutex ddl_mutex_;
     std::size_t backup_pins_ = 0;
-    // Under mutex_, only during an admission pause.
+    // Under mutex_, only during an admission pause or before several tables
+    // close together.
     bool application_paused_ = false;
     std::size_t backup_pin_waiters_ = 0;
     // Written only while state_ is kBusy and no lease is active.
@@ -731,12 +742,21 @@ class TableCatalog {
     // `revision` meanwhile.
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
-    // A change of a table, of users, or a DROP with the grants on its table, from
-    // the log of a replication group. Changes nothing where a restart finds the
-    // change done. False if `stop` ended a scan or the wait for one. The table is
-    // then as before.
+    // A change of a table, of users or of features, or a DROP with the grants on
+    // its table, from the log of a replication group. Changes nothing where a
+    // restart finds the change done. False if `stop` ended a scan or the wait for
+    // one. The table is then as before.
     [[nodiscard]] bool ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop = {});
     void ApplyReplicatedUsers(const ChangeEntry& entry);
+    // ENABLE FEATURE on the leader of a group (table_catalog_features.cpp). False
+    // if the directory and every table have the feature.
+    [[nodiscard]] bool EnableReplicatedFeature(const FeatureDefinition& feature);
+    // The change itself on every member. Without `decided` this is the leader's
+    // statement, which looks first whether there is anything to do.
+    [[nodiscard]] bool ChangeFeatures(const ChangeEntry& entry, bool decided);
+    void RequireMembersKnow(std::uint32_t features) const;
+    // Sets the bits in the directory manifest, which also holds the vote.
+    void PublishDirectoryFeatures(std::uint32_t features);
     // Publishes the one index that `image` has beyond the table, from a scan
     // beside reads. False if the change is another one, if only a reopen can
     // give the index a directory, or after `stop`.

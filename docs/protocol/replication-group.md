@@ -74,12 +74,13 @@ A member with the role `joining` answers its users in the same way until its fir
 | `INVALID_ARGUMENT reason=unknown_member` | The group has no member with this ID. A removed member is no member any more, and its identity cannot return. |
 | `INVALID_ARGUMENT reason=invalid_membership` | The member already has a vote, or has none to take away. Keep at least one voter. |
 | `INVALID_ARGUMENT reason=learner_behind` | Wait for the learner to confirm the leader's committed cut. |
+| `INVALID_ARGUMENT reason=member_feature` | The program of the learner lacks a feature of the group. Upgrade it. |
 | `INVALID_ARGUMENT reason=log_exhausted` | The remaining index space cannot hold a joint and final entry. |
 | `OUTCOME_UNKNOWN stage=replication_membership` | A proposal may survive a timeout or leadership change. Inspect the committed members on the next serving leader before making another change. |
 
 ## Synchronous writes
 
-A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` need the leader and a session that logged in during its term.
+A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
 
 These are the complete replies of a member that is not the leader, of a leader without a quorum, of a leader to a session from an earlier term, and of a write that waited longer than `--replication-quorum-timeout-ms`.
 
@@ -103,9 +104,11 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
 | `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
-| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on the table of `COMPACT TOMBSTONES`, `ALTER TABLE` or `DROP TABLE`. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on the table of `COMPACT TOMBSTONES`, `ALTER TABLE` or `DROP TABLE`, or on any table for `ENABLE FEATURE`. |
 | `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit, or the records of the users that one statement changes, exceed 20 MiB. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every rename, swap, index, slot, migration and feature statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every rename, swap, index, slot and migration statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=member_feature` with `feature` | Not applied. The text of `ENABLE FEATURE` names the voters that have not said in this term that they know the feature, and the learners that do not know it. Start or upgrade them and repeat the statement. |
+| `INVALID_ARGUMENT reason=feature_unavailable` with `feature` | Not applied. A group cannot use this feature. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed` | The next leader decides. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` | The local log failed after the entry was staged. This member stops. |
@@ -162,7 +165,7 @@ The peer then opens a control session with the statement below. The first three 
 REPLICATION HELLO 'group-id' 'sending-identity' 'genesis-sha256' $1
 ```
 
-Connect to the receiving member's registered endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own identity, the common genesis digest and your own [member record](../storage-format/replication-membership.md#member-record) as the parameter. The receiving server checks the group and the genesis, and refuses its own identity. The record must have the member ID and endpoint that the receiver's log has for the sender. On success the reply includes `state` set to `bootstrapped`, both fence booleans, `group_id`, `member_id`, `identity`, `genesis`, `configuration_index`, and the unsigned integers `entry_version` and `known_features`. The first one is 1 and numbers the kinds of log entries that the program can store. The second one has the incompatible [feature bits](../storage-format/feature-flags.md) that it can open. A leader writes a newer kind of entry only after every voter has reported that it knows it. Verify the group, the genesis and the receiving identity against the intended destination before treating the connection as a peer.
+Connect to the receiving member's registered endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own identity, the common genesis digest and your own [member record](../storage-format/replication-membership.md#member-record) as the parameter. The receiving server checks the group and the genesis, and refuses its own identity. The record must have the member ID and endpoint that the receiver's log has for the sender. On success the reply includes `state` set to `bootstrapped`, both fence booleans, `group_id`, `member_id`, `identity`, `genesis`, `configuration_index`, and the unsigned integers `entry_version` and `known_features`. The first one is 1 and numbers the kinds of log entries that the program can store. The second one has the incompatible [feature bits](../storage-format/feature-flags.md) that it can open. A leader writes a newer kind of entry, or enables a feature, only after every voter has reported in its term that it knows it. Verify the group, the genesis and the receiving identity against the intended destination before treating the connection as a peer.
 
 A mismatch receives `AUTH_FAILED reason=peer_mismatch`, and the session of a user `AUTH_FAILED reason=peer_required`. A member that the group has removed receives `AUTH_FAILED reason=member_removed` here and for each later VOTE, APPEND or FETCH, also on a connection from before the removal. It must not campaign any more. Believe this answer only after the login has completed and the server signature was right. A repeated admission on the same connection receives `INVALID_ARGUMENT reason=duplicate_peer`. A member can reconnect while its earlier session is still open.
 

@@ -5073,8 +5073,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::EnableFeature& enable) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRightOnEveryTable(session, Right::kAdmin);
-                    catalog_->ChangeDirectory(CatalogChange::kFeature, session.replication_term,
+                    change_directory(CatalogChange::kFeature, {}, [&] { RequireRightOnEveryTable(session, Right::kAdmin); },
                         [&] { (void)catalog_->EnableFeature(enable.name); });
                     return Protocol::SimpleString("OK");
                 },

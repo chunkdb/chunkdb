@@ -176,6 +176,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/table_tombstones.cpp
     src/table_catalog_migrations.cpp
     src/table_catalog_restore.cpp
+    src/table_catalog_features.cpp
     src/table_swap_guard.cpp
     src/migrations_records.cpp
     src/migrations_apply.cpp
@@ -986,6 +987,15 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_users_crash chunkdb_replication_users_test --crash)
     set_tests_properties(replication_users replication_users_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_features_test tests/replication_features_tests.cpp)
+    target_link_libraries(chunkdb_replication_features_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_features_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_features COMMAND chunkdb_replication_features_test)
+    chunkdb_add_crash_test(replication_features_crash chunkdb_replication_features_test --crash)
+    set_tests_properties(replication_features PROPERTIES TIMEOUT 300)
+    # About 40 children, 10 of them with a group of three.
+    set_tests_properties(replication_features_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -1753,6 +1763,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_backup_test
         chunkdb_replication_copy_test
         chunkdb_replication_users_test
+        chunkdb_replication_features_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1921,6 +1932,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_backup
         replication_copy
         replication_users
+        replication_features
         migrations_engine
         feed_slot_records
         feed_archive_reader

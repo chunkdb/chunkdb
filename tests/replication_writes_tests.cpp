@@ -1822,7 +1822,7 @@ void ALearnerFollowsBeforeItVotes() {
     group.CatchUp(0U, 1U);
     group[0].SetPeerInstance(Id("b"), {});
     assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
-    group[0].SetPeerInstance(Id("b"), group[1].instance, true);
+    group.Greet(0U, 1U);
     assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
     group.CatchUp(0U, 1U);
     (void)group.Deliver(0U, 1U);

@@ -240,6 +240,9 @@ class ReplicationElection {
     // Raises the version floor of the directory manifest, which also holds
     // the term and the vote. Durable on return.
     void RaiseVersionFloor(std::uint64_t floor);
+    // Sets incompatible feature bits in the same file, durably. An entry of the
+    // log enabled them, and the tables have theirs.
+    void EnableFeatures(std::uint32_t features);
 
     // Register the incarnation observed at the peer's configured TLS
     // endpoint. Clear it when the outbound control connection closes. A peer
@@ -248,9 +251,11 @@ class ReplicationElection {
         MemberVersions versions = {});
     // Whether every other voter has said in this term that it can store such
     // entries. A majority is not enough: a voter that refuses one stays out
-    // until its upgrade, and the next failure then stops the writes. The caller
-    // knows its own version.
+    // until its upgrade, and the next failure then stops the writes. A learner
+    // counts only if it has said that it cannot. The caller knows its own
+    // version. The second call names those that stand in the way.
     [[nodiscard]] bool EveryVoterKnows(const MemberVersions& needed) const;
+    [[nodiscard]] std::vector<std::string> MembersWithout(const MemberVersions& needed) const;
     [[nodiscard]] std::optional<ElectionRequest> Request(const MemberIdentity& peer);
     [[nodiscard]] ElectionReply Receive(const MemberIdentity& peer, std::string_view instance_id,
         const ElectionRequest& request);
@@ -297,7 +302,9 @@ class ReplicationElection {
     // Why an application write is refused now, or nothing.
     [[nodiscard]] std::string_view ApplicationFence(std::uint64_t session_term) const;
     // Puts one write entry at the end of the leader's log, or answers why
-    // not. Staging does not wait for the disk or the network.
+    // not. Staging does not wait for the disk or the network. An entry that
+    // enables features gets member_feature while EveryVoterKnows is false for
+    // them.
     [[nodiscard]] std::string_view StageWrite(std::uint64_t session_term, std::vector<std::uint8_t> payload,
         DirectoryLogPosition& position);
     // Writes and syncs every staged entry as one batch. False without work.

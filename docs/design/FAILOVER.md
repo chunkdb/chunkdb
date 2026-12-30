@@ -116,6 +116,7 @@ A learner must hold the leader's committed cut before it can become a voter. Wit
 - Reads and watches see only the committed and applied prefix.
 - Cancellation and a statement timeout can stop a write only before its entry can survive. After that point the reply is the real outcome or `OUTCOME_UNKNOWN`.
 - `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` replicate their decided effect, with the epoch and schema version that the leader chose.
+- `ENABLE FEATURE` needs a program that knows the feature on every voter, not only on a majority. See [Features](SYNCHRONOUS_WRITES.md#features).
 - Followers do not run expiry or collection on their own.
 - Table epochs and feed positions do not change with a leader. A consumer continues on any member that has reached its position.
 
@@ -123,4 +124,4 @@ A client can act on [the exact replies](../protocol/replication-group.md#synchro
 
 ## Changes that a group refuses
 
-A group with synchronous writes answers renames, `SWAP TABLES`, index, slot and migration statements, `ENABLE FEATURE` and `RESTORE TABLE` with `replication_fenced`. A rename moves a table and its grants, so it needs an entry that has both. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).
+A group with synchronous writes answers renames, `SWAP TABLES`, index, slot and migration statements and `RESTORE TABLE` with `replication_fenced`. A rename moves a table and its grants, so it needs an entry that has both. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).

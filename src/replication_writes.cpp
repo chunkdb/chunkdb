@@ -86,8 +86,8 @@ ChangedDefinitions ChangedBy(const ChangeEntry& entry) {
     }
     ChangedDefinitions changed;
     changed.tables.assign(names.begin(), names.end());
-    // A slot names its table by epoch only.
-    changed.all = !entry.slots.empty() || entry.features != 0U;
+    // A slot names its table by epoch only. A watch shows no features.
+    changed.all = !entry.slots.empty();
     return changed;
 }
 
@@ -150,6 +150,7 @@ ReplicationWriteRefused::ReplicationWriteRefused(std::string_view reason, std::s
           reason == "not_leader" ? "this member is not the leader"
           : reason == "stale_term" ? "the leadership changed since this session logged in"
           : reason == "no_quorum" ? "the group has no quorum for it now"
+          : reason == "member_feature" ? "a member of the group cannot store it"
           : "managed replication has fenced writes")),
       reason_(reason), leader_(std::move(leader)), endpoint_(std::move(endpoint)) {}
 

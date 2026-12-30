@@ -107,6 +107,7 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         const std::lock_guard operations(operations_mutex_);
         RaiseVersionFloor(entry.version_floor);
     }
+    if (entry.features != 0U) return ChangeFeatures(entry, /*decided=*/true);
     if (entry.tables.empty()) {
         ApplyReplicatedUsers(entry);
         return true;
