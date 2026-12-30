@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -46,6 +47,9 @@ struct IndexReport {
 void AppendIndexReport(std::string& reply, const IndexReport& report);
 // Throws std::runtime_error for a reply that AppendIndexReport does not write.
 [[nodiscard]] IndexReport ReadIndexReport(const ChunkReplyMap& reply);
+// What an error reply to an offer says about the build. Nothing for one that
+// says nothing about it, such as BUSY. Another connection then asks again.
+[[nodiscard]] std::optional<IndexReport> ReadIndexRefusal(std::string_view reply);
 
 // A member could not build the index, so the group does not get it.
 class IndexBuildFailedError : public std::runtime_error {
@@ -105,16 +109,19 @@ class ReplicationIndexes {
     void LoseLeadership() noexcept;
 
     // An offer of the leader to this member, which begins the build or says how
-    // it goes on. Does not wait for a table or a disk. Throws std::runtime_error
-    // for an offer that is none.
+    // it goes on. Does not wait for a table or a disk. Throws
+    // std::invalid_argument for an offer that is none.
     [[nodiscard]] IndexReport Answer(const IndexOffer& offer);
-    // This member applied entries or installed a directory. `term` is that of
-    // the last entry, or 0 while a change of a table still runs. Once a member
-    // applied the start of a term, no earlier leader can publish an index.
-    void Applied(std::uint64_t term);
-    // Ends the builds that the leader did not ask for during the idle time.
-    // Returns when to look again, if one is left.
-    std::optional<Clock::time_point> Expire();
+    // This member applied the log through `index` or installed a directory.
+    // `term` is that of the last entry, or 0 while a change of a table still
+    // runs. Once a member applied the start of a term, no earlier leader can
+    // publish an index.
+    void Applied(std::uint64_t index, std::uint64_t term);
+    // Ends the builds that the leader did not ask for during the idle time. The
+    // log can hold the definition by then, so a build stays until this member has
+    // applied all that its log has now, through `last`. Returns when to look
+    // again, if a build is left that nobody waits for in the log.
+    std::optional<Clock::time_point> Expire(std::uint64_t applied, std::uint64_t last);
     // For a statement of this member as the leader: ends every build that an
     // earlier leader asked for, and waits until its table is free.
     void EndPreparations();

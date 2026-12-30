@@ -775,7 +775,8 @@ WriteGate::Hold ReplicationWrites::EnterExclusive(std::stop_token cancelled) {
     std::stop_source either;
     const std::stop_callback statement(StatementStopToken(), [&] { (void)either.request_stop(); });
     const std::stop_callback other(cancelled, [&] { (void)either.request_stop(); });
-    if (!exclusive_.Enter(either.get_token(), Clock::now() + options_.quorum_timeout)) {
+    const auto deadline = cancelled.stop_possible() ? std::nullopt : std::optional(Clock::now() + options_.quorum_timeout);
+    if (!exclusive_.Enter(either.get_token(), deadline)) {
         CheckStatementCancellation();
         if (cancelled.stop_requested()) return {};
         Refuse("no_quorum");
@@ -826,6 +827,12 @@ void ReplicationWrites::CreateIndex(std::uint64_t session_term,
     ChangeDefinition(session_term, [&] { catalog_.PublishIndex(index, refresh); }, index.build->stop.get_token());
 }
 
+std::optional<Clock::time_point> ReplicationWrites::ExpireIndexBuilds() {
+    // The position first: an entry that comes meanwhile only keeps a build.
+    const auto applied = Applied();
+    return indexes_->Expire(applied, election_->Status().last.index);
+}
+
 IndexReport ReplicationWrites::AnswerIndexOffer(const IndexOffer& offer) {
     auto report = indexes_->Answer(offer);
     // It ends a build that nobody asks for any more.
@@ -839,7 +846,11 @@ void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::
     std::stop_token cancelled) {
     RequireLeader(session_term);
     auto exclusive = EnterExclusive(std::move(cancelled));
-    if (!exclusive) throw TableArgumentError("index_build_cancelled", "another change ended the index build");
+    if (!exclusive) {
+        // The end of the leadership ends the build too.
+        if (ServingTerm() != session_term) Refuse("not_leader");
+        throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
+    }
     Turn turn(*this, session_term);
     {
         const DefinitionScope scope(turn);
@@ -1003,7 +1014,7 @@ void ReplicationWrites::NoteTables() {
         // The change that still runs can wait for a build of an earlier term.
         if (!change_) term = passed_term_;
     }
-    indexes_->Applied(term);
+    indexes_->Applied(Applied(), term);
 }
 
 bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
@@ -1597,7 +1608,7 @@ void ReplicationWrites::RunBackground(std::stop_token stop) {
     while (!stop.stop_requested() && !Failed()) {
         index_offered_ = false;
         lock.unlock();
-        const auto unasked = indexes_->Expire();
+        const auto unasked = ExpireIndexBuilds();
         lock.lock();
         auto idle = copy_ ? copy_used_ + kCopyIdle : Clock::now() + kCopyIdle;
         if (unasked) idle = std::min(idle, *unasked);
@@ -1751,7 +1762,7 @@ class ChangesBegun {
 }  // namespace
 
 void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& log,
-    std::span<const RepairedChunk> repaired) {
+    std::span<const RepairedChunk> repaired, std::stop_token stop) {
     const auto entries = log.entries();
     const auto marker = ReadChangeMarker(catalog.data_dir(), catalog.commit_owner_context_->scope().directory_id, log);
     // A member begins a change only once the group has committed it.
@@ -1799,6 +1810,7 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
     auto prefix = log.applied_prefix();
     auto position = log.applied_position();
     for (auto index = log.applied() + 1U; index <= committed; ++index) {
+        if (stop.stop_requested()) throw StartupStoppedError();
         const auto& entry = entries[EntryOffset(log, index)];
         const Mark mark = [&] { MarkChange(catalog, entry.position, crypto::Sha256Of(entry.payload)); };
         if (IsWriteEntry(entry)) {
@@ -1815,7 +1827,8 @@ void ReplicationWrites::Recover(TableCatalog& catalog, ReplicationDirectoryLog& 
                 for (const auto& table : definition.tables)
                     if (table.action == ChangeTable::Action::kAlter) pass(table.epoch, table.revision);
             } else {
-                (void)ApplyDefinition(catalog, definition, mark);
+                // It can scan a whole table for an index.
+                if (!ApplyDefinition(catalog, definition, mark, stop)) throw StartupStoppedError();
             }
             const auto scope = ScopeOf(definition);
             tables.insert(scope.tables.begin(), scope.tables.end());
