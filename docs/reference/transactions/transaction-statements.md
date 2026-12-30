@@ -27,10 +27,10 @@ SHOW COMMIT $1
 
 ## Notes
 
-A transaction runs GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, [SET and DELETE over an area](../chunks/area-writes.md), [COPY and MOVE](../chunks/copy-area.md), DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION. Reads need READ on the table and writes need WRITE.
+A transaction runs GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, [EXPLAIN](../blocks/explain.md) of a read it can run, SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, [SET and DELETE over an area](../chunks/area-writes.md), [COPY and MOVE](../chunks/copy-area.md), DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION. Reads need READ on the table and writes need WRITE.
 A READ ONLY transaction refuses every SET, DELETE, COPY and MOVE and also runs SCAN CHUNKS without SINCE. Its pages list the chunks populated at the snapshot and report the snapshot's revision as `position`.
 
-The first statement after BEGIN captures a snapshot of the tables the session can read. PING and DESCRIBE count, SHOW CONNECTIONS, CANCEL and KILL CONNECTION do not. Each table has its own revision in the snapshot, and DESCRIBE reports it.
+The first statement after BEGIN captures a snapshot of the tables the session can read. PING, DESCRIBE and EXPLAIN count, SHOW CONNECTIONS, CANCEL and KILL CONNECTION do not. Each table has its own revision in the snapshot, and DESCRIBE reports it.
 A table that was unavailable at that moment returns its error when a statement uses it.
 DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for a running COMMIT on the affected tables. If the catalog change happens first, COMMIT reports `CONFLICT reason=table_changed`.
 

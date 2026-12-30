@@ -591,8 +591,9 @@ void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstA
         standalone.replication_transport_check = {};
         standalone.replication_elections.reset();
         standalone.replication_sync_writes.reset();
-        // A start finishes what a crash left. Then nothing changes before the check,
-        // so a refused directory goes on as a standalone one.
+        // A start finishes what a crash left, and refuses a damaged chunk, because it
+        // reads all of them. It changes nothing else before the check, so a refused
+        // directory stays a standalone one.
         { const TableCatalog recovered(standalone); }
         CheckGroupDirectory(root);
         TableCatalog catalog(std::move(standalone));

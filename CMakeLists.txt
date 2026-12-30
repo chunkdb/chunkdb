@@ -74,6 +74,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/block_checks.cpp
     src/block_filter.cpp
     src/block_selection.cpp
+    src/read_plan.cpp
     src/block_ops.cpp
     src/checked_shared_mutex.cpp
     src/checkpoint.cpp
@@ -1144,6 +1145,11 @@ if(CHUNKDB_BUILD_TESTS)
     target_include_directories(chunkdb_block_selection_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME block_selection COMMAND chunkdb_block_selection_test)
 
+    add_executable(chunkdb_read_plan_test tests/read_plan_tests.cpp)
+    target_link_libraries(chunkdb_read_plan_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_read_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME read_plan COMMAND chunkdb_read_plan_test)
+
     add_executable(
         chunkdb_read_only_intent_replay_test
         tests/read_only_intent_replay_tests.cpp
@@ -1692,6 +1698,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_backup_test
         chunkdb_block_coordinates_test
         chunkdb_block_selection_test
+        chunkdb_read_plan_test
         chunkdb_budget_compare_test
         chunkdb_byte_budgets_test
         chunkdb_cache_eviction_test
@@ -2022,6 +2029,7 @@ if(CHUNKDB_BUILD_TESTS)
         world_ops_regression
         version_clock
         block_selection
+        read_plan
         read_only_intent_replay
         security_regression
         server_integration
