@@ -34,6 +34,7 @@
 
 namespace chunkdb {
 
+class ServerByteBudget;
 class WalArchiver;
 
 struct StoreManifest;
@@ -58,6 +59,9 @@ class UserRegistry;
 class DecidedUsersChange;
 struct Users;
 struct RangeRecords;
+struct RangeEntry;
+struct FollowedRanges;
+class RangeRoutes;
 struct TablePart;
 class RangeStore;
 struct HeldTables;
@@ -262,6 +266,8 @@ struct TableInfo {
     std::optional<TableIndexDefinition> building_index{};
     std::uint64_t index_chunks_done = 0U;
     std::uint64_t index_chunks_total = 0U;
+    // Of a part of a sharded table.
+    std::shared_ptr<const TablePart> part{};
 };
 
 struct CatalogTableStatus {
@@ -383,6 +389,9 @@ class Table : public std::enable_shared_from_this<Table> {
     Table& operator=(const Table&) = delete;
 
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
+    // The name in statements and replies. Every part of a sharded table has the
+    // name of its table.
+    [[nodiscard]] const std::string& table_name() const noexcept { return table_name_; }
     [[nodiscard]] const StoreId& store_id() const noexcept { return store_id_; }
     // A follower table (docs/design/REPLICATION_APPLY.md), fixed when the
     // table opens: APPLY alone changes its data, schema, tombstones and slots.
@@ -396,6 +405,9 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] const TablePart* part() const noexcept { return part_.get(); }
     // Changes when the table's columns change.
     [[nodiscard]] Geometry geometry() const;
+    // Its axes and the size of its chunks, which never change. The bits of a block
+    // do.
+    [[nodiscard]] const GeometryConfig& shape() const noexcept { return shape_; }
     [[nodiscard]] TableInfo Info(bool include_build = false) const;
     // Waits while the table is being reopened. std::nullopt once it was
     // dropped: a table of the same name created later is another table.
@@ -543,12 +555,12 @@ class Table : public std::enable_shared_from_this<Table> {
     // `cancelled`. Without that token the stop of the statement throws. Throws
     // TableNotFoundError if a table is gone. All tables are open again then.
     //
-    // `check` reads the content of one of them, which can take long. It runs while
-    // that table takes no statement and the others still serve. An entry of the log
-    // can change the table meanwhile, and then it runs once more on the closed
-    // tables. Its exception opens all of them.
+    // `check` reads the content of some of them, which can take long. It runs while
+    // those take no statement and the others still serve. An entry of the log can
+    // change one meanwhile, and then it runs once more on that one when all are
+    // closed. Its exception opens all of them.
     struct ContentCheck {
-        std::size_t table = 0U;
+        std::vector<std::size_t> tables{};
         std::function<void(ChunkStore& store)> run{};
     };
     [[nodiscard]] static std::vector<std::shared_ptr<ChunkStore>> BeginExclusiveAll(
@@ -633,6 +645,8 @@ class Table : public std::enable_shared_from_this<Table> {
     FileStats file_stats_{};
     const std::optional<TableLineage> lineage_;
     const std::shared_ptr<const TablePart> part_;
+    const std::string table_name_;
+    const GeometryConfig shape_;
     const bool follower_;
     const std::size_t feed_buffer_bytes_;
     std::atomic<std::size_t> effective_feed_buffer_bytes_;
@@ -811,8 +825,16 @@ class TableCatalog {
     // The users and the migration of an entry that has no table to change any more.
     void ApplyReplicatedRecords(const ChangeEntry& entry);
     void ApplyReplicatedNames(const ChangeEntry& entry);
-    // Every migration but a DROP TABLE (table_catalog_group_migrations.cpp).
-    void ApplyReplicatedMigration(const ChangeEntry& entry);
+    // Every migration but a DROP TABLE, and a change of all parts of a sharded table
+    // (table_catalog_group_migrations.cpp). False if `stop` ended the scan for a new index,
+    // and then everything is as before.
+    [[nodiscard]] bool ApplyReplicatedUnit(const ChangeEntry& entry, const std::stop_token& stop = {});
+    // Makes a ready build a finished index of the closed store, in its files. The table
+    // has no definition for it yet, so a restart or DiscardIndex removes it. A table that
+    // opens with the definition finds it.
+    static void FinishIndexFiles(ChunkStore& store, TableIndexBuild& build);
+    // The table opened with the index of its build. Under its DDL mutex.
+    static void EndPublishedBuild(Table& table, const std::shared_ptr<TableIndexBuild>& build);
     // The change of one slot on every member (table_catalog_slots.cpp). The
     // caller holds the DDL mutex. `admit` is the last check of the leader, on the
     // closed table.
@@ -828,6 +850,7 @@ class TableCatalog {
     // and the rights on a table that goes (table_catalog_ranges.cpp). On the
     // leader the entry is a plan. Then the version floor and the users join it.
     void MakePartsChange(ChangeEntry entry, std::shared_ptr<const RangeRecords> made = {});
+    [[nodiscard]] std::uint64_t PublishedRoutes() const noexcept;
     // Throws FeatureAdmissionError unless the directory has range_parts.
     void RequireRangeParts() const;
     // The tables that this member serves, parts and others.
@@ -892,14 +915,21 @@ class TableCatalog {
     [[nodiscard]] std::shared_ptr<Table> Find(std::string_view name) const;
     // The serving table whose epoch (store id) is `epoch`, or null.
     [[nodiscard]] std::shared_ptr<Table> FindByEpoch(const StoreId& epoch) const;
+    // A part of a sharded table that this member has, or null. Each of them has the
+    // same columns, options and chunk size. A range that ended can keep a part of
+    // an earlier table with this name, so its parts do not count.
+    [[nodiscard]] std::shared_ptr<Table> FindPart(const std::string& table) const;
+    // The part of a range, or null.
+    [[nodiscard]] std::shared_ptr<Table> FindPart(const std::string& table, std::uint64_t range) const;
     // Captures one common directory boundary before the first transaction
-    // statement. Callers hold no table lease. A table without a certified
+    // statement. That is every table that is not sharded, or with `range` the
+    // parts of this range alone, by the names of their tables. Callers hold no table lease. A table without a certified
     // snapshot contributes its captured error for later authorized use.
     // An optional callback filters names and reserves their credit before
     // any snapshot is registered. It runs under the shared directory mutex.
     [[nodiscard]] std::vector<CatalogTxnSnapshot> CaptureTxnSnapshots(
         std::chrono::milliseconds max_duration, std::stop_token cancelled = {},
-        const std::function<bool(const std::string&)>& reserve_entry = {});
+        const std::function<bool(const std::string&)>& reserve_entry = {}, std::optional<std::uint64_t> range = std::nullopt);
     // Admits a statement on its original table. The participant owns the
     // table for the lifetime of the returned lease.
     [[nodiscard]] Table::Lease AcquireTxnTable(const CatalogTxnParticipant& participant,
@@ -912,7 +942,8 @@ class TableCatalog {
         std::chrono::milliseconds max_duration, std::stop_token cancelled = {});
     // Sorted by name.
     [[nodiscard]] std::vector<TableInfo> List() const;
-    // Capture the requested name-to-table mapping and fences under one lock.
+    // Capture the requested name-to-table mapping and fences under one lock. Parts
+    // of sharded tables are not among them.
     [[nodiscard]] std::vector<CatalogTableView> CatalogTables(std::span<const std::string> names, bool all) const;
     [[nodiscard]] std::size_t TableCount() const;
     // Local role summary for HELLO, without inspecting individual stores.
@@ -938,18 +969,34 @@ class TableCatalog {
     // The records name a new part only once Find returns it, and a part that goes
     // stays there until they no longer do.
     [[nodiscard]] std::shared_ptr<const RangeRecords> Ranges() const;
+    // The same as statements use it, and a number that changes with it. The number
+    // is 0 without a sharded table, and then there are no routes.
+    [[nodiscard]] std::uint64_t RoutesVersion() const noexcept { return ranges_ ? PublishedRoutes() : 0U; }
+    [[nodiscard]] std::shared_ptr<const RangeRoutes> Routes() const;
     // Changes the records together with the parts that come and go with them, as
     // one entry of the log. Runs inside ChangeDirectory on the leader. `step`
-    // returns the next records, or nothing if there is nothing to do, and must
-    // not wait. `define` gives the geometry, the columns, the options and the
-    // indexes of a new part. For a range that is imported this is the manifest of
-    // the part that it is a copy of, with its epoch. The new epoch, the range and
-    // the features are set here. The rights on a table that goes go with it.
-    // False without a change. Throws TableArgumentError with range_busy if the
-    // records changed meanwhile, and what `step` throws.
+    // returns the next records, or nothing if there is nothing to do. It holds no
+    // lock. A new part gets the definition of its table in these records. `source`
+    // gives the epoch of the part that a new part of an imported range is a copy of.
+    // The rights on a table that goes go with it. False without a change. Throws
+    // TableArgumentError with range_busy if the records changed meanwhile, and what
+    // `step` throws.
+    //
+    // With `migration` the entry also has its record. It is then false if the ledger
+    // has the record already, and without a change the entry has the record alone.
     using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
-    using PartDefinition = std::function<StoreManifest(const std::string& table, RangeId range)>;
-    [[nodiscard]] bool ChangeParts(const RangeStep& step, const PartDefinition& define);
+    using PartSource = std::function<StoreId(const std::string& table, RangeId range)>;
+    [[nodiscard]] bool ChangeParts(const RangeStep& step, const PartSource& source = {},
+        const MigrationRequest* migration = nullptr);
+    // A statement on sharded tables or a migration of them, inside ChangeDirectory on
+    // the leader (table_catalog_definitions.cpp). It changes the definition in the
+    // range records and, in the same entry, every part that this group has. False if
+    // nothing changed. Throws RangeRefusedError or TableArgumentError with the reasons of
+    // docs/reference/tables/range-statements.md.
+    bool ChangeSharded(const MigrationRequest& change, UserRegistry* users = nullptr);
+    // CREATE INDEX on a sharded table. It enters the changes of the log by itself, after
+    // every member has built the index in each of its parts.
+    void CreateShardedIndex(const MigrationRequest& change, std::uint64_t leader_term);
     // CREATE SLOT and DROP SLOT on this very table, also when it has another name
     // by then (table_catalog_slots.cpp). In a group they run inside
     // ChangeDirectory. The arguments are those of Table::CreateFeedSlot.
@@ -1034,12 +1081,15 @@ class TableCatalog {
     [[nodiscard]] PreparedIndex PrepareIndex(std::string_view table, std::string name, std::string_view column,
         bool if_not_exists, const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U,
         const IndexCaptured& captured = {});
-    // The same for a definition with an ID, which another member chose.
+    // The same for a definition with an ID, which another member chose. The builds of the
+    // parts of a sharded table share a budget for what they capture.
     [[nodiscard]] PreparedIndex PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
-        const IndexCaptured& captured = {});
+        const IndexCaptured& captured = {}, std::shared_ptr<ServerByteBudget> capture_budget = {});
     // Closes the table for the cut and adds the definition. In a replication
     // group this is a change of the log. After an exception the build is gone.
     void PublishIndex(const PreparedIndex& index, const std::function<void(bool)>& refresh = {});
+    // Throws the reason why a build is not ready to be published, if it is not.
+    void RequireReadyBuild(const PreparedIndex& index) const;
     // Ends a build without an index, also while another thread still scans for
     // it. Nothing happens if it is over, or if a replicated change took it.
     void DiscardIndex(const PreparedIndex& index);
@@ -1254,6 +1304,21 @@ class TableCatalog {
     // applied under one migration decision, or none is. In a replication group
     // also for one step, except DROP TABLE.
     [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
+    // The parts of ChangeSharded. Whether the request has a sharded table; one that has
+    // others too is refused.
+    [[nodiscard]] bool ChangesSharded(const MigrationRequest& request) const;
+    bool CreateSharded(const MigrationRequest& request);
+    bool DropSharded(const MigrationRequest& request);
+    // `builds` are the ready ones of a new index, one for each part.
+    bool ChangeDefinitions(const MigrationRequest& request, UserRegistry* users, std::span<const PreparedIndex> builds = {});
+    // Ends the builds of an index of the table, of this name or of any, and waits for
+    // the end of their statement. Whether there was one.
+    bool EndShardedBuilds(const RangeRecords& records, const std::string& table, const std::string* index) const;
+    // Throws RangeRefusedError for a group that owns no ranges, such as a restored one.
+    void RequireOwnRanges(const RangeRecords& records) const;
+    // The records after the definition entry that this thread makes, or later ones that
+    // a restart finds.
+    [[nodiscard]] FollowedRanges RangesAfter(const RangeEntry& entry) const;
     struct MigrationMember;
     struct PreparedUnit;
     // Publishes a prepared unit and returns its tables to service together.
@@ -1266,20 +1331,25 @@ class TableCatalog {
     // The parts of MIGRATE in a replication group
     // (table_catalog_group_migrations.cpp). The entry of the log is the journal.
     //
+    // The next record of the ledger, or nothing if the ledger has the migration. On
+    // the leader, where no other definition changes meanwhile.
+    [[nodiscard]] std::optional<ChangeMigration> PlanReplicatedRecord(const MigrationRequest& request) const;
     // MIGRATE with DROP TABLE alone. The caller holds shared topology admission.
     [[nodiscard]] bool MigrateReplicatedDrop(const MigrationRequest& request);
     // Closes the tables of a unit together, under their DDL mutexes. `check` first
     // reads the content of `checked`, as in Table::BeginExclusiveAll. False after
     // `cancelled`.
     [[nodiscard]] bool CloseReplicatedUnit(std::map<std::string, MigrationMember>& members, std::stop_token cancelled = {},
-        const std::string& checked = {}, const std::function<void(ChunkStore&)>& check = {});
+        std::span<const std::string> checked = {}, const std::function<void(ChunkStore&)>& check = {});
     // Adds what the steps changed to the entry. A table that stays as it was
     // serves again, because the wait for the group does not concern it.
     void AddMemberChanges(PreparedUnit& unit, ChangeEntry* entry);
     // Decides the entry, or takes it as decided, makes its parts in the files and
     // opens the tables. `decided` tells whether a failure came after the decision.
     // Needs operations_mutex_.
-    void PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, DecidedUsersChange* users, bool& decided);
+    // `step` makes the records of an entry that changes sharded tables.
+    void PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, DecidedUsersChange* users, bool& decided,
+        const RangeStep& step = {});
     void MakeReplicatedParts(const PreparedUnit& unit, const ChangeEntry& entry, DecidedUsersChange* users);
     // Waits for the table's commands, writes its batched writes to their WALs,
     // replaces its manifest with `change` applied (atomically, synced) and
@@ -1299,7 +1369,7 @@ class TableCatalog {
     // caller holds both locks. They are free again when the scan starts.
     [[nodiscard]] PreparedIndex BuildIndex(const std::shared_ptr<Table>& table, TableIndexDefinition definition,
         std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl,
-        std::stop_token stop = {}, const IndexCaptured& captured = {});
+        std::stop_token stop = {}, const IndexCaptured& captured = {}, std::shared_ptr<ServerByteBudget> capture_budget = {});
     // The ready build of a definition that the replication log publishes: one
     // that this member prepared, or a new one. Nothing if the index cannot have
     // its directory while the table is open, or after `stop`.

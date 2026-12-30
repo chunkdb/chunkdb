@@ -1,4 +1,4 @@
-// AGGREGATE (docs/reference/aggregate/aggregate.md): COUNT(*), SUM, MIN, MAX and AVG
+// AGGREGATE (docs/reference/aggregate/aggregate.md): COUNT, SUM, MIN, MAX and AVG
 // over the present blocks of a chunk, area or ball, with BY CHUNK, NULL and
 // float rules, exact integer sums, bounds and transaction snapshots.
 
@@ -127,6 +127,29 @@ void IntegersAndNulls() {
     // A sum within int64 stays an integer.
     Same(f.Run("AGGREGATE CHUNK 1 0 FROM t SUM(big), SUM(neg)"), Map({{"sum(big)", "(18446744073709551615\r\n"},
         {"sum(neg)", Int(-1)}}));
+}
+
+// COUNT(column) counts the blocks where the column is not NULL, of any type.
+void CountsOfColumns() {
+    Fixture f;
+    CreateIntegers(f);
+    f.Ok("SET BLOCK 1 1 IN t v = 9, name = 'a', flag = false");
+    f.Ok("SET BLOCK 0 1 IN t v = 8, name = ''");
+    const std::string all = "AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(*), COUNT(v), COUNT(s), COUNT(f), COUNT(name), COUNT(flag)";
+    Same(f.Run(all), Map({{"count(*)", UInt(5U)}, {"count(v)", UInt(5U)}, {"count(s)", UInt(2U)}, {"count(f)", UInt(0U)},
+        {"count(name)", UInt(2U)}, {"count(flag)", UInt(1U)}}));
+    // A block that the condition leaves out does not count, whatever it holds.
+    Same(f.Run(all + " WHERE v > 8"), Map({{"count(*)", UInt(1U)}, {"count(v)", UInt(1U)}, {"count(s)", UInt(0U)},
+        {"count(f)", UInt(0U)}, {"count(name)", UInt(1U)}, {"count(flag)", UInt(1U)}}));
+    Same(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(name), COUNT(s) BY CHUNK"),
+        Rows({{Int(0), Int(0), UInt(2U), UInt(1U)}, {Int(1), Int(0), UInt(0U), UInt(1U)}}));
+    // A transaction counts its own writes.
+    f.Ok("BEGIN");
+    f.Ok("SET BLOCK 2 0 IN t name = 'b'");
+    Same(f.Run("AGGREGATE AREA 0 0 TO 1 0 FROM t COUNT(name)"), Map({{"count(name)", UInt(3U)}}));
+    f.Ok("ROLLBACK");
+    Error(f.Run("AGGREGATE CHUNK 0 0 FROM t COUNT(missing)"), "INVALID_ARGUMENT", "no column missing");
+    Error(f.Run("AGGREGATE CHUNK 0 0 FROM t COUNT(tag)"), "INVALID_ARGUMENT", "no column tag");
 }
 
 // f32 and f64 sum in f64; MIN and MAX order NaN above every value.
@@ -555,6 +578,7 @@ void WhereCancellation() {
 
 int main() {
     IntegersAndNulls();
+    CountsOfColumns();
     Floats();
     ByChunk();
     Refusals();

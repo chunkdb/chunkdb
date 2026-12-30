@@ -32,7 +32,7 @@ constexpr std::size_t kMaxTextBytes = 255U;
 constexpr std::size_t kMaxEndpoints = 64U;
 constexpr std::size_t kMaxLength16 = 65535U;
 
-enum class Record : std::uint16_t { kCluster = 1U, kGroup = 2U, kMap = 3U, kTable = 4U, kChange = 5U, kRange = 6U };
+enum class Record : std::uint16_t { kCluster = 1U, kGroup = 2U, kMap = 3U, kTable = 4U, kChange = 5U, kRange = 6U, kDropped = 7U, kUnknown = 8U };
 enum class EntrySection : std::uint16_t { kDigests = 1U, kRecords = 2U };
 enum class ImportSection : std::uint16_t { kHeader = 1U, kChunks = 2U, kEnd = 3U };
 
@@ -482,16 +482,59 @@ LocalRange TakeRange(Reader& input) {
     return range;
 }
 
+// The digest of the records has a definition by its own digest, or each step of a
+// split would read every definition again.
+Bytes TableBody(const TableRecord& table, bool complete) {
+    Bytes out;
+    PutText(out, table.map);
+    Put(out, table.id);
+    WriteLe64(out, table.version);
+    Put(out, table.previous);
+    Put(out, table.change);
+    Put(out, table.created);
+    if (!complete) {
+        Put(out, table.definition.digest());
+    } else {
+        for (const auto* const image : {&table.definition.manifest_bytes(), &table.definition.slot_bytes()}) {
+            WriteLe32(out, static_cast<std::uint32_t>(image->size()));
+            out.insert(out.end(), image->begin(), image->end());
+        }
+    }
+    PutExtensions(out, table.extensions);
+    return out;
+}
+
+TableRecord TakeTable(Reader& input) {
+    TableRecord table;
+    table.map = input.Text();
+    table.id = input.Id();
+    table.version = input.U64();
+    table.previous = input.Id();
+    input.Read(table.change);
+    input.Read(table.created);
+    const auto manifest = input.Take(input.U32());
+    const auto slots = input.Take(input.U32());
+    table.definition = SharedDefinition::Decode(table.id, manifest, slots);
+    table.extensions = TakeExtensions(input);
+    return table;
+}
+
 bool IsKnown(std::uint16_t type) noexcept {
-    return type >= static_cast<std::uint16_t>(Record::kCluster) && type <= static_cast<std::uint16_t>(Record::kRange);
+    return type >= static_cast<std::uint16_t>(Record::kCluster) && type <= static_cast<std::uint16_t>(Record::kUnknown);
+}
+
+// The oldest ID makes room.
+void Push(std::vector<StoreId>& ids, const StoreId& id, std::size_t limit) {
+    if (ids.size() >= limit) ids.erase(ids.begin());
+    ids.push_back(id);
 }
 
 bool Precedes(const RangeRecordImage& first, const RangeRecordImage& second) {
     return std::tie(first.type, first.key) < std::tie(second.type, second.key);
 }
 
-// Every record in the order of the file.
-std::vector<RangeRecordImage> Images(const RangeRecords& records) {
+// Every record in the order of the file. The file and an entry have complete tables.
+std::vector<RangeRecordImage> Images(const RangeRecords& records, bool complete) {
     std::vector<RangeRecordImage> images;
     const auto add = [&](Record type, Bytes key, Bytes body) {
         images.push_back({static_cast<std::uint16_t>(type), true, std::move(key), std::move(body)});
@@ -499,14 +542,17 @@ std::vector<RangeRecordImage> Images(const RangeRecords& records) {
     if (records.cluster) add(Record::kCluster, {}, ClusterBody(*records.cluster));
     for (const auto& [id, group] : records.groups) add(Record::kGroup, {id.begin(), id.end()}, GroupBody(group));
     for (const auto& [name, map] : records.maps) add(Record::kMap, TextKey(name), MapBody(map));
-    for (const auto& [name, table] : records.tables) {
-        Bytes body;
-        PutText(body, table.map);
-        PutExtensions(body, table.extensions);
-        add(Record::kTable, TextKey(name), std::move(body));
-    }
+    for (const auto& [name, table] : records.tables) add(Record::kTable, TextKey(name), TableBody(table, complete));
     for (const auto& [id, plan] : records.changes) add(Record::kChange, NumberKey(id), PlanBody(plan));
     for (const auto& [id, range] : records.ranges) add(Record::kRange, NumberKey(id), RangeBody(range));
+    const auto add_ids = [&](Record type, const std::vector<StoreId>& ids) {
+        if (ids.empty()) return;
+        Bytes body;
+        for (const auto& id : ids) Put(body, id);
+        add(type, {}, std::move(body));
+    };
+    add_ids(Record::kDropped, records.dropped_tables);
+    add_ids(Record::kUnknown, records.unknown_tables);
     for (const auto& [key, body] : records.unknown) images.push_back({key.first, false, key.second, body});
     std::ranges::sort(images, Precedes);
     return images;
@@ -535,6 +581,8 @@ void CheckImage(const RangeRecordImage& image) {
     const std::string name(image.key.begin(), image.key.end());
     switch (static_cast<Record>(image.type)) {
         case Record::kCluster:
+        case Record::kDropped:
+        case Record::kUnknown:
             if (!image.key.empty()) Damaged("invalid key");
             return;
         case Record::kGroup:
@@ -582,14 +630,8 @@ void Store(RangeRecords& records, const RangeRecordImage& image) {
             else Erase(records.maps, name);
             return;
         case Record::kTable:
-            if (body) {
-                TableRecord table;
-                table.map = body->Text();
-                table.extensions = TakeExtensions(*body);
-                records.tables.insert_or_assign(name, std::move(table));
-            } else {
-                Erase(records.tables, name);
-            }
+            if (body) records.tables.insert_or_assign(name, TakeTable(*body));
+            else Erase(records.tables, name);
             return;
         case Record::kChange: {
             const auto id = TakeNumberKey(image.key);
@@ -601,6 +643,15 @@ void Store(RangeRecords& records, const RangeRecordImage& image) {
             const auto id = TakeNumberKey(image.key);
             if (body) records.ranges.insert_or_assign(id, TakeRange(*body));
             else Erase(records.ranges, id);
+            return;
+        }
+        case Record::kDropped:
+        case Record::kUnknown: {
+            auto& ids = static_cast<Record>(image.type) == Record::kDropped ? records.dropped_tables : records.unknown_tables;
+            ids.clear();
+            if (!body) return;
+            while (body->left() != 0U) ids.push_back(body->Id());
+            if (ids.empty()) Damaged("an empty list of dropped tables");
             return;
         }
     }
@@ -693,6 +744,29 @@ Bytes Header(const std::array<std::uint8_t, 4>& magic) {
 
 }  // namespace
 
+StoreId DefinitionKey(const TableRecord& table) {
+    Bytes bytes;
+    WriteLe64(bytes, table.version);
+    Put(bytes, table.definition.digest());
+    const auto digest = crypto::Sha256Of(bytes);
+    StoreId key{};
+    std::copy_n(digest.begin(), key.size(), key.begin());
+    return key;
+}
+
+bool WasDropped(const RangeRecords& records, const StoreId& table) {
+    const auto has = [&](const std::vector<StoreId>& ids) { return std::ranges::find(ids, table) != ids.end(); };
+    return has(records.dropped_tables) || has(records.unknown_tables);
+}
+
+void NoteDroppedTable(RangeRecords& records, const StoreId& table) {
+    if (!WasDropped(records, table)) Push(records.dropped_tables, table, kMaxDroppedTables);
+}
+
+void NoteUnknownTable(RangeRecords& records, const StoreId& table) {
+    if (!WasDropped(records, table)) Push(records.unknown_tables, table, kMaxUnknownTables);
+}
+
 void CheckRangeRecords(const RangeRecords& records) {
     if (!records.cluster) {
         if (records != RangeRecords{}) Refuse("records without a cluster");
@@ -718,13 +792,25 @@ void CheckRangeRecords(const RangeRecords& records) {
     CheckMaps(records);
 
     std::map<std::string_view, std::size_t> tables;
+    std::set<StoreId> ids;
     for (const auto& [name, table] : records.tables) {
         CheckTableName(name);
         CheckMapName(table.map);
+        if (table.id == StoreId{} || !ids.insert(table.id).second) Refuse("invalid or repeated table ID");
+        if (table.version == 0U) Refuse("a table has the definition 0");
+        if ((table.version == 1U) != (table.previous == StoreId{})) Refuse("only the first definition follows no other one");
+        if (!table.definition || table.definition.manifest().store_id != table.id) Refuse("a table without its definition");
         CheckExtensions(table.extensions);
         if (map_group && !records.maps.contains(table.map)) Refuse("a table is in an unknown map");
         if (++tables[table.map] > kMaxMapTables) Refuse("a map has more than 64 tables");
     }
+
+    if (records.dropped_tables.size() > kMaxDroppedTables) Refuse("more than 1024 dropped tables");
+    if (records.unknown_tables.size() > kMaxUnknownTables) Refuse("more than 128 unknown tables");
+    // A dropped ID never names a table again, so this set takes no ID twice.
+    for (const auto* const list : {&records.dropped_tables, &records.unknown_tables})
+        for (const auto& id : *list)
+            if (id == StoreId{} || !ids.insert(id).second) Refuse("invalid or repeated ID of a dropped table");
 
     if (records.ranges.size() > kMaxLocalRanges) Refuse("a group has more than 16384 ranges");
     std::vector<const LocalRange*> owned;
@@ -749,7 +835,12 @@ void CheckRangeRecords(const RangeRecords& records) {
 
 crypto::Sha256Digest RangeRecordsDigest(const RangeRecords& records) {
     CheckRangeRecords(records);
-    const auto bytes = EncodeImages(Images(records));
+    const auto bytes = EncodeImages(Images(records, /*complete=*/false));
+    // Records with a digest fit the file.
+    auto complete = bytes.size();
+    for (const auto& [_, table] : records.tables)
+        complete += 8U + table.definition.manifest_bytes().size() + table.definition.slot_bytes().size();
+    if (complete > kMaxRangeRecordsBytes) Refuse("the records are too large");
     return crypto::Sha256Of(bytes);
 }
 
@@ -760,7 +851,7 @@ std::vector<std::uint8_t> EncodeRangeFile(const RangeFile& file) {
     Put(out, file.directory);
     WriteLe64(out, file.applied.term);
     WriteLe64(out, file.applied.index);
-    const auto records = EncodeImages(Images(file.records));
+    const auto records = EncodeImages(Images(file.records, /*complete=*/true));
     out.insert(out.end(), records.begin(), records.end());
     WriteLe32(out, Crc32(out));
     return out;
@@ -794,8 +885,8 @@ RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after,
     RangeEntry entry;
     entry.before = known != nullptr ? *known : RangeRecordsDigest(before);
     entry.after = RangeRecordsDigest(after);
-    const auto old_images = Images(before);
-    auto new_images = Images(after);
+    const auto old_images = Images(before, /*complete=*/false);
+    auto new_images = Images(after, /*complete=*/false);
     auto old_image = old_images.begin();
     const auto remove = [&] {
         entry.records.push_back({old_image->type, old_image->required, old_image->key, std::nullopt});
@@ -808,6 +899,8 @@ RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after,
             ++old_image;
             if (same) continue;
         }
+        if (image.type == static_cast<std::uint16_t>(Record::kTable))
+            image.body = TableBody(after.tables.at(std::string(image.key.begin(), image.key.end())), /*complete=*/true);
         entry.records.push_back(std::move(image));
     }
     while (old_image != old_images.end()) remove();
@@ -879,12 +972,28 @@ bool ChangesTables(const RangeEntry& entry) noexcept {
         [](const RangeRecordImage& image) { return image.type == static_cast<std::uint16_t>(Record::kTable); });
 }
 
+std::vector<std::string> ChangedTables(const RangeEntry& entry) {
+    std::vector<std::string> names;
+    for (const auto& image : entry.records)
+        if (image.type == static_cast<std::uint16_t>(Record::kTable)) names.emplace_back(image.key.begin(), image.key.end());
+    return names;
+}
+
 std::vector<std::string> RemovedTables(const RangeEntry& entry) {
     std::vector<std::string> names;
     for (const auto& image : entry.records)
         if (image.type == static_cast<std::uint16_t>(Record::kTable) && !image.body)
             names.emplace_back(image.key.begin(), image.key.end());
     return names;
+}
+
+std::optional<TableRecord> TableAfter(const RangeEntry& entry, const std::string& table) {
+    for (const auto& image : entry.records) {
+        if (image.type != static_cast<std::uint16_t>(Record::kTable) || !image.body || !std::ranges::equal(image.key, table)) continue;
+        Reader body(*image.body);
+        return TakeTable(body);
+    }
+    return std::nullopt;
 }
 
 std::vector<std::uint8_t> EncodeRangeImportEntry(const RangeImportEntry& entry) {

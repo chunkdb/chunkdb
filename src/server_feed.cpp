@@ -866,7 +866,7 @@ void FeedIo::Read(Watch& watch) {
                 }
                 if (const auto* replace = std::get_if<cql::Watch>(&parsed.statement); replace && !replace->catalog && replace->table.empty()) {
                     if (!Permitted(watch)) return;
-                    auto reply = std::make_shared<const std::string>(CommandEngine::ReplaceWatchAreas(connection.session, replace->areas));
+                    auto reply = std::make_shared<const std::string>(server_.engine_->ReplaceWatchAreas(connection.session, replace->areas));
                     if (reply->front() == '%' && (!watch.merge.empty() || watch.held)) {
                         watch.area_reply = std::move(reply);
                         return;

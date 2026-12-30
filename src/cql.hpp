@@ -273,9 +273,11 @@ struct GetBlockValues {
     std::optional<std::uint64_t> limit{};
     std::optional<std::string> after{};
     bool allow_scan = false;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 
-// One function of AGGREGATE; `column` is empty for COUNT(*).
+// One function of AGGREGATE; `column` is empty for COUNT(*) only.
 struct AggregateFunction {
     enum class Kind : std::uint8_t { kCount, kSum, kMin, kMax, kAvg };
     Kind kind = Kind::kCount;
@@ -343,6 +345,10 @@ struct CreateTable {
     std::vector<ColumnDefinition> chunk_columns;
     // CHECK clauses after the columns.
     std::vector<CheckDefinition> checks{};
+    // IN MAP m: a sharded table with a part in each range of the map.
+    std::optional<std::string> map{};
+    // ID '...' after the map: the same for this table in every group.
+    std::optional<StoreId> id{};
 };
 struct AddColumn {
     ColumnDefinition column;
@@ -389,8 +395,11 @@ struct DropCheck {
     std::string name;
     bool if_exists = false;
 };
+// AT DEFINITION '...' after the name of a sharded table: the key of the definition that
+// the statement changes (DefinitionKey), in this struct and those below.
 struct AlterTable {
     std::string table;
+    std::optional<StoreId> at_definition{};
     std::variant<AddColumn, DropColumn, RenameColumn, AlterColumnType, SetOption, AlterColumnAttribute, RenameTable,
         AddCheck, DropCheck>
         change;
@@ -401,16 +410,20 @@ struct CreateIndex {
     std::string column{};
     bool if_not_exists = false;
     std::uint32_t prefix = 0U;
+    std::optional<StoreId> at_definition{};
 };
 struct DropIndex {
     std::string table{};
     std::string name{};
     bool if_exists = false;
+    std::optional<StoreId> at_definition{};
 };
 
 struct DropTable {
     std::string table;
     bool if_exists = false;
+    // ID '...': only the sharded table with this ID.
+    std::optional<StoreId> id{};
 };
 struct ShowTables {};
 // Runs the recovery a restart runs, for one fenced table.
@@ -431,12 +444,14 @@ struct CreateSlot {
     std::optional<std::uint32_t> partitions{};
     std::vector<std::string> channels{};
     std::optional<StoreId> if_epoch{};
+    std::optional<StoreId> at_definition{};
 };
 struct DropSlot {
     std::string name;
     std::string table;
     bool if_exists = false;
     std::optional<StoreId> if_epoch{};
+    std::optional<StoreId> at_definition{};
 };
 struct ShowSlots {
     std::optional<std::string> table;
@@ -445,6 +460,8 @@ struct ShowSlots {
 };
 struct Describe {
     std::string table;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 struct FlushWal {};
 struct Backup {
@@ -567,6 +584,8 @@ struct Watch {
     bool replication = false;
     std::vector<std::string> channels{};
     std::optional<std::string> member{};
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 struct Unwatch {};
 struct Ack {
@@ -651,6 +670,8 @@ struct ScanChunks {
     ChunkAreaSelector area{};
     // BLOCKS a TO b: clip the blocks in each intersecting chunk.
     std::optional<ScanBlockRange> blocks{};
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 
 struct PromoteTable {
@@ -666,8 +687,14 @@ struct ShowMigrations {};
 struct CompactTombstones {
     std::string table;
     std::uint64_t before = 0U;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
-struct ShowTableStats { std::string table; };
+struct ShowTableStats {
+    std::string table;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
+};
 // APPLY $1: one WATCH t REPLICATION push (docs/design/REPLICATION_APPLY.md).
 struct Apply {
     enum class Kind { kTable, kCatalog, kGroup };
@@ -679,6 +706,8 @@ struct Apply {
 struct CheckTable {
     std::string table;
     std::optional<ChunkAreaSelector> area;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 
 using Statement = std::variant<
@@ -772,7 +801,7 @@ struct Parsed {
 [[nodiscard]] std::vector<Statement> ParseMigrationSteps(std::string_view text,
                                                          std::vector<std::string>* step_texts = nullptr);
 // How AGGREGATE names `function` in its reply and errors: `count(*)`,
-// `sum(a)`, `min(a)`, `max(a)` or `avg(a)`.
+// `count(a)`, `sum(a)`, `min(a)`, `max(a)` or `avg(a)`.
 [[nodiscard]] std::string AggregateFunctionName(const AggregateFunction& function);
 // The USER field of a member of the server's replication group. The dot keeps it
 // apart from every user, whose name is one word.

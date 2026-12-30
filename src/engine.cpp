@@ -26,6 +26,7 @@
 #include "chunkdb/server_defaults.hpp"
 #include "cql.hpp"
 #include "cql_lexer.hpp"
+#include "range_route.hpp"
 #include "feature_flags.hpp"
 #include "store_manifest.hpp"
 #include "scram.hpp"
@@ -1406,6 +1407,11 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
     if (const auto* failed = dynamic_cast<const CheckFailedError*>(&error); failed != nullptr) {
         return Protocol::Error("CHECK_FAILED", error.what(), {{"check", failed->check()}});
     }
+    if (const auto* range = dynamic_cast<const RangeRefusedError*>(&error); range != nullptr) {
+        std::vector<std::pair<std::string_view, std::string_view>> fields{{"reason", range->reason()}};
+        for (const auto& [key, value] : range->fields()) fields.emplace_back(key, value);
+        return Protocol::ErrorWithFields(range->busy() ? "BUSY" : "INVALID_ARGUMENT", error.what(), fields);
+    }
     if (const auto* table = dynamic_cast<const TableArgumentError*>(&error); table != nullptr)
         return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", table->reason()}});
     if (dynamic_cast<const std::invalid_argument*>(&error) != nullptr) {
@@ -1852,56 +1858,84 @@ std::string CommandEngine::RenderMetrics() const {
     // Store counters per table; the cache is shared by them. A table that is
     // not open, such as one an exclusive statement holds or waits for, or one
     // that failed, is left out rather than waited for.
-    std::vector<TableRuntimeStats> tables;
-    std::vector<MetricsRegistry::TableExpiryMetrics> expiry;
+    std::map<std::string, TableRuntimeStats> samples;
+    std::map<std::string, MetricsRegistry::TableExpiryMetrics> expiry_samples;
+    // The state gauges list every table by name, fenced ones out of service too.
+    std::map<std::string, MetricsRegistry::TableState> table_states;
     const auto expiry_now = catalog_->access_mode() == AccessMode::kReadWrite
         ? std::optional<std::uint64_t>(UnixMillisNow()) : std::nullopt;
-    const auto expiry_sample = [](const std::string& name, const Table::ExpiryStatus& status) {
-        return MetricsRegistry::TableExpiryMetrics{.table = name, .lag_ms = status.lag_ms,
-            .expired_blocks = status.expired_blocks, .failed_passes = status.failed_passes};
+    const auto add_expiry = [&](const std::string& name, const Table::ExpiryStatus& status) {
+        auto& sum = expiry_samples.try_emplace(name, MetricsRegistry::TableExpiryMetrics{.table = name}).first->second;
+        sum.lag_ms = std::max(sum.lag_ms, status.lag_ms);
+        sum.expired_blocks += status.expired_blocks;
+        sum.failed_passes += status.failed_passes;
     };
-    // The state gauges list every table by name, fenced ones out of service too.
-    std::vector<MetricsRegistry::TableState> states;
+    const auto state_of = [&](const std::string& name) -> MetricsRegistry::TableState& {
+        return table_states.try_emplace(name, MetricsRegistry::TableState{.table = name, .fenced = false,
+            .slot_frontier_frozen = std::nullopt}).first->second;
+    };
+    // A sharded table has one sample, the sum of its parts. A range that ended can
+    // keep a part of an earlier table with the same name, so it does not count.
+    const auto* const member = catalog_->replication_group();
+    const auto routes = catalog_->RoutesVersion() == 0U ? nullptr : catalog_->Routes();
+    const auto counts = [&](const std::pair<std::string, RangeId>& part) {
+        if (!routes || !routes->Sharded(part.first)) return false;
+        const auto held = routes->Held(part.first);
+        return std::ranges::binary_search(held, part.second);
+    };
+    // Tables with a part that is left out. The others alone would look like the
+    // whole table.
+    std::set<std::string> partial;
     for (const auto& info : catalog_->List()) {
         const auto table = catalog_->Find(info.name);
         if (table == nullptr) {
             continue;
         }
+        const auto* const part = table->part();
+        const auto& name = table->table_name();
+        if (part != nullptr && !counts({name, part->range})) continue;
         // A read-only server runs no expiry.
-        if (const auto status = expiry_now ? table->Expiry(*expiry_now) : std::nullopt) {
-            expiry.push_back(expiry_sample(info.name, *status));
-        }
-        auto& state = states.emplace_back(MetricsRegistry::TableState{.table = info.name, .fenced = false, .slot_frontier_frozen = std::nullopt});
+        if (const auto status = expiry_now ? table->Expiry(*expiry_now) : std::nullopt) add_expiry(name, *status);
+        auto& state = state_of(name);
         const auto lease = table->TryAcquire();
-        if (!lease) continue;
+        if (!lease) {
+            if (part != nullptr) partial.insert(name);
+            continue;
+        }
         auto& store = lease->store();
         const auto files = table->SampledFileStats();
-        TableRuntimeStats sample{.table = info.name, .stats = store.RuntimeStats(),
+        TableRuntimeStats sample{.table = name, .stats = store.RuntimeStats(),
             .present_blocks = store.SampledPresentBlocks(), .image_bytes = files.image_bytes,
             .wal_bytes = files.wal_bytes, .archive_bytes = files.archive_bytes, .index_bytes = files.index_bytes,
             .wal_archive_bytes = catalog_->SampledWalArchiveUsage(store.store_id()).bytes, .cache_bytes = store.LoadedChunkBytes(),
             .feed_bytes = table->FeedBytes(*lease), .open_transactions = store.OpenTransactionCount()};
-        state.slot_frontier_frozen = table->SlotFrontierFrozen(*lease);
-        tables.push_back(std::move(sample));
+        // The blocks of a copy are still in the range that it comes from.
+        if (part != nullptr && !routes->Reads(part->range, member->membership.group)) sample.present_blocks = 0U;
+        state.slot_frontier_frozen = state.slot_frontier_frozen.value_or(false) || table->SlotFrontierFrozen(*lease);
+        if (const auto sum = samples.find(name); sum != samples.end()) AddPart(sum->second, sample);
+        else samples.emplace(name, std::move(sample));
     }
     // Fences waits for no table.
     for (const auto& fence : catalog_->Fences(expiry_now)) {
-        if (fence.expiry) {
-            const auto at = std::lower_bound(expiry.begin(), expiry.end(), fence.table,
-                [](const MetricsRegistry::TableExpiryMetrics& sample, const std::string& name) { return sample.table < name; });
-            auto sample = expiry_sample(fence.table, *fence.expiry);
-            if (at != expiry.end() && at->table == fence.table) *at = std::move(sample);
-            else expiry.insert(at, std::move(sample));
-        }
-        const auto at = std::lower_bound(states.begin(), states.end(), fence.table,
-            [](const MetricsRegistry::TableState& state, const std::string& name) { return state.table < name; });
-        if (at != states.end() && at->table == fence.table) at->fenced = true;
-        else states.insert(at, MetricsRegistry::TableState{.table = fence.table, .fenced = true, .slot_frontier_frozen = std::nullopt});
+        // One fenced part is enough for an alert on its table.
+        const auto part = ParsePartName(fence.table);
+        if (part && !counts(*part)) continue;
+        const auto& name = part ? part->first : fence.table;
+        // The list above can still have had the same table.
+        if (fence.expiry && !part) expiry_samples.erase(name);
+        if (fence.expiry) add_expiry(name, *fence.expiry);
+        state_of(name).fenced = true;
     }
-    const auto* const group = catalog_->replication_group();
+    std::vector<TableRuntimeStats> tables;
+    for (auto& [name, sample] : samples)
+        if (!partial.contains(name)) tables.push_back(std::move(sample));
+    std::vector<MetricsRegistry::TableExpiryMetrics> expiry;
+    for (auto& [_, sample] : expiry_samples) expiry.push_back(std::move(sample));
+    std::vector<MetricsRegistry::TableState> states;
+    for (auto& [_, state] : table_states) states.push_back(std::move(state));
     return metrics_->RenderPrometheus(tables, static_cast<std::size_t>(catalog_->resources()->LoadedChunkCount()),
                catalog_->resources().get(), expiry) +
-        MetricsRegistry::RenderTableStates(states) + (group ? RenderReplicationMetrics(*group) : std::string());
+        MetricsRegistry::RenderTableStates(states) + (member ? RenderReplicationMetrics(*member) : std::string());
 }
 
 

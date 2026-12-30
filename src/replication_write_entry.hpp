@@ -129,8 +129,11 @@ struct ChangeTable {
     // when only options or indexes change.
     std::uint64_t schema_before = 0U;
     std::uint64_t schema_after = 0U;
-    // The resulting table manifest, empty for a DROP.
+    // The resulting table manifest. Empty for a DROP, and for a part of a sharded
+    // table, whose definition is in the range records after the entry.
     std::vector<std::uint8_t> manifest{};
+    // Of a new part: the epoch of the part that it is a copy of, or zero.
+    StoreId parent{};
     friend bool operator==(const ChangeTable&, const ChangeTable&) = default;
 };
 
@@ -196,8 +199,9 @@ struct ChangeEntry {
     std::optional<ChangeMigration> migration{};
     // Incompatible feature bits to set, 0 for none.
     std::uint32_t features = 0U;
-    // The change of the range records that the tables of this entry, all parts of
-    // sharded tables, come or go with.
+    // The change of the range records. The tables of this entry are then all parts of
+    // sharded tables: they come or go with their ranges or tables, or they get the new
+    // definition that the records have.
     std::optional<RangeEntry> ranges{};
     friend bool operator==(const ChangeEntry&, const ChangeEntry&) = default;
 };

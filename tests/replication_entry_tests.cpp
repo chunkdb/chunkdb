@@ -639,11 +639,23 @@ void MembersStoreOnlySlotsTheyRead() {
     assert(refuses([](ChangeEntry& e) { e.slots[0].epoch = Epoch(5U); }));
     assert(refuses([](ChangeEntry& e) { e.slots[0].record.back() ^= 1U; }));
     assert(refuses([](ChangeEntry& e) { e.features = kFeatureMessages; }));
-    assert(refuses([](ChangeEntry& e) {
-        auto second = e.slots[0];
-        second.epoch = Epoch(5U);
-        e.slots.push_back(second);
-    }));
+    // Only a statement on a sharded table changes the slots of several tables, and its
+    // entry has the range records too.
+    const auto with_second = [&](const std::string& name, ChangeSlot::Action action) {
+        auto entry = create;
+        auto second = record;
+        second.name = name;
+        entry.slots.push_back({.action = action, .epoch = Epoch(5U), .name = name, .position = 50U,
+            .record = EncodeSlotRecord(Epoch(5U), 2U, second)});
+        if (action == ChangeSlot::Action::kDrop) {
+            entry.slots.back().position = 0U;
+            entry.slots.back().record.clear();
+        }
+        return stores(entry);
+    };
+    assert(!with_second("s", ChangeSlot::Action::kCreate));
+    assert(!with_second("other", ChangeSlot::Action::kCreate));
+    assert(!with_second("s", ChangeSlot::Action::kDrop));
     FeedSlotRecords records;
     records.epoch = slot.epoch;
     records.durable_watermark = 40U;

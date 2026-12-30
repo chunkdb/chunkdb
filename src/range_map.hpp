@@ -37,10 +37,11 @@ struct RangeBox {
 // both have a coordinate.
 [[nodiscard]] std::pair<RangeBox, RangeBox> SplitBox(const RangeBox& box, std::uint8_t axis, std::int64_t at);
 
-// The smallest box around an area. A round area has a chunk on each of its
-// sides, so a range holds the area exactly if it holds this box. Throws
-// std::invalid_argument for an area that no statement can have.
-[[nodiscard]] RangeBox AreaBounds(const ChunkAreaSelector& area);
+// The smallest box around the chunks of an area, or nothing for an area without
+// one. There is a chunk on each of its sides, so a range holds the area exactly if
+// it holds this box. Throws std::invalid_argument for an area that no statement can
+// have.
+[[nodiscard]] std::optional<RangeBox> AreaBounds(const ChunkAreaSelector& area);
 
 struct RangePart {
     RangeId range = 0U;

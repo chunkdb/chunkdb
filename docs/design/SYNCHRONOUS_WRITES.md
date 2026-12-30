@@ -261,7 +261,15 @@ A change that adds or removes parts is a definition entry with the new records i
 
 A crash between two of these steps leaves the marker, and the restart makes what is missing. After the redo the start compares the parts with the records once more.
 
+A statement on a whole sharded table first makes the new definition from the one in the range records, which every group has. It checks the size of the entry and the number of parts before a part closes. The entry has the new record and names each part here that follows it. The leader closes these parts together, checks the stored values of each and decides once. Behind one marker each member replaces the manifests and slot files of the parts, then `chunkdb.ranges`, then the users and the ledger. So a crash leaves all of them with the change or none, and the redo finishes what is missing. Without a part the entry changes only the record.
+
+The leader makes the records of the entry under the order mutex from those after the last entry of its log. If a split or a move of the map came first, it refuses the statement with `range_busy`. A frozen range can serve again, and a copy has the definition of its source, so neither can miss a change. A range that ended never serves again.
+
+Groups learn of a statement one after another. `AT DEFINITION` names the definition that it changes by a key over its number and content, so a group that took another statement refuses instead of drifting apart unseen. The record has the key before and the digest of the statement that made its definition, so the group knows a repeat. Nothing in a definition comes from the session, the flags or the clock of one server. Whether the cluster has a second group is asked once more under the order mutex, because one can join meanwhile. A target compares the IDs, numbers and definitions of all tables with those of the source before it begins a copy.
+
 Only `NextRevision` gives a table a revision. It refuses a part while this group does not serve its range, so no write, expiry, collection, compaction or change of columns can follow a freeze in the log or run on a part that is still a copy. The leader reads such a part for empty chunks once its range serves again.
+
+A statement finds a part only by its route. Before it takes a table it looks up its chunks, or the range that it names, in the published records, and it goes on with the part of that range alone. The type of every statement is listed there, so a new one does not compile before someone decides what it does with a sharded table. A read begins while its range is here. If the range is handed over during the read, the reply shows the state at the hand-over, because the old part never changes after that. A write is checked once more when it gets its revision. A transaction looks at its range before each statement, after its snapshot and at COMMIT. A group without a sharded table tests one number for each statement.
 
 ## The change marker
 

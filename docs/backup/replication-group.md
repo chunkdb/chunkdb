@@ -98,7 +98,7 @@ From time to time restore a backup, start a [standalone server](../BACKUP.md#2-v
 7. Read your data and check that it is the state that you expect. Take a backup of the new group.
 8. Let the clients in. Restart all of them first, because a client keeps the group ID and the genesis that it found at its first contact, and refuses the new group. Where a group ID is in a configuration, change it. Clients must also drop cached chunks and versions: new writes go on from the revisions of the backup, so a revision from the lost time can come again with other data, and a write with `IF VERSION` could then pass by mistake.
 
-You can also start the restored directory without the replication flags. It is then a standalone server. A directory with [ranges of sharded tables](../storage-format/ranges.md) starts only as a new group, and that group refuses writes to these ranges, because they still belong to the old one.
+You can also start the restored directory without the replication flags. It is then a standalone server. A directory with [ranges of sharded tables](../storage-format/ranges.md) starts only as a new group, and that group answers no statement on these ranges, because they still belong to the old one.
 
 ## The majority is lost for good
 

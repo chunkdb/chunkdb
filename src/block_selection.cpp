@@ -3,6 +3,7 @@
 #include <array>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #include "chunk_store_internal.hpp"
 #include "chunk_vars_storage.hpp"
@@ -29,6 +30,13 @@ Located Locate(const Geometry& geometry, const ChunkCoord& point) {
 }
 
 }  // namespace
+
+void RequireDimensions(std::uint8_t table, std::uint8_t statement) {
+    if (table != statement)
+        throw std::invalid_argument("coordinate dimensions differ from the table: the table has " +
+            std::to_string(table) + " and the statement " + std::to_string(statement) +
+            "; give one coordinate per table dimension (DESCRIBE shows dims)");
+}
 
 AreaSelection SelectArea(const Geometry& geometry, bool around, bool blocks, std::uint8_t dims,
     const ChunkCoord& first, const ChunkCoord& last, std::int64_t radius, const ChunkAreaClip& within) {

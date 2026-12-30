@@ -30,6 +30,10 @@
 #include "feature_flags.hpp"
 #include "file_permissions.hpp"
 #include "migration_unit.hpp"
+#include "migrations.hpp"
+#include "migrations_records.hpp"
+#include "range_change.hpp"
+#include "range_route.hpp"
 #include "range_store.hpp"
 #include "replication_group.hpp"
 #include "replication_write_entry.hpp"
@@ -59,6 +63,18 @@ void CrashBeforeStep(int step) {
     CrashAtFailpoint(("CHUNKDB_FAILPOINT_CRASH_REPLICATION_PARTS_BEFORE_STEP_" + std::to_string(step) + "_ONCE").c_str());
 }
 
+// The manifest of a new part: the definition of its table, and what one directory has
+// of its own.
+StoreManifest PartManifest(const RangeRecords& records, const WantedPart& wanted, const ChangeTable& created,
+    const DataDirManifest& root) {
+    auto manifest = records.tables.at(ParsePartName(created.name).value().first).definition.manifest();
+    manifest.store_id = created.epoch;
+    manifest.features.incompat |= TableScopedFeatures(root.features).incompat | kFeatureRangeParts;
+    manifest.commit_owner = root.commit_owner;
+    manifest.part = PartOfTable(wanted, created.parent);
+    return manifest;
+}
+
 std::string OperationName(const std::string& part) { return part + "." + StoreIdHex(NewStoreId()).substr(0U, 16U); }
 
 void Move(const std::filesystem::path& from, const std::filesystem::path& to) {
@@ -70,6 +86,23 @@ void Move(const std::filesystem::path& from, const std::filesystem::path& to) {
 
 std::shared_ptr<const RangeRecords> TableCatalog::Ranges() const {
     return ranges_ ? ranges_->Records() : std::make_shared<const RangeRecords>();
+}
+
+std::uint64_t TableCatalog::PublishedRoutes() const noexcept { return ranges_->routes_version(); }
+
+std::shared_ptr<const RangeRoutes> TableCatalog::Routes() const { return ranges_->Routes(); }
+
+std::shared_ptr<Table> TableCatalog::FindPart(const std::string& table) const {
+    if (RoutesVersion() == 0U) return nullptr;
+    const auto routes = Routes();
+    if (!routes->Sharded(table)) return nullptr;
+    for (const auto range : routes->Held(table))
+        if (auto part = FindPart(table, range)) return part;
+    return nullptr;
+}
+
+std::shared_ptr<Table> TableCatalog::FindPart(const std::string& table, std::uint64_t range) const {
+    return Find(PartName(table, range));
 }
 
 void TableCatalog::RequireRangeParts() const {
@@ -88,20 +121,54 @@ HeldTables TableCatalog::HeldNow() const {
     return held;
 }
 
-void TableCatalog::CheckRanges() const { CheckHeldTables(*Ranges(), HeldNow()); }
+void TableCatalog::CheckRanges() const {
+    auto held = HeldNow();
+    for (auto& part : held.parts) {
+        auto manifest = ReadStoreManifest(TablesDir() / part.name);
+        if (!manifest) throw std::runtime_error("part '" + part.name + "' has no manifest");
+        part.manifest = std::make_shared<const StoreManifest>(std::move(*manifest));
+    }
+    CheckHeldTables(*Ranges(), held);
+}
 
 void TableCatalog::RequireUnshardedName(std::string_view name) const {
     if (Ranges()->tables.contains(std::string(name)))
         throw TableExistsError("the cluster has the sharded table '" + std::string(name) + "'; use another name");
 }
 
-bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& define) {
+void TableCatalog::RequireOwnRanges(const RangeRecords& records) const {
+    if (!records.cluster || records.cluster->group != replication_group_->membership.group)
+        throw RangeRefusedError("range_not_here", "this group is a copy that owns no ranges yet; nothing was changed");
+}
+
+FollowedRanges TableCatalog::RangesAfter(const RangeEntry& entry) const {
+    auto held = ranges_->Followed();
+    // A restart makes its last change again, and later entries can have changed the
+    // records since. They leave the tables as that change made them.
+    if (ranges_->applied().index >= ReplicationWrites::DecidedPosition().index) return held;
+    return {entry.after, std::make_shared<const RangeRecords>(ApplyRangeEntry(*held.records, entry, &held.digest))};
+}
+
+bool TableCatalog::ChangeParts(const RangeStep& step, const PartSource& source, const MigrationRequest* migration) {
     if (!managed_writes_ || !ReplicationWrites::DecidingChange())
         throw std::logic_error("only a statement on the leader of a replication group changes parts");
     RequireRangeParts();
+    ChangeEntry entry;
+    if (migration != nullptr) {
+        entry.migration = PlanReplicatedRecord(*migration);
+        if (!entry.migration) return false;
+    }
     const auto [digest, before] = replication_group_->writes->StagedRanges();
     auto made = step(*before);
-    if (!made) return false;
+    if (!made) {
+        if (!entry.migration) return false;
+        // Only the name is recorded.
+        const std::lock_guard operations(operations_mutex_);
+        const auto record = *entry.migration;
+        (void)ReplicationWrites::DecideDefinition({}, std::move(entry));
+        RecordReplicatedMigration(config_.data_dir, record.ledger_count, RecordOf(record));
+        return true;
+    }
     const auto next = std::make_shared<const RangeRecords>(std::move(*made));
     const auto old_parts = PartsOf(*before);
     const auto new_parts = PartsOf(*next);
@@ -114,36 +181,19 @@ bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& defi
         if (Find(name)) throw TableExistsError("table '" + name + "' already exists and is not sharded; use another name");
     }
 
-    ChangeEntry entry;
     entry.ranges = MakeRangeEntry(*before, *next, &digest);
-    const auto root = ReadDataDirManifest(config_.data_dir);
-    if (!root) throw std::runtime_error("data directory manifest disappeared");
     for (const auto& [name, wanted] : new_parts) {
         if (old_parts.contains(name)) continue;
         const auto table = ParsePartName(name).value().first;
-        auto manifest = define(table, wanted.range);
-        const auto source = std::exchange(manifest.store_id, NewStoreId());
-        if (wanted.importing != (source != StoreId{}))
-            throw std::invalid_argument("only a part that is copied has the epoch of another one");
-        if (manifest.schema.pending) throw std::invalid_argument("a part cannot begin with an unfinished column change");
-        if (const auto reason = UnsupportedSchemaReason(manifest.schema); !reason.empty()) throw std::invalid_argument(reason);
-        const auto options = DecodeTableOptions(manifest.options);
-        RequireValidTableOptions(options);
-        if (!manifest.chunk_schema) manifest.chunk_schema = Geometry(manifest.geometry, manifest.schema).chunk_schema();
-        manifest.features = NewTableFeatures(root->features, options);
-        manifest.features.incompat |= kFeatureRangeParts;
-        if (!manifest.indexes.empty()) {
+        if (!next->tables.at(table).definition.manifest().indexes.empty()) {
+            const auto root = ReadDataDirManifest(config_.data_dir);
+            if (!root) throw std::runtime_error("data directory manifest disappeared");
             RequireFeature(root->features, *FindFeature("secondary_indexes"));
-            manifest.features.incompat |= kFeatureSecondaryIndexes;
         }
-        manifest.commit_owner = root->commit_owner;
-        manifest.lineage.reset();
-        manifest.follower.reset();
-        manifest.name_floor = 0U;
-        manifest.part = TablePart{.map = wanted.map, .dims = wanted.dims, .range = wanted.range, .box = wanted.box,
-            .parent_epoch = source};
-        entry.tables.push_back({.action = Action::kCreate, .epoch = manifest.store_id, .name = name,
-            .manifest = SerializeStoreManifest(manifest)});
+        entry.tables.push_back({.action = Action::kCreate, .epoch = NewStoreId(), .name = name,
+            .parent = source ? source(table, wanted.range) : StoreId{}});
+        if (wanted.importing != (entry.tables.back().parent != StoreId{}))
+            throw std::invalid_argument("only a part that is copied has the epoch of another one");
     }
     for (const auto& [name, _] : old_parts)
         if (!new_parts.contains(name))
@@ -192,8 +242,6 @@ void TableCatalog::MakePartsChange(ChangeEntry entry, std::shared_ptr<const Rang
         if (recorded) throw std::runtime_error("the part '" + table.name + "' of a finished change of ranges is missing");
         auto& part = created.emplace_back();
         part.name = table.name;
-        part.manifest = ParseStoreManifest(table.manifest);
-        part.options = DecodeTableOptions(part.manifest.options);
     }
     for (auto& [_, member] : dropped) {
         member.ddl = std::unique_lock(member.table->ddl_mutex_);
@@ -222,6 +270,19 @@ void TableCatalog::MakePartsChange(ChangeEntry entry, std::shared_ptr<const Rang
     try {
         migration_health_->Check();
         if (applying && !recorded) plan();
+        if (!created.empty()) {
+            const auto root = ReadDataDirManifest(config_.data_dir);
+            if (!root) throw std::runtime_error("data directory manifest disappeared");
+            const auto wanted = PartsOf(*made);
+            for (auto& part : created) {
+                part.manifest = PartManifest(*made, wanted.at(part.name),
+                    *std::ranges::find(entry.tables, part.name, &ChangeTable::name), *root);
+                part.options = DecodeTableOptions(part.manifest.options);
+            }
+        }
+        // Another ledger stops this member before its first effect.
+        if (const auto& migration = entry.migration)
+            (void)HasReplicatedMigration(ReadMigrationRecords(config_.data_dir), migration->ledger_count, RecordOf(*migration));
         std::uint64_t floor = 0U;
         for (auto& [_, member] : dropped) {
             auto& store = *member.store;
@@ -302,6 +363,8 @@ void TableCatalog::MakePartsChange(ChangeEntry entry, std::shared_ptr<const Rang
         CrashBeforeStep(4);
         if (users) users->Publish();
         CrashBeforeStep(5);
+        if (const auto& migration = entry.migration)
+            RecordReplicatedMigration(config_.data_dir, migration->ledger_count, RecordOf(*migration));
 
         std::vector<std::shared_ptr<Table>> opened;
         for (auto& part : created) {

@@ -46,7 +46,12 @@ void CrashAfterUnitStep(const std::string& number) {
     CrashAtFailpoint(("CHUNKDB_FAILPOINT_CRASH_MIGRATION_UNIT_STEP_" + number + "_ONCE").c_str());
 }
 
-// The slot filters of `request` on a table of `dims` with block columns `schema`.
+std::string OperationName(const std::string& table) {
+    return table + "." + StoreIdHex(NewStoreId()).substr(0, 16);
+}
+
+}  // namespace
+
 FeedSlotFilters MigrationSlotFilters(const MigrationRequest& request, std::uint8_t dims, const TableSchema& schema) {
     auto filters = request.slot_filters;
     for (const auto& area : filters.areas)
@@ -75,12 +80,6 @@ FeedSlotFilters MigrationSlotFilters(const MigrationRequest& request, std::uint8
     return filters;
 }
 
-std::string OperationName(const std::string& table) {
-    return table + "." + StoreIdHex(NewStoreId()).substr(0, 16);
-}
-
-// The columns with the check of stored values that this step needs first, or
-// nothing for a step without one.
 std::optional<TableSchema> WithStoredValueCheck(const MigrationRequest& step, const TableSchema& schema) {
     if (step.add_check) return WithPendingCheck(schema, step.add_check(schema));
     if (step.drop_null) return WithPendingNotNull(schema, *step.drop_null);
@@ -92,8 +91,7 @@ std::optional<TableSchema> WithStoredValueCheck(const MigrationRequest& step, co
     return WithPendingNarrowing(schema, name, type);
 }
 
-// `misfit` is the first stored value that fails the check of `step`.
-[[noreturn]] void RefuseStoredValue(const MigrationRequest& step, const PendingNarrowing& check, const std::string& misfit) {
+void RefuseStoredValue(const MigrationRequest& step, const PendingNarrowing& check, const std::string& misfit) {
     if (check.check)
         throw CheckFailedError(check.check->name,
             "cannot add CHECK " + check.check->name + ": " + misfit + "; change or delete that block first");
@@ -103,8 +101,6 @@ std::optional<TableSchema> WithStoredValueCheck(const MigrationRequest& step, co
     throw std::invalid_argument("column " + name + " cannot be narrowed to " + ColumnTypeName(type) + ": " + misfit + "; " +
         ColumnTypeRange(type));
 }
-
-}  // namespace
 
 bool HasAppliedMigration(const MigrationRequest& request, const std::filesystem::path& root) {
     for (const auto& record : ReadMigrationRecords(root)) {
@@ -134,6 +130,7 @@ std::vector<MigrationRecord> TableCatalog::Migrations(const std::function<bool()
 
 bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users) {
     RequireWritable("MIGRATE");
+    if (ChangesSharded(request)) return ChangeSharded(request, users);
     auto topology = LockTopologyShared(request.cancelled);
     if (managed_writes_ && request.then.empty() && request.kind == MigrationRequest::Kind::kDrop)
         return MigrateReplicatedDrop(request);
@@ -628,6 +625,8 @@ bool ChecksStoredValues(const MigrationRequest& step) {
     return step.kind == MigrationRequest::Kind::kAlter && (step.add_check || step.drop_null);
 }
 
+}  // namespace
+
 // Check the shape before waiting for any table. A grant may name any
 // member of the unit. Grant-only units still bind one grant target.
 void RequireMigrationUnit(const std::vector<const MigrationRequest*>& steps) {
@@ -654,8 +653,6 @@ void RequireMigrationUnit(const std::vector<const MigrationRequest*>& steps) {
         }
     }
 }
-
-}  // namespace
 
 bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* users) {
     using Kind = MigrationRequest::Kind;
@@ -919,7 +916,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                         if (const auto misfit = FindUnfitValue(store, *checked))
                             RefuseStoredValue(request, checked->pending.value(), *misfit);
                     };
-                if (!CloseReplicatedUnit(members, request.cancelled, request.table, check))
+                if (!CloseReplicatedUnit(members, request.cancelled, std::span(&request.table, 1U), check))
                     throw std::runtime_error("migration cancelled");
                 if (checked) {
                     narrowing_recorded = true;
@@ -1186,6 +1183,9 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 }
                 case Kind::kDrop:
                     throw std::logic_error("RequireMigrationUnit admits no DROP TABLE step");
+                case Kind::kCreateIndex:
+                case Kind::kDropIndex:
+                    throw std::logic_error("only a statement on a sharded table changes an index as a unit");
             }
             if (!created || i >= staged_steps) CrashAfterUnitStep(number);
         }
@@ -1276,7 +1276,8 @@ void TableCatalog::ReleaseUnit(std::map<std::string, MigrationMember>& members) 
 
 void TableCatalog::PublishUnit(PreparedUnit& unit, const std::function<void(const std::function<void()>&)>& decide) {
     auto& members = unit.members;
-    const auto& migration = unit.images.ledger.back().name;
+    // A statement on sharded tables leaves no record in the ledger.
+    const auto migration = unit.images.ledger.empty() ? std::string() : unit.images.ledger.back().name;
     for (auto& entry : members) {
         auto& member = entry.second;
         if (!member.admitted) continue;

@@ -14,6 +14,7 @@
 #include "crypto.hpp"
 #include "range_map.hpp"
 #include "replication_log_entry.hpp"
+#include "shared_definition.hpp"
 
 namespace chunkdb {
 
@@ -24,6 +25,8 @@ using RangeChangeId = std::uint64_t;
 inline constexpr std::size_t kMaxClusterGroups = 256U;
 inline constexpr std::size_t kMaxRangeMaps = 64U;
 inline constexpr std::size_t kMaxMapTables = 64U;
+inline constexpr std::size_t kMaxDroppedTables = 1024U;
+inline constexpr std::size_t kMaxUnknownTables = 128U;
 // A part has the name of its table, a dot and 16 digits, in at most 64 bytes.
 inline constexpr std::size_t kMaxShardedTableName = 47U;
 inline constexpr std::size_t kMaxLocalRanges = 16384U;
@@ -75,11 +78,30 @@ struct MapRecord {
     friend bool operator==(const MapRecord&, const MapRecord&) = default;
 };
 
+// A sharded table. Every group of the cluster has the record, also without a range of
+// its map, so a part that a group makes or gets later has the definition from here.
 struct TableRecord {
     std::string map{};
+    // Drawn once for the table and the same in every group. A later table of the name
+    // has another one.
+    StoreId id{};
+    // Rises by one with each change of the definition.
+    std::uint64_t version = 1U;
+    // DefinitionKey of the version before, or zero for the first one, and SHA-256 of the
+    // statement that made this version from it, so that its repeat is known.
+    StoreId previous{};
+    crypto::Sha256Digest change{};
+    // The digest of the first definition, by which a repeat of CREATE TABLE is known.
+    crypto::Sha256Digest created{};
+    SharedDefinition definition{};
     RangeExtensions extensions{};
     friend bool operator==(const TableRecord&, const TableRecord&) = default;
 };
+
+// What a statement names after AT DEFINITION: 16 bytes of a digest over the number and
+// the content of the definition. Two groups with the same key have the same table with
+// the same columns, options, indexes and slots.
+[[nodiscard]] StoreId DefinitionKey(const TableRecord& table);
 
 // An open split or move. One target takes the whole box, two divide it.
 struct RangePlan {
@@ -153,14 +175,26 @@ struct RangeRecords {
     std::map<std::string, TableRecord> tables{};
     std::map<RangeChangeId, RangePlan> changes{};
     std::map<RangeId, LocalRange> ranges{};
+    // The IDs of tables that were dropped, the oldest first, so that a late CREATE does
+    // not bring one back.
+    std::vector<StoreId> dropped_tables{};
+    // The same for IDs that a DROP named and this group never had. They have a list of
+    // their own, or anyone could push out the ones above.
+    std::vector<StoreId> unknown_tables{};
     // Records of a later version that a member may ignore, by type and key.
     std::map<std::pair<std::uint16_t, std::vector<std::uint8_t>>, std::vector<std::uint8_t>> unknown{};
     friend bool operator==(const RangeRecords&, const RangeRecords&) = default;
 };
 
+// Remember the ID, in place of the oldest one of a full list.
+void NoteDroppedTable(RangeRecords& records, const StoreId& table);
+void NoteUnknownTable(RangeRecords& records, const StoreId& table);
+// Whether the ID is in one of the two lists, so that no table gets it.
+[[nodiscard]] bool WasDropped(const RangeRecords& records, const StoreId& table);
 // Throws std::invalid_argument unless a group can have these records together.
 void CheckRangeRecords(const RangeRecords& records);
-// SHA-256 of the encoded records. It is the same on every member of a group.
+// SHA-256 of the encoded records, with each definition by its digest. It is the same
+// on every member of a group.
 [[nodiscard]] crypto::Sha256Digest RangeRecordsDigest(const RangeRecords& records);
 
 struct RangeFile {
@@ -211,10 +245,13 @@ struct RangeEntry {
 // log.
 [[nodiscard]] RangeEntry DecodeRangeEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsRangeEntry(const DirectoryLogEntry& entry) noexcept;
-// Whether the entry adds, changes or removes the record of a sharded table, and
-// the names of those that it removes.
+// The sharded tables whose records the entry adds, changes or removes, whether it has
+// one, and those that it removes.
+[[nodiscard]] std::vector<std::string> ChangedTables(const RangeEntry& entry);
 [[nodiscard]] bool ChangesTables(const RangeEntry& entry) noexcept;
 [[nodiscard]] std::vector<std::string> RemovedTables(const RangeEntry& entry);
+// The new record of a table that the entry adds or changes, or nothing.
+[[nodiscard]] std::optional<TableRecord> TableAfter(const RangeEntry& entry, const std::string& table);
 
 struct ImportChunk {
     ChunkCoord coord{};

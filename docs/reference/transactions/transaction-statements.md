@@ -32,6 +32,7 @@ A transaction runs GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, [EXPLA
 A READ ONLY transaction refuses every SET, DELETE, COPY and MOVE and also runs SCAN CHUNKS without SINCE. Its pages list the chunks populated at the snapshot and report the snapshot's revision as `position`.
 
 The first statement after BEGIN captures a snapshot of the tables the session can read. PING, DESCRIBE and EXPLAIN count, SHOW CONNECTIONS, CANCEL and KILL CONNECTION do not. Each table has its own revision in the snapshot, and DESCRIBE reports it.
+A transaction uses either tables that are not sharded or [one range](../tables/range-statements.md#transactions) of sharded tables.
 A table that was unavailable at that moment returns its error when a statement uses it.
 DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for a running COMMIT on the affected tables. If the catalog change happens first, COMMIT reports `CONFLICT reason=table_changed`.
 

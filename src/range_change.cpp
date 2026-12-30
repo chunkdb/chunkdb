@@ -50,6 +50,29 @@ void RequireIdle(const LocalRange& range, RangeId id) {
     if (range.state != RangeState::kServing || range.changing()) Busy(id);
 }
 
+std::vector<RangeTable> TablesOf(const RangeRecords& records, const std::string& map) {
+    std::vector<RangeTable> tables;
+    for (const auto& [name, table] : records.tables)
+        if (table.map == map) tables.push_back({name, table.id, table.version, table.definition.digest()});
+    return tables;
+}
+
+void RequireSameTables(const RangeRecords& records, const std::string& map, const std::vector<RangeTable>& source) {
+    const auto held = TablesOf(records, map);
+    if (held == source) return;
+    for (const auto& table : source) {
+        const auto own = std::ranges::find(held, table.name, &RangeTable::name);
+        if (own == held.end()) Differs("this group does not know table '" + table.name + "' of the source");
+        if (own->id != table.id) Differs("table '" + table.name + "' is another one in the source");
+        if (own->version != table.version)
+            Differs("table '" + table.name + "' has definition " + std::to_string(own->version) + " here and " +
+                std::to_string(table.version) + " in the source");
+        if (own->definition != table.definition)
+            Differs("definition " + std::to_string(table.version) + " of table '" + table.name + "' is another one in the source");
+    }
+    Differs("the source does not know every table of map '" + map + "' that this group has");
+}
+
 bool Takes(const RangePlan& plan, const StoreId& group) {
     return plan.source.group == group ||
         std::ranges::any_of(plan.targets, [&](const RangePart& target) { return target.group == group; });
@@ -178,6 +201,7 @@ RangeAnswer AnswerAbout(const RangeRecords& records, RangeId range, RangeChangeI
         case RangeState::kImporting:
         case RangeState::kServing:
             answer.kind = local.changing() ? Kind::kOpen : Kind::kCancelled;
+            if (answer.kind == Kind::kOpen) answer.tables = TablesOf(records, local.map);
             return answer;
         case RangeState::kFrozen:
             answer.kind = Kind::kFrozen;
@@ -330,6 +354,7 @@ std::optional<RangeRecords> BeginImport(const RangeRecords& records, RangeId ran
         Differs("the plan has no such range for this group");
     if (answer.kind != Kind::kOpen) return std::nullopt;
     if (answer.successors != plan.targets) Differs("another change of the range has this ID");
+    RequireSameTables(records, plan.map, answer.tables);
     if (records.ranges.size() >= kMaxHeldRanges) throw RangeStepRefusedError("range_limit", "a group has at most 8192 ranges");
     LocalRange local;
     local.map = plan.map;
