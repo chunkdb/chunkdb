@@ -2119,6 +2119,7 @@ void TestSlotsOverTheNetwork(const std::string& binary) {
         }
     };
     // Reads one event and acknowledges it. False once the watch has ended.
+    bool acknowledge = true;
     const auto step = [&] {
         assert(std::chrono::steady_clock::now() < until);
         try {
@@ -2131,6 +2132,7 @@ void TestSlotsOverTheNetwork(const std::string& binary) {
             if (kind != "change" && kind != "progress") return true;
             const auto revision = Number(event.items.at(2U));
             if (kind == "change") seen.insert(revision);
+            if (!acknowledge) return true;
             consumer->Line("ACK " + std::to_string(revision));
             sent = revision;
             return true;
@@ -2180,7 +2182,10 @@ void TestSlotsOverTheNetwork(const std::string& binary) {
     servers.Server(second).Signal(SIGSTOP);
     while (!connect().second) pause();
     servers.Server(second).Signal(SIGCONT);
+    // An ACK could meet the closed connection before the last reply is read.
+    acknowledge = false;
     while (step()) {}
+    acknowledge = true;
     if (end.find("reason=not_leader leader_id=") == std::string::npos)
         throw std::runtime_error("the watch of the old leader ended with: " + end);
     ports.at(second) = port;
