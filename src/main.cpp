@@ -34,6 +34,7 @@
 #include "server_socket.hpp"
 #include "server_tls.hpp"
 #include "audit_log.hpp"
+#include "chunk_store_internal.hpp"
 #include "crypto.hpp"
 #include "decimal.hpp"
 #include "scram.hpp"
@@ -84,12 +85,6 @@ void HandleSignals([[maybe_unused]] bool hangups) {
     std::signal(SIGPIPE, SIG_IGN);
     if (hangups) std::signal(SIGHUP, OnHangup);
 #endif
-}
-
-// Between two servers nothing watches the flag, so a signal ends the process.
-void ReleaseSignals() {
-    std::signal(SIGINT, SIG_DFL);
-    std::signal(SIGTERM, SIG_DFL);
 }
 
 // Serves until a signal, or until `ended` says so.
@@ -162,10 +157,10 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
     const auto engine = std::make_shared<chunkdb::CommandEngine>(std::move(engine_config),
         std::make_shared<chunkdb::TableCatalog>(std::move(empty)));
     chunkdb::ChunkServer server(config, engine, tls);
-    HandleSignals(config.tls_enabled || audit != nullptr);
+    chunkdb::ReplicationPeerClient peers(credentials);
     chunkdb::ReplicationJoin join(root, request,
         [&](const std::string& endpoint, const chunkdb::ReplicationJoinRequest& asked, std::stop_token stop) {
-            return chunkdb::JoinReplicationGroup(endpoint, asked, credentials, std::move(stop));
+            return peers.Join(endpoint, asked, std::move(stop));
         });
     bool create = false;
     std::exception_ptr failure;
@@ -174,7 +169,7 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
         const std::jthread chooser([&](std::stop_token stop) {
             try {
                 create = waiting->AwaitCreate([&](const std::string& endpoint, std::stop_token asked) {
-                    return chunkdb::ProbeReplicationPeer(endpoint, credentials, std::move(asked));
+                    return peers.Probe(endpoint, std::move(asked));
                 }, stop, std::chrono::milliseconds(1000), &join);
             } catch (const std::exception&) {
                 failure = std::current_exception();
@@ -183,7 +178,6 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
         });
         Serve(server, audit, config.tls_enabled, [&] { return chosen.load(); });
     }
-    ReleaseSignals();
     if (g_shutdown_requested.load()) return false;
     if (failure) std::rethrow_exception(failure);
     config.port = server.port();
@@ -902,6 +896,9 @@ int main(int argc, char** argv) {
         if (enter_group || group_directory.unfinished) {
             // Before the directory changes, as for every other member.
             catalog_config.replication_transport_check();
+            // From here to the end one set of handlers. The default action would
+            // miss a signal between two servers as the first process of a container.
+            HandleSignals(true);
             if (enter_group && !chunkdb::OtherReplicationPeers(replication).empty()) {
                 if (audit_log_path.has_value()) engine_config.audit = std::make_shared<chunkdb::AuditLog>(*audit_log_path);
                 if (!AwaitReplicationGroup(replication, store_config.data_dir, server_config, engine_config, first_admin,
@@ -909,8 +906,16 @@ int main(int argc, char** argv) {
                     return 0;
                 group_directory = chunkdb::InspectReplicationDirectory(store_config.data_dir);
             }
+#ifndef _WIN32
+            if (chunkdb::ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TERMINATE_BEFORE_REPLICATION_CREATE_ONCE"))
+                (void)std::raise(SIGTERM);
+#endif
+            if (g_shutdown_requested.load()) return 0;
+            // Either runs to its end or a crash, and leaves a directory that the
+            // next start takes.
             if (group_directory.join) chunkdb::FinishReplicationJoin(store_config.data_dir);
             else chunkdb::CreateReplicationGroup(catalog_config, first_admin, replication);
+            if (g_shutdown_requested.load()) return 0;
         }
         const auto catalog = with_directory_hint(
             [&] { return std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config)); });

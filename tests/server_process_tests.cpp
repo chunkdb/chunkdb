@@ -1610,9 +1610,9 @@ class CreatedServers {
     }
     ServerProcess& Server(std::size_t i) { return *servers_.at(i); }
     // The flags without a listener of the harness.
-    std::string Refusal(std::size_t i, std::vector<std::string> options) const {
+    std::string Refusal(std::size_t i, std::vector<std::string> options, int exit_code = 1) const {
         options.insert(options.end(), {"--data-dir", Path(i).string()});
-        return RunToExit(binary_, temp_.path() / "refused.log", std::move(options));
+        return RunToExit(binary_, temp_.path() / "refused.log", std::move(options), exit_code);
     }
 
     // The server made its own verifier, so no key is prepared for it.
@@ -1683,6 +1683,13 @@ void TestCreateAlone(const std::string& binary) {
     std::ranges::replace(plain, std::string("chunks://127.0.0.1:0/"), std::string("chunk://127.0.0.1:0/"));
     assert(servers.Refusal(0U, plain).find("requires SCRAM authentication and a TLS listener") != std::string::npos);
     assert(!ReadDataDirManifest(servers.Path(0U)));
+
+    {
+        // A signal between two servers ends the start, and nothing was created.
+        const txn_test::ScopedEnv signal("CHUNKDB_FAILPOINT_TERMINATE_BEFORE_REPLICATION_CREATE_ONCE", "1");
+        (void)servers.Refusal(0U, servers.Options(0U, true, {}), 0);
+        assert(!ReadDataDirManifest(servers.Path(0U)));
+    }
 
     servers.Start(0U, servers.Options(0U, true, {}));
     const auto first = servers.Await(0U, "role", "leader");
@@ -1778,7 +1785,10 @@ void TestJoinOverTheNetwork(const std::string& binary) {
     using namespace slot_socket_test;
     CreatedServers servers(binary);
     const std::vector<std::size_t> all{0U, 1U, 2U};
-    servers.Start(0U, servers.Options(0U, true, {}));
+    auto founder = servers.Options(0U, true, {});
+    const auto audit = servers.Path(0U).parent_path() / "audit.log";
+    founder.insert(founder.end(), {"--audit-log", audit.string()});
+    servers.Start(0U, founder);
     const auto created = servers.Await(0U, "writes_fenced", "f");
     servers.Connect(0U)->Ok("CREATE TABLE t (n u32) CHUNK 4 x 4");
     const auto write = [&](unsigned int n) {
@@ -1845,6 +1855,26 @@ void TestJoinOverTheNetwork(const std::string& binary) {
     const auto members = servers.Await(0U, "role", "leader");
     assert(Field(members, "voters").items.size() == 2U && Field(members, "learners").items.size() == 1U);
     assert(Field(Field(members, "learners").items.front(), "identity") == Field(replaced, "identity"));
+
+    // The name of a voter is not free. The server goes on asking, on one connection
+    // and without a line in the audit log for each question.
+    auto twin = servers.Options(3U, false, {0U});
+    std::ranges::replace(twin, std::string("d"), std::string("b"));
+    servers.Start(3U, twin);
+    assert(Field(servers.Await(3U, "reason", "name_in_use"), "state").value == "joining");
+    const auto peers = [&] {
+        const auto log = ReadFile(audit);
+        std::size_t lines = 0U;
+        for (auto at = log.find("chunkdb.peer"); at != std::string::npos; at = log.find("chunkdb.peer", at + 1U)) ++lines;
+        return lines;
+    };
+    // The log is written behind the statements.
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const auto before = peers();
+    std::this_thread::sleep_for(std::chrono::seconds(4));
+    assert(before != 0U && peers() == before);
+    servers.Stop(3U);
+    std::filesystem::remove_all(servers.Path(3U));
 
     // Without the secret a server learns nothing and changes nothing.
     const auto wrong = servers.Path(3U).parent_path() / "wrong-secret";

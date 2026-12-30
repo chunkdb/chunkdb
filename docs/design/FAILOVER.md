@@ -46,6 +46,7 @@ Go, JS and the CLI support ordered endpoint lists, authenticated HELLO and table
 `--replication-create` makes a group of one from a stopped directory. The group ID and the member identity are random, so two directories never make the same group, also not from one backup. The directory then has the same files as a bootstrapped one, with elections and synchronous writes from the start.
 With a peer list a server first asks every listed one, because a second group beside the first would split the data. It creates only if all of them answer without a group and agree on the list. The answers name one creator: a server with tables, then the lower member ID.
 An answer can be older than a restart of its server with other flags. So the creator first tells everyone that it creates, and then asks all of them once more. Of two servers that both do this, at least one sees the other and steps back.
+A server that waits remembers a group that a member reported to it, and tells it to the others. So the only member that comes back without its volume does not start over beside its own group. The memory ends with the process, except for a server that asked the group for a place. That one has the group ID in its request on disk.
 A creator that stops before its decision is durable asks again at the next start. After the decision it is a member and asks nobody. Meanwhile the others get no answer from it and wait.
 
 ### Joining

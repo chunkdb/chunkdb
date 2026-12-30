@@ -1503,7 +1503,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         // A readiness check reads the state here. It has to tell a server without
         // its group, or one that still joins it, from a ready standalone one.
         Protocol::AppendBulk(reply, "group");
-        config_.waiting->AppendStatus(reply);
+        config_.waiting->AppendStatus(reply, /*detailed=*/false);
     } else if (group) {
         Protocol::AppendBulk(reply, "group");
         session.replication_term = AppendReplicationGroup(reply, group, ReplicationGroupReply::kHello);

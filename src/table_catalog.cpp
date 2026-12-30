@@ -90,47 +90,6 @@ constexpr const char* kFenceNarrowing = "a column narrowing could not be ended";
     return table_name + "." + StoreIdHex(NewStoreId()).substr(0, 16);
 }
 
-// Whether a data-directory entry is something chunkdb creates there, so a
-// directory without `chunkdb.manifest` that holds one is not new. The writer
-// lock is not: lock bootstrap precedes the manifest.
-[[nodiscard]] bool IsDataDirEntryName(const std::string& name) {
-    if (name.rfind(".chunkdb.lock", 0) == 0 ||
-        name.rfind(std::string(kDataDirManifestFileName) + ".tmp.", 0) == 0) {
-        return false;
-    }
-    return name == kTablesDirName || name == kMigrationsFileName || name == kMigrationPendingFileName || name == kFeaturePendingFileName ||
-        name == kCatalogRevisionFileName || name == kAppliedCatalogFileName || IsStoreEntryName(name);
-}
-
-[[nodiscard]] std::optional<std::string> FindDataDirEntry(const std::filesystem::path& data_dir) {
-    std::error_code ec;
-    std::filesystem::directory_iterator it(data_dir, ec);
-    const std::filesystem::directory_iterator end;
-    for (; !ec && it != end; it.increment(ec)) {
-        const auto name = it->path().filename().string();
-        if (IsDataDirEntryName(name)) {
-            return name;
-        }
-    }
-    if (ec) {
-        throw std::runtime_error(
-            "cannot list data directory " + data_dir.string() + ": " + ec.message());
-    }
-    return std::nullopt;
-}
-
-// A data directory that holds chunkdb data but no `chunkdb.manifest` was
-// written by an older chunkdb; it is refused, never opened or changed.
-[[noreturn]] void ThrowUnconvertedDataDir(
-    const std::filesystem::path& data_dir,
-    const std::string& entry) {
-    throw std::runtime_error(
-        "data directory " + data_dir.string() + " has no " +
-        std::string(kDataDirManifestFileName) + " but holds chunkdb data (found '" + entry +
-        "'): it was written by an older chunkdb, and this build opens only the 2.0 "
-        "storage format; the directory is not changed");
-}
-
 [[nodiscard]] bool IsDirectory(const std::filesystem::path& path) {
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
@@ -1584,9 +1543,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     // Refuse an unconverted directory before the writer lock touches it.
     // OpenDataDirManifest repeats the check under the lock.
     if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir)) && !CommitOwnerBootstrap::ReadPending(config_.data_dir)) {
-        if (const auto entry = FindDataDirEntry(config_.data_dir)) {
-            ThrowUnconvertedDataDir(config_.data_dir, *entry);
-        }
+        RequireNoUnconvertedDataDir(config_.data_dir);
     }
     const bool shared_writer = writable && config_.allow_multiple_processes;
     if (!shared_writer) process_lock_ = AcquireWriterLock(

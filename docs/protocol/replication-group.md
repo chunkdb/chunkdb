@@ -34,11 +34,11 @@ A managed server appends `quorum_failover` to its final HELLO `features` array a
 
 ## A server without a group
 
-A server that looks for its group has the state `waiting`. It has the state `joining` from the moment it asks a group for a place until it starts as a member. It advertises `quorum_failover`, and the map `replication.group` of its final HELLO has the same fields as SHOW, so a client or a readiness check can tell it from a standalone server there. `replication.role` is `unknown` and `read_only` is true. Every statement except `PING` and `SHOW REPLICATION GROUP` receives `INVALID_ARGUMENT reason=replication_fenced`. The connection ends when the server starts to serve.
+A server that looks for its group has the state `waiting`. It has the state `joining` from the moment it asks a group for a place until it starts as a member. It advertises `quorum_failover`, and the map `replication.group` of its final HELLO has the fields of SHOW without `detail`, so a client or a readiness check can tell it from a standalone server there. `replication.role` is `unknown` and `read_only` is true. Every statement except `PING` and `SHOW REPLICATION GROUP` receives `INVALID_ARGUMENT reason=replication_fenced`. The connection ends when the server starts to serve.
 
 A member with the role `joining` answers its users in the same way until its first copy is complete, and its `replication.role` is `unknown`. Its logins end then, unless the group has a user with the same verifier.
 
-`reason` is one of the words below. `detail` is a text for people and can change.
+`reason` is one of the words below. `detail` is a text for people and can change. Only SHOW has it, because it can name the other servers.
 
 | `reason` | Meaning |
 |---|---|
@@ -49,6 +49,7 @@ A member with the role `joining` answers its users in the same way until its fir
 | `peer_endpoint` | A listed server has another endpoint than the list says. |
 | `equal_names` | Two servers have the same member ID. |
 | `several_with_tables` | More than one directory has tables. |
+| `group_known` | This server or a listed one has seen a group since its start, and no listed server is in it now. |
 | `other_creator` | Another server creates the group. |
 | `creating` | This server creates the group. |
 | `group_found` | A listed server is in a group. |
@@ -123,7 +124,7 @@ Before a server has a group, it asks others with a statement that needs only thi
 REPLICATION PROBE
 ```
 
-The reply is a map. `state` is `waiting`, `creating` or `member`, and `member_id` and `endpoint` are those of the server that answers. A server without a group adds the booleans `create` and `tables`, which say whether it may create the group and whether its directory has tables, and `peers`. That is SHA-256 in hex over the ASCII domain `chunkdb replication peer list v1` and, for each endpoint of its list and its own, sorted and without repeats, the length in decimal digits, a colon and the endpoint in its compared form. A server that says `creating` has decided to create the group and asks everyone once more before it does. A member adds `group_id`, `genesis`, `leader_id` and `leader_endpoint`, both empty while unknown, and the unsigned `features` of its directory. The session of a user receives `AUTH_FAILED reason=peer_required`.
+The reply is a map. `state` is `waiting`, `creating` or `member`, and `member_id` and `endpoint` are those of the server that answers. A server without a group adds the booleans `create` and `tables`, which say whether it may create the group and whether its directory has tables, `known_group` and `peers`. `create` is false for a server that accepts only a named group. `known_group` is the ID of the last group that a listed server reported to it since its start, or empty. A server that asked a group for a place names it also after a restart. `peers` is SHA-256 in hex over the ASCII domain `chunkdb replication peer list v1` and, for each endpoint of its list and its own, sorted and without repeats, the length in decimal digits, a colon and the endpoint in its compared form. A server that says `creating` has decided to create the group and asks everyone once more before it does. A member adds `group_id`, `genesis`, `leader_id` and `leader_endpoint`, both empty while unknown, and the unsigned `features` of its directory. The session of a user receives `AUTH_FAILED reason=peer_required`.
 
 A server with an empty directory asks a group for a place with one more statement that needs only this login.
 
@@ -131,7 +132,7 @@ A server with an empty directory asks a group for a place with one more statemen
 REPLICATION JOIN 'group-id' <entry-version> <known-features> $1 VOTER|LEARNER
 ```
 
-The group ID can be empty. The two numbers are the `entry_version` and `known_features` of the peer greeting below. The parameter is the [member record](../storage-format/replication-membership.md#member-record) of the server, with the admitted index 0 and no state. The server chooses its identity at random and stores it before it asks. `VOTER` says that the member wants a vote once it has caught up. The answer comes at once and is a map with the bulk string `state`. Repeat the statement with the same identity every second until it is `admitted`. The leader never adds one identity twice.
+The group ID can be empty. The two numbers are the `entry_version` and `known_features` of the peer greeting below. The parameter is the [member record](../storage-format/replication-membership.md#member-record) of the server, with the admitted index 0 and no state. The server chooses its identity at random and stores it before it asks. `VOTER` says that the member wants a vote once it has caught up. The answer comes at once and is a map with the bulk string `state`. Repeat the statement with the same identity every second until it is `admitted`. Keep the connection for that, because every login is a line in the [audit log](../server/logs.md) of the other server. The leader never adds one identity twice.
 
 | `state` | Meaning |
 |---|---|

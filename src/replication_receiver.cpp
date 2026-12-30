@@ -406,15 +406,73 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
 
 }  // namespace
 
-ReplicationProbeAnswer ProbeReplicationPeer(const std::string& endpoint, const ReplicationPeerCredentials& credentials,
-    std::stop_token stop) {
+struct ReplicationPeerClient::Line {
+    std::mutex mutex{};
+    std::unique_ptr<PeerSession> session{};
+    // Of the last refused login.
+    std::string refusal{};
+    std::chrono::milliseconds pause{0};
+    Clock::time_point retry{};
+};
+
+ReplicationPeerClient::ReplicationPeerClient(ReplicationPeerCredentials credentials)
+    : credentials_(std::move(credentials)) {}
+
+ReplicationPeerClient::~ReplicationPeerClient() = default;
+
+ReplicationPeerClient::Line& ReplicationPeerClient::Open(const std::string& endpoint) {
+    const std::lock_guard lock(mutex_);
+    auto& line = lines_[endpoint];
+    if (!line) line = std::make_unique<Line>();
+    return *line;
+}
+
+ChunkReplyMap ReplicationPeerClient::Query(Line& line, const std::string& endpoint,
+    const ReplicationStatement& statement, std::stop_token stop) {
+    constexpr std::chrono::milliseconds kFirstPause{1000};
+    constexpr std::chrono::milliseconds kLongestPause{16000};
+    const std::lock_guard lock(line.mutex);
+    if (line.session) {
+        try {
+            return QueryPeer(line.session->connection, statement, Clock::now() + kProbeTimeout, stop);
+        } catch (const ServerReplyError&) {
+            throw;  // An answer. The connection goes on.
+        } catch (const ChunkConnectionStopped&) {
+            throw;
+        } catch (const std::runtime_error&) {
+            // The other server ended it since the last question, for example with a
+            // restart. A new connection says how it is now.
+            line.session.reset();
+        }
+    }
+    if (Clock::now() < line.retry) throw std::runtime_error(line.refusal);
+    const auto deadline = Clock::now() + kProbeTimeout;
     try {
-#ifdef _WIN32
-        const WinsockSession sockets;
-#endif
-        const auto deadline = Clock::now() + kProbeTimeout;
-        ChunkConnection peer(PeerOptions(endpoint, credentials, kMaxControlReplyBytes), deadline, stop);
-        return ReadProbeReply(endpoint, peer.QueryMap("REPLICATION PROBE", deadline, stop));
+        // An admission has the directory manifest, which can be larger than any
+        // other control reply.
+        line.session = std::make_unique<PeerSession>(
+            PeerOptions(endpoint, credentials_, kReplicationPieceBytes + kMaxControlReplyBytes), deadline, stop);
+    } catch (const ServerReplyError& error) {
+        line.pause = std::clamp(2 * line.pause, kFirstPause, kLongestPause);
+        line.retry = Clock::now() + line.pause;
+        line.refusal = error.what();
+        throw std::runtime_error(line.refusal);
+    }
+    line.pause = std::chrono::milliseconds(0);
+    try {
+        return QueryPeer(line.session->connection, statement, deadline, stop);
+    } catch (const ServerReplyError&) {
+        throw;
+    } catch (const std::runtime_error&) {
+        line.session.reset();
+        throw;
+    }
+}
+
+ReplicationProbeAnswer ReplicationPeerClient::Probe(const std::string& endpoint, std::stop_token stop) {
+    try {
+        const ReplicationStatement probe{"REPLICATION PROBE", std::nullopt};
+        return ReadProbeReply(endpoint, Query(Open(endpoint), endpoint, probe, std::move(stop)));
     } catch (const std::exception& error) {
         ReplicationProbeAnswer answer;
         answer.endpoint = endpoint;
@@ -423,31 +481,20 @@ ReplicationProbeAnswer ProbeReplicationPeer(const std::string& endpoint, const R
     }
 }
 
-ReplicationJoinAnswer JoinReplicationGroup(const std::string& endpoint, const ReplicationJoinRequest& request,
-    const ReplicationPeerCredentials& credentials, std::stop_token stop) {
-    using State = ReplicationJoinAnswer::State;
-    const auto failed = [](State state, const std::exception& error) {
+ReplicationJoinAnswer ReplicationPeerClient::Join(const std::string& endpoint, const ReplicationJoinRequest& request,
+    std::stop_token stop) {
+    const auto failed = [](ReplicationJoinAnswer::State state, const std::exception& error) {
         ReplicationJoinAnswer answer;
         answer.state = state;
         answer.detail = error.what();
         return answer;
     };
     try {
-#ifdef _WIN32
-        const WinsockSession sockets;
-#endif
-        const auto deadline = Clock::now() + kProbeTimeout;
-        // An admission has the directory manifest, which can be larger than any
-        // other control reply.
-        ChunkConnection peer(PeerOptions(endpoint, credentials, kReplicationPieceBytes + kMaxControlReplyBytes),
-            deadline, stop);
-        try {
-            return ReadJoinReply(QueryPeer(peer, ReplicationJoinStatement(request), deadline, stop));
-        } catch (const ServerReplyError& error) {
-            return failed(State::kRefused, error);
-        }
+        return ReadJoinReply(Query(Open(endpoint), endpoint, ReplicationJoinStatement(request), std::move(stop)));
+    } catch (const ServerReplyError& error) {
+        return failed(ReplicationJoinAnswer::State::kRefused, error);
     } catch (const std::exception& error) {
-        return failed(State::kFailed, error);
+        return failed(ReplicationJoinAnswer::State::kFailed, error);
     }
 }
 

@@ -92,6 +92,8 @@ struct ReplicationProbeAnswer {
     bool create = false;
     bool tables = false;
     std::string peers{};
+    // The group of a member that answered it since its start, or nothing.
+    std::string known_group{};
     // Of a member. The leader is empty while unknown.
     std::string group{};
     std::string genesis{};
@@ -111,6 +113,9 @@ struct ReplicationStartupChoice {
     // For kWait and kJoin what SHOW REPLICATION GROUP reports.
     std::string_view reason{};
     std::string detail{};
+    // The peers that it is about. Two choices with the same reason and peers are
+    // the same news, whatever the detail says.
+    std::string about{};
     // For kJoin the position of that peer in the answers.
     std::size_t peer = 0U;
 };
@@ -159,8 +164,9 @@ class ReplicationJoin {
     struct Step {
         // The admission is durable, and FinishReplicationJoin does the rest.
         bool admitted = false;
-        // Otherwise why the server has to ask again.
+        // Otherwise why the server has to ask again, and which server said so.
         std::string_view reason{};
+        std::string about{};
         std::string detail{};
     };
     // Asks the leader once. `peer` is the position of the member that named the
@@ -168,6 +174,10 @@ class ReplicationJoin {
     // that the group never admits it twice. Throws std::invalid_argument, and
     // writes nothing, if the directory is not empty or this program is too old.
     [[nodiscard]] Step Ask(std::span<const ReplicationProbeAnswer> answers, std::size_t peer, std::stop_token stop);
+    // The group that this directory asked first, also before a restart.
+    [[nodiscard]] std::optional<StoreId> asked() const {
+        return decision_ ? std::optional(decision_->asked) : std::nullopt;
+    }
 
   private:
     void Admit(const ReplicationJoinRequest& request, const ReplicationJoinAnswer& answer);
@@ -187,17 +197,21 @@ class ReplicationWaiting {
 
     // The reply to REPLICATION PROBE.
     void AppendProbe(std::string& reply) const;
-    // The map of SHOW REPLICATION GROUP and of the greeting.
-    void AppendStatus(std::string& reply) const;
+    // The map of SHOW REPLICATION GROUP. Without `detailed` that of the greeting,
+    // which every user gets, and the detail names the other servers.
+    void AppendStatus(std::string& reply, bool detailed = true) const;
 
     // Asks the other peers again and again. True once this server may create the
     // group, or with `join` once a group has admitted it, and false after a stop.
-    // Throws std::invalid_argument when waiting cannot help.
+    // Throws std::invalid_argument when waiting cannot help. The pause between two
+    // rounds grows while the answers stay the same, but not once this server asks
+    // for a place: then it must notice a new leader and its admission soon.
     [[nodiscard]] bool AwaitCreate(const ReplicationPeerProbe& probe, std::stop_token stop,
         std::chrono::milliseconds pause = std::chrono::milliseconds(1000), ReplicationJoin* join = nullptr);
 
   private:
-    void Show(bool creating, std::string_view reason, std::string detail);
+    // Whether that is news.
+    bool Show(bool creating, const ReplicationStartupChoice& choice);
 
     const ReplicationStartupRequest request_;
     const bool tables_;
@@ -210,6 +224,8 @@ class ReplicationWaiting {
     bool joining_ = false;
     std::string reason_{};
     std::string detail_{};
+    std::string about_{};
+    std::string known_group_{};
 };
 
 // Keeps other writers out of a directory while its server waits, and holds an

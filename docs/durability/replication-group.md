@@ -4,7 +4,7 @@ Bootstrap holds the exclusive writer lock and serving lease and opens the table 
 
 After activation, the server syncs and seals the directory cut. It publishes a checked bootstrap decision with the group ID, cut, local member and roster. The server syncs the genesis inventory and its parent before publishing the empty directory log. It syncs the log and its parent before publishing the membership. It syncs the manifest and parent, then retires the decision and syncs the parent again. A surviving decision re-verifies the full cut and completes membership even when no bootstrap flags are present. A surviving activation without a bootstrap decision or membership leaves both writes and elections fenced and waits for explicit bootstrap flags.
 
-`--replication-create` runs the same steps without a bootstrap file. It first opens the directory as a standalone one, writes the first administrator if there are no users, and enables the missing features. It checks everything that can refuse the directory before it activates `quorum_failover`. The group ID and the identity are random and become durable with the decision.
+`--replication-create` runs the same steps without a bootstrap file. It first opens the directory as a standalone one, which finishes any recovery, and closes it. It then checks the names and the access of every file that the genesis will have, and reads every table as `chunkdb_verify` does. Only then it writes the first administrator if there are no users, enables the missing features and activates `quorum_failover`. So a directory that cannot be sealed is refused as a standalone one. The group ID and the identity are random and become durable with the decision.
 
 | The start ends | The next start |
 |---|---|

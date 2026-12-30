@@ -33,9 +33,14 @@ std::tm UtcTime(std::time_t now) {
     return tm_utc;
 }
 
+bool IsControl(char c) {
+    const auto byte = static_cast<unsigned char>(c);
+    return byte < 0x20U || byte == 0x7fU;
+}
+
 bool NeedsQuotes(std::string_view value) {
     for (const char c : value) {
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' || c == '\\') {
+        if (c == ' ' || c == '"' || c == '\\' || IsControl(c)) {
             return true;
         }
     }
@@ -51,6 +56,16 @@ std::string FormatFieldValue(std::string_view value) {
     out.reserve(value.size() + 2);
     out.push_back('"');
     for (const char c : value) {
+        if (IsControl(c)) {
+            // A value can come from another server, and a line feed in it would
+            // start a line of its own.
+            constexpr std::string_view digits = "0123456789abcdef";
+            const auto byte = static_cast<unsigned char>(c);
+            out += "\\x";
+            out.push_back(digits[byte >> 4U]);
+            out.push_back(digits[byte & 15U]);
+            continue;
+        }
         if (c == '"' || c == '\\') {
             out.push_back('\\');
         }

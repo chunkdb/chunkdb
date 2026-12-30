@@ -153,6 +153,13 @@ void SetStoreManifestReadHookForTests(StoreManifestReadHook* hook) noexcept;
 // exists. Anything else, such as `lost+found` on a volume root, is not
 // chunkdb's: store code neither reads nor descends into it.
 [[nodiscard]] bool IsStoreEntryName(const std::string& name);
+// The same for the entries of a data directory. The writer lock is none, because
+// it precedes the manifest. Anything else there is not chunkdb's.
+[[nodiscard]] bool IsDataDirEntryName(const std::string& name);
+// Throws std::runtime_error if `data_dir`, a directory without
+// `chunkdb.manifest`, holds chunkdb data. An older chunkdb wrote that, and it is
+// never opened or changed. The caller has checked that no creation is pending.
+void RequireNoUnconvertedDataDir(const std::filesystem::path& data_dir);
 // Name of the first entry of `data_dir` that is chunkdb state (chunk
 // directories, bookkeeping files), or std::nullopt when there is none or the
 // directory is absent. The writer lock and unpublished manifest temp files do

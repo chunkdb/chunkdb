@@ -37,6 +37,7 @@
 #include "store_manifest.hpp"
 #include "table_swap_guard.hpp"
 #include "users.hpp"
+#include "verify.hpp"
 
 namespace chunkdb {
 namespace {
@@ -233,6 +234,7 @@ DecisionFile MakeJoinDecision(const ReplicationJoinDecision& join) {
         decision.stage = kJoinRequested;
         const auto group = join.group.value_or(StoreId{});
         payload.insert(payload.end(), group.begin(), group.end());
+        payload.insert(payload.end(), join.asked.begin(), join.asked.end());
         const auto self = EncodeMemberRecord(join.self);
         payload.insert(payload.end(), self.begin(), self.end());
         return decision;
@@ -257,8 +259,9 @@ ReplicationJoinDecision ReadJoinDecision(const DecisionFile& decision) {
         StoreId group{};
         reader.Copy(group);
         if (group != StoreId{}) join.group = group;
+        reader.Copy(join.asked);
         join.self = reader.Record();
-        if (decision.directory != StoreId{} || join.self.admitted != 0U || !reader.End())
+        if (decision.directory != StoreId{} || join.asked == StoreId{} || join.self.admitted != 0U || !reader.End())
             Bad("invalid request to join a group");
         return join;
     }
@@ -278,6 +281,7 @@ ReplicationJoinDecision ReadJoinDecision(const DecisionFile& decision) {
         (manifest.features.incompat & kFeatureQuorumFailover) == 0U || DecodeCatalogRevision(join.catalog).in_progress)
         Bad("invalid admission to a group");
     join.group = membership.group;
+    join.asked = membership.group;
     join.self.identity = membership.identity;
     join.self.name = membership.local_member;
     join.self.endpoint = membership.endpoint;
@@ -619,6 +623,26 @@ void RequireGroupTables(const std::filesystem::path& root, bool complete) {
     }
 }
 
+void CheckGroupDirectory(const std::filesystem::path& root) {
+    const ProcessLock writer(root);
+    RequireGroupTables(root, false);
+    ReplicationGenesis::CheckFiles(root);
+    const auto tables = root / "tables";
+    if (std::filesystem::symlink_status(tables).type() == std::filesystem::file_type::not_found) return;
+    for (const auto& entry : std::filesystem::directory_iterator(tables)) {
+        const auto name = entry.path().filename().string();
+        if (!IsValidTableName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
+        std::ostringstream report;
+        if (VerifyTableDirectory(entry.path(), report).errors == 0U) continue;
+        // The first error is enough here. The tool lists all of them.
+        std::istringstream findings(report.str());
+        std::string finding;
+        while (std::getline(findings, finding) && !finding.starts_with("VERIFY error")) {}
+        throw std::runtime_error("table '" + name + "' is damaged, so its directory cannot become a group; check it with "
+            "chunkdb_verify: " + finding);
+    }
+}
+
 void SealReplicationGroup(const std::filesystem::path& root, const std::string& member, const std::string& endpoint) {
     RequireNotBackupDirectory(root, AccessMode::kReadWrite);
     const ProcessLock writer(root);
@@ -641,10 +665,11 @@ void SealReplicationGroup(const std::filesystem::path& root, const std::string& 
             manifest = read_directory();
         }
         // What can refuse the directory comes before the activation, which has no
-        // way back.
+        // way back. The tables were read before, by CheckGroupDirectory.
         RequireSettledCut(root);
         if (!manifest.commit_owner) Bad("a group requires commit_groups");
         RequireGroupTables(root, true);
+        ReplicationGenesis::CheckFiles(root);
         SettleCatalogBaseline(root);
         // Until the decision nothing keeps these random values, so a start after
         // a crash draws new ones. No other directory has them.
@@ -684,10 +709,10 @@ std::optional<std::string> FindJoinObstacle(const std::filesystem::path& root) {
     for (const auto& entry : std::filesystem::directory_iterator(root)) {
         const auto name = entry.path().filename().string();
         // The temporaries are of a start that published nothing.
-        if (name == decision || name.starts_with(decision + ".tmp.") ||
-            name.starts_with(std::string(kDataDirManifestFileName) + ".tmp.")) continue;
-        // The last two are of a single table, whose creation did not finish.
-        if (name == "tables" || IsStoreEntryName(name) || name.starts_with("table.manifest.tmp.") ||
+        if (name == decision || name.starts_with(decision + ".tmp.")) continue;
+        // The last two are of a single table, whose creation did not finish. The
+        // owner of the new directory would refuse them later.
+        if (IsDataDirEntryName(name) || name.starts_with("table.manifest.tmp.") ||
             name.starts_with("chunkdb.index.tmp.")) return name;
     }
     return std::nullopt;

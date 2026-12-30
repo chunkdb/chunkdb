@@ -20,6 +20,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/engine.hpp"
+#include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "cql.hpp"
 #include "crypto.hpp"
@@ -37,6 +39,7 @@
 #include "feature_flags.hpp"
 #include "replication_cluster.hpp"
 #include "replication_election.hpp"
+#include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "replication_members.hpp"
 #include "replication_peer_secret.hpp"
@@ -199,6 +202,13 @@ void OneServerIsChosen() {
     creating.state = State::kCreating;
     waits("other_creator", false, {Waiting("a", list, false), creating});
 
+    // The others still remember a group whose member came back without its volume.
+    auto witness = Waiting("c", list);
+    witness.known_group = StoreIdHex(group);
+    waits("group_known", false, {Waiting("a", list, false), witness});
+    waits("group_known", true, {Silent("a"), witness});
+    assert(choose(request, false, {Member("a", group), witness}).kind == Kind::kJoin);
+
     // A server that lost its disk finds the group that it was in, whatever the
     // others say.
     const std::vector<ReplicationProbeAnswer> found{Silent("a"), Member("c", group)};
@@ -284,6 +294,84 @@ void OneOfTwoServersCreates() {
     assert(!second.get());
 }
 
+// A server that names a group creates none, so the others do not wait for it.
+void ANamedGroupIsNotCreated() {
+    auto request = Request("a", true, {"b"});
+    request.group = kTestGroupId;
+    const ReplicationWaiting a(request, false);
+    const auto answer = Ask(Endpoint("a"), a);
+    assert(!answer.create);
+    const std::vector<ReplicationProbeAnswer> answers{answer};
+    assert(ChooseReplicationStart(Request("b", true, {"a"}), false, answers).kind == Kind::kCreate);
+}
+
+// The only member of a group comes back on an empty disk, as a server that may
+// create one. Neither it nor the server that saw the group does.
+void AGroupThatWasSeenIsRemembered() {
+    StoreId group{};
+    group.fill(7U);
+    ReplicationWaiting b(Request("b", true, {"a"}), false);
+    const auto list = ReplicationPeerListDigest(Request("a", true, {"b"}));
+    assert(Ask(Endpoint("b"), b).known_group.empty());
+    std::stop_source stop;
+    unsigned int asked = 0U;
+    const bool created = b.AwaitCreate([&](const std::string&, std::stop_token) {
+        if (++asked == 4U) stop.request_stop();
+        return asked == 1U ? Member("a", group) : Waiting("a", list, false);
+    }, stop.get_token(), 1ms);
+    assert(!created && Reason(b) == "group_known");
+    const auto witness = Ask(Endpoint("b"), b);
+    assert(witness.known_group == StoreIdHex(group));
+    const std::vector<ReplicationProbeAnswer> answers{witness};
+    const auto choice = ChooseReplicationStart(Request("a", true, {"b"}), false, answers);
+    assert(choice.kind == Kind::kWait && choice.reason == "group_known");
+}
+
+// The text of a peer can change with every answer. That is no news, so the log has
+// one line, and the server asks less and less often. Nor can the text make lines.
+void EqualAnswersAreNoNews() {
+    std::vector<std::string> lines;
+    SetLogSinkForTests([&](const std::string& line) { lines.push_back(line); });
+    ReplicationWaiting b(Request("b", true, {"a"}), false);
+    std::stop_source stop;
+    std::vector<std::chrono::steady_clock::time_point> asked;
+    assert(!b.AwaitCreate([&](const std::string& endpoint, std::stop_token) {
+        asked.push_back(std::chrono::steady_clock::now());
+        if (asked.size() == 5U) stop.request_stop();
+        ReplicationProbeAnswer answer;
+        answer.endpoint = endpoint;
+        answer.failure = "retry_after_ms=" + std::to_string(asked.size()) + "\nforged line\r\x1b";
+        return answer;
+    }, stop.get_token(), 10ms));
+    ResetLogSinkForTests();
+    assert(lines.size() == 1U && lines.front().find_first_of("\n\r\x1b") == std::string::npos);
+    ExpectPart(lines.front(), "retry_after_ms=1\\x0aforged line\\x0d\\x1b");
+    // After the first news 10, 20, 40 and 80 ms.
+    assert(asked.back() - asked[3U] >= 80ms && asked[1U] - asked[0U] >= 10ms);
+}
+
+void DamagedProbeRepliesAreRefused() {
+    const auto field = [](char type, const std::string& text) {
+        ChunkReplyField value;
+        value.type = type;
+        value.text = text;
+        return value;
+    };
+    ChunkReplyMap reply;
+    reply.emplace("state", field('$', "member"));
+    reply.emplace("member_id", field('$', "a"));
+    reply.emplace("endpoint", field('$', Endpoint("a")));
+    reply.emplace("group_id", field('$', std::string(kTestGroup)));
+    reply.emplace("genesis", field('$', std::string(64U, '0')));
+    reply.emplace("leader_endpoint", field('$', ""));
+    reply.emplace("features", field(':', "1"));
+    assert(ReadProbeReply(Endpoint("a"), reply).group == kTestGroup);
+    for (const auto* group : {"", "a0123456789abcdef0123456789abcd", "a0123456789abcdef0123456789abcd\n"}) {
+        reply.at("group_id").text = group;
+        Refused("group_id", [&] { (void)ReadProbeReply(Endpoint("a"), reply); });
+    }
+}
+
 // A server can come back with other flags right after its answer. The second look
 // finds that out, and by then the first server has said what it wants.
 void AStaleAnswerCreatesNoSecondGroup() {
@@ -357,6 +445,9 @@ void AWaitingServerAnswersOnlyAboutTheGroup() {
         SessionState admin;
         const auto hello = Login(engine, admin, "admin", "secret");
         ExpectPart(hello, "quorum_failover");
+        const auto run = [&](SessionState& session, const std::string& line) {
+            return engine.Execute(session, line + "\r\n");
+        };
         // A readiness check and a client see here that this is no ready server.
         const auto greeting = DecodeReplicationValue(hello);
         const auto& replication = Item(greeting, "replication");
@@ -365,9 +456,10 @@ void AWaitingServerAnswersOnlyAboutTheGroup() {
         assert(Item(group, "state").text == "waiting" && Item(group, "reason").text == "starting");
         assert(Item(group, "member_id").text == "a" && Item(group, "endpoint").text == Endpoint("a"));
         assert(Item(group, "writes_fenced").text == "t" && Item(group, "elections_fenced").text == "t");
-        const auto run = [&](SessionState& session, const std::string& line) {
-            return engine.Execute(session, line + "\r\n");
-        };
+        // Every user gets the greeting, and only some may see the other servers.
+        assert(hello.find("$6\r\ndetail\r\n") == std::string::npos);
+        const auto detailed = run(admin, "SHOW REPLICATION GROUP");
+        ExpectPart(detailed, "$6\r\ndetail\r\n");
         std::string status;
         waiting->AppendStatus(status);
         Expect(run(admin, "SHOW REPLICATION GROUP"), status);
@@ -583,6 +675,75 @@ void OtherDirectoriesAreRefused() {
         "table 'f' is a follower");
 }
 
+// What belongs to the volume and not to chunkdb is no part of the group. It can be
+// unreadable, and it can change at any time.
+void ForeignFilesStayOut() {
+    const test::ScopedTempDir temp{"chunkdb-create"};
+    const auto root = temp.path() / "data";
+    Populate(root);
+    const auto manifest = ReadDataDirManifest(root).value();
+    std::filesystem::create_directory(root / "lost+found");
+    std::filesystem::permissions(root / "lost+found", std::filesystem::perms::none);
+    std::ofstream(root / "notes") << "one";
+    // Not every system lets a user make a link.
+    std::error_code unsupported;
+    std::filesystem::create_symlink("nowhere", root / "link", unsupported);
+    Create(root);
+    const auto membership = Membership(root);
+    const auto genesis = ReplicationGenesis::Digest(root, manifest, false);
+    std::ofstream(root / "notes") << "another";
+    std::ofstream(root / "more") << "new";
+    assert(ReplicationGenesis::Digest(root, manifest, false) == genesis);
+    ExpectServes(root, true);
+    assert(Membership(root) == membership);
+    std::filesystem::permissions(root / "lost+found", std::filesystem::perms::owner_all);
+}
+
+// A directory that cannot be sealed is refused while it still is a standalone one.
+void AnUnusableTableChangesNothing() {
+    const test::ScopedTempDir temp{"chunkdb-create"};
+    const auto refuse = [&](const std::filesystem::path& root, std::string_view detail) {
+        const auto before = LoadFile(DataDirManifestPath(root));
+        Refused(detail, [&] { Create(root); });
+        assert(LoadFile(DataDirManifestPath(root)) == before);
+        assert(!std::filesystem::exists(root / kUsersFileName) && OpensStandalone(root));
+    };
+    const auto linked = temp.path() / "linked";
+    Older(linked);
+    std::error_code unsupported;
+    std::filesystem::create_symlink("nowhere", linked / "tables" / "t" / "link", unsupported);
+    if (!unsupported) refuse(linked, "expected a plain file or directory");
+
+    // A start does not read the chunks, and the conversion of the shared log does.
+    const auto damaged = temp.path() / "damaged";
+    Populate(damaged, true);
+    {
+        const auto catalog = std::make_shared<TableCatalog>(Standalone(damaged));
+        const auto lease = catalog->Require("t")->Acquire();
+        lease->store().CheckpointForTests(0, 0);
+    }
+    std::filesystem::path image;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(damaged / "tables" / "t"))
+        if (entry.path().extension() == ".chk") image = entry.path();
+    assert(!image.empty());
+    auto bytes = LoadFile(image);
+    bytes.back() ^= 0xffU;
+    AtomicWrite(image, bytes, true, true);
+    refuse(damaged, "table 't' is damaged");
+}
+
+// An older chunkdb wrote no chunkdb.manifest. Its directory is not an empty one.
+void AnUnconvertedDirectoryIsNotEmpty() {
+    const test::ScopedTempDir temp{"chunkdb-create"};
+    const auto root = temp.path() / "data";
+    assert(!InspectReplicationDirectory(root).tables);
+    std::filesystem::create_directories(root / "lost+found");
+    assert(!InspectReplicationDirectory(root).tables);
+    std::filesystem::create_directory(root / "L_0_0");
+    Refused("was written by an older chunkdb", [&] { (void)InspectReplicationDirectory(root); });
+    assert(!std::filesystem::exists(root / kProcessLockDirName));
+}
+
 // The decision alone finishes the group. A decision of another build does not.
 void ADecisionHasItsKind() {
     const test::ScopedTempDir temp{"chunkdb-create"};
@@ -727,6 +888,10 @@ int main(int argc, char** argv) {
     RequestsAreChecked();
     OneOfTwoServersCreates();
     AStaleAnswerCreatesNoSecondGroup();
+    ANamedGroupIsNotCreated();
+    AGroupThatWasSeenIsRemembered();
+    EqualAnswersAreNoNews();
+    DamagedProbeRepliesAreRefused();
     TablesBesideAGroupEndTheStart();
     UsersInMemoryAreReadOnly();
     AWaitingServerAnswersOnlyAboutTheGroup();
@@ -734,6 +899,9 @@ int main(int argc, char** argv) {
     APopulatedDirectoryBecomesAGroup();
     ARestoredBackupBecomesAnotherGroup();
     OtherDirectoriesAreRefused();
+    ForeignFilesStayOut();
+    AnUnusableTableChangesNothing();
+    AnUnconvertedDirectoryIsNotEmpty();
     ADecisionHasItsKind();
     return 0;
 }

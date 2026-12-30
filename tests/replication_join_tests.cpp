@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "audit_log.hpp"
 #include "checkpoint.hpp"
 #include "child_process.hpp"
 #include "chunk_store_internal.hpp"
@@ -391,6 +392,36 @@ void OnlyThePeerSecretAsks() {
     ExpectPart(waiting.Execute(peer, any + "\r\n", own), "reason=replication_fenced");
 }
 
+// A server that waits asks every second. The log of the leader has a line for each
+// new answer, and not for each question.
+void EqualAnswersAreAuditedOnce() {
+    const test::ScopedTempDir temp{"chunkdb-join"};
+    Group group(temp.path());
+    group.Create(false);
+    group.Lead();
+    const auto path = temp.path() / "audit.log";
+    EngineConfig config;
+    config.require_auth = false;
+    config.audit = std::make_shared<AuditLog>(path);
+    CommandEngine engine(std::move(config), group.leader->catalog);
+    SessionState peer;
+    assert(engine.Execute(peer, "HELLO 3\r\n").starts_with('%'));
+    peer.peer_login = true;
+    const auto statement = ReplicationJoinStatement(group.NewRequest("b"));
+    const auto& record = statement.parameter.value();
+    const Parameters parameters{std::string(record.begin(), record.end())};
+    const auto ask = [&](std::string_view state) {
+        ExpectPart(engine.Execute(peer, statement.line + "\r\n", parameters), state);
+    };
+    for (unsigned int i = 0U; i < 5U; ++i) ask("pending");
+    group.Settle();
+    for (unsigned int i = 0U; i < 5U; ++i) ask("admitted");
+    std::ifstream log(path);
+    std::size_t lines = 0U;
+    for (std::string line; std::getline(log, line);) lines += line.find("replication_join") != std::string::npos ? 1U : 0U;
+    assert(lines == 2U);
+}
+
 // One entry admits a server, however often and in whatever state it asks.
 void TheLeaderAdmitsOnce() {
     const test::ScopedTempDir temp{"chunkdb-join"};
@@ -620,7 +651,7 @@ void UsedDirectoriesDoNotJoin() {
     group.Create(false);
     group.Lead();
     const auto index = group.leader->Election().Status().last.index;
-    const auto refuse = [&](const std::string& name, std::string_view detail) {
+    const auto refuse = [&](const std::string& name, std::string_view detail, std::string_view beside_a_group) {
         const auto root = group.Root(name);
         const auto files = [&] {
             std::vector<std::string> names;
@@ -634,23 +665,27 @@ void UsedDirectoriesDoNotJoin() {
         // It may create a group of its own, but not when there is one already.
         auto create = Request(name);
         create.create = true;
-        Refused(detail == "has tables" ? "has tables" : "joins with an empty directory", [&] { group.Start(create); });
+        Refused(beside_a_group, [&] { group.Start(create); });
         assert(files() == before);
     };
     {
         Session session(std::make_shared<TableCatalog>(Standalone(group.Root("tables"))));
         Expect(session.Run("CREATE TABLE t (n u16) CHUNK 4 x 4"), "+OK\r\n");
     }
-    refuse("tables", "has tables");
+    refuse("tables", "has tables", "has tables");
     // Without tables it still has an identity, and perhaps users.
     (void)TableCatalog(Standalone(group.Root("used")));
-    refuse("used", "belongs to a server of its own");
+    refuse("used", "belongs to a server of its own", "joins with an empty directory");
     // Data of an older chunkdb has no chunkdb.manifest.
     std::filesystem::create_directories(group.Root("older") / "L_0_0");
-    refuse("older", "belongs to a server of its own");
+    refuse("older", "written by an older chunkdb", "written by an older chunkdb");
     std::filesystem::create_directories(group.Root("half"));
     std::ofstream(group.Root("half") / "chunkdb.users") << "x";
-    refuse("half", "belongs to a server of its own");
+    refuse("half", "written by an older chunkdb", "written by an older chunkdb");
+    // The files of a table whose creation did not finish.
+    std::filesystem::create_directories(group.Root("part"));
+    std::ofstream(group.Root("part") / "table.manifest.tmp.1.2.3.4") << "x";
+    refuse("part", "belongs to a server of its own", "joins with an empty directory");
     assert(group.leader->Election().Status().last.index == index);
 }
 
@@ -665,10 +700,11 @@ void TheDecisionIsChecked() {
     ReplicationJoinDecision decision;
     decision.self = group.NewRequest("b").self;
     decision.group = kTestGroupId;
+    decision.asked = kTestGroupId;
     DecideReplicationJoin(root, decision);
     auto state = InspectReplicationDirectory(root);
     assert(state.join && !state.membership && !state.used && !state.created());
-    assert(state.join->self == decision.self && state.join->group == decision.group);
+    assert(state.join->self == decision.self && state.join->group == decision.group && state.join->asked == decision.asked);
     ExpectPart([&] {
         std::ostringstream report;
         assert(VerifyDataDirectory(root, report).errors == 0U);
@@ -799,6 +835,48 @@ void TheJoinerFindsTheLeader() {
     waiting.AppendStatus(status);
     const auto fields = Fields(status);
     assert(fields.at("state").text == "joining" && fields.at("reason").text == "admission_pending");
+
+    // It tells the others of the group, also after a restart and before an answer.
+    // So the founder does not start over beside it on an empty disk.
+    const auto known = [](const ReplicationWaiting& server) {
+        std::string reply;
+        server.AppendProbe(reply);
+        return ReadProbeReply(Endpoint("b"), Fields(reply)).known_group;
+    };
+    assert(known(waiting) == StoreIdHex(id));
+    ReplicationJoin again(root, Request("b"),
+        [&](const std::string&, const ReplicationJoinRequest&, std::stop_token) { return answers(Join::kNoLeader); });
+    ReplicationWaiting restarted(Request("b"), false);
+    assert(known(restarted).empty());
+    const bool created = restarted.AwaitCreate([&](const std::string&, std::stop_token) { return member("a", {}); },
+        stop.get_token(), 1ms, &again);
+    assert(!created && known(restarted) == StoreIdHex(id));
+}
+
+// Other waits grow longer, but a server that asks for a place has to see a new
+// leader and its admission soon.
+void TheJoinerDoesNotSlowDown() {
+    const test::ScopedTempDir temp{"chunkdb-join"};
+    ReplicationProbeAnswer found;
+    found.endpoint = found.own_endpoint = Endpoint("a");
+    found.member = "a";
+    found.state = ReplicationProbeAnswer::State::kMember;
+    found.group = StoreIdHex(kTestGroupId);
+    std::stop_source stop;
+    unsigned int asked = 0U;
+    ReplicationJoin join(temp.path(), Request("b"),
+        [&](const std::string&, const ReplicationJoinRequest&, std::stop_token) {
+            if (++asked == 12U) stop.request_stop();
+            ReplicationJoinAnswer answer;
+            answer.state = Join::kNoLeader;
+            return answer;
+        });
+    ReplicationWaiting waiting(Request("b"), false);
+    const auto start = std::chrono::steady_clock::now();
+    const bool done = waiting.AwaitCreate([&](const std::string&, std::stop_token) { return found; }, stop.get_token(),
+        50ms, &join);
+    // Eleven equal pauses take 550 ms. Growing ones would take more than 6 s.
+    assert(!done && asked == 12U && std::chrono::steady_clock::now() - start < 5s);
 }
 
 // The leader and the joiner run in the child. The point counts from the first step
@@ -925,6 +1003,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     OnlyThePeerSecretAsks();
+    EqualAnswersAreAuditedOnce();
     TheLeaderAdmitsOnce();
     ANameIsTakenOnlyFromALostLearner();
     AnEmptyDirectoryJoins();
@@ -932,5 +1011,6 @@ int main(int argc, char** argv) {
     UsedDirectoriesDoNotJoin();
     TheDecisionIsChecked();
     TheJoinerFindsTheLeader();
+    TheJoinerDoesNotSlowDown();
     return 0;
 }

@@ -401,7 +401,7 @@ void BootstrapAndPeerAdmission() {
     read_only.access_mode = AccessMode::kReadOnly;
     Reject([&] { TableCatalog refused(read_only); }, "exclusive writer lock");
     check_restart(fixture.Config(fixture.root));
-    const auto extra = fixture.root / "different-file";
+    const auto extra = fixture.root / "chunkdb.different-file";
     std::ofstream(extra) << "a changed genesis";
     Reject([&] { TableCatalog damaged(fixture.Config(fixture.root)); }, "artifact names differ from the sealed genesis");
     assert(std::filesystem::remove(extra));
@@ -1784,7 +1784,7 @@ void CrashBoundaries(const std::filesystem::path& executable) {
         }
         if (std::string_view(point.point) == "CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE") {
             assert(!std::filesystem::exists(fixture.root / kReplicationDirectoryLogName));
-            const auto extra = fixture.root / "changed-cut";
+            const auto extra = fixture.root / "chunkdb.changed-cut";
             AtomicWrite(extra, {1U}, true, true);
             std::ostringstream invalid;
             assert(VerifyDataDirectory(fixture.root, invalid).errors != 0U);

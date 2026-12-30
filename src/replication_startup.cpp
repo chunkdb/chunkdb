@@ -15,6 +15,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/protocol.hpp"
+#include "commit_owner_bootstrap.hpp"
 #include "crypto.hpp"
 #include "decimal.hpp"
 #include "feature_activation_records.hpp"
@@ -87,7 +88,13 @@ ReplicationDirectoryState InspectReplicationDirectory(const std::filesystem::pat
     }
     state.used = FindJoinObstacle(root).has_value();
     const auto manifest = ReadDataDirManifest(root);
-    if (!manifest) return state;
+    if (!manifest) {
+        RequireNotBackupDirectory(root, AccessMode::kReadWrite);
+        // A request to join comes before the manifest.
+        if (!state.join && std::filesystem::is_directory(root) && !CommitOwnerBootstrap::ReadPending(root))
+            RequireNoUnconvertedDataDir(root);
+        return state;
+    }
     const auto decision = ReadReplicationDecision(root, *manifest);
     state.membership = manifest->replication_membership ? manifest->replication_membership : decision;
     state.unfinished = decision && state.created();
@@ -171,9 +178,13 @@ ReplicationProbeAnswer ReadProbeReply(std::string endpoint, const ChunkReplyMap&
         answer.create = Flag(reply, "create");
         answer.tables = Flag(reply, "tables");
         answer.peers = Text(reply, "peers");
+        answer.known_group = Text(reply, "known_group");
+        if (!answer.known_group.empty() && !ParseEpochHex(answer.known_group))
+            throw std::runtime_error("invalid probe reply field known_group");
         return answer;
     }
     answer.group = Text(reply, "group_id");
+    if (!ParseEpochHex(answer.group)) throw std::runtime_error("invalid probe reply field group_id");
     answer.genesis = Text(reply, "genesis");
     answer.leader_endpoint = Text(reply, "leader_endpoint");
     const auto features = reply.find("features");
@@ -187,9 +198,10 @@ ReplicationProbeAnswer ReadProbeReply(std::string endpoint, const ChunkReplyMap&
 
 ReplicationStartupChoice ChooseReplicationStart(const ReplicationStartupRequest& request, bool tables,
     std::span<const ReplicationProbeAnswer> answers) {
-    const auto wait = [](std::string_view reason, std::string detail) {
+    const auto wait = [](std::string_view reason, std::string about, std::string detail) {
         Choice choice;
         choice.reason = reason;
+        choice.about = std::move(about);
         choice.detail = std::move(detail);
         return choice;
     };
@@ -198,9 +210,11 @@ ReplicationStartupChoice ChooseReplicationStart(const ReplicationStartupRequest&
     const ReplicationProbeAnswer* found = nullptr;
     const ReplicationProbeAnswer* other = nullptr;
     std::string silent;
+    std::string absent;
     for (const auto& answer : answers) {
         if (!answer.failure.empty()) {
             silent += (silent.empty() ? "" : "; ") + answer.endpoint + ": " + answer.failure;
+            absent += (absent.empty() ? "" : " ") + answer.endpoint;
             continue;
         }
         if (answer.state != State::kMember) continue;
@@ -210,31 +224,37 @@ ReplicationStartupChoice ChooseReplicationStart(const ReplicationStartupRequest&
         else if (found == nullptr) found = &answer;
     }
     if (const auto* const member = found ? found : other; tables && member != nullptr) {
-        auto choice = wait("group_found", Named(*member) + " is in the replication group " + member->group +
+        auto choice = wait("group_found", member->endpoint, Named(*member) + " is in the replication group " + member->group +
             " already, and this directory has tables; only an empty directory can join, and a backup keeps the tables");
         choice.kind = Choice::Kind::kRefuse;
         return choice;
     }
     if (found != nullptr && other != nullptr && !request.group)
-        return wait("several_groups", Named(*found) + " is in the replication group " + found->group + " and " +
+        return wait("several_groups", found->endpoint + " " + other->endpoint, Named(*found) + " is in the replication group " + found->group + " and " +
             Named(*other) + " in " + other->group + "; name one with --replication-group");
     if (found != nullptr) {
-        auto choice = wait("group_found", Named(*found) + " is in the replication group " + found->group);
+        auto choice = wait("group_found", found->endpoint, Named(*found) + " is in the replication group " + found->group);
         choice.kind = Choice::Kind::kJoin;
         choice.peer = static_cast<std::size_t>(found - answers.data());
         return choice;
     }
     if (other != nullptr)
-        return wait("group_mismatch", Named(*other) + " is in the replication group " + other->group + " and not in " +
+        return wait("group_mismatch", other->endpoint, Named(*other) + " is in the replication group " + other->group + " and not in " +
             StoreIdHex(*request.group));
     if (!request.create || request.group) {
         auto detail = std::string("no listed server that answers is in a group");
         if (request.create) detail += ", and --replication-create makes none while --replication-group names one";
         if (!silent.empty()) detail += "; " + silent;
-        return wait("no_group", std::move(detail));
+        return wait("no_group", std::move(absent), std::move(detail));
     }
+    // A member can come back without its volume. The others remember its group.
+    for (const auto& answer : answers)
+        if (answer.failure.empty() && !answer.known_group.empty())
+            return wait("group_known", answer.endpoint, Named(answer) + " has seen the replication group " +
+                answer.known_group + "; bring back the member that had it, or restart the waiting servers if that group "
+                "is gone for good");
     // From here on every peer has to answer. One that does not could have a group.
-    if (!silent.empty()) return wait("peer_unreachable", std::move(silent));
+    if (!silent.empty()) return wait("peer_unreachable", std::move(absent), std::move(silent));
     const auto list = ReplicationPeerListDigest(request);
     std::map<std::string, std::string> names{{request.member, request.endpoint}};
     std::string populated = tables ? "'" + request.member + "'" : std::string{};
@@ -242,27 +262,27 @@ ReplicationStartupChoice ChooseReplicationStart(const ReplicationStartupRequest&
     auto first = std::tuple(!tables, request.member);
     for (const auto& answer : answers) {
         if (EndpointKey(answer.own_endpoint) != EndpointKey(answer.endpoint))
-            return wait("peer_endpoint", "the server at " + answer.endpoint + " has the endpoint " + answer.own_endpoint +
+            return wait("peer_endpoint", answer.endpoint, "the server at " + answer.endpoint + " has the endpoint " + answer.own_endpoint +
                 "; list each server as its own --replication-endpoint names it");
         if (answer.state == State::kCreating)
-            return wait("other_creator", Named(answer) + " creates the group now");
+            return wait("other_creator", answer.member, Named(answer) + " creates the group now");
         if (answer.peers != list)
-            return wait("peer_list_differs", Named(answer) + " looks for other servers; give every server the same "
+            return wait("peer_list_differs", answer.endpoint, Named(answer) + " looks for other servers; give every server the same "
                 "--replication-peers");
         if (const auto [name, added] = names.emplace(answer.member, answer.endpoint); !added)
-            return wait("equal_names", "the servers at " + name->second + " and " + answer.endpoint +
+            return wait("equal_names", answer.member, "the servers at " + name->second + " and " + answer.endpoint +
                 " have the same --replication-member '" + answer.member + "'");
         if (answer.tables) {
             if (!populated.empty())
-                return wait("several_with_tables", populated + " and " + Named(answer) + " have tables; only one "
+                return wait("several_with_tables", answer.endpoint, populated + " and " + Named(answer) + " have tables; only one "
                     "directory can become the group, so start the others on empty ones");
             populated = Named(answer);
         }
         if (answer.create) first = std::min(first, std::tuple(!answer.tables, answer.member));
     }
     if (std::get<1>(first) != request.member)
-        return wait("other_creator", "'" + std::get<1>(first) + "' is the one to create the group");
-    auto choice = wait("creating", "every listed server answered, and this one creates the group");
+        return wait("other_creator", std::get<1>(first), "'" + std::get<1>(first) + "' is the one to create the group");
+    auto choice = wait("creating", {}, "every listed server answered, and this one creates the group");
     choice.kind = Choice::Kind::kCreate;
     return choice;
 }
@@ -325,6 +345,9 @@ ReplicationJoin::Step ReplicationJoin::Ask(std::span<const ReplicationProbeAnswe
         decision.self.name = request_.member;
         decision.self.endpoint = request_.endpoint;
         decision.group = request_.group;
+        const auto asked = ParseEpochHex(found.group);
+        if (!asked) throw std::runtime_error("invalid replication group ID " + found.group);
+        decision.asked = *asked;
         DecideReplicationJoin(root_, decision);
         decision_ = std::move(decision);
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_JOIN_AFTER_REQUEST_ONCE");
@@ -339,9 +362,10 @@ ReplicationJoin::Step ReplicationJoin::Ask(std::span<const ReplicationProbeAnswe
             break;
         }
     }
-    const auto step = [](std::string_view reason, std::string detail) {
+    const auto step = [&](std::string_view reason, std::string detail) {
         Step result;
         result.reason = reason;
+        result.about = endpoint;
         result.detail = std::move(detail);
         return result;
     };
@@ -417,42 +441,56 @@ ReplicationWaiting::ReplicationWaiting(ReplicationStartupRequest request, bool t
 
 void ReplicationWaiting::AppendProbe(std::string& reply) const {
     const std::lock_guard lock(mutex_);
-    Protocol::AppendMapHeader(reply, 6U);
+    Protocol::AppendMapHeader(reply, 7U);
     AppendText(reply, "state", creating_ ? "creating" : "waiting");
     AppendText(reply, "member_id", request_.member);
     AppendText(reply, "endpoint", request_.endpoint);
-    AppendFlag(reply, "create", request_.create);
+    // With a named group it creates none, and nobody may wait for that.
+    AppendFlag(reply, "create", request_.create && !request_.group);
     AppendFlag(reply, "tables", tables_);
     AppendText(reply, "peers", list_);
+    AppendText(reply, "known_group", known_group_);
 }
 
-void ReplicationWaiting::AppendStatus(std::string& reply) const {
+void ReplicationWaiting::AppendStatus(std::string& reply, bool detailed) const {
     const std::lock_guard lock(mutex_);
-    Protocol::AppendMapHeader(reply, 7U);
+    Protocol::AppendMapHeader(reply, detailed ? 7U : 6U);
     AppendText(reply, "state", joining_ ? "joining" : "waiting");
     AppendFlag(reply, "writes_fenced", true);
     AppendFlag(reply, "elections_fenced", true);
     AppendText(reply, "member_id", request_.member);
     AppendText(reply, "endpoint", request_.endpoint);
     AppendText(reply, "reason", reason_);
-    AppendText(reply, "detail", detail_);
+    if (detailed) AppendText(reply, "detail", detail_);
 }
 
-void ReplicationWaiting::Show(bool creating, std::string_view reason, std::string detail) {
+bool ReplicationWaiting::Show(bool creating, const ReplicationStartupChoice& choice) {
     {
         const std::lock_guard lock(mutex_);
         creating_ = creating;
-        if (reason_ == reason && detail_ == detail) return;
-        reason_ = reason;
-        detail_ = detail;
+        detail_ = choice.detail;
+        // Not the detail, which can have a time in it.
+        if (reason_ == choice.reason && about_ == choice.about) return false;
+        reason_ = choice.reason;
+        about_ = choice.about;
     }
     LogMessage(LogLevel::kInfo, LogComponent::kServer, "waiting for the replication group",
-        {{"reason", std::string(reason)}, {"detail", detail}});
+        {{"reason", std::string(choice.reason)}, {"detail", choice.detail}});
+    return true;
 }
 
 bool ReplicationWaiting::AwaitCreate(const ReplicationPeerProbe& probe, std::stop_token stop,
     std::chrono::milliseconds pause, ReplicationJoin* join) {
     bool announced = false;
+    if (join != nullptr && join->asked()) {
+        // The others have to know that there is a group, also after a restart.
+        const std::lock_guard lock(mutex_);
+        joining_ = true;
+        known_group_ = StoreIdHex(*join->asked());
+    }
+    // A round can be a login at every peer. So ask less often while nothing changes.
+    const auto longest = 16 * pause;
+    auto next = pause;
     while (!stop.stop_requested()) {
         std::vector<ReplicationProbeAnswer> answers(others_.size());
         {
@@ -463,6 +501,17 @@ bool ReplicationWaiting::AwaitCreate(const ReplicationPeerProbe& probe, std::sto
         }
         if (stop.stop_requested()) break;
         auto choice = ChooseReplicationStart(request_, tables_, answers);
+        {
+            const std::lock_guard lock(mutex_);
+            for (const auto& answer : answers)
+                if (answer.failure.empty() && answer.state == State::kMember) known_group_ = answer.group;
+            if (choice.kind == Choice::Kind::kCreate && !known_group_.empty()) {
+                choice = {};
+                choice.reason = "group_known";
+                choice.detail = "this server has seen the replication group " + known_group_ + "; bring back the member "
+                    "that had it, or restart the waiting servers if that group is gone for good";
+            }
+        }
         switch (choice.kind) {
             case Choice::Kind::kRefuse:
                 throw std::invalid_argument(choice.detail);
@@ -472,7 +521,7 @@ bool ReplicationWaiting::AwaitCreate(const ReplicationPeerProbe& probe, std::sto
                 // flags. So first say it, and then ask everyone once more: of two
                 // servers that both do so, one sees the other.
                 announced = true;
-                Show(true, choice.reason, std::move(choice.detail));
+                (void)Show(true, choice);
                 continue;
             case Choice::Kind::kJoin:
                 if (join != nullptr) {
@@ -483,16 +532,18 @@ bool ReplicationWaiting::AwaitCreate(const ReplicationPeerProbe& probe, std::sto
                     auto step = join->Ask(answers, choice.peer, stop);
                     if (step.admitted) return true;
                     choice.reason = step.reason;
+                    choice.about = std::move(step.about);
                     choice.detail = std::move(step.detail);
                 }
                 [[fallthrough]];
             case Choice::Kind::kWait:
                 announced = false;
-                Show(false, choice.reason, std::move(choice.detail));
+                next = Show(false, choice) ? pause : std::min(2 * next, longest);
                 break;
         }
         std::unique_lock lock(mutex_);
-        (void)timer_.wait_for(lock, stop, pause, [] { return false; });
+        if (joining_) next = pause;
+        (void)timer_.wait_for(lock, stop, next, [] { return false; });
     }
     return false;
 }
@@ -532,9 +583,11 @@ void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstA
         standalone.replication_transport_check = {};
         standalone.replication_elections.reset();
         standalone.replication_sync_writes.reset();
+        // A start finishes what a crash left. Then nothing changes before the check,
+        // so a refused directory goes on as a standalone one.
+        { const TableCatalog recovered(standalone); }
+        CheckGroupDirectory(root);
         TableCatalog catalog(std::move(standalone));
-        // Before the first change, so that a refused directory stays as it was.
-        RequireGroupTables(root, false);
         {
             std::array<std::uint8_t, 32> secret{};
             std::ranges::copy(crypto::RandomBytes(secret.size()), secret.begin());

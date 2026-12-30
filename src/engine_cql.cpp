@@ -5113,7 +5113,10 @@ std::string CommandEngine::ExecuteStatement(
                     if (!group)
                         return Protocol::Error("INVALID_ARGUMENT", "this server is in no replication group",
                             {{"reason", "replication_fenced"}});
-                    return HandleReplicationJoin(*group, catalog_->data_dir(), join, parameters);
+                    auto answer = HandleReplicationJoin(*group, catalog_->data_dir(), join, parameters);
+                    if (std::exchange(session.replication_join, answer) == answer && info != nullptr)
+                        info->audit_event = nullptr;
+                    return answer;
                 },
                 [&](const cql::AlterReplicationGroup& change) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
