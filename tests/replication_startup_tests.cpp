@@ -13,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -31,6 +32,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/crc32.hpp"
 #include "chunkdb/engine.hpp"
+#include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "cql.hpp"
@@ -699,16 +701,34 @@ void ForeignFilesStayOut() {
     std::filesystem::permissions(root / "lost+found", std::filesystem::perms::owner_all);
 }
 
+// What a creation could change before the group exists: the names in the directory,
+// its manifest and those of its tables.
+std::map<std::string, std::vector<std::uint8_t>> Definitions(const std::filesystem::path& root) {
+    std::map<std::string, std::vector<std::uint8_t>> found;
+    for (const auto& entry : std::filesystem::directory_iterator(root))
+        found.emplace(entry.path().filename().string(), std::vector<std::uint8_t>{});
+    found[std::string(kDataDirManifestFileName)] = LoadFile(DataDirManifestPath(root));
+    for (const std::string table : {"t", "other"}) found[table] = LoadFile(StoreManifestPath(root / "tables" / table));
+    return found;
+}
+
 // A directory that cannot be sealed is refused while it still is a standalone one.
 void AnUnusableTableChangesNothing() {
     const test::ScopedTempDir temp{"chunkdb-create"};
+    // Returns whether a standalone server opens the directory, before and after.
     const auto refuse = [&](const std::filesystem::path& root, std::string_view detail) {
         const auto opened = OpensStandalone(root);
-        const auto before = LoadFile(DataDirManifestPath(root));
+        const auto before = Definitions(root);
         Refused(detail, [&] { Create(root); });
-        assert(LoadFile(DataDirManifestPath(root)) == before);
-        assert(!std::filesystem::exists(root / kUsersFileName) && OpensStandalone(root) == opened);
+        assert(Definitions(root) == before && !std::filesystem::exists(root / kUsersFileName));
+        assert(OpensStandalone(root) == opened);
         return opened;
+    };
+    // Where table t has the files of its only chunk.
+    const auto chunks = [](const std::filesystem::path& root) {
+        auto directory = LargeChunkDirectory(root / "tables" / "t", LargeChunkCoord{}, 2U);
+        assert(std::filesystem::is_directory(directory));
+        return directory;
     };
     const auto linked = temp.path() / "linked";
     Older(linked);
@@ -716,27 +736,27 @@ void AnUnusableTableChangesNothing() {
     std::filesystem::create_symlink("nowhere", linked / "tables" / "t" / "link", unsupported);
     if (!unsupported) assert(refuse(linked, "expected a plain file or directory"));
 
-    const auto damage = [&](const std::string& name, bool durable) {
-        const auto damaged = temp.path() / name;
-        Populate(damaged, durable);
-        {
-            const auto catalog = std::make_shared<TableCatalog>(Standalone(damaged));
-            const auto lease = catalog->Require("t")->Acquire();
-            lease->store().CheckpointForTests(0, 0);
-        }
-        std::filesystem::path image;
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(damaged / "tables" / "t"))
-            if (entry.path().extension() == ".chk") image = entry.path();
-        assert(!image.empty());
-        auto bytes = LoadFile(image);
-        bytes.back() ^= 0xffU;
-        AtomicWrite(image, bytes, true, true);
-        return damaged;
-    };
-    // A start does not read the chunks of a relaxed table, so the server still runs.
-    assert(refuse(damage("relaxed", false), "table 't' is damaged"));
-    // With the shared log a start reads them itself.
-    (void)refuse(damage("durable", true), "checksum mismatch");
+    // A rollback record beside a chunk is never run, because a start looks for them
+    // in one directory only. So a server opens the table, and only the check of the
+    // whole table finds it.
+    const auto undone = temp.path() / "undone";
+    Populate(undone);
+    AtomicWrite(chunks(undone) / "C_0_0.rollback", {1U}, true, true);
+    assert(refuse(undone, "table 't' is damaged, so its directory cannot become a group"));
+
+    // A start reads every chunk, so it refuses a damaged one itself.
+    const auto damaged = temp.path() / "damaged";
+    Populate(damaged);
+    {
+        const auto catalog = std::make_shared<TableCatalog>(Standalone(damaged));
+        const auto lease = catalog->Require("t")->Acquire();
+        lease->store().CheckpointForTests(0, 0);
+    }
+    const auto image = chunks(damaged) / "C_0_0.chk";
+    auto bytes = LoadFile(image);
+    bytes.back() ^= 0xffU;
+    AtomicWrite(image, bytes, true, true);
+    assert(!refuse(damaged, "checksum mismatch"));
 }
 
 // An older chunkdb wrote no chunkdb.manifest. Its directory is not an empty one.
