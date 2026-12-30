@@ -79,7 +79,7 @@ void TheLeaderReportsWhoMayFail() {
     }
     const auto show = s.Run("SHOW REPLICATION GROUP");
     ExpectPart(show, "$18\r\nfailures_tolerated\r\n:1\r\n");
-    ExpectPart(show, "$8\r\nprogress\r\n*2\r\n%6\r\n$9\r\nmember_id\r\n$1\r\nb\r\n$8\r\nidentity\r\n$32\r\n" +
+    ExpectPart(show, "$8\r\nprogress\r\n*2\r\n%8\r\n$9\r\nmember_id\r\n$1\r\nb\r\n$8\r\nidentity\r\n$32\r\n" +
         StoreIdHex(Id("b")) + "\r\n$9\r\nconnected\r\n#t\r\n");
     Session follower(group.catalogs[1]);
     const auto other = follower.Run("SHOW REPLICATION GROUP");

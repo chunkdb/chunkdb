@@ -1004,6 +1004,12 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_votes_crash chunkdb_replication_votes_test --crash)
     set_tests_properties(replication_votes_crash PROPERTIES TIMEOUT 600)
 
+    add_executable(chunkdb_replication_report_test tests/replication_report_tests.cpp)
+    target_link_libraries(chunkdb_replication_report_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_report_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_report COMMAND chunkdb_replication_report_test)
+    set_tests_properties(replication_report PROPERTIES TIMEOUT 300)
+
     add_executable(chunkdb_replication_handover_test tests/replication_handover_tests.cpp)
     target_link_libraries(chunkdb_replication_handover_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_handover_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1911,6 +1917,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_startup_test
         chunkdb_replication_join_test
         chunkdb_replication_votes_test
+        chunkdb_replication_report_test
         chunkdb_replication_handover_test
         chunkdb_replication_writes_test
         chunkdb_replication_changes_test
@@ -2093,6 +2100,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_startup
         replication_join
         replication_votes
+        replication_report
         replication_handover
         replication_writes
         replication_changes

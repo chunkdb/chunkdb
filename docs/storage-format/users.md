@@ -22,5 +22,5 @@ Writer serialization orders users by name, then table grants by name, then prefi
 Readers also accept version 2, which has the same limit fields but no added verifier count, no flag bits 2 through 4 and no prefix grants. The next users change writes version 3. Any other version is refused before permissions or bookkeeping change.
 The log of a [replication group](replication-log.md#definition-entries) holds SHA-256 digests of the file. Every 2.x version therefore writes the same bytes for the same users, as far as version 3 can hold them.
 The writer refuses a salt outside that range or a name over 65535 bytes instead of shortening it; decoding also refuses user and table names that CREATE USER and GRANT refuse.
-Password verifiers contain no plaintext password; the secret derives unknown-user salts used by authentication.
+Password verifiers contain no plaintext password; the secret derives unknown-user salts used by authentication and is the key of the [peer secret digests](../protocol/replication-group.md#digests-of-the-peer-secret). It never changes in a replication group.
 The file is admitted independently of the catalog manifest, including standalone users stores.

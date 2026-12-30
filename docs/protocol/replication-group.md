@@ -27,9 +27,52 @@ A member appends `quorum_failover` to its final HELLO `features` array and adds 
 | `last_term`, `last_index` | SHOW only. Unsigned position of the durable log end, including private uncommitted entries. |
 | `applied_index` | SHOW only. Unsigned index of the last applied entry. |
 | `durable_index`, `applied_durable_index` | SHOW only. Unsigned ends of the synced local log and of the entries that the tables hold durably. Both are 0 while `role` is `fenced`, because the log can have failed. |
-| `progress` | SHOW only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, and boolean `needs_snapshot`. `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
+| `progress` | SHOW only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, boolean `needs_snapshot`, and `entry_version` and `known_features` as in [versions](#versions-of-the-members). `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
 | `joining` | SHOW on a leader only. Array of the servers that asked to join under the ID of another member and wait, in ascending member-ID order, each a map with `member_id`, `identity` and `endpoint`. A server that has not asked for 10 seconds is left out. |
+| `pending_changes` | SHOW on a leader only. Array of the [changes of the members](#changes-on-their-way) that are not complete. |
+| `entry_version`, `known_features`, `log_entry_version`, `log_features` | SHOW only. Unsigned [versions](#versions-of-the-members) of this member. |
+| `peer_secret_digests` | SHOW with ADMIN on `*` only. Array of [digests](#digests-of-the-peer-secret) of the peer secret. |
 | `failures_tolerated` | SHOW on a leader only. Unsigned number of voters that can fail now before writes stop. It counts voters that are connected and at most 1,024 entries behind, less the majority. During a joint change the lower number of both sets counts. |
+
+### Changes on their way
+
+`pending_changes` names a change of the members from the moment the leader has taken it until its last log entry is committed. It does not matter whether a statement, a server that joins or the leader itself began it. The array is empty if there is none. Before you stop a member, check that it is empty, or that every change in it is `waiting`.
+
+| Field | Meaning |
+|---|---|
+| `kind` | `join`: a server becomes a learner. `add`: a learner gets a vote. `remove`: a voter or a learner leaves. `replace`: a vote moves to another member. |
+| `state` | `proposed`: the first entry is in the log of the leader and not committed. `joint`: it is committed, and until the final entry is too, a write needs a majority of `voters` and one of `incoming_voters`. `waiting`: the member that takes the vote has its place and still catches up. The old voter keeps its vote until then, and other changes can run meanwhile. |
+| `member_id`, `identity` | The member that the change is about. For `replace` the one that loses its vote. |
+| `successor_id`, `successor_identity` | For `replace` only: the member that gets the vote. |
+| `from_configuration` | Unsigned `configuration_index` before the first entry of the change, or NULL if the log of the leader does not reach back that far. Compare it with the `n` of `AT CONFIGURATION` to recognize your own statement. |
+
+- Changes come in the order of the log, those that wait last, and changes of one entry in ascending member-ID order. One entry can give several votes.
+- `REPLACE MEMBER 'c'` appears twice, first as `proposed` and `waiting` and later with the vote as `proposed` and `joint`. Each time `from_configuration` is the one before that part.
+- A learner that wants a vote is in `learners` and not here until the leader has decided to give it one.
+- A new leader finds the changes in its log, also one that the leader before it began. After its election a change can be here that is committed already, until the new leader has committed an entry of its own.
+- An unfinished change is given up only by a new leader that does not have its entry. A former leader that is cut off names the change until it hears of the new one, so read SHOW on the leader with `writes_fenced` false.
+- Other members do not have this field, because they cannot tell whether a change goes on. A joint change that is committed is in their `incoming_voters`.
+
+### Versions of the members
+
+| Field | Meaning |
+|---|---|
+| `entry_version` | The newest kind of log entry that the program of the member can store, as a number that rises. It is 1 now. |
+| `known_features` | The incompatible [feature bits](../storage-format/feature-flags.md) that the program can open. |
+| `log_entry_version` | The highest `entry_version` that an entry in the log of this member needs. It also counts entries that are not committed, and those that the log has dropped since the start of the member. |
+| `log_features` | The feature bits of the directory of this member, with those that an entry of its log enables. |
+
+The first two are the numbers of the [peer greeting](#peer-sessions). Each member reports its own, and the leader reports those of the others in `progress`, as the member last said them. They are NULL if the member has said nothing to this leader, which is not the same as 0. A new leader forgets those of a member that is not connected, because that member can return with another program. While `connected` is false, the numbers are those of the last connection.
+
+An old program can read the log and the directory of a member if its `entry_version` is not below `log_entry_version` and its `known_features` has every bit of `log_features`. Note both numbers of the old program before an upgrade and compare them on every member before you go back. While one voter runs the old program, the leader writes nothing that this voter does not know.
+
+### Digests of the peer secret
+
+`peer_secret_digests` has one bulk string of 32 hexadecimal digits for each line of the [peer secret](../reference/server/replication-group.md#change-the-peer-secret) that this member accepts now, in the order of its file. The first one is the line that the member sends. Members that have the same line show the same digest, so you can see how far a new secret has come. The array is empty if the member cannot read its file, and then nobody can log in to it as a member.
+
+- The digest is the first half of an HMAC-SHA-256 with the server secret of the [users file](../storage-format/users.md) as the key. The message is the ASCII label `chunkdb peer secret digest v1` and the SCRAM StoredKey of the line. The server secret is random, the same on every member, and in no reply, so a digest alone cannot be used to test guesses of the peer secret.
+- A backup has the users file and so the key. With both, somebody could test guesses of a weak secret. So the field needs ADMIN on `*`, which can change the members anyway, and a user with only MONITOR gets the reply without it.
+- A member with the role `joining` does not have the field, because the users of the group come with its first copy.
 
 ## A server without a group
 

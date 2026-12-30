@@ -962,10 +962,21 @@ class ReplyMap {
         Key(key);
         Protocol::AppendInteger(body_, value);
     }
+    // NULL stands for what this member does not know.
+    void Known(std::string_view key, std::optional<std::uint64_t> value) {
+        Key(key);
+        if (value) Protocol::AppendInteger(body_, *value);
+        else Protocol::AppendNull(body_);
+    }
     void Array(std::string_view key, const std::vector<ReplyMap>& items) {
         Key(key);
         Protocol::AppendArrayHeader(body_, items.size());
         for (const auto& item : items) item.AppendTo(body_);
+    }
+    void Texts(std::string_view key, const std::vector<std::string>& items) {
+        Key(key);
+        Protocol::AppendArrayHeader(body_, items.size());
+        for (const auto& item : items) Protocol::AppendBulk(body_, item);
     }
     void AppendTo(std::string& reply) const {
         Protocol::AppendMapHeader(reply, fields_);
@@ -1004,9 +1015,27 @@ std::vector<ReplyMap> MemberMaps(const GroupMembers& group, const Selects& selec
     return maps;
 }
 
+std::vector<ReplyMap> ChangeMaps(const std::vector<ElectionChange>& changes) {
+    std::vector<ReplyMap> maps;
+    for (const auto& change : changes) {
+        auto& map = maps.emplace_back();
+        map.Text("kind", change.kind);
+        map.Text("state", change.state);
+        map.Text("member_id", change.member);
+        map.Text("identity", StoreIdHex(change.identity));
+        if (change.successor_identity != MemberIdentity{}) {
+            map.Text("successor_id", change.successor);
+            map.Text("successor_identity", StoreIdHex(change.successor_identity));
+        }
+        map.Known("from_configuration", change.from);
+    }
+    return maps;
+}
+
 }  // namespace
 
-std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind) {
+std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup* group, ReplicationGroupReply kind,
+    const std::optional<std::vector<std::string>>& secrets) {
     ReplyMap map;
     if (!group) {
         map.Text("state", "standalone");
@@ -1026,7 +1055,7 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
     map.Text("identity", StoreIdHex(membership.identity));
     map.Text("genesis", ReplicationDigestHex(membership.genesis));
     map.Number("configuration_index", members.index);
-    if (kind == ReplicationGroupReply::kPeerHello) {
+    if (kind != ReplicationGroupReply::kHello) {
         map.Number("entry_version", kReplicationEntryVersion);
         map.Number("known_features", kKnownFeatures.incompat);
     }
@@ -1036,6 +1065,9 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
     map.Text("leader_endpoint", status.leader_endpoint);
     if (kind == ReplicationGroupReply::kPeerHello) map.Text("instance_id", group->election->instance);
     if (show) {
+        map.Number("log_entry_version", status.needed.entry_version);
+        map.Number("log_features", status.needed.known_features);
+        if (secrets) map.Texts("peer_secret_digests", *secrets);
         map.Text("voted_for", status.voted_for);
         map.Number("last_term", status.last.term);
         map.Number("last_index", status.last.index);
@@ -1051,6 +1083,9 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
             entry.Number("matched_index", peer.matched);
             entry.Number("applied_index", peer.applied);
             entry.Flag("needs_snapshot", peer.needs_snapshot);
+            const bool known = peer.versions.entry_version != 0U;
+            entry.Known("entry_version", known ? std::optional(peer.versions.entry_version) : std::nullopt);
+            entry.Known("known_features", known ? std::optional(peer.versions.known_features) : std::nullopt);
         }
         map.Array("progress", progress);
         if (status.failures_tolerated) map.Number("failures_tolerated", *status.failures_tolerated);
@@ -1065,6 +1100,7 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
                 entry.Text("endpoint", member.endpoint);
             }
             map.Array("joining", joining);
+            map.Array("pending_changes", ChangeMaps(status.changes));
         }
         map.Number("commit_term", status.committed.term);
         map.Number("commit_index", status.committed.index);
