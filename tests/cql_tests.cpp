@@ -91,6 +91,28 @@ void TestGroupWrites() {
     ExpectError("SET CHUNKS IN t (1 2 $1), (2 2 $1)", "$1");
 }
 
+void TestCopyStatements() {
+    const auto copy = Get<cql::CopyArea>(
+        "COPY BLOCKS -1 -2 -3 TO 4 5 6 FROM plan INTO world AT 7 -8 9 CLEAR ABSENT WHERE n > $1 RETURNING OLD n TAG $2", 2);
+    assert(!copy.move && copy.blocks && copy.dims == 3U && copy.x0 == -1 && copy.z1 == 6);
+    assert(copy.source == "plan" && copy.target == "world" && copy.at == (chunkdb::ChunkCoord{7, -8, 9}));
+    assert(copy.clear_absent && copy.where && !copy.returning->new_values && copy.tag.index == 2U);
+    const auto move = Get<cql::CopyArea>("MOVE AREA AROUND 1 2 RADIUS 3 IN t AT 0 -9223372036854775808 RETURNING *");
+    assert(move.move && move.around && !move.blocks && move.dims == 2U && move.radius == 3);
+    assert(move.source == "t" && move.target == "t" && move.at.y == std::numeric_limits<std::int64_t>::min());
+    assert(!move.clear_absent && !move.where && move.returning->new_values && move.tag.index == 0U);
+    ExpectError("COPY CHUNK 0 0 FROM t INTO t AT 0 0", "expected AREA or BLOCKS");
+    ExpectError("COPY AREA 0 0 TO 1 1 FROM t AT 0 0", "expected INTO");
+    ExpectError("COPY AREA 0 0 TO 1 1 FROM t INTO u", "expected AT");
+    ExpectError("COPY AREA 0 0 TO 1 1 FROM t INTO u AT 0 0 0", "different dimensions");
+    ExpectError("COPY AREA 0 0 0 TO 1 1 1 FROM t INTO u AT 0 0", "different dimensions");
+    ExpectError("COPY AREA 0 0 TO 1 1 FROM t INTO u AT 0 0 CLEAR", "expected ABSENT");
+    ExpectError("COPY AREA 0 0 TO 1 1 FROM t INTO u AT 0 0 WHERE EXISTS CLEAR ABSENT", "expected the end");
+    ExpectError("COPY AREA 0 0 TO 1 1 FROM t INTO u AT 0 0 ID $1", "take no ID");
+    ExpectError("MOVE AREA 0 0 TO 1 1 FROM t INTO u AT 0 0", "expected IN");
+    ExpectError("MOV AREA 0 0 TO 1 1 IN t AT 0 0", "did you mean MOVE?");
+}
+
 void TestChunkModelCoordinates() {
     const auto read = Get<cql::GetBlock>("GET BLOCK -1 2 -3 FROM t COLUMNS a WITH VERSION WITH SCHEMA");
     assert(read.dims == 3U && read.x == -1 && read.y == 2 && read.z == -3 && read.with_version && read.with_schema);
@@ -1282,6 +1304,7 @@ int main() {
     TestPeerStatements();
     TestChunkModelCoordinates();
     TestGroupWrites();
+    TestCopyStatements();
     TestChunkModelSchemaAndWrites();
     TestChunkModelScan();
     TestHelloOptions();

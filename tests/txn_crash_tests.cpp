@@ -133,7 +133,8 @@ int RunStatementGroupChild(const std::filesystem::path& dir, DurabilityMode mode
     const std::vector<std::optional<std::string>> parameters{
         form("GET CHUNK 1 0 FROM t\r\n"), form("GET CHUNK 0 0 FROM t\r\n")};
     chunkdb::txn_test::ScopedEnv armed(failpoint, "1");
-    if (verb == "set") (void)engine.Execute(session, "SET AREA 0 0 TO 1 0 IN t v=v+10 WHERE EXISTS RETURNING *\r\n");
+    if (verb == "copy") (void)engine.Execute(session, "COPY BLOCKS 0 0 TO 2 0 FROM t INTO t AT 1 0\r\n");
+    else if (verb == "set") (void)engine.Execute(session, "SET AREA 0 0 TO 1 0 IN t v=v+10 WHERE EXISTS RETURNING *\r\n");
     else if (verb == "delete") (void)engine.Execute(session, "DELETE BLOCKS 0 0 TO 2 0 FROM t WHERE v>0\r\n");
     else (void)engine.Execute(session, "SET CHUNKS IN t (1 0 $2), (0 0 $1)\r\n", parameters);
     return 3;
@@ -141,7 +142,7 @@ int RunStatementGroupChild(const std::filesystem::path& dir, DurabilityMode mode
 
 void TestStatementGroupCrash(const std::string& executable) {
     for (const auto mode : kModes) {
-        for (const std::string verb : {"set", "delete", "batch"}) {
+        for (const std::string verb : {"set", "delete", "batch", "copy"}) {
             for (const bool committed : {false, true}) {
                 ScopedTempDir dir("chunkdb-statement-group-crash");
                 const auto* failpoint = committed ? "CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE"
@@ -154,7 +155,14 @@ void TestStatementGroupCrash(const std::string& executable) {
                 assert(!HasTxnIntent(store.data_dir()));
                 const auto left = store.GetBlock(0, 0), right = store.GetBlock(2, 0);
                 assert((store.GetChunkVersion(0, 0) == store.GetChunkVersion(1, 0)) == committed);
-                if (committed && verb == "delete") {
+                // Block 0 goes to 1 and block 2 to 3, one in each chunk.
+                if (verb == "copy") {
+                    const auto next = store.GetBlock(1, 0), last = store.GetBlock(3, 0);
+                    assert(next.has_value() == committed && last.has_value() == committed);
+                    assert(std::get<std::uint64_t>(left->front()) == 1U && std::get<std::uint64_t>(right->front()) == 2U);
+                    if (committed)
+                        assert(std::get<std::uint64_t>(next->front()) == 1U && std::get<std::uint64_t>(last->front()) == 2U);
+                } else if (committed && verb == "delete") {
                     assert(!left && !right);
                 } else {
                     assert(left && right);

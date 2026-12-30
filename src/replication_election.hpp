@@ -58,6 +58,8 @@ struct ElectionRequest {
     // Local only. A delayed reply cannot refresh a newer probe's deadline.
     std::uint64_t sequence = 0;
     ElectionClock::time_point sent{};
+    // Local only. The last round of reads that began before this request.
+    std::uint64_t reads = 0;
 };
 
 // A member of the election whose catalog is older than the leader's asks for
@@ -142,7 +144,17 @@ struct ElectionProgress {
     bool enabled = false;
     // Entries through here are committed and in the durable local log.
     std::uint64_t ready = 0;
+    // A quorum answered requests of this leader that it sent after this round
+    // of reads began (RequestRead).
+    std::uint64_t reads = 0;
     friend bool operator==(const ElectionProgress&, const ElectionProgress&) = default;
+};
+
+// A leader that has to know that it still leads.
+struct ElectionRead {
+    std::uint64_t term = 0;
+    std::uint64_t round = 0;
+    std::string_view refusal{};
 };
 
 struct MembershipProposal {
@@ -263,6 +275,9 @@ class ReplicationElection {
     [[nodiscard]] ElectionProgress WaitForProgress(const ElectionProgress& seen,
         std::optional<ElectionClock::time_point> deadline, std::stop_token stop);
     [[nodiscard]] DirectoryLogEntry ReadyEntry(std::uint64_t index) const;
+    // Begins a round that a quorum has to answer in this term, or answers why
+    // this member does not lead. Progress reports the answer.
+    [[nodiscard]] ElectionRead RequestRead();
     // The tables are durable through `index`. Drops the oldest entries it
     // covers once the log holds more than `retain_bytes` of payload.
     void RecordApplied(std::uint64_t index, std::uint64_t retain_bytes,

@@ -41,6 +41,7 @@ namespace cql {
 struct SetBlock;
 struct DeleteBlock;
 struct WriteArea;
+struct CopyArea;
 struct SetChunks;
 struct GetBlockValues;
 struct Parsed;
@@ -172,6 +173,8 @@ class CommitRequestFingerprint;
 struct CommitRequestBinding;
 class TxnRequestHold;
 class ReplicationWrites;
+struct CommitGroupDecision;
+struct TxnGroupTable;
 struct TxnGroupEdit;
 class TxnOverlayCharge;
 enum class TxnBlockAction;
@@ -681,8 +684,13 @@ class CommandEngine {
     // The same for COMMIT, from the transaction's statements.
     [[nodiscard]] TxnRequestHold AdmitCommit(const SessionState& session, const SessionTransaction& txn) const;
     // Commits one write with its ID on a leased store.
-    void CommitEdit(const SessionState& session, ChunkStore& store, const std::string& table, const TxnRequestHold* once,
+    void CommitEdit(SessionState& session, ChunkStore& store, const std::string& table, const TxnRequestHold* once,
         bool publishes_message, TxnGroupEdit& edit);
+    // Every write of a group with synchronous writes. The user still needs the
+    // right to each written table, and to read `source`, when the entry is staged.
+    [[nodiscard]] std::optional<CommitGroupDecision> CommitReplicated(SessionState& session, ReplicationWrites& writes,
+        std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining, const CommitRequestBinding* request,
+        const std::string* source = nullptr) const;
     // The conflict a transaction past --txn-max-duration-ms ends with.
     [[nodiscard]] TransactionConflictError TxnDurationConflict() const;
     // Whether the transaction is --txn-max-duration-ms old.
@@ -719,6 +727,10 @@ class CommandEngine {
     // TableCatalog::RequireDiskRoom refuses the table.
     [[nodiscard]] Table::Lease WriteLease(SessionState& session, const std::string& table, std::string_view verb);
     void RequireTxnPointReadRoom(const SessionTransaction& txn, const SessionTxnTable& table, const ChunkCoord& coord) const;
+    // Refuses a COPY or MOVE that would read past the transaction's limit,
+    // before it adds a dependency. `target` is null if both tables are one.
+    void RequireTxnReadRoom(const SessionTransaction& txn, const SessionTxnTable& source, std::span<const ChunkCoord> reads,
+        const SessionTxnTable* target, std::span<const TxnChunkWrite> writes) const;
     // Adds chunks to the transaction's read set, or throws past its limit
     // leaving it as it was. Point batches arbitrate cancellation just before publication.
     void TxnRead(SessionTransaction& txn, SessionTxnTable& table, ChunkStore& store,
@@ -769,10 +781,14 @@ class CommandEngine {
         const TxnRequestHold* once = nullptr);
     // Writes of a directory with synchronous replication, or null.
     [[nodiscard]] ReplicationWrites* ManagedWrites() const noexcept;
-    // SET and DELETE over a selection, or SET CHUNKS: one commit outside a
-    // transaction, one staged change of the private copies inside it.
+    // Leases on the two tables of a COPY, in one cohort, and the index of the
+    // source's lease.
+    [[nodiscard]] std::pair<std::vector<CatalogTxnLease>, std::size_t> LeaseCopyTables(
+        SessionState& session, const cql::CopyArea& copy);
+    // SET and DELETE over a selection, SET CHUNKS, or COPY and MOVE: one commit
+    // outside a transaction, one staged change of the private copies inside it.
     [[nodiscard]] std::string GroupWrite(SessionState& session, const cql::WriteArea* area,
-        const cql::SetChunks* batch, std::span<const std::optional<std::string>> parameters,
+        const cql::SetChunks* batch, const cql::CopyArea* copy, std::span<const std::optional<std::string>> parameters,
         StatementLogInfo* info, std::unique_ptr<ReplyContinuation>* continuation,
         const std::function<void(std::size_t)>* reserve_reply);
 };

@@ -101,11 +101,15 @@ A configuration change can overlap writes. A proposal needs no earlier configura
 
 [Table definitions](#table-definitions) and [users](#users-and-grants) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
 
+A statement can find nothing to do: a repeated `GRANT`, an `IF EXISTS` or `IF NOT EXISTS` that applies, a value that is there already, or a condition that fails. It stages no entry, so no quorum has seen it. An old leader that does not know of the next one would answer from an old state. The leader therefore begins a round of contact after it has looked, and answers once a quorum has answered requests from after that. A member answers only while it has voted for no later leader, so the round needs no clock. Without it the statement gets `stale_term`, `not_leader` or `no_quorum`.
+
+The right of a user is checked again when a statement stages its entry. It can have waited for a chunk, a table or its turn, and a `REVOKE` or `DROP USER` that was acknowledged meanwhile counts. A refusal there gives the claims back and stages nothing.
+
 `NextChunkVersion` refuses a managed table, so a local mutation path that was not converted fails before it writes anything.
 
 ## Reads
 
-A read on the leader sees every write acknowledged before it. A leader cut off from its group can serve older reads until its election timeout makes it step down. For that long it can also answer a write that changes nothing from the same older state, since such a write stages no entry. A read on a follower sees a committed prefix. No read contacts a peer.
+A read on the leader sees every write acknowledged before it. A leader cut off from its group can serve older reads until its election timeout makes it step down. A read on a follower sees a committed prefix. No read contacts a peer.
 
 ## Costs
 
@@ -137,7 +141,7 @@ Entries find their tables by epoch. The name in an entry is the one that the tab
 
 `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` are entries of the same kind. A later version could compute another result from the statement, so the entry holds the result itself: the complete record of each changed user, or its removal, and the digests of `chunkdb.users` before and after.
 
-1. The statement waits for its place behind other changes, checks the right of its user again, because an earlier change can have taken it away, and plans the new file from the present one. A refusal up to this point is definite. A statement that changes nothing, such as a repeated `GRANT`, stages no entry.
+1. The statement waits for its place behind other changes, checks the right of its user again, because an earlier change can have taken it away, and plans the new file from the present one. A refusal up to this point is definite. A statement that changes nothing, such as a repeated `GRANT`, stages no entry and [asks a quorum](#statements-and-replies) before it answers.
 2. It stages the entry and waits as a table definition does. Logins and checks of rights go on meanwhile with the users from before.
 3. In its turn it writes the marker, replaces the file and shows the new users to every open session. The other members do the same from their own file and the entry. The digest before must match the file, or the member stops, because its users are others.
 

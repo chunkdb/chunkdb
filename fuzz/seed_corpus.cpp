@@ -631,7 +631,8 @@ int main(int argc, char** argv) {
              "CREATE USER bot VERIFIER  MANAGES USERS", "ALTER USER bot NO MANAGES USERS", "DROP USER IF EXISTS bot",
              "GRANT READ, WRITE ON world TO bot", "REVOKE WRITE ON world FROM bot",
              "MIGRATE 'label' ALTER TABLE world ADD COLUMN label text(16) NULL", "SET CHUNK 0 0 IN world $1",
-             "BACKUP TO 'copy'"})
+             "BACKUP TO 'copy'", "COPY BLOCKS -1 0 TO 4 5 FROM world INTO copy AT 7 -8 CLEAR ABSENT WHERE kind > 1 RETURNING OLD kind TAG $1",
+             "MOVE AREA AROUND 0 0 RADIUS 1 IN world AT 3 0"})
         Fixture("cql", "statement-" + std::to_string(index++), Text(statement));
     Fixture("request", "ping", Text("PING\r\n"));
     Fixture("request", "pipeline", Text("BEGIN\r\nPING\r\nROLLBACK\r\n"));
