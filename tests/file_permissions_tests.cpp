@@ -219,6 +219,21 @@ void TestConfiguredRootAlias() {
 #endif
 }
 
+// A volume whose directories hand their group down.
+void TestInheritedGroupIsAccepted() {
+#ifdef __linux__
+    test::ScopedTempDir temp("chunkdb-private-group");
+    const auto volume = temp.path() / "volume";
+    std::filesystem::create_directory(volume);
+    assert(::chmod(volume.c_str(), 02770) == 0);
+    const auto directory = volume / "directory";
+    assert(CreateOwnerOnlyDirectory(directory) && CreateOwnerOnlyDirectory(directory / "nested"));
+    struct stat status {};
+    for (const auto& path : {directory, directory / "nested"})
+        assert(::lstat(path.c_str(), &status) == 0 && (status.st_mode & 07777) == 02700);
+#endif
+}
+
 void TestActualModeIsRequired() {
 #ifndef _WIN32
     test::ScopedTempDir temp("chunkdb-private-mode-check");
@@ -285,5 +300,6 @@ int main() {
 #endif
     TestUnsafePathIsRefused();
     TestConfiguredRootAlias();
+    TestInheritedGroupIsAccepted();
     TestActualModeIsRequired();
 }
