@@ -47,7 +47,10 @@ std::vector<unsigned char> OwnerAcl(PSID owner, bool directory) {
 #else
 void RequireOwnerOnlyMode(const struct stat& status, NativeFilePath path, bool directory) {
     const bool correct_type = directory ? S_ISDIR(status.st_mode) : S_ISREG(status.st_mode);
-    if (!correct_type || (status.st_mode & 07777) != (directory ? 0700 : 0600)) {
+    // Linux gives a new directory the set-group-ID bit of its parent, for example on a
+    // Kubernetes volume with fsGroup. It only chooses the group of new entries.
+    const auto mode = status.st_mode & (directory ? 05777 : 07777);
+    if (!correct_type || mode != (directory ? 0700 : 0600)) {
         throw std::runtime_error("filesystem did not enforce owner-only permissions: " + path.string());
     }
 }

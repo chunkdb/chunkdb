@@ -37,6 +37,7 @@ chunkdb_server --data-dir ./member-a --replication-create --replication-member a
 - If a listed server is in a group, this one creates none and [joins that group](#join-a-group). It stops with an error if its directory is not empty.
 - If a listed server does not answer, this one waits.
 - If a listed server without a group has seen one since its start, this one waits too. So a member that comes back without its volume makes no second group, as long as one listed server is still in the group or has seen it and was not restarted since. If that group is gone for good, restart the waiting servers. A server that already asked the group for a place remembers it in its directory. Give that one an empty directory.
+- So a founder that starts again with an empty disk and `--replication-create` never makes a second group beside a listed server that says it is in one, and it waits while a listed server is silent. It knows nothing of a server that the list lacks, and without other servers in the list it creates a group at once. Always list every member.
 - If all of them answer and none has a group, one of those with `--replication-create` creates it: the one with tables, else the lowest member ID. Two servers with tables create nothing.
 - Without `--replication-create` a server only waits for a group that it can join.
 
@@ -61,7 +62,7 @@ chunkdb_server --data-dir ./member-b --replication-member b \
 - If the start is interrupted, run the same command again. The server goes on with the same identity, and the group never lists it twice.
 - Leave space for the tables on the new server, and for a second copy of them on the leader.
 
-A new member is a learner at first. The leader lists it in `learners` and shows in `progress` how far it is. It [gets a vote](#how-a-member-gets-its-vote) by itself once it has caught up. With `--replication-join-as learner` it stays without one until you give it one.
+A new member is a learner at first. The leader lists it in `learners` and shows in `progress` how far it is. It [gets a vote](#how-a-member-gets-its-vote) by itself once it has caught up. With `--replication-join-as learner` it stays without one until you give it one. Its entry in `learners` says which of the two it is: `wants_vote` is true while it waits for its vote.
 
 A server that lost its disk starts again with the same flags and an empty directory. If it was a learner, the new identity takes its place after 2 seconds without contact. If it had a vote, the server waits with the reason `name_in_use`, because only you can know that the old member is lost. [Replace the lost member](#replace-a-lost-member) then.
 
@@ -147,6 +148,10 @@ Use this for an upgrade, new flags or work on a machine. A group of three takes 
 3. Stop the leader with SIGTERM last. It hands over first and then stops. Its log says `another member leads, so this one can stop` with the new leader and the time that it took. To choose the next leader yourself, move the leadership before the stop.
 4. Start it again and wait as before.
 
+Stop no member while the leader has a change in [`pending_changes`](../../protocol/replication-group.md#changes-on-their-way) that is not `waiting`. Somebody else could be removing another voter, and both together can cost the majority.
+
+You can go back to the old program as long as it knows what the log uses. Before the upgrade note `entry_version` and `known_features`. Before you go back, compare them with `log_entry_version` and `log_features` [on every member](../../protocol/replication-group.md#versions-of-the-members). Enable no feature from then until the first voter with the old program is connected, because the leader cannot know yet that it comes back with another program. Read `log_features` again at that moment, before you go on with the next member.
+
 The leader waits up to [`--replication-handover-ms`](../../SERVER_FLAGS.md#replication-group) for the handover and stops in any case after that. The others then elect a leader as after a crash, 1 to 2 seconds after its last heartbeat. A second signal stops it at once. Give the process manager a longer limit than this flag, because the server still finishes its own work after the handover. These parts have no limit of their own:
 
 - the sync of the tables at the end, which depends on the disk,
@@ -162,6 +167,8 @@ A member logs in to the others with the first line of the file and accepts the f
 1. Add the new secret as the second line.
 2. Swap the two lines.
 3. Remove the old secret, which is now the second line.
+
+A step is complete when every member shows it. Run `SHOW REPLICATION GROUP` on each member as a user with ADMIN on `*`, and compare [`peer_secret_digests`](../../protocol/replication-group.md#digests-of-the-peer-secret): two digests after step 1, the same two in the other order after step 2, and only the new one after step 3. This also helps where a new file reaches a server with a delay, as a mounted secret does.
 
 An open connection between two members stays open when the secret changes. To end every session that began with the old secret, restart the members one after another after step 3. If a member cannot read its file, its log says why, and the others cannot connect to it until the file is back. Users can still log in.
 
@@ -193,4 +200,4 @@ A member whose disk is slower than the writes holds up the group if the majority
 
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`, and one that looks for its group `state=waiting` or `state=joining` with the `reason`. A member reports `state=bootstrapped`, `writes_fenced` and the voters. Check `role`, `leader_id`, `term` and `voted_for` for election progress. A member with the role `joining` still copies its first directory and serves no data. Compare `last_index`, `commit_index` and `applied_index` for lag. The leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. The [metrics](metrics.md#replication-group) have the same values, with [dashboards, alerts and health checks](../../MONITORING.md). During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`, and one that looks for its group `state=waiting` or `state=joining` with the `reason`. A member reports `state=bootstrapped`, `writes_fenced` and the voters. Check `role`, `leader_id`, `term` and `voted_for` for election progress. A member with the role `joining` still copies its first directory and serves no data. Compare `last_index`, `commit_index` and `applied_index` for lag. The leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. The [metrics](metrics.md#replication-group) have the same values, with [dashboards, alerts and health checks](../../MONITORING.md). During a committed joint change, both `voters` and `incoming_voters` are populated, and the leader names every change that is not complete in `pending_changes`. [All fields and error reasons](../../protocol/replication-group.md)

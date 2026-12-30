@@ -329,8 +329,11 @@ void PeerAdmission() {
         assert(hello.find("quorum_failover") != std::string::npos);
         assert(hello.find("bootstrapped") != std::string::npos);
         const auto show = Run(engine, admin, "SHOW REPLICATION GROUP");
-        assert(show.starts_with("%23\r\n") && show.find(hex) != std::string::npos &&
+        assert(show.starts_with("%27\r\n") && show.find(hex) != std::string::npos &&
             show.find("$19\r\nconfiguration_index\r\n:1\r\n") != std::string::npos);
+        // The users of this directory have no random secret, so nobody gets digests that
+        // anybody could test guesses with.
+        assert(show.find("peer_secret_digests") == std::string::npos);
         assert(show.find("$6\r\nvoters\r\n*3\r\n%3\r\n$9\r\nmember_id\r\n$1\r\na\r\n") != std::string::npos);
         assert(show.find("$9\r\nmember_id\r\n$1\r\nb\r\n$8\r\nidentity\r\n$32\r\n" + StoreIdHex(Id("b")) +
             "\r\n$8\r\nendpoint\r\n$24\r\nchunks://b.example:4242/\r\n") != std::string::npos);

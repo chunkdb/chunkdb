@@ -616,7 +616,7 @@ class CommandEngine {
         std::chrono::steady_clock::time_point started, const std::exception_ptr& failure);
     // Writes the audit line of a login attempt that ended with `response`.
     void AuditLogin(const SessionState& session, std::string_view user, bool known_user, bool unbound_refused,
-                    bool succeeded, const std::string& response) const;
+                    bool succeeded, const std::string& response, bool limited = false) const;
     [[nodiscard]] PayloadRequest PlanParameters(SessionState& session, std::string_view line,
         const std::shared_ptr<ServerByteBudget>& block_syntax_budget) const;
     // The same for a line that begins with AFTER.
@@ -664,6 +664,8 @@ class CommandEngine {
     struct AuthAudit {
         bool known_user = false;
         bool unbound_refused = false;
+        // Failed without a look at the password, after too many failures.
+        bool limited = false;
     };
     [[nodiscard]] std::string HandleAuth(
         SessionState& session,
@@ -676,10 +678,21 @@ class CommandEngine {
     // The per-source failure tracking of logins: the reply for a banned
     // source (empty when not banned), a failed login (AUTH_FAILED), and a
     // successful one.
-    [[nodiscard]] std::string AuthBanReply(SessionState& session);
+    // Whether this server waits for its replication group or for its first copy, and
+    // so knows none of the users of the group.
+    [[nodiscard]] bool WithoutGroupUsers() const noexcept;
+    // What the failures of a login count for: its source address, or nothing if that
+    // has no limit. `early`: the login began on a server without the users of its
+    // group. The names that this server has then share one count for the address, which
+    // limits guesses as elsewhere, but only there, so it keeps nobody out later. All
+    // other names share a count that limits nothing, so that they take the same time.
+    [[nodiscard]] std::string AuthFailureKey(const SessionState& session, std::string_view user, bool known, bool early) const;
+    // The end of the ban, if there is one now.
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> AuthBan(const std::string& failure_key);
+    [[nodiscard]] std::string AuthBanReply(SessionState& session, const std::string& failure_key);
     // `channel_mismatch`: a bound login made on another connection.
-    [[nodiscard]] std::string RecordAuthFailure(SessionState& session, std::string_view user, bool channel_mismatch = false);
-    void RecordAuthSuccess(SessionState& session, std::string_view user);
+    [[nodiscard]] std::string RecordAuthFailure(SessionState& session, const PendingLogin& login, bool channel_mismatch = false);
+    void RecordAuthSuccess(SessionState& session, std::string_view user, const std::string& failure_key);
 
     // Rights (engine_cql.cpp, docs/design/USERS_DESIGN.md). Each throws
     // TableNotFoundError when the user has no right at all on the table, so

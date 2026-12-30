@@ -246,6 +246,9 @@ struct RangesDigests {
 [[nodiscard]] std::optional<RangesDigests> RangesDigestsOf(const DirectoryLogEntry& entry);
 // The feature bits that an entry sets, 0 for every other entry.
 [[nodiscard]] std::uint32_t FeaturesOf(const DirectoryLogEntry& entry);
+// The lowest kReplicationEntryVersion of a program that can store the entry, an
+// election record included. A program below it cannot read a log with that entry.
+[[nodiscard]] std::uint64_t EntryVersionOf(const DirectoryLogEntry& entry);
 
 // Throws std::runtime_error for a part that this version cannot apply. A
 // member that applied only the parts it knows would differ from the rest.

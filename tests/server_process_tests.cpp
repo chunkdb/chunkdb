@@ -1852,6 +1852,32 @@ void TestCreateAmongPeers(const std::string& binary) {
     assert((ReadDataDirManifest(servers.Path(3U))->features.incompat & kFeatureQuorumFailover) == 0U);
 }
 
+// The salt that a login gets does not tell which name is the first administrator, also
+// not when the server goes from waiting to serving.
+void TestNamesKeepTheirSalts(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    CreatedServers servers(binary);
+    const auto salt = [&](const std::string& user) {
+        Client client(servers.Server(1U).port(), true);
+        client.Send(test::HelloUserBytes(scram::StartClientLogin(user, scram::NewNonce()), user));
+        const auto first = client.Read();
+        ExpectType(first, '+');
+        const auto text = test::ServerFirstOf("+" + first.value);
+        const auto at = text.find(",s=");
+        assert(at != std::string::npos);
+        return text.substr(at, text.find(",i=") - at);
+    };
+    servers.Start(1U, servers.Options(1U, true, {0U, 1U}));
+    (void)servers.Await(1U, "reason", "peer_unreachable");
+    const std::array<std::string, 2U> waiting{salt("admin"), salt("nobody")};
+    // B is the one that may create, and now everyone answers.
+    servers.Start(0U, servers.Options(0U, false, {0U, 1U}));
+    (void)servers.Await(1U, "writes_fenced", "f");
+    const std::array<std::string, 2U> serving{salt("admin"), salt("nobody")};
+    assert(serving == waiting && waiting.front() != waiting.back());
+}
+
 // Servers with empty directories join a group that has data, follow it, come back
 // after a restart and after the loss of a disk. One without the secret does not.
 void TestJoinOverTheNetwork(const std::string& binary) {
@@ -4234,6 +4260,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--replication-create") {
         TestCreateAlone(argv[2]);
         TestCreateAmongPeers(argv[2]);
+        TestNamesKeepTheirSalts(argv[2]);
         TestTwoPopulatedServersRefuse(argv[2]);
         std::puts("replication group creation tests passed");
         return 0;

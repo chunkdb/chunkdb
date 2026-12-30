@@ -172,9 +172,8 @@ void Serve(chunkdb::ChunkServer& server, const std::shared_ptr<chunkdb::AuditLog
 }
 
 // The first administrator alone, or nobody, for a server without a users file.
-chunkdb::Users UsersInMemory(const std::optional<chunkdb::FirstAdministrator>& administrator) {
-    std::array<std::uint8_t, 32> secret{};
-    std::ranges::copy(chunkdb::crypto::RandomBytes(secret.size()), secret.begin());
+chunkdb::Users UsersInMemory(const std::optional<chunkdb::FirstAdministrator>& administrator,
+    const std::array<std::uint8_t, 32>& secret) {
     if (administrator) return chunkdb::FirstUsers(administrator->first, administrator->second, secret);
     chunkdb::Users users;
     users.secret = secret;
@@ -187,7 +186,7 @@ chunkdb::Users UsersInMemory(const std::optional<chunkdb::FirstAdministrator>& a
 // the peers know it.
 bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, const std::filesystem::path& root,
     chunkdb::ServerConfig& config, chunkdb::EngineConfig engine_config,
-    const std::optional<chunkdb::FirstAdministrator>& administrator,
+    const std::optional<chunkdb::FirstAdministrator>& administrator, const std::array<std::uint8_t, 32>& users_secret,
     const chunkdb::ReplicationPeerCredentials& credentials, const std::shared_ptr<ssl_ctx_st>& tls,
     const std::string& tls_files, chunkdb::ServerPhaseFile& phase) {
     const chunkdb::ReplicationWaitingRoom room(root);
@@ -197,7 +196,7 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
     chunkdb::CheckReplicationStartup(request, directory);
     const auto waiting = std::make_shared<chunkdb::ReplicationWaiting>(request, directory.tables);
     auto users = chunkdb::ReadUsersFile(root);
-    if (!users) users = UsersInMemory(administrator);
+    if (!users) users = UsersInMemory(administrator, users_secret);
     engine_config.users = std::make_shared<chunkdb::UserRegistry>(std::move(*users));
     engine_config.waiting = waiting;
     engine_config.backup_dir.clear();
@@ -714,6 +713,12 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Goes into a users file that this start makes. A name without a user gets its
+        // salt from it, and the first administrator keeps one salt from here on. With a
+        // secret for each phase of the start, the name whose salt stays would be his.
+        std::array<std::uint8_t, 32> users_secret{};
+        std::ranges::copy(chunkdb::crypto::RandomBytes(users_secret.size()), users_secret.begin());
+
         if (fallback_worker_count && !workers_overridden) {
             chunkdb::LogMessage(
                 chunkdb::LogLevel::kWarn,
@@ -920,7 +925,7 @@ int main(int argc, char** argv) {
             if (enter_group && !chunkdb::OtherReplicationPeers(replication).empty()) {
                 if (audit_log_path.has_value()) engine_config.audit = std::make_shared<chunkdb::AuditLog>(*audit_log_path);
                 if (!AwaitReplicationGroup(replication, store_config.data_dir, server_config, engine_config, first_admin,
-                        peer_credentials, prepared_tls, prepared_files, phase))
+                        users_secret, peer_credentials, prepared_tls, prepared_files, phase))
                     return 0;
                 group_directory = chunkdb::InspectReplicationDirectory(store_config.data_dir);
             }
@@ -935,7 +940,7 @@ int main(int argc, char** argv) {
                 chunkdb::FinishReplicationJoin(store_config.data_dir);
             } else {
                 chunkdb::CreateReplicationGroup(catalog_config, first_admin, replication,
-                    [&phase] { (void)phase.Set(chunkdb::ServerPhase::kConverting); });
+                    [&phase] { (void)phase.Set(chunkdb::ServerPhase::kConverting); }, users_secret);
             }
             if (g_shutdown_requested.load()) return 0;
         }
@@ -962,13 +967,10 @@ int main(int argc, char** argv) {
         if (const auto* group = catalog->replication_group(); group && group->joining.load()) {
             // The users of the group come with the first copy of its directory.
             engine_config.users =
-                std::make_shared<chunkdb::UserRegistry>(store_config.data_dir, UsersInMemory(first_admin));
+                std::make_shared<chunkdb::UserRegistry>(store_config.data_dir, UsersInMemory(first_admin, users_secret));
         } else if (engine_config.require_auth) {
-            const auto secret_bytes = chunkdb::crypto::RandomBytes(32);
-            std::array<std::uint8_t, 32> secret{};
-            std::copy(secret_bytes.begin(), secret_bytes.end(), secret.begin());
             engine_config.users =
-                std::make_shared<chunkdb::UserRegistry>(store_config.data_dir, std::move(first_admin), secret,
+                std::make_shared<chunkdb::UserRegistry>(store_config.data_dir, std::move(first_admin), users_secret,
                     catalog->access_mode() == chunkdb::AccessMode::kReadOnly);
         }
         if (audit_log_path.has_value() && !engine_config.audit) {
