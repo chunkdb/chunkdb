@@ -3839,7 +3839,8 @@ std::string CommandEngine::ExecuteStatement(
                     if (get.where) filter.emplace(WhereFilter(store.geometry(), *get.where, parameters));
                     ReadExplanation explained{.statement = get.blocks ? "GET BLOCKS" : "GET AREA", .table = get.table,
                         .where = get.where.get(), .scan = {.reason = coordinate_reason}};
-                    if (indexed_selection) {
+                    // With the option off, EXPLAIN plans what the option would bring.
+                    if (indexed_selection || (parsed.explain && coordinate_reason == kOptionOff)) {
                         const detail::AreaCursor cells(selector);
                         if (get.after && !cells.Contains(*get.after))
                             throw std::invalid_argument("area cursor is outside its selector");
@@ -3873,8 +3874,10 @@ std::string CommandEngine::ExecuteStatement(
                             };
                             if (parsed.explain) {
                                 explained.index = plan ? &*plan : nullptr;
-                                explained.scan = choose(plan && bounded &&
+                                const auto choice = choose(plan && bounded &&
                                     IndexServes(owner, *plan, read_only_index.owner != nullptr), false);
+                                if (indexed_selection) explained.scan = choice;
+                                else explained.detail = OptionOffDetail(choice);
                                 explained.may_exceed_limit = true;
                                 return ExplainReply(StatementOf(line), layout, definitions, explained);
                             }

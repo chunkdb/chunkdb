@@ -21,7 +21,6 @@ std::string_view ReasonInWords(std::string_view reason) {
     if (reason == "statement_scans") return "this statement always reads by coordinate";
     if (reason == "no_condition") return "without WHERE the read returns every block of the rectangle";
     if (reason == "small_selection") return "a rectangle of at most 16 chunks is read by coordinate";
-    if (reason == "option_off") return "the HELLO option block_value_lookup or ALLOW SCAN lets this read use an index";
     if (reason == "end_of_area") return "AFTER names the last chunk of the selection";
     if (reason == "index_unavailable") return "the index cannot be read now";
     if (reason == "index_candidate_limit") return "the page covers more than 16384 chunks";
@@ -49,7 +48,7 @@ std::string_view CoordinateReadReason(const cql::GetArea& get, const ChunkAreaSe
     if (!get.blocks) return "statement_scans";
     if (!get.where) return "no_condition";
     if (!detail::AreaRequestedExceeds(chunks, kSmallBlockSelectionChunks)) return "small_selection";
-    if (!value_lookup && !get.allow_scan) return "option_off";
+    if (!value_lookup && !get.allow_scan) return kOptionOff;
     return {};
 }
 
@@ -60,6 +59,14 @@ ScanChoice ChooseScan(const IndexOutlook& index) {
     // A scan has another order, so it cannot continue an indexed page.
     return {.reason = index.planned || index.indexed_cursor ? "index_unavailable" : "no_index",
         .needs_permission = true, .refused = !index.allow_scan || index.indexed_cursor};
+}
+
+std::string_view OptionOffDetail(const ScanChoice& with_option) {
+    if (with_option.reason.empty())
+        return "an index fits, and the HELLO option block_value_lookup or ALLOW SCAN lets the read use it";
+    if (with_option.reason == "no_index")
+        return "no index fits, so with the HELLO option block_value_lookup the read would need ALLOW SCAN";
+    return "an index fits but cannot serve this page, so with the HELLO option block_value_lookup the read would need ALLOW SCAN";
 }
 
 std::string ExplainReply(std::string_view line, const ChunkLayout& layout,

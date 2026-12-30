@@ -49,6 +49,11 @@ struct IndexOutlook {
 };
 [[nodiscard]] ScanChoice ChooseScan(const IndexOutlook& index);
 
+inline constexpr std::string_view kOptionOff = "option_off";
+// The detail of kOptionOff. `with_option` is what the same read would choose
+// with the option on and without ALLOW SCAN.
+[[nodiscard]] std::string_view OptionOffDetail(const ScanChoice& with_option);
+
 // What EXPLAIN reports of a read. The pointers may be null: without WHERE and
 // without an index that fits it.
 struct ReadExplanation {

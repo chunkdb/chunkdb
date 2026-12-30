@@ -7,6 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <ios>
 #include <map>
 #include <memory>
 #include <optional>
@@ -18,6 +21,8 @@
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/engine.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "chunk_store_internal.hpp"
+#include "secondary_index.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
 
@@ -267,7 +272,23 @@ void TestReportAgainstRead() {
     // asks for the index.
     SessionState plain;
     assert(db.engine->Execute(plain, "HELLO 3\r\n").starts_with("%"));
-    ExpectField(Check(db, plain, large + " WHERE v = 1"), "reason", "'option_off'");
+    const auto option_off = [&](const std::string& where, const std::string& with_option) {
+        const auto off = Check(db, plain, large + where);
+        ExpectField(off, "access", "'scan'");
+        ExpectField(off, "reason", "'option_off'");
+        ExpectField(off, "allow_scan", "'not_needed'");
+        ExpectField(off, "residual", "'" + where.substr(7U) + "'");
+        // The index is the one that the read gets with the option on.
+        const auto on = Check(db, db.session, large + where);
+        ExpectField(on, "reason", with_option);
+        ExpectField(off, "index", on.at("index"));
+        return off;
+    };
+    plan = option_off(" WHERE v = 1", "null");
+    assert(plan.at("index").find("by_v") != std::string::npos && plan.at("detail").starts_with("'an index fits, and"));
+    plan = option_off(" WHERE marker = 5", "'no_index'");
+    ExpectField(plan, "index", "null");
+    assert(plan.at("detail").starts_with("'no index fits, so") && plan.at("detail").ends_with("need ALLOW SCAN'"));
     ExpectField(Check(db, plain, large + " WHERE v = 1 ALLOW SCAN"), "access", "'index'");
     ExpectField(Check(db, plain, lookup + "marker = 5"), "refused", "true");
 
@@ -358,6 +379,25 @@ void TestLimits() {
     }
     assert(Refused(db.Run(many), "'index_candidate_limit'"));
     assert(db.Run(many + " ALLOW SCAN").starts_with("*65\r\n"));
+
+    // A page by value has no such limit until a transaction reads it.
+    db.Ok("CREATE TABLE full (v u8) CHUNK 64 x 128");
+    db.Ok("SET BLOCKS 0 0 TO 63 64 IN full v = 1 WHERE NOT EXISTS");
+    db.Ok("CREATE INDEX by_v ON full (v)");
+    const std::string lookup = "GET BLOCKS FROM full WHERE v = 1 AND v = 2";
+    ExpectField(Check(db, db.session, lookup), "allow_scan", "'not_needed'");
+    for (const auto* begin : {"BEGIN", "BEGIN READ ONLY"}) {
+        db.Ok(begin);
+        for (const auto& read : {lookup, many}) {
+            const auto plan = Decode(db.Run("EXPLAIN " + read));
+            ExpectField(plan, "access", "'index'");
+            ExpectField(plan, "allow_scan", "'on_index_limit'");
+            ExpectField(plan, "refused", "false");
+            assert(Refused(db.Run(read), "'index_candidate_limit'"));
+            db.Ok(read + " ALLOW SCAN");
+        }
+        db.Ok("ROLLBACK");
+    }
 }
 
 void TestErrorsOfTheRead() {
@@ -415,6 +455,22 @@ void TestTransactions() {
     db.Ok("BEGIN READ ONLY");
     for (const auto& read : {lookup, large})
         ExpectField(Check(db, db.session, read), "allow_scan", "'on_index_limit'");
+    // An indexed cursor continues in the transaction that returned it.
+    const auto next = [&] { return lookup + " COLUMNS marker LIMIT 1 AFTER '" + After(db.Run(lookup + " COLUMNS marker LIMIT 1")) + "'"; };
+    const auto inside = next();
+    const auto continued = Check(db, db.session, inside);
+    ExpectField(continued, "access", "'index'");
+    ExpectField(continued, "allow_scan", "'on_index_limit'");
+    db.Ok("COMMIT");
+    const auto outside = next();
+    ExpectField(Check(db, db.session, outside), "access", "'index'");
+    ExpectField(Check(db, db.session, inside), "reason", "'index_unavailable'");
+    db.Ok("BEGIN READ ONLY");
+    for (const auto& read : {outside, outside + " ALLOW SCAN"}) {
+        const auto plan = Check(db, db.session, read);
+        ExpectField(plan, "reason", "'index_unavailable'");
+        ExpectField(plan, "refused", "true");
+    }
     db.Ok("COMMIT");
 
     // The first statement takes the snapshot, and no chunk counts as read.
@@ -428,6 +484,47 @@ void TestTransactions() {
     assert(db.Run(large).find("a transaction reads at most 1 chunks") != std::string::npos);
     db.Ok("SET BLOCK 0 0 IN t marker = 8");
     assert(db.Run("COMMIT").starts_with(":"));
+}
+
+void TestFailedIndex() {
+    test::ScopedTempDir directory("chunkdb-read-plan-failed");
+    Database db(Config(directory));
+    db.Ok("ENABLE FEATURE 'secondary_indexes'");
+    db.Ok("CREATE TABLE t (n u16) CHUNK 4 x 4 WITH durability_mode = 'fsync-wal'");
+    db.Ok("SET BLOCK 0 0 IN t n = 7");
+    db.Ok("SET BLOCK 1 0 IN t n = 7");
+    db.Ok("CREATE INDEX by_n ON t (n)");
+    const auto index = directory.path() / "tables" / "t" / "indexes" / "1";
+    const auto run = SecondaryIndex::RunPath(index, ReadIndexManifest(index).runs.front().generation);
+    // Flip a key byte in the first data block, whose offset the footer has.
+    std::fstream file(run, std::ios::binary | std::ios::in | std::ios::out);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(std::filesystem::file_size(run)));
+    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    const auto at = static_cast<std::size_t>(ReadLe64(bytes, bytes.size() - 44U + 8U)) + 10U;
+    file.seekp(static_cast<std::streamoff>(at));
+    file.put(static_cast<char>(bytes.at(at) ^ 1U));
+    file.close();
+    assert(file);
+
+    const std::string lookup = "GET BLOCKS FROM t WHERE n = 7";
+    const std::string large = "GET BLOCKS 0 0 TO 64 0 FROM t WHERE n = 7";
+    // The first read meets the damage. From then on the index is known as failed.
+    ExpectField(Decode(db.Run("EXPLAIN " + lookup)), "access", "'index'");
+    assert(Refused(db.Run(lookup), "'index_unavailable'"));
+    for (const auto& read : {lookup, large}) {
+        const auto plan = Check(db, db.session, read);
+        ExpectField(plan, "reason", "'index_unavailable'");
+        ExpectField(plan, "refused", "true");
+        assert(plan.at("index").find("by_n") != std::string::npos);
+        ExpectField(Check(db, db.session, read + " ALLOW SCAN"), "access", "'scan'");
+    }
+    SessionState plain;
+    assert(db.engine->Execute(plain, "HELLO 3\r\n").starts_with("%"));
+    const auto off = Check(db, plain, large);
+    ExpectField(off, "reason", "'option_off'");
+    assert(off.at("detail").starts_with("'an index fits but cannot serve"));
+    db.Ok("RECOVER TABLE t");
+    for (const auto& read : {lookup, large}) ExpectField(Check(db, db.session, read), "access", "'index'");
 }
 
 void TestReadOnlyServer() {
@@ -468,6 +565,7 @@ int main() {
     TestLimits();
     TestErrorsOfTheRead();
     TestTransactions();
+    TestFailedIndex();
     TestReadOnlyServer();
     return 0;
 }
