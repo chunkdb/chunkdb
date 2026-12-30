@@ -586,7 +586,7 @@ class Relay {
 // first connection, or the second one while a large append blocks the first.
 void WhoeverGetsTheAnswerConfirms() {
     Relay relay;
-    Cluster group(3U, 0U, {"CREATE TABLE large (w text(8192) NULL) CHUNK 4 x 4"},
+    Cluster group(3U, 0U, {"CREATE TABLE large (n u8 NULL, w text(8192) NULL) CHUNK 4 x 4"},
         {"chunks://127.0.0.1:1/", relay.Uri(), "chunks://127.0.0.1:2/"});
     group.Elect(0U, 1U);
     group.CatchUp(0U, 1U);
