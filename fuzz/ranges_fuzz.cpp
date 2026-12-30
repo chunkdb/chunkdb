@@ -29,15 +29,20 @@ void FileInput(const chunkdb::fuzz::Bytes& input) {
     }
     if (file->records.cluster && file->records.cluster->version == std::numeric_limits<std::uint64_t>::max()) return;
     // Every plan that the records hold can end either way.
-    for (const auto& [change, plan] : file->records.changes)
+    std::size_t left = 8U;
+    for (const auto& [change, plan] : file->records.changes) {
+        // Each case copies the whole file.
+        if (left-- == 0U) break;
         for (const auto kind : {RangeAnswer::Kind::kMoved, RangeAnswer::Kind::kCancelled}) {
             RangeAnswer answer;
             answer.kind = kind;
+            if (kind == RangeAnswer::Kind::kMoved) answer.successors = plan.targets;
             std::optional<RangeRecords> closed;
             // Several open splits together can pass the limit of a map.
             fuzz::Rejectable([&] { closed = CloseChange(file->records, change, answer); });
             if (closed) CheckRangeRecords(*closed);
         }
+    }
 }
 
 void EntryInput(std::span<const std::uint8_t> input) {

@@ -142,14 +142,29 @@ void CheckMaps(const RangeRecords& records) {
             if (!records.groups.contains(node.group)) Refuse("a range is on an unknown group");
         }
     }
-    std::set<RangeId> sources;
+    if (records.changes.size() > kMaxRangeChanges) Refuse("a cluster has more than 512 open changes");
+    std::map<RangeId, const RangePlan*> sources;
+    std::set<std::string_view> changing;
     for (const auto& [id, plan] : records.changes) {
         if (id == 0U || id > cluster.last_change) Refuse("a change has an ID that was not given out");
         CheckExtensions(plan.extensions);
-        const auto map = records.maps.find(plan.map);
-        if (map == records.maps.end() || map->second.map.dims() != plan.dims || map->second.map.Find(plan.source.range) != plan.source)
-            Refuse("a change does not match its map");
-        if (!sources.insert(plan.source.range).second) Refuse("a range has two open changes");
+        if (!sources.emplace(plan.source.range, &plan).second) Refuse("a range has two open changes");
+        changing.insert(plan.map);
+    }
+    // One pass over each map, however many changes it has.
+    std::size_t matched = 0U;
+    for (const auto& name : changing) {
+        const auto map = records.maps.find(std::string(name));
+        if (map == records.maps.end()) break;
+        for (const auto& part : map->second.map.Parts()) {
+            const auto source = sources.find(part.range);
+            if (source != sources.end() && source->second->map == name && source->second->dims == map->second.map.dims() &&
+                source->second->source == part)
+                ++matched;
+        }
+    }
+    if (matched != sources.size()) Refuse("a change does not match its map");
+    for (const auto& [id, plan] : records.changes) {
         CheckTargets(plan.dims, plan.source.box, plan.source.range, plan.targets);
         for (const auto& target : plan.targets) {
             if (target.range > cluster.last_range) Refuse("a range has an ID that was not given out");
@@ -509,30 +524,55 @@ std::uint64_t TakeNumberKey(const Bytes& key) {
     return number;
 }
 
-// Puts one record in its place or removes it.
-void Store(RangeRecords& records, const RangeRecordImage& image) {
+// What a reader can tell of a record without its body, so also of a removal.
+void CheckImage(const RangeRecordImage& image) {
     if (!IsKnown(image.type)) {
         // A newer writer marks what an older member may ignore.
         if (image.required) Damaged("unknown required record");
+        return;
+    }
+    if (!image.required) Damaged("a known record is marked as optional");
+    const std::string name(image.key.begin(), image.key.end());
+    switch (static_cast<Record>(image.type)) {
+        case Record::kCluster:
+            if (!image.key.empty()) Damaged("invalid key");
+            return;
+        case Record::kGroup:
+            if (image.key.size() != StoreId{}.size()) Damaged("invalid key");
+            return;
+        case Record::kMap:
+            CheckMapName(name);
+            return;
+        case Record::kTable:
+            CheckTableName(name);
+            return;
+        case Record::kChange:
+        case Record::kRange:
+            if (TakeNumberKey(image.key) == 0U) Damaged("invalid key");
+            return;
+    }
+}
+
+// Puts one record in its place or removes it.
+void Store(RangeRecords& records, const RangeRecordImage& image) {
+    CheckImage(image);
+    if (!IsKnown(image.type)) {
         const std::pair key(image.type, image.key);
         if (image.body) records.unknown.insert_or_assign(key, *image.body);
         else Erase(records.unknown, key);
         return;
     }
-    if (!image.required) Damaged("a known record is marked as optional");
     const std::string name(image.key.begin(), image.key.end());
     std::optional<Reader> body;
     if (image.body) body.emplace(*image.body);
     switch (static_cast<Record>(image.type)) {
         case Record::kCluster:
-            if (!image.key.empty()) Damaged("invalid key");
             if (body) records.cluster = TakeCluster(*body);
             else records.cluster.reset();
             return;
         case Record::kGroup: {
             Reader key(image.key);
             const auto id = key.Id();
-            key.End();
             if (body) records.groups.insert_or_assign(id, TakeGroup(*body));
             else Erase(records.groups, id);
             return;
@@ -686,15 +726,21 @@ void CheckRangeRecords(const RangeRecords& records) {
         if (++tables[table.map] > kMaxMapTables) Refuse("a map has more than 64 tables");
     }
 
-    if (records.ranges.size() > kMaxLocalRanges) Refuse("a group has too many ranges");
+    if (records.ranges.size() > kMaxLocalRanges) Refuse("a group has more than 16384 ranges");
     std::vector<const LocalRange*> owned;
     for (const auto& [id, range] : records.ranges) {
         CheckRange(id, range);
-        if (!range.readable()) continue;
-        for (const auto* other : owned)
-            if (other->map == range.map && other->box.Intersection(range.box)) Refuse("two ranges own a chunk");
-        owned.push_back(&range);
+        if (range.readable()) owned.push_back(&range);
     }
+    // In this order a range is compared only with those that reach its x.
+    std::ranges::sort(owned, [](const LocalRange* first, const LocalRange* second) {
+        return std::tie(first->map, first->box.first.x) < std::tie(second->map, second->box.first.x);
+    });
+    for (std::size_t i = 0U; i < owned.size(); ++i)
+        for (std::size_t j = i + 1U; j < owned.size() && owned[j]->map == owned[i]->map &&
+             owned[j]->box.first.x <= owned[i]->box.last.x; ++j)
+            if (owned[i]->box.Intersection(owned[j]->box)) Refuse("two ranges own a chunk");
+    if (records.unknown.size() > kMaxUnknownRangeRecords) Refuse("more than 65536 unknown records");
     for (const auto& [key, body] : records.unknown) {
         if (IsKnown(key.first)) Refuse("a known record is marked as unknown");
         if (key.second.size() > kMaxLength16 || body.size() > kMaxWriteEntryBytes) Refuse("an unknown record is too large");
@@ -821,7 +867,7 @@ RangeEntry DecodeRangeEntry(std::span<const std::uint8_t> payload) {
         RangeRecords scratch;
         for (const auto& image : entry.records) {
             if (image.body) Store(scratch, image);
-            else if (!IsKnown(image.type) && image.required) Damaged("unknown required record");
+            else CheckImage(image);
         }
         return std::move(entry);
     });

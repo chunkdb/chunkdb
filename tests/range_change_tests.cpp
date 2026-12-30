@@ -96,8 +96,9 @@ struct Cluster {
         map = PlanSplit(map, 1U, 0U, 0, Id(3U));
         plan = map.changes.at(1U);
         source = AcceptPlan(source, 1U, plan).value();
-        source = BeginImport(source, 2U, 1U, plan).value();
-        target = BeginImport(target, 3U, 1U, plan).value();
+        const auto open = AnswerAbout(source, 1U, 1U);
+        source = BeginImport(source, 2U, 1U, plan, open).value();
+        target = BeginImport(target, 3U, 1U, plan, open).value();
     }
     void Freeze(std::uint64_t revision) { source = FreezeRange(source, 1U, 1U, Ends(revision)).value(); }
     void Complete(std::uint64_t revision) {
@@ -160,7 +161,7 @@ void WholeSplit() {
     cluster.Begin();
     // Repeats change nothing.
     assert(!AcceptPlan(cluster.source, 1U, cluster.plan));
-    assert(!BeginImport(cluster.target, 3U, 1U, cluster.plan));
+    assert(!BeginImport(cluster.target, 3U, 1U, cluster.plan, AnswerAbout(cluster.source, 1U, 1U)));
     assert(cluster.source.ranges.at(1U).writable() && cluster.source.ranges.at(1U).changing());
     assert(!cluster.target.ranges.at(3U).readable());
     assert(AnswerAbout(cluster.source, 1U, 1U).kind == Kind::kOpen);
@@ -249,6 +250,7 @@ void Cancels() {
     cluster.Freeze(50U);
     cluster.Complete(50U);
     const auto reports = cluster.Reports();
+    const auto frozen = AnswerAbout(cluster.source, 1U, 1U);
     cluster.source = CancelChange(cluster.source, 1U, 1U).value();
     assert(!CancelChange(cluster.source, 1U, 1U) && !HandOver(cluster.source, 1U, reports));
     const auto& range = cluster.source.ranges.at(1U);
@@ -259,6 +261,10 @@ void Cancels() {
     assert(answer.kind == Kind::kCancelled);
     cluster.target = FinishImport(cluster.target, 3U, answer).value();
     assert(cluster.target.ranges.empty());
+    // The same answer once more, a late one, and a late plan.
+    assert(!FinishImport(cluster.target, 3U, answer) && !CompleteImport(cluster.target, 3U, frozen, at_50));
+    assert(!BeginImport(cluster.target, 3U, 1U, cluster.plan, answer));
+    assert(!BeginImport(cluster.target, 3U, 1U, cluster.plan, AnswerAbout(Group(2U), 1U, 1U)));
     cluster.map = CloseChange(cluster.map, 1U, answer).value();
     assert(cluster.map.changes.empty() && cluster.map.cluster->version == 1U && IsClosed(cluster.map, 1U));
     assert(cluster.map.maps.at("terrain").map.size() == 1U);
@@ -287,8 +293,9 @@ void Mismatches() {
     assert(AnswerAbout(Group(2U), 1U, 1U).kind == Kind::kUnknown);
     assert(!ReportOf(cluster.target, 2U));
     Refused("range_differs", [&] { (void)AcceptPlan(cluster.target, 1U, cluster.plan); });
-    Refused("range_differs", [&] { (void)BeginImport(cluster.target, 2U, 1U, cluster.plan); });
-    Refused("range_differs", [&] { (void)BeginImport(cluster.target, 9U, 1U, cluster.plan); });
+    const auto open = AnswerAbout(cluster.source, 1U, 1U);
+    Refused("range_differs", [&] { (void)BeginImport(cluster.target, 2U, 1U, cluster.plan, open); });
+    Refused("range_differs", [&] { (void)BeginImport(cluster.target, 9U, 1U, cluster.plan, open); });
     Refused("unknown_range", [&] { (void)AcceptPlan(RangeRecords{}, 1U, cluster.plan); });
     auto without = Group(2U);
     without.ranges.clear();
@@ -301,6 +308,106 @@ void Mismatches() {
     next.source = cluster.plan.targets[1];
     Refused("range_busy", [&] { (void)AcceptPlan(cluster.target, 2U, next); });
     Refused("range_busy", [&] { (void)CancelChange(cluster.target, 3U, 2U); });
+}
+
+// A map that was built again gives an ID a second time: change 5 moved range 1
+// from group 2 to group 3 as range 10, and now to group 1 as range 20.
+void ReusedChange() {
+    const auto planned = [](RangeId target, const StoreId& group) {
+        auto map = Group(1U);
+        map.cluster->last_change = 4U;
+        map.cluster->last_range = target - 1U;
+        return PlanMove(map, 1U, group);
+    };
+    const auto old_plan = planned(10U, Id(3U)).changes.at(5U);
+    const auto new_map = planned(20U, Id(1U));
+    const auto new_plan = new_map.changes.at(5U);
+    auto source = AcceptPlan(Group(2U), 5U, old_plan).value();
+    const auto open = AnswerAbout(source, 1U, 5U);
+    auto old_target = BeginImport(Group(3U), 10U, 5U, old_plan, open).value();
+    Refused("range_differs", [&] { (void)AcceptPlan(source, 5U, new_plan); });
+    Refused("range_differs", [&] { (void)BeginImport(new_map, 20U, 5U, new_plan, open); });
+
+    // A copy that began in spite of that never counts.
+    auto new_target = new_map;
+    LocalRange copy = old_target.ranges.at(10U);
+    new_target.ranges.emplace(20U, copy);
+    const auto ends = Ends(50U);
+    source = FreezeRange(source, 1U, 5U, ends).value();
+    const auto frozen = AnswerAbout(source, 1U, 5U);
+    assert(!CompleteImport(new_target, 20U, frozen, ends));
+    old_target = CompleteImport(old_target, 10U, frozen, ends).value();
+    std::vector<RangeReport> reports;
+    reports.push_back(ReportOf(old_target, 10U).value());
+    source = HandOver(source, 1U, reports).value();
+    const auto moved = AnswerAbout(source, 1U, 5U);
+    old_target = FinishImport(old_target, 10U, moved).value();
+    assert(old_target.ranges.at(10U).writable());
+    new_target = FinishImport(new_target, 20U, moved).value();
+    assert(new_target.ranges.empty());
+    Refused("range_differs", [&] { (void)AcceptPlan(source, 5U, new_plan); });
+
+    // The map does not publish the plan, and closed numbers alone do not count.
+    Refused("range_differs", [&] { (void)CloseChange(new_map, 5U, moved); });
+    auto other = new_map;
+    other.changes.clear();
+    assert(IsClosed(other, 5U) && !MarkPublished(source, 1U, other));
+    const auto right = CloseChange(planned(10U, Id(3U)), 5U, moved).value();
+    assert(MarkPublished(source, 1U, right).has_value());
+}
+
+void RevisionsNeverFall() {
+    Cluster cluster;
+    cluster.Begin();
+    cluster.Freeze(50U);
+    cluster.Complete(50U);
+    cluster.source = HandOver(cluster.source, 1U, cluster.Reports()).value();
+    const auto moved = AnswerAbout(cluster.source, 1U, 1U);
+    auto next = FinishImport(cluster.target, 3U, moved).value();
+    auto map = CloseChange(cluster.map, 1U, moved).value();
+    map = PlanMove(map, 3U, Id(1U));
+    next = AcceptPlan(next, 2U, map.changes.at(2U)).value();
+    const auto at_49 = Ends(49U);
+    const auto at_50 = Ends(50U);
+    Refused("range_differs", [&] { (void)FreezeRange(next, 3U, 2U, at_49); });
+    assert(FreezeRange(next, 3U, 2U, at_50).has_value());
+}
+
+void CopiesWithoutASource() {
+    Cluster cluster;
+    cluster.Begin();
+    const auto cancelled = CloseChange(cluster.map, 1U, AnswerAbout(CancelChange(cluster.source, 1U, 1U).value(), 1U, 1U)).value();
+    // While the source may still answer, only its answer counts.
+    assert(!AbandonImport(cluster.target, 3U, cluster.map) && !AbandonImport(cluster.target, 3U, cancelled));
+    // The source has ended with change 2, and the copy of change 1 is left over.
+    const auto next = PlanMove(cancelled, 1U, Id(1U));
+    RangeAnswer moved;
+    moved.kind = Kind::kMoved;
+    moved.successors = next.changes.at(2U).targets;
+    const auto ended = CloseChange(next, 2U, moved).value();
+    assert(AbandonImport(cluster.target, 3U, ended).value().ranges.empty());
+    assert(!AbandonImport(Group(3U), 3U, ended) && !AbandonImport(Group(2U), 1U, ended));
+    // A copy that took over is in the map and stays.
+    moved.successors = cluster.plan.targets;
+    const auto published = CloseChange(cluster.map, 1U, moved).value();
+    assert(!AbandonImport(cluster.target, 3U, published));
+
+    // A full group takes no new range and can still finish its changes.
+    Cluster full;
+    full.Begin();
+    LocalRange old;
+    old.map = "terrain";
+    old.state = RangeState::kRetired;
+    old.change = old.freeze = 1U;
+    old.successors.push_back({100000U, Id(2U), old.box});
+    auto target = Group(3U);
+    for (RangeId id = 1000U; target.ranges.size() < kMaxHeldRanges; ++id) target.ranges.emplace(id, old);
+    const auto open = AnswerAbout(full.source, 1U, 1U);
+    Refused("range_limit", [&] { (void)BeginImport(target, 3U, 1U, full.plan, open); });
+    target.ranges.erase(target.ranges.find(1000U));
+    target = BeginImport(target, 3U, 1U, full.plan, open).value();
+    CheckRangeRecords(target);
+    assert(target.ranges.size() == kMaxHeldRanges && kMaxHeldRanges < kMaxLocalRanges);
 }
 
 void OldRecordsMakeRoom() {
@@ -324,7 +431,10 @@ void OldRecordsMakeRoom() {
     report.range = successor.range;
     report.active = true;
     const std::vector<RangeReport> reports{report};
+    assert(DropRange(records, 1U, reports, kMaxDroppedRanges + 1U).value().ranges.size() == kMaxDroppedRanges + 1U);
     const auto next = DropRange(records, 1U, reports).value();
+    // Requests for a record that made room are late.
+    assert(!DropRange(next, 2U, reports) && !MarkPublished(next, 2U, Group(1U)));
     assert(next.ranges.size() == kMaxDroppedRanges && !next.ranges.contains(2U) && next.ranges.at(1U).dropped);
     CheckRangeRecords(next);
 }
@@ -335,6 +445,9 @@ int main() {
     WholeSplit();
     Cancels();
     Mismatches();
+    ReusedChange();
+    RevisionsNeverFall();
+    CopiesWithoutASource();
     OldRecordsMakeRoom();
     std::cout << "range change tests passed\n";
     return 0;

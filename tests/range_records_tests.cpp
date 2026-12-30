@@ -97,7 +97,7 @@ RangeRecords Splitting() {
     auto records = PlanSplit(MapGroup(), 1U, 0U, -5, Id(2U));
     const auto plan = records.changes.at(1U);
     records = *AcceptPlan(records, 1U, plan);
-    records = *BeginImport(records, 2U, 1U, plan);
+    records = *BeginImport(records, 2U, 1U, plan, AnswerAbout(records, 1U, 1U));
     const std::vector<RangeEnd> ends{End(77U)};
     records = *FreezeRange(records, 1U, 1U, ends);
     return *CompleteImport(records, 2U, AnswerAbout(records, 1U, 1U), ends);
@@ -371,6 +371,21 @@ void RecordRules() {
         records.unknown.emplace(std::pair(std::uint16_t{6U}, Bytes{}), Bytes{});
     });
 
+    refused("more than 512 open changes", [](auto& records) {
+        const auto plan = records.changes.at(1U);
+        records.cluster->last_change = 513U;
+        for (std::uint64_t id = 2U; id <= 513U; ++id) records.changes.emplace(id, plan);
+    });
+    refused("more than 65536 unknown records", [](auto& records) {
+        for (std::uint32_t i = 0U; i <= kMaxUnknownRangeRecords; ++i)
+            records.unknown.emplace(std::pair(std::uint16_t{7U}, Bytes{static_cast<std::uint8_t>(i >> 16U),
+                static_cast<std::uint8_t>(i >> 8U), static_cast<std::uint8_t>(i)}), Bytes{});
+    });
+    refused("more than 16384 ranges", [](auto& records) {
+        const auto copy = records.ranges.at(2U);
+        for (std::uint64_t id = 3U; id <= kMaxLocalRanges + 1U; ++id) records.ranges.emplace(id, copy);
+    });
+
     refused("empty box", [](auto& records) { std::swap(records.ranges.at(2U).box.first, records.ranges.at(2U).box.last); });
     refused("limits z", [](auto& records) { records.ranges.at(2U).box.last.z = 0; });
     refused("invalid parent", [](auto& records) { records.ranges.at(2U).parent = 0U; });
@@ -389,6 +404,32 @@ void RecordRules() {
     refused("out of order", [](auto& records) { records.ranges.at(1U).ends.push_back(End(78U)); });
     // The copy may lie in the box of its source, but it cannot serve beside it.
     refused("two ranges own a chunk", [](auto& records) { records.ranges.at(2U).state = RangeState::kServing; });
+    // Another map divides the space again.
+    auto other_map = Splitting();
+    other_map.ranges.at(2U).state = RangeState::kServing;
+    other_map.ranges.at(2U).map = "caves";
+    CheckRangeRecords(other_map);
+
+    // 512 changes in the largest map, each of its own range.
+    std::vector<RangeMapNode> nodes;
+    for (std::uint64_t i = 1U; i < kMaxMapRanges; ++i) {
+        nodes.push_back({0U, static_cast<std::int64_t>(i), 0U, {}});
+        nodes.push_back({RangeMapNode::kLeaf, 0, i, Id(1U)});
+    }
+    nodes.push_back({RangeMapNode::kLeaf, 0, kMaxMapRanges, Id(1U)});
+    auto busy = MapGroup();
+    busy.maps.at("terrain").map = RangeMap(2U, nodes);
+    busy.cluster->last_range = 2U * kMaxMapRanges;
+    busy.cluster->last_change = kMaxRangeChanges;
+    const auto leaves = busy.maps.at("terrain").map.Parts();
+    for (std::uint64_t i = 0U; i < kMaxRangeChanges; ++i) {
+        RangePlan plan;
+        plan.map = "terrain";
+        plan.source = leaves[8U * i];
+        plan.targets.push_back({kMaxMapRanges + 1U + i, Id(2U), plan.source.box});
+        busy.changes.emplace(i + 1U, plan);
+    }
+    CheckRangeRecords(busy);
 }
 
 void Entries() {
@@ -424,6 +465,26 @@ void Entries() {
     wrong.records.back().body.reset();
     Refused<std::runtime_error>("does not exist", [&] { (void)ApplyRangeEntry(before, wrong); });
     Refused<std::invalid_argument>("changes nothing", [&] { (void)MakeRangeEntry(before, before); });
+
+    // A removal has only its key, and a member checks it before it stores the entry.
+    const auto removal = [&](std::uint16_t type, Bytes key, bool required) {
+        auto removing = entry;
+        removing.records.clear();
+        removing.records.push_back({type, required, std::move(key), std::nullopt});
+        return EncodeRangeEntry(removing);
+    };
+    const auto refused_removal = [&](std::string_view reason, std::uint16_t type, const Bytes& key, bool required = true) {
+        const auto bytes = removal(type, key, required);
+        Refused<std::runtime_error>(reason, [&] { (void)DecodeRangeEntry(bytes); });
+    };
+    (void)DecodeRangeEntry(removal(6U, NumberKey(7U), true));
+    refused_removal("marked as optional", 6U, NumberKey(7U), false);
+    refused_removal("invalid key", 1U, {1U});
+    refused_removal("invalid key", 2U, {1U, 2U});
+    refused_removal("invalid map name", 3U, TextKey("No"));
+    refused_removal("sharded table", 4U, TextKey("a.b"));
+    refused_removal("invalid key", 5U, {7U});
+    refused_removal("invalid key", 6U, NumberKey(0U));
 
     for (std::size_t size = 0U; size < payload.size(); ++size)
         Refused<std::runtime_error>("", [&] { (void)DecodeRangeEntry(std::span(payload).first(size)); });

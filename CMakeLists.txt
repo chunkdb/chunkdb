@@ -946,7 +946,7 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_range_change_model_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_range_change_model_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME range_change_model COMMAND chunkdb_range_change_model_test)
-    set_tests_properties(range_change_model PROPERTIES TIMEOUT 300)
+    set_tests_properties(range_change_model PROPERTIES TIMEOUT 120)
 
     add_executable(chunkdb_replication_member_list_test tests/replication_member_list_tests.cpp
         src/chunk_connection.cpp src/replication_receiver.cpp src/server_socket.cpp)

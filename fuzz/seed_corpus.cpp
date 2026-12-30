@@ -507,7 +507,7 @@ void RangeSeeds() {
     auto changed = PlanSplit(records, 1U, 0U, -5, fuzz::kOtherId);
     const auto plan = changed.changes.at(1U);
     changed = AcceptPlan(changed, 1U, plan).value();
-    changed = BeginImport(changed, 2U, 1U, plan).value();
+    changed = BeginImport(changed, 2U, 1U, plan, AnswerAbout(changed, 1U, 1U)).value();
     RangeEnd end;
     end.table = "world";
     end.epoch = fuzz::kId;

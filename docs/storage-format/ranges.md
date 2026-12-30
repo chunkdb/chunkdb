@@ -30,7 +30,7 @@ The file has at most 64 MiB. Without a cluster it has no records.
 
 | Order | Field |
 |---|---|
-| 1 | Type (`u16`), flags (`u16`): bit 0 marks a record that a reader must understand |
+| 1 | Type (`u16`), flags (`u16`): bit 0 marks a record that a reader must understand. The types below always have it |
 | 2 | Length of the key (`u16`), length of the body (`u32`) |
 | 3 | Key, body |
 
@@ -50,9 +50,12 @@ Numbers in a key have the highest byte first, so that keys sort as numbers do. K
 - The map version, the last IDs, maps and changes exist only on the group that holds the maps. On other groups the three numbers are 0. The version starts at 1 and rises by one with each published change.
 - The own group says who owns the ranges. A directory that was restored under another group ID owns none of them.
 - A group that is not the map group keeps only the group records that it needs to name the endpoints of new ranges.
-- A table name has at most 47 bytes. A cluster has at most 256 groups and 64 maps, and a map has at most 64 tables.
+- The names of maps, groups and tables follow the [rule for table names](directory-layout.md). A table name has at most 47 bytes, because the name of a part adds the range ID. Two groups never have the same name.
+- An endpoint is a `chunks://` URI of at most 255 printable bytes, without credentials and without a path.
+- A cluster has at most 256 groups, 64 maps and 512 open changes, and a map has at most 64 tables. A range is in one map and has at most one open change. A group has at most 16,384 range records, and it begins no import above 8,192.
+- The last IDs that were given out are never below an ID in the records. A map that is built again has to go on above every range ID and every change ID that any group has. A group takes a repeated change ID for the change that it knows.
 
-A body ends with optional extensions in ascending type order: type (`u16`), flags (`u16`), length (`u32`) and bytes. A reader refuses an unknown record or extension with flag bit 0. It keeps an unknown one without the flag and writes it again.
+A body ends with optional extensions in ascending type order: type (`u16`), flags (`u16`), length (`u32`) and bytes. A reader refuses an unknown record or extension with flag bit 0. It keeps an unknown one without the flag and writes it again. It refuses every other flag bit, and more than 65,536 unknown records.
 
 ### A range of the group
 
@@ -60,21 +63,21 @@ A body ends with optional extensions in ascending type order: type (`u16`), flag
 |---|---|
 | 1 | Name of the map (text), dimensions (`u8`), box |
 | 2 | State (`u8`): 1 importing, 2 serving, 3 frozen, 4 retired |
-| 3 | Flags (`u8`): bit 0 when the map names the successors, bit 1 when the data is gone |
+| 3 | Flags (`u8`): bit 0 when the map names the successors, bit 1 when the data is gone. Other bits are refused |
 | 4 | Last change that the range took part in (`u64`), or 0 |
 | 5 | Number of the last freeze (`u64`), or 0 |
 | 6 | Range and group that it came from (`u64`, 16 bytes), or zeros |
-| 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order |
+| 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order, at most 64 |
 | 8 | Where this range ends, in the same form. Only while it is frozen or retired |
 | 9 | Successors: count (`u8`, 0 to 2) and parts |
 
-Two ranges that are serving or frozen never have a chunk in common. An importing range can lie inside the range that it comes from.
+Two ranges of the same map that are serving or frozen never have a chunk in common. An importing range can lie inside the range that it comes from.
 
 ## Log entries
 
-Both entries begin with their magic, version `1` (`u16`) and a reserved zero (`u16`). Sections follow, each with a type (`u16`), flags (`u16`), length (`u32`) and bytes. Flag bit 0 marks a section that a member must understand. An entry has at most 20 MiB.
+Both entries begin with their magic, version `1` (`u16`) and a reserved zero (`u16`). Sections follow, each with a type (`u16`), flags (`u16`), length (`u32`) and bytes. Flag bit 0 marks a section that a member must understand, and every other flag bit is refused. A section appears once. An entry has at most 20 MiB.
 
-`CKMR` changes records. Section 1 has two SHA-256 digests, of all records before and after the entry. They cover the records as the file has them, without the header, because the header differs between members. Section 2 has the changed records in their complete form. Flag bit 1 of a record removes it, and its body is empty then. A member whose records already have the second digest has applied the entry before.
+`CKMR` changes records. Section 1 has two SHA-256 digests, of all records before and after the entry. They cover the records as the file has them, without the header, because the header differs between members. Section 2 has the changed records in their complete form. The records ascend as in the file, and the two digests differ. Flag bit 1 of a record removes it, and its body is empty then. A member whose records already have the second digest has applied the entry before.
 
 `CKMI` copies a piece of one table into a new range.
 
@@ -84,18 +87,18 @@ Both entries begin with their magic, version `1` (`u16`) and a reserved zero (`u
 | 2 chunks | For each chunk in ascending order: x, y, z (`i64` each), revision (`u64`), commit time in Unix milliseconds (`u64`), length (`u32`) and one complete [WAL frame](wal-frames.md). A deleted chunk has no frame |
 | 3 end | Only in the last piece: deletion floor (`u64`) |
 
-The cut is the revision of the source at which the piece was read, and no chunk in it is newer. A new leader of the target can go on from another cut. The target then follows the source from the lowest cut of all pieces.
+The header is required. An entry has at least one chunk or the end. A coordinate appears once, a revision is at least 1 and at most the cut, and the deletion floor is at most the cut. The cut is the revision of the source at which the piece was read. A new leader of the target can go on from another cut. The target then follows the source from the lowest cut of all pieces.
 
 ## Steps of a change
 
 1. The map group commits the change with the IDs of the new ranges.
-2. The group of the range records the change and the successors. The groups of the new ranges record them as importing.
+2. The group of the range records the change and the successors. The groups of the new ranges then record them as importing, while the leader of the source says that this change is open with these successors.
 3. Each target copies its box and follows the writes of the source.
-4. The source freezes the range. The entry has a new freeze number and the last revision of each table. Reads go on.
+4. The source freezes the range. The entry has a new freeze number and the last revision of each table, which is never below the one where the range began. Reads go on.
 5. Each target records the freeze number once it has exactly these revisions.
 6. The source retires the range when a quorum of every target has this record. This entry decides the change.
 7. A target serves its range after a member of the source has shown the committed entry of step 6 for the same freeze number. New revisions start above the last one of the old range.
 8. The map group replaces the range in the map and raises the version.
 9. The source removes the data after the map is published and every new range serves. The record stays for clients with an older map, until 4,096 later ones exist.
 
-Before step 6 the source can end a freeze or cancel the change, and the range goes on. A later freeze has another number, so a record of step 5 cannot count for it. After a cancel the targets remove their copies. A group answers another one only from committed records. A member that does not know a range or a change yet says so, and nothing follows from that answer.
+Before step 6 the source can end a freeze or cancel the change, and the range goes on. A later freeze has another number, so a record of step 5 cannot count for it. After a cancel the targets remove their copies. Every answer about an open or finished change names its successors, and a target that is not among them never serves. A group answers another one only from committed records. A member that does not know a range or a change yet says so, and nothing follows from that answer.

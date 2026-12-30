@@ -26,7 +26,10 @@ inline constexpr std::size_t kMaxRangeMaps = 64U;
 inline constexpr std::size_t kMaxMapTables = 64U;
 // A part has the name of its table, a dot and 16 digits, in at most 64 bytes.
 inline constexpr std::size_t kMaxShardedTableName = 47U;
-inline constexpr std::size_t kMaxLocalRanges = 8192U;
+inline constexpr std::size_t kMaxLocalRanges = 16384U;
+// Two for each group.
+inline constexpr std::size_t kMaxRangeChanges = 512U;
+inline constexpr std::size_t kMaxUnknownRangeRecords = 65536U;
 inline constexpr std::size_t kMaxRangeFileBytes = 64U * 1024U * 1024U;
 
 // An optional field of a later version. A member that does not know the type

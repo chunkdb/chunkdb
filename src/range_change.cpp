@@ -20,14 +20,33 @@ const LocalRange& Range(const RangeRecords& records, RangeId id) {
     return range->second;
 }
 
+// For a step that is done or no longer wanted when the record is gone.
+const LocalRange* Held(const RangeRecords& records, RangeId id) {
+    const auto range = records.ranges.find(id);
+    return range == records.ranges.end() ? nullptr : &range->second;
+}
+
+bool HasLeaf(const RangeRecords& records, RangeId id) {
+    return std::ranges::any_of(records.maps, [&](const auto& entry) {
+        return std::ranges::find(entry.second.map.nodes(), id, &RangeMapNode::range) != entry.second.map.nodes().end();
+    });
+}
+
+[[noreturn]] void Differs(const std::string& message) { throw RangeStepRefusedError("range_differs", message); }
+
+// Whether the change that the source answers for has this group's copy.
+bool Names(const RangeAnswer& answer, const RangeRecords& records, RangeId id, const LocalRange& range) {
+    const RangePart part{id, Cluster(records).group, range.box};
+    return std::ranges::find(answer.successors, part) != answer.successors.end();
+}
+
 [[noreturn]] void Busy(RangeId id) {
     throw RangeStepRefusedError("range_busy", "range " + std::to_string(id) + " has another open change");
 }
 
 // Only a range that serves can begin a change or refuse one in advance.
 void RequireIdle(const LocalRange& range, RangeId id) {
-    if (range.state == RangeState::kRetired)
-        throw RangeStepRefusedError("range_differs", "range " + std::to_string(id) + " ended with an earlier change");
+    if (range.state == RangeState::kRetired) Differs("range " + std::to_string(id) + " ended with an earlier change");
     if (range.state != RangeState::kServing || range.changing()) Busy(id);
 }
 
@@ -112,6 +131,12 @@ RangeRecords With(const RangeRecords& records, RangeId id, LocalRange range) {
     return next;
 }
 
+RangeRecords Without(const RangeRecords& records, RangeId id) {
+    auto next = records;
+    next.ranges.erase(id);
+    return next;
+}
+
 void Reopen(LocalRange& range) {
     range.state = RangeState::kServing;
     range.ends.clear();
@@ -147,9 +172,10 @@ RangeAnswer AnswerAbout(const RangeRecords& records, RangeId range, RangeChangeI
         answer.kind = Kind::kCancelled;
         return answer;
     }
+    if (local.state == RangeState::kImporting) return answer;
+    answer.successors = local.successors;
     switch (local.state) {
         case RangeState::kImporting:
-            return answer;
         case RangeState::kServing:
             answer.kind = local.changing() ? Kind::kOpen : Kind::kCancelled;
             return answer;
@@ -168,10 +194,12 @@ RangeAnswer AnswerAbout(const RangeRecords& records, RangeId range, RangeChangeI
 std::optional<RangeRecords> CloseChange(const RangeRecords& records, RangeChangeId change, const RangeAnswer& answer) {
     const auto open = records.changes.find(change);
     if (open == records.changes.end() || (answer.kind != Kind::kMoved && answer.kind != Kind::kCancelled)) return std::nullopt;
+    const auto& plan = open->second;
+    if (answer.kind == Kind::kMoved && answer.successors != plan.targets)
+        Differs("the range went to others than change " + std::to_string(change) + " says");
     auto next = records;
     next.changes.erase(change);
     if (answer.kind == Kind::kMoved) {
-        const auto& plan = open->second;
         auto& map = next.maps.at(plan.map).map;
         map = map.Replace(plan.source.range, plan.targets);
         ++next.cluster->version;
@@ -185,13 +213,15 @@ bool IsClosed(const RangeRecords& records, RangeChangeId change) noexcept {
 
 std::optional<RangeRecords> AcceptPlan(const RangeRecords& records, RangeChangeId change, const RangePlan& plan) {
     if (Cluster(records).group != plan.source.group)
-        throw RangeStepRefusedError("range_differs", "the plan names another group for the range");
+        Differs("the plan names another group for the range");
     auto range = Range(records, plan.source.range);
+    if (range.change == change && !range.successors.empty() && range.successors != plan.targets)
+        Differs("another change of the range has this ID");
     // Accepted, decided or cancelled before.
     if (range.change >= change) return std::nullopt;
     RequireIdle(range, plan.source.range);
     if (range.map != plan.map || range.dims != plan.dims || range.box != plan.source.box)
-        throw RangeStepRefusedError("range_differs", "the plan does not match the range");
+        Differs("the plan does not match the range");
     range.change = change;
     range.successors = plan.targets;
     return With(records, plan.source.range, std::move(range));
@@ -201,6 +231,11 @@ std::optional<RangeRecords> FreezeRange(const RangeRecords& records, RangeId ran
     std::vector<RangeEnd> ends) {
     auto local = Range(records, range);
     if (local.change != change || local.state != RangeState::kServing || !local.changing()) return std::nullopt;
+    for (const auto& end : ends) {
+        const auto begin = std::ranges::find(local.begins, end.table, &RangeEnd::table);
+        if (begin != local.begins.end() && end.revision < begin->revision)
+            Differs("table " + end.table + " would end below the revision where the range began");
+    }
     local.state = RangeState::kFrozen;
     // Never used before, so that a report for an earlier freeze counts for
     // nothing.
@@ -254,15 +289,22 @@ std::optional<RangeRecords> HandOver(const RangeRecords& records, RangeId range,
 }
 
 std::optional<RangeRecords> MarkPublished(const RangeRecords& records, RangeId range, const RangeRecords& map) {
-    auto local = Range(records, range);
-    if (local.state != RangeState::kRetired || local.published || !IsClosed(map, local.change)) return std::nullopt;
+    const auto* found = Held(records, range);
+    if (found == nullptr || found->state != RangeState::kRetired || found->published || !IsClosed(map, found->change))
+        return std::nullopt;
+    // The number alone does not tell: a rebuilt map can have closed another
+    // change with it.
+    if (HasLeaf(map, range)) return std::nullopt;
+    auto local = *found;
     local.published = true;
     return With(records, range, std::move(local));
 }
 
-std::optional<RangeRecords> DropRange(const RangeRecords& records, RangeId range, std::span<const RangeReport> reports) {
-    auto local = Range(records, range);
-    if (local.state != RangeState::kRetired || !local.published || local.dropped) return std::nullopt;
+std::optional<RangeRecords> DropRange(const RangeRecords& records, RangeId range, std::span<const RangeReport> reports,
+    std::size_t keep) {
+    const auto* found = Held(records, range);
+    if (found == nullptr || found->state != RangeState::kRetired || !found->published || found->dropped) return std::nullopt;
+    auto local = *found;
     if (!AllReport(local, reports, [](const RangeReport& report) { return report.active; })) return std::nullopt;
     local.dropped = true;
     local.ends.clear();
@@ -274,15 +316,19 @@ std::optional<RangeRecords> DropRange(const RangeRecords& records, RangeId range
         ++dropped;
         if (oldest == next.ranges.end() || it->second.change < oldest->second.change) oldest = it;
     }
-    if (dropped > kMaxDroppedRanges) next.ranges.erase(oldest);
+    if (dropped > keep) next.ranges.erase(oldest);
     return next;
 }
 
-std::optional<RangeRecords> BeginImport(const RangeRecords& records, RangeId range, RangeChangeId change, const RangePlan& plan) {
-    if (records.ranges.contains(range)) return std::nullopt;
+std::optional<RangeRecords> BeginImport(const RangeRecords& records, RangeId range, RangeChangeId change, const RangePlan& plan,
+    const RangeAnswer& answer) {
+    if (Held(records, range) != nullptr) return std::nullopt;
     const auto target = std::ranges::find(plan.targets, range, &RangePart::range);
     if (target == plan.targets.end() || target->group != Cluster(records).group)
-        throw RangeStepRefusedError("range_differs", "the plan has no such range for this group");
+        Differs("the plan has no such range for this group");
+    if (answer.kind != Kind::kOpen) return std::nullopt;
+    if (answer.successors != plan.targets) Differs("another change of the range has this ID");
+    if (records.ranges.size() >= kMaxHeldRanges) throw RangeStepRefusedError("range_limit", "a group has at most 8192 ranges");
     LocalRange local;
     local.map = plan.map;
     local.dims = plan.dims;
@@ -296,31 +342,39 @@ std::optional<RangeRecords> BeginImport(const RangeRecords& records, RangeId ran
 
 std::optional<RangeRecords> CompleteImport(const RangeRecords& records, RangeId range, const RangeAnswer& answer,
     const std::vector<RangeEnd>& applied) {
-    auto local = Range(records, range);
-    if (local.state != RangeState::kImporting || answer.kind != Kind::kFrozen || answer.freeze <= local.freeze ||
-        applied != answer.ends)
+    const auto* found = Held(records, range);
+    if (found == nullptr || found->state != RangeState::kImporting || answer.kind != Kind::kFrozen ||
+        answer.freeze <= found->freeze || applied != answer.ends || !Names(answer, records, range, *found))
         return std::nullopt;
+    auto local = *found;
     local.freeze = answer.freeze;
     local.begins = answer.ends;
     return With(records, range, std::move(local));
 }
 
 std::optional<RangeRecords> FinishImport(const RangeRecords& records, RangeId range, const RangeAnswer& answer) {
-    const auto& found = Range(records, range);
-    if (found.state != RangeState::kImporting) return std::nullopt;
-    if (answer.kind == Kind::kCancelled) {
-        auto next = records;
-        next.ranges.erase(range);
-        return next;
-    }
-    if (answer.kind != Kind::kMoved) return std::nullopt;
+    const auto* found = Held(records, range);
+    if (found == nullptr || found->state != RangeState::kImporting) return std::nullopt;
+    if (answer.kind != Kind::kMoved && answer.kind != Kind::kCancelled) return std::nullopt;
+    // A cancelled change has no successors any more. One that moved to others
+    // than this copy cannot have counted a report of it.
+    if (!Names(answer, records, range, *found)) return Without(records, range);
     // The source counted a report of this group for this very freeze, so
     // another number means that one of the two lost committed entries.
-    if (answer.freeze != found.freeze)
-        throw RangeStepRefusedError("range_differs", "the range ended with a freeze that is not complete here");
-    auto local = found;
+    if (answer.freeze != found->freeze) Differs("the range ended with a freeze that is not complete here");
+    auto local = *found;
     local.state = RangeState::kServing;
     return With(records, range, std::move(local));
+}
+
+std::optional<RangeRecords> AbandonImport(const RangeRecords& records, RangeId range, const RangeRecords& map) {
+    const auto* found = Held(records, range);
+    // A hand-over to this copy would have put it into the map in place of the
+    // source, and it could leave the map only after it served.
+    if (found == nullptr || found->state != RangeState::kImporting || !IsClosed(map, found->change) ||
+        HasLeaf(map, found->parent) || HasLeaf(map, range))
+        return std::nullopt;
+    return Without(records, range);
 }
 
 }  // namespace chunkdb
