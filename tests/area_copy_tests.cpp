@@ -372,7 +372,7 @@ void RefusalsChangeNothing() {
 
     // Both the chunks written and those read count against the memory limit.
     Fixture small({}, 5120U);
-    small.Ok("CREATE TABLE t (v bytes(2048) NULL) CHUNK 2 x 2");
+    small.Ok("CREATE TABLE t (n u8 NULL, v bytes(2048) NULL) CHUNK 2 x 2");
     small.Ok("SET BLOCK 0 0 IN t v = $1", {std::string(2000U, 'v')});
     small.Ok("SET BLOCK 1 0 IN t v = $1", {std::string(2000U, 'w')});
     ExpectError(small.Run("COPY AREA 0 0 TO 0 0 FROM t INTO t AT 4 0"), "INVALID_ARGUMENT", "--txn-max-bytes");
