@@ -316,9 +316,8 @@ void DamagedBackupsAreRefused(const std::string& restore, const LostGroup& lost)
     for (const auto& file : ReadBackupRecord(copy).files) names.push_back(file.relative_path);
     for (const auto& name : names) {
         const auto original = LoadFile(copy / name);
-        auto damaged = original;
-        if (damaged.empty()) damaged.push_back(1U);
-        else damaged.back() ^= 1U;
+        auto damaged = original.empty() ? std::vector<std::uint8_t>(1U) : original;
+        damaged.back() ^= 1U;
         AtomicWrite(copy / name, damaged, true, true);
         refused(copy);
         // A copy to other storage that lost a file.
