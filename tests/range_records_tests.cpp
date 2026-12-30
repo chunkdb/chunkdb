@@ -62,6 +62,29 @@ GroupRecord Group(std::string name) {
     return group;
 }
 
+// A table with one column, and one slot of two partitions.
+TableRecord Table(const std::string& map, std::uint8_t id, std::uint8_t dims = 2U) {
+    StoreManifest manifest;
+    manifest.geometry.dims = dims;
+    manifest.schema = SingleBitsColumnSchema(manifest.geometry.block_bits);
+    FeedSlotRecords slots;
+    slots.dims = dims;
+    FeedSlotRecord slot;
+    slot.name = "s";
+    slot.owner = "alice";
+    slot.partitions.assign(2U, FeedSlotPartition{0U, false});
+    slots.slots.push_back(slot);
+    TableRecord table;
+    table.map = map;
+    table.id = Id(id);
+    table.version = 7U;
+    table.previous = Id(6U);
+    table.change.front() = 3U;
+    table.created.front() = 4U;
+    table.definition = SharedDefinition(table.id, manifest, slots);
+    return table;
+}
+
 // A map group with one range over everything.
 RangeRecords MapGroup() {
     RangeRecords records;
@@ -75,9 +98,7 @@ RangeRecords MapGroup() {
     records.groups.emplace(Id(1U), Group("a"));
     records.groups.emplace(Id(2U), Group("b"));
     records.maps.emplace("terrain", MapRecord{RangeMap(2U, 1U, Id(1U)), {}});
-    TableRecord table;
-    table.map = "terrain";
-    records.tables.emplace("world", table);
+    records.tables.emplace("world", Table("terrain", 0xaaU));
     LocalRange range;
     range.map = "terrain";
     records.ranges.emplace(1U, range);
@@ -128,7 +149,8 @@ void PutBox(Bytes& out, std::uint64_t first_x, std::uint64_t last_x) {
     Put(out, kHighest, 8U);
 }
 
-Bytes SplittingBytes() {
+// `complete` as the file has them, or as their digest covers them.
+Bytes SplittingBytes(bool complete = true) {
     const auto parts = [](Bytes& out) {
         out.push_back(2U);
         Put(out, 2U, 8U);
@@ -176,6 +198,22 @@ Bytes SplittingBytes() {
     Record(out, 3U, TextKey("terrain"), map);
     Bytes table;
     PutName(table, "terrain");
+    Put(table, Id(0xaaU));
+    Put(table, 7U, 8U);
+    Put(table, Id(6U));
+    for (const std::uint8_t first : {std::uint8_t{3U}, std::uint8_t{4U}}) {
+        table.push_back(first);
+        table.resize(table.size() + 31U);
+    }
+    const auto definition = Table("terrain", 0xaaU).definition;
+    Bytes images;
+    for (const auto* const image : {&definition.manifest_bytes(), &definition.slot_bytes()}) {
+        Put(images, image->size(), 4U);
+        images.insert(images.end(), image->begin(), image->end());
+    }
+    assert(crypto::Sha256Of(images) == definition.digest());
+    if (complete) table.insert(table.end(), images.begin(), images.end());
+    else table.insert(table.end(), definition.digest().begin(), definition.digest().end());
     Record(out, 4U, TextKey("world"), table);
     Bytes plan;
     PutName(plan, "terrain");
@@ -232,6 +270,8 @@ void FileBytes() {
     assert(encoded == bytes);
     const auto decoded = DecodeRangeFile(bytes);
     assert(decoded == file);
+    const auto covered = SplittingBytes(/*complete=*/false);
+    assert(RangeRecordsDigest(file.records) == crypto::Sha256Of(std::span(covered).subspan(40U, covered.size() - 44U)));
     for (std::size_t size = 0U; size < bytes.size(); ++size)
         Refused<std::runtime_error>("", [&] { (void)DecodeRangeFile(std::span(bytes).first(size)); });
     for (std::size_t at = 0U; at < bytes.size(); ++at) {
@@ -273,8 +313,7 @@ void AllFields() {
     group.extensions.push_back({1U, {}});
     group.extensions.push_back({2U, {9U}});
     records.groups.emplace(Id(2U), group);
-    TableRecord table;
-    table.map = "caves";
+    auto table = Table("caves", 0xabU, 3U);
     table.extensions.push_back({5U, {5U}});
     records.tables.emplace("ores", table);
     LocalRange range;
@@ -300,6 +339,8 @@ void AllFields() {
     records.ranges.emplace(256U, range).first->second.parent = 2U;
     records.ranges.at(256U).dropped = true;
     records.ranges.at(256U).ends.clear();
+    records.dropped_tables = {Id(9U), Id(8U)};
+    records.unknown_tables = {Id(7U)};
     records.unknown.emplace(std::pair(std::uint16_t{0U}, Bytes{}), Bytes{1U});
     records.unknown.emplace(std::pair(std::uint16_t{40U}, Bytes{3U, 2U}), Bytes{});
     const auto file = File(records);
@@ -359,6 +400,17 @@ void RecordRules() {
     refused("invalid new range", [](auto& records) { records.changes.at(1U).targets[0].range = 1U; });
     refused("two boxes", [](auto& records) { records.changes.at(1U).targets[0].range = 3U; });
     refused("unknown map", [](auto& records) { records.tables.at("world").map = "caves"; });
+    refused("table ID", [](auto& records) { records.tables.at("world").id = {}; });
+    refused("table ID", [](auto& records) { records.tables.emplace("zoo", records.tables.at("world")); });
+    refused("follows no other", [](auto& records) { records.tables.at("world").version = 1U; });
+    refused("follows no other", [](auto& records) { records.tables.at("world").previous = {}; });
+    refused("dropped table", [](auto& records) { records.dropped_tables.push_back(records.tables.at("world").id); });
+    refused("dropped table", [](auto& records) { records.dropped_tables = {Id(5U), Id(5U)}; });
+    refused("dropped table", [](auto& records) { records.dropped_tables.push_back({}); });
+    refused("dropped table", [](auto& records) { records.unknown_tables = records.dropped_tables = {Id(5U)}; });
+    refused("the definition 0", [](auto& records) { records.tables.at("world").version = 0U; });
+    refused("without its definition", [](auto& records) { records.tables.at("world").definition = {}; });
+    refused("without its definition", [](auto& records) { records.tables.at("world").id = Id(9U); });
     refused("sharded table", [](auto& records) {
         const auto table = records.tables.at("world");
         records.tables.emplace(std::string(48U, 'a'), table);
@@ -378,7 +430,7 @@ void RecordRules() {
     });
     refused("more than 65536 unknown records", [](auto& records) {
         for (std::uint32_t i = 0U; i <= kMaxUnknownRangeRecords; ++i)
-            records.unknown.emplace(std::pair(std::uint16_t{7U}, Bytes{static_cast<std::uint8_t>(i >> 16U),
+            records.unknown.emplace(std::pair(std::uint16_t{40U}, Bytes{static_cast<std::uint8_t>(i >> 16U),
                 static_cast<std::uint8_t>(i >> 8U), static_cast<std::uint8_t>(i)}), Bytes{});
     });
     refused("more than 16384 ranges", [](auto& records) {
@@ -493,13 +545,116 @@ void Entries() {
     Refused<std::invalid_argument>("out of order", [&] { (void)EncodeRangeEntry(wrong); });
 }
 
+// A definition is what every part has in common, in one form.
+void Definitions() {
+    const auto table = Table("terrain", 0xaaU);
+    auto part = table.definition.manifest();
+    part.store_id = Id(4U);
+    part.features.incompat |= kFeatureFeedSlots;
+    assert(table.definition.Fits(part));
+    assert(SharedDefinition(table.id, part, table.definition.slots()) == table.definition);
+    auto other = part;
+    auto options = DecodeTableOptions(other.options);
+    options.checkpoint_update_interval = 77U;
+    ReplaceTableOptions(&other, options);
+    assert(!table.definition.Fits(other));
+    assert(SharedDefinition(table.id, other, table.definition.slots()) != table.definition);
+    assert(SharedDefinition(table.id, part, {}) != table.definition);
+    // The bit of the indexes follows the definitions.
+    other = part;
+    other.features.incompat |= kFeatureSecondaryIndexes;
+    assert(table.definition.Fits(other));
+
+    const auto& manifest = table.definition.manifest_bytes();
+    const auto& slots = table.definition.slot_bytes();
+    assert(SharedDefinition::Decode(table.id, manifest, slots) == table.definition);
+    Refused<std::runtime_error>("canonical", [&] { (void)SharedDefinition::Decode(Id(3U), manifest, {}); });
+    auto moved = table.definition.slots();
+    moved.durable_watermark = 5U;
+    const auto positions = SerializeFeedSlotRecords(moved);
+    Refused<std::runtime_error>("canonical", [&] { (void)SharedDefinition::Decode(table.id, manifest, positions); });
+
+    // A part adds its own fields to the largest definition.
+    const auto large = [&](std::size_t bytes) {
+        const auto& narrow = table.definition.manifest();
+        auto wide = narrow;
+        wide.schema = AddColumn(wide.schema, Column{.id = wide.schema.next_column_id, .name = "wide",
+            .type = {.kind = ColumnKind::kBytes, .size = kMaxVariableValueBytes}, .has_default = true,
+            .default_value = Bytes(bytes, std::uint8_t{1U})});
+        AlignManifestSchemaDomains(&wide, narrow.schema, narrow.chunk_schema.value());
+        return SharedDefinition(table.id, wide, {});
+    };
+    const auto room = kStoreManifestMaxSize - SharedDefinition::kPartManifestBytes;
+    // The columns have the default, and so does the step in their history that added it.
+    const auto least = large(1U).manifest_bytes().size();
+    const auto each = large(2U).manifest_bytes().size() - least;
+    const auto most = 1U + (room - least) / each;
+    auto full = large(most).manifest();
+    assert(large(most).manifest_bytes().size() <= room && large(most).manifest_bytes().size() + each > room);
+    Refused<std::invalid_argument>("take at most", [&] { (void)large(most + 1U); });
+    full.store_id = Id(4U);
+    full.features.incompat |= TableScopedFeatures(kKnownFeatures).incompat | kFeatureRangeParts;
+    full.features.incompat &= ~(kFeatureCommitGroups | kFeatureSharedDurabilityLog);
+    full.name_floor = std::numeric_limits<std::uint64_t>::max();
+    // Three axes make the longest box.
+    full.geometry.dims = 3U;
+    TablePart place;
+    place.map.assign(64U, 'm');
+    place.dims = 3U;
+    place.range = 1U;
+    place.parent_epoch = Id(3U);
+    full.part = place;
+    // The scope of the commit owner takes 44 bytes more.
+    assert(SerializeStoreManifest(full).size() + 44U <= kStoreManifestMaxSize);
+
+    // The oldest of the dropped tables makes room.
+    auto dropping = MapGroup();
+    for (std::size_t i = 0U; i <= kMaxDroppedTables; ++i) {
+        StoreId id{};
+        id[0] = 1U;
+        id[1] = static_cast<std::uint8_t>(i >> 8U);
+        id[2] = static_cast<std::uint8_t>(i);
+        id[3] = 1U;
+        NoteDroppedTable(dropping, id);
+        NoteDroppedTable(dropping, id);
+    }
+    // IDs that were never here have a list of their own.
+    const auto unknown = [](std::size_t number) {
+        auto id = Id(2U);
+        id[1] = static_cast<std::uint8_t>(number);
+        id[2] = 1U;
+        return id;
+    };
+    for (std::size_t i = 0U; i <= kMaxUnknownTables; ++i) {
+        NoteUnknownTable(dropping, unknown(i));
+        NoteUnknownTable(dropping, dropping.dropped_tables.back());
+    }
+    assert(dropping.unknown_tables.size() == kMaxUnknownTables && dropping.unknown_tables.front() == unknown(1U));
+    assert(WasDropped(dropping, unknown(1U)) && !WasDropped(dropping, unknown(0U)));
+    CheckRangeRecords(dropping);
+    assert(dropping.dropped_tables.size() == kMaxDroppedTables && dropping.dropped_tables.front()[2] == 1U);
+    const auto without = MapGroup();
+    const auto drops = DecodeRangeEntry(EncodeRangeEntry(MakeRangeEntry(without, dropping)));
+    assert(drops.records.size() == 2U && ApplyRangeEntry(without, drops) == dropping);
+    assert(ApplyRangeEntry(dropping, MakeRangeEntry(dropping, without)) == without);
+
+    // An entry has the new definition once.
+    const auto before = MapGroup();
+    auto after = before;
+    ++after.tables.at("world").version;
+    after.tables.at("world").definition = SharedDefinition(table.id, part, {});
+    const auto entry = DecodeRangeEntry(EncodeRangeEntry(MakeRangeEntry(before, after)));
+    assert(entry.records.size() == 1U && ChangesTables(entry) && ChangedTables(entry) == std::vector<std::string>{"world"});
+    assert(RemovedTables(entry).empty() && ApplyRangeEntry(before, entry) == after);
+}
+
 // What a later 2.x version may add, seen by this one.
 void Growth() {
     const auto before = MapGroup();
     auto after = before;
     after.cluster->extensions.push_back({9U, {1U}});
     after.maps.at("terrain").extensions.push_back({1U, {2U, 3U}});
-    after.unknown.emplace(std::pair(std::uint16_t{7U}, TextKey("eu")), Bytes{4U});
+    after.unknown.emplace(std::pair(std::uint16_t{40U}, TextKey("eu")), Bytes{4U});
     const auto entry = DecodeRangeEntry(EncodeRangeEntry(MakeRangeEntry(before, after)));
     const auto applied = ApplyRangeEntry(before, entry);
     assert(applied == after);
@@ -629,6 +784,7 @@ int main() {
     AllFields();
     RecordRules();
     Entries();
+    Definitions();
     Growth();
     Imports();
     std::cout << "range records tests passed\n";

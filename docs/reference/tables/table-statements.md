@@ -5,7 +5,7 @@
 ```text
 CREATE TABLE [IF NOT EXISTS] table (column type [NULL] [REQUIRED] [DEFAULT value | DEFAULT COMMIT_TIME] [CHECK [name] (condition) ...], ...)
   [CHUNK width x height [x depth]] [LARGE width x height [x depth]]
-  [CHUNK COLUMNS (column type [NULL] [REQUIRED] [DEFAULT value], ...)] [CHECK [name] (condition) ...] [WITH option = value, ...]
+  [CHUNK COLUMNS (column type [NULL] [REQUIRED] [DEFAULT value], ...)] [CHECK [name] (condition) ...] [WITH option = value, ...] [IN MAP map [ID 'id']]
 ALTER TABLE table ADD COLUMN [IF NOT EXISTS] column type [NULL] [REQUIRED] [DEFAULT value | DEFAULT COMMIT_TIME]
 ALTER TABLE table DROP COLUMN [IF EXISTS] column
 ALTER TABLE table RENAME COLUMN column TO name
@@ -19,14 +19,14 @@ ALTER TABLE table ADD CHECK [name] (condition)
 ALTER TABLE table DROP CHECK [IF EXISTS] name
 ALTER TABLE table SET option = value
 ALTER TABLE table RENAME TO name
-DROP TABLE [IF EXISTS] table
+DROP TABLE [IF EXISTS] table [ID 'id']
 CREATE INDEX [IF NOT EXISTS] name ON table (column [PREFIX n])
 DROP INDEX [IF EXISTS] name ON table
 RECOVER TABLE table
 CHECK TABLE table [CHUNK cx cy [cz] | AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1] | AREA AROUND cx cy [cz] RADIUS r [WITHIN cx0 cy0 [cz0] TO cx1 cy1 [cz1]]]
 SWAP TABLES table, table
 SHOW TABLES
-DESCRIBE table
+DESCRIBE table [RANGE n]
 SHOW STATUS
 SHOW APPLIED CATALOG
 ENABLE FEATURE (name | 'name')
@@ -36,6 +36,7 @@ PROMOTE TABLE name
 ## Arguments
 
 - CQL table names match `[a-z][a-z0-9_]*` and are at most 64 bytes. See the reserved names below.
+- `IN MAP map` makes a [sharded table](range-statements.md#statements-on-a-whole-table). For such a table ALTER TABLE, CREATE INDEX, DROP INDEX, CREATE SLOT and DROP SLOT take `AT DEFINITION 'key'` after its name.
 - For index key types and prefix lengths, see [Secondary indexes](secondary-indexes.md).
 - `column`: `[a-z_][a-z0-9_]*`, at most 63 bytes.
 - `NULL`: the column accepts a missing value, distinct from an absent block.

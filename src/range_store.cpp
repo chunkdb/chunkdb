@@ -9,6 +9,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "feature_flags.hpp"
 #include "range_change.hpp"
+#include "range_route.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_write_entry.hpp"
 #include "shared_file_input.hpp"
@@ -37,18 +38,28 @@ WantedPart PartOf(RangeId id, const LocalRange& range, const std::string& table)
 }
 
 // A split or a move copies the tables that the map had when it began.
+std::string DescribeBusy(RangeId range, const std::string& map) {
+    return "range " + std::to_string(range) + " of map '" + map + "' is being split or moved; wait for the end of that change";
+}
+
 void RequireQuiet(const RangeRecords& records, const std::string& map) {
-    const auto busy = [&](RangeId range) {
-        throw RangeStepRefusedError("range_busy", "range " + std::to_string(range) + " of map '" + map +
-            "' is being split or moved; wait for the end of that change");
-    };
-    for (const auto& [_, plan] : records.changes)
-        if (plan.map == map) busy(plan.source.range);
-    for (const auto& [id, range] : records.ranges)
-        if (range.map == map && range.state != RangeState::kRetired && (!range.writable() || range.changing())) busy(id);
+    if (const auto busy = ChangingRange(records, map)) throw RangeStepRefusedError("range_busy", DescribeBusy(*busy, map));
 }
 
 }  // namespace
+
+std::optional<RangeId> ChangingRange(const RangeRecords& records, const std::string& map) {
+    for (const auto& [_, plan] : records.changes)
+        if (plan.map == map) return plan.source.range;
+    for (const auto& [id, range] : records.ranges)
+        if (range.map == map && range.state != RangeState::kRetired && (!range.writable() || range.changing())) return id;
+    return std::nullopt;
+}
+
+void RequireQuietMap(const RangeRecords& records, const std::string& map) {
+    if (const auto busy = ChangingRange(records, map))
+        throw TableArgumentError("range_busy", DescribeBusy(*busy, map) + "; nothing was changed");
+}
 
 bool WantedPart::Fits(const TablePart& held, const StoreId& own_epoch) const noexcept {
     if (held.map != map || held.dims != dims || held.range != range || held.box != box) return false;
@@ -80,6 +91,10 @@ std::map<std::string, WantedPart> PartsOf(const RangeRecords& records) {
     return parts;
 }
 
+TablePart PartOfTable(const WantedPart& wanted, const StoreId& parent) {
+    return {.map = wanted.map, .dims = wanted.dims, .range = wanted.range, .box = wanted.box, .parent_epoch = parent};
+}
+
 HeldTables ReadHeldTables(const std::filesystem::path& tables) {
     HeldTables held;
     if (std::filesystem::symlink_status(tables).type() == std::filesystem::file_type::not_found) return held;
@@ -90,7 +105,8 @@ HeldTables ReadHeldTables(const std::filesystem::path& tables) {
         if (!IsTableDirectoryName(name) || entry.symlink_status().type() != std::filesystem::file_type::directory) continue;
         const auto manifest = ReadStoreManifest(entry.path());
         if (!manifest) throw std::runtime_error("table '" + name + "' has no manifest");
-        if (manifest->part) held.parts.push_back({name, manifest->store_id, *manifest->part});
+        if (manifest->part)
+            held.parts.push_back({name, manifest->store_id, *manifest->part, std::make_shared<const StoreManifest>(*manifest)});
         else held.names.insert(name);
     }
     return held;
@@ -111,6 +127,9 @@ void CheckHeldTables(const RangeRecords& records, const HeldTables& held) {
         const auto found = wanted.find(part.name);
         if (found == wanted.end()) Differs("no range asks for the part '" + part.name + "'");
         if (!found->second.Fits(part.part, part.epoch)) Differs("the part '" + part.name + "' is that of another range");
+        if (part.manifest && records.ranges.at(found->second.range).state != RangeState::kRetired &&
+                !records.tables.at(ParsePartName(part.name)->first).definition.Fits(*part.manifest))
+            Differs("the part '" + part.name + "' has another definition than its table");
         wanted.erase(found);
     }
     if (!wanted.empty()) Differs("the part '" + wanted.begin()->first + "' is missing");
@@ -143,20 +162,43 @@ void RequireDecidedParts(const RangeRecords& before, const RangeRecords& after, 
         new_parts.erase(kept);
         it = old_parts.erase(it);
     }
+    // The parts that get a new definition, and the schema versions around it.
+    std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> altered;
+    for (const auto& [name, table] : after.tables) {
+        const auto earlier = before.tables.find(name);
+        if (earlier == before.tables.end() || earlier->second == table) continue;
+        const auto& old = earlier->second;
+        if (table.id != old.id || table.map != old.map || table.version != old.version + 1U ||
+                table.previous != DefinitionKey(old) || table.created != old.created || table.definition == old.definition)
+            throw std::invalid_argument("table '" + name + "' gets a definition that does not follow the one it has");
+        if (const auto busy = ChangingRange(after, table.map))
+            throw std::invalid_argument("table '" + name + "' changes together with range " + std::to_string(*busy));
+        if (table.definition.manifest_bytes() == old.definition.manifest_bytes()) continue;
+        for (const auto& [id, range] : after.ranges)
+            if (range.map == table.map && range.state != RangeState::kRetired)
+                altered.emplace(PartName(name, id), std::pair(old.definition.manifest().schema.version,
+                    table.definition.manifest().schema.version));
+    }
     // What is left of both goes or comes.
     for (const auto& table : tables) {
         if (table.action == Action::kDrop && old_parts.erase(table.name) == 1U) continue;
         if (table.action == Action::kCreate) {
             const auto made = new_parts.find(table.name);
-            const auto image = ParseStoreManifest(table.manifest);
-            if (made != new_parts.end() && image.store_id == table.epoch && image.part &&
-                    made->second.Fits(*image.part, table.epoch)) {
+            if (made != new_parts.end() && made->second.Fits(PartOfTable(made->second, table.parent), table.epoch)) {
                 new_parts.erase(made);
+                continue;
+            }
+        }
+        if (table.action == Action::kAlter) {
+            const auto change = altered.find(table.name);
+            if (change != altered.end() && change->second == std::pair(table.schema_before, table.schema_after)) {
+                altered.erase(change);
                 continue;
             }
         }
         throw std::invalid_argument("no range asks for the change of the part '" + table.name + "'");
     }
+    if (!altered.empty()) throw std::invalid_argument("the part '" + altered.begin()->first + "' keeps its old definition");
     if (!old_parts.empty()) throw std::invalid_argument("the part '" + old_parts.begin()->first + "' would stay without its range");
     if (!new_parts.empty()) throw std::invalid_argument("the part '" + new_parts.begin()->first + "' is not made");
 }
@@ -212,11 +254,11 @@ void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, Follow
     ranges->digest = change.after;
 }
 
-RangeRecords AddShardedTable(const RangeRecords& records, const std::string& table, const std::string& map) {
+RangeRecords AddShardedTable(const RangeRecords& records, const std::string& table, TableRecord record) {
     if (records.tables.contains(table)) throw std::invalid_argument("the cluster has the table '" + table + "' already");
-    RequireQuiet(records, map);
+    RequireQuiet(records, record.map);
     auto next = records;
-    next.tables[table].map = map;
+    next.tables.emplace(table, std::move(record));
     CheckRangeRecords(next);
     return next;
 }
@@ -226,6 +268,7 @@ RangeRecords RemoveShardedTable(const RangeRecords& records, const std::string& 
     if (found == records.tables.end()) throw std::invalid_argument("the cluster has no table '" + table + "'");
     RequireQuiet(records, found->second.map);
     auto next = records;
+    NoteDroppedTable(next, found->second.id);
     next.tables.erase(table);
     // A later table of the name does not follow what this one left.
     for (auto& [_, range] : next.ranges) {
@@ -345,9 +388,26 @@ void RangeStore::WriteFile(FollowedRanges ranges, DirectoryLogPosition position)
     written_ = std::move(ranges);
 }
 
-void RangeStore::Publish() {
-    const std::lock_guard lock(mutex_);
+void RangeStore::PublishLocked(std::shared_ptr<const RangeRoutes> routes) {
     published_ = written_;
+    ++changes_;
+    routes_version_.store(published_.records->tables.empty() ? 0U : changes_, std::memory_order_release);
+    routes_ = std::move(routes);
+}
+
+void RangeStore::Publish() {
+    const std::lock_guard writer(writer_);
+    std::unique_lock lock(mutex_);
+    const auto written = written_.records;
+    lock.unlock();
+    auto routes = std::make_shared<const RangeRoutes>(written);
+    lock.lock();
+    PublishLocked(std::move(routes));
+}
+
+std::shared_ptr<const RangeRoutes> RangeStore::Routes() const {
+    const std::lock_guard lock(mutex_);
+    return routes_;
 }
 
 void RangeStore::Reload(bool required) {
@@ -363,11 +423,12 @@ void RangeStore::Reload(bool required) {
         SyncDirectoryPath(root_);
     }
     auto ranges = WithDigest(file ? std::move(file->records) : RangeRecords{});
+    auto routes = std::make_shared<const RangeRoutes>(ranges.records);
     const std::lock_guard lock(mutex_);
     exists_ = file.has_value();
     applied_ = file ? file->applied : DirectoryLogPosition{};
-    written_ = ranges;
-    published_ = std::move(ranges);
+    written_ = std::move(ranges);
+    PublishLocked(std::move(routes));
 }
 
 }  // namespace chunkdb

@@ -7,6 +7,7 @@
 
 #include "change_feed.hpp"
 #include "statement_control.hpp"
+#include "table_part.hpp"
 #include "wait_test_hook.hpp"
 
 namespace chunkdb {
@@ -28,7 +29,7 @@ namespace {
 
 [[noreturn]] void TxnTableChanged(const Table& table) {
     throw TransactionConflictError(TxnConflictReason::kTableChanged,
-        "table '" + table.name() + "' changed during the transaction");
+        "table '" + table.table_name() + "' changed during the transaction");
 }
 
 Table::Lease RequireTxnSnapshotOwner(const CatalogTxnParticipant& participant, std::optional<Table::Lease> lease) {
@@ -125,7 +126,7 @@ std::optional<Table::Lease> Table::TryAcquireForTransaction() {
 
 std::vector<CatalogTxnSnapshot> TableCatalog::CaptureTxnSnapshots(
     std::chrono::milliseconds max_duration, std::stop_token cancelled,
-    const std::function<bool(const std::string&)>& reserve_entry) {
+    const std::function<bool(const std::string&)>& reserve_entry, std::optional<std::uint64_t> range) {
     if (max_duration.count() <= 0) throw std::invalid_argument("transaction duration must be positive");
     const auto deadline = std::chrono::steady_clock::now() + std::min(max_duration, kMaxTxnDuration);
     std::vector<std::shared_ptr<Table>> tables;
@@ -139,11 +140,19 @@ std::vector<CatalogTxnSnapshot> TableCatalog::CaptureTxnSnapshots(
         if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) SnapshotWaitEnded(cancelled);
         return !reserve_entry || reserve_entry(name);
     };
-    for (const auto& [name, table] : tables_)
-        if (admit(name)) tables.push_back(table);
-    for (const auto& [name, fence] : fenced_)
-        if (!tables_.contains(name) && admit(name)) snapshots.push_back({.name = name,
+    // Another range can go to another group at any time, so a snapshot has one.
+    for (const auto& [_, table] : tables_) {
+        const auto* const part = table->part();
+        const bool wanted = range ? part != nullptr && part->range == *range : part == nullptr;
+        if (wanted && admit(table->table_name())) tables.push_back(table);
+    }
+    for (const auto& [name, fence] : fenced_) {
+        const auto part = ParsePartName(name);
+        const auto& table = part ? part->first : name;
+        const bool wanted = range ? part && part->second == *range : !part;
+        if (wanted && !tables_.contains(name) && admit(table)) snapshots.push_back({.name = table,
             .unavailable = std::make_exception_ptr(TableFencedError(FencedMessage(name, fence.reason)))});
+    }
     const auto first_serving = snapshots.size();
     std::sort(tables.begin(), tables.end(), [](const auto& first, const auto& second) {
         return first->store_id() < second->store_id();
@@ -156,7 +165,7 @@ std::vector<CatalogTxnSnapshot> TableCatalog::CaptureTxnSnapshots(
     };
     for (const auto& table : tables) {
         if (cancelled.stop_requested() || std::chrono::steady_clock::now() >= deadline) SnapshotWaitEnded(cancelled);
-        auto& entry = snapshots.emplace_back(CatalogTxnSnapshot{.name = table->name(), .table = table});
+        auto& entry = snapshots.emplace_back(CatalogTxnSnapshot{.name = table->table_name(), .table = table});
         auto& lease = leases.emplace_back(table->TryAcquireForTransaction());
         if (table->feed_cleanup_failed_.load(std::memory_order_acquire) ||
             table->state_.load(std::memory_order_seq_cst) == Table::State::kFailed) {

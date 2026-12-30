@@ -332,7 +332,7 @@ The replies to VOTE and APPEND are maps with unsigned `term` and `index`, a 32-b
 REPLICATION PREPARE 'instance' <term> $1
 ```
 
-A leader sends this statement on its second connection at each heartbeat while it [builds an index](../design/INDEXES.md#replication-groups). The parameter is a [change entry](../storage-format/replication-log.md#definition-entries) with one ALTER of indexes alone, which the log does not have. Its last index definition is the offered one. Its revision is the first one that the leader's table had not given when the leader began to capture writes. The same bytes ask again about the same build. Other bytes are a new offer, also for the same definition.
+A leader sends this statement on its second connection at each heartbeat while it [builds an index](../design/INDEXES.md#replication-groups). The parameter is a [change entry](../storage-format/replication-log.md#definition-entries) with one ALTER of indexes alone, which the log does not have. Its last index definition is the offered one. Its revision is the first one that the leader's table had not given when the leader began to capture writes. For a [sharded table](../reference/tables/range-statements.md) the entry has the ranges section with the new definition, whose last index is the offered one, and an ALTER for each part, each with a revision of its own. The answer then stands for all parts together. The same bytes ask again about the same build. Other bytes are a new offer, also for the same definition.
 
 The receiver begins the build and answers at once with a map.
 

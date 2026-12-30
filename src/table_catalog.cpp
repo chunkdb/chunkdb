@@ -249,6 +249,8 @@ Table::Table(
       store_id_(store_id),
       lineage_(store->lineage()),
       part_(store->part_),
+      table_name_(part_ ? ParsePartName(name_).value().first : name_),
+      shape_(geometry.config()),
       follower_(store->follower()),
       feed_buffer_bytes_(feed_buffer_bytes),
       effective_feed_buffer_bytes_(options.feed_buffer_bytes.value_or(feed_buffer_bytes)),
@@ -442,7 +444,7 @@ std::unique_ptr<FeedSubscription> Table::SubscribeFeed(const FeedOptions& option
     std::lock_guard timer_control(feed_timer_control_mutex_);
     if (feed_timer_finished_.load(std::memory_order_acquire)) StopFeedLingerTimer();
     auto store = BeginExclusive();
-    if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!store) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
     for (const auto& area : options.areas) {
         if (area.dims != store->geometry_.dims())
@@ -593,7 +595,7 @@ FeedSlotRecord Table::NewFeedSlot(std::string_view name, const FeedSlotFilters& 
 
 std::optional<FeedSlot> Table::KeepsFeedSlot(const FeedSlotRecord& wanted, bool owner_given) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     auto& store = lease->store();
     if (store.access_mode_ != AccessMode::kReadWrite || store.allow_multiple_processes_)
         throw std::invalid_argument("feed slots require a single-process read-write table");
@@ -650,7 +652,7 @@ FeedSlot Table::CreateFeedSlot(std::string_view name, bool if_not_exists, const 
         if (partitions > 1U) RequireFeature(lease->store().features(), *FindFeature("slot_partitions"));
     }
     auto store = BeginExclusive();
-    if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!store) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
     RequireNewFeedSlot(*store, wanted);
     // Allocate before publishing a slot. Maintenance and cross-table eviction
@@ -727,7 +729,7 @@ void Table::DropFeedSlot(std::string_view name, bool if_exists) {
     std::lock_guard ddl(ddl_mutex_);
     if (if_exists) {
         auto lease = Acquire();
-        if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+        if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
         auto& store = lease->store();
         if (store.access_mode_ != AccessMode::kReadWrite || store.allow_multiple_processes_)
             throw std::invalid_argument("feed slots require a single-process read-write table");
@@ -736,7 +738,7 @@ void Table::DropFeedSlot(std::string_view name, bool if_exists) {
         if (std::none_of(slots.begin(), slots.end(), [&](const auto& slot) { return slot.name == name; })) return;
     }
     auto store = BeginExclusive();
-    if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!store) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
     if (store->access_mode_ != AccessMode::kReadWrite || store->allow_multiple_processes_)
         throw std::invalid_argument("feed slots require a single-process read-write table");
@@ -767,7 +769,7 @@ void Table::InvalidateFeedSlotClaims(const std::string& name) {
 std::vector<FeedSlot> Table::ListFeedSlots(bool include_lost, std::string_view prefix,
     const std::function<void(std::size_t)>& reserve) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     return ListFeedSlots(*lease, include_lost, prefix, reserve);
 }
 
@@ -848,7 +850,7 @@ bool Table::SlotFrontierFrozen(const Lease& lease) const {
 
 std::vector<std::uint32_t> Table::ResolveFeedColumns(const std::vector<std::string>& names) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     const auto& columns = lease->store().geometry().layout().schema().columns;
     std::vector<std::uint32_t> ids;
     for (const auto& name : names) {
@@ -939,7 +941,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
         });
         {
             auto store = BeginExclusive();
-            if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+            if (!store) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
             ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
             const auto slot = validate(*store);
             if (slot.partitions.empty()) throw std::invalid_argument("MEMBER requires a partitioned slot");
@@ -972,7 +974,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
     }
     {
         auto store = BeginExclusive();
-        if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+        if (!store) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
         ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
         auto slot = validate(*store);
         if (!slot.partitions.empty()) {
@@ -1036,7 +1038,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
             throw std::logic_error("takeover did not persist the accepted ACK");
     }
     auto store = BeginExclusive();
-    if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!store) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
     const auto found = slot_claims_.find(std::string(name));
     if (!replacement->valid.load(std::memory_order_acquire) || !old->valid.load(std::memory_order_acquire) ||
@@ -1053,7 +1055,7 @@ std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> Table::ClaimFeedSlot(std::st
 std::string Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
     const std::function<void(std::string_view)>& authorize_owner) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     return lease->store().feed_slots_->BindOwner(claim->name, claim->user, authorize_owner);
 }
@@ -1061,7 +1063,7 @@ std::string Table::BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>
 std::optional<std::string> Table::ClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
     const std::function<void(std::string_view)>& authorize_owner) {
     const auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     auto slot = lease->store().feed_slots_->Get(claim->name);
     if (slot.owner) authorize_owner(*slot.owner);
@@ -1080,14 +1082,14 @@ FeedSlotStatus Table::ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotCl
         }
         return Acquire();
     }();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     return lease->store().feed_slots_->GetStatus(claim->name, claim->partitions);
 }
 
 FeedSlot Table::ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     auto& slots = *lease->store().feed_slots_;
     if (auto* hook = slots.hook_.load(std::memory_order_acquire))
@@ -1100,7 +1102,7 @@ FeedSlot Table::ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& clai
 
 void Table::SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     auto& store = lease->store();
     (void)store.feed_slots_->GetStatus(claim->name);
@@ -1109,27 +1111,27 @@ void Table::SyncClaimedFeedSlot(const std::shared_ptr<FeedSlotClaim>& claim) {
 
 FeedArchiveReader Table::ReadFeedArchiveForSlot(std::string_view name, FeedPosition after) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     return lease->store().feed_slots_->ReaderCompletedPrefix(name, after);
 }
 
 void Table::StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     lease->store().feed_slots_->StageAck(claim->name, position, claim->partitions, claim->term);
 }
 
 bool Table::TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     return lease->store().feed_slots_->TryStageAck(claim->name, position, claim->partitions, claim->term);
 }
 
 void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position, std::uint64_t& written) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     auto& slots = *lease->store().feed_slots_;
     if (slots.PersistMemberAck(claim->name, position, claim->partitions)) {
@@ -1142,7 +1144,7 @@ void Table::PersistClaimedMemberAck(const std::shared_ptr<FeedSlotClaim>& claim,
 
 void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim, bool force) {
     auto lease = Acquire();
-    if (!lease) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!lease) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     if (!claim->valid.load(std::memory_order_acquire)) throw FeedSlotLostError("feed slot was removed", "slot_dropped");
     auto& slots = *lease->store().feed_slots_;
     (void)slots.GetStatus(claim->name);
@@ -1151,7 +1153,7 @@ void Table::FlushClaimedFeedSlotAcks(const std::shared_ptr<FeedSlotClaim>& claim
 
 void Table::AdvanceFeedSlot(std::string_view name, FeedPosition position) {
     auto store = BeginExclusive();
-    if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!store) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
     if (store->access_mode_ != AccessMode::kReadWrite || store->allow_multiple_processes_)
         throw std::invalid_argument("feed slots require a single-process read-write table");
@@ -1161,7 +1163,7 @@ void Table::AdvanceFeedSlot(std::string_view name, FeedPosition position) {
 
 FeedArchiveReader Table::ReadFeedArchive(FeedPosition after) {
     auto store = BeginExclusive();
-    if (!store) throw TableNotFoundError("table '" + name_ + "' was dropped");
+    if (!store) throw TableNotFoundError("table '" + table_name_ + "' was dropped");
     ScopeExit serving([&] { EndExclusive(std::move(store), options_); });
     store->StopMaintenanceThread();
     ScopeExit maintenance([&] {
@@ -1195,6 +1197,7 @@ TableInfo Table::Info(bool include_build) const {
         .building_index = build ? std::optional(build->definition) : std::nullopt,
         .index_chunks_done = build ? build->chunks_done.load(std::memory_order_relaxed) : 0U,
         .index_chunks_total = build ? build->chunks_total.load(std::memory_order_relaxed) : 0U,
+        .part = part_,
     };
 }
 
@@ -1428,9 +1431,10 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
     // the thread that applies a log.
     std::size_t busy = 0U;
     std::size_t held = 0U;
-    // The table of `check` once it is busy, and its next revision before the check.
-    Table* checked = nullptr;
-    std::uint64_t checked_clock = 0U;
+    // The tables of `check` once they are busy, and their next revisions before it.
+    std::vector<Table*> checked;
+    std::vector<std::uint64_t> checked_clocks;
+    const auto is_checked = [&](const Table* table) { return std::ranges::find(checked, table) != checked.end(); };
     const auto admit_application = [&] {
         for (; held != 0U; --held) {
             auto& table = *tables[held - 1U];
@@ -1452,11 +1456,15 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
     const auto reopen = [&] {
         admit_application();
         for (; busy != 0U; --busy)
-            if (tables[busy - 1U].get() != checked) open(*tables[busy - 1U]);
+            if (!is_checked(tables[busy - 1U].get())) open(*tables[busy - 1U]);
+    };
+    const auto open_checked = [&] {
+        for (auto* const table : checked) open(*table);
+        checked.clear();
     };
     ScopeExit undo([&] {
         reopen();
-        if (checked != nullptr) open(*checked);
+        open_checked();
     });
     // The caller holds the lock of the table.
     const auto close = [](Table& table) {
@@ -1466,36 +1474,48 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
         table.state_.store(State::kBusy, std::memory_order_seq_cst);
     };
     if (check != nullptr) {
-        auto& table = *tables[check->table];
-        {
-            std::unique_lock lock(table.mutex_);
+        // As below, none of them is busy while this waits for a pin of another.
+        checked.reserve(check->tables.size());
+        while (checked.size() != check->tables.size()) {
+            open_checked();
+            for (const auto at : check->tables) {
+                auto& table = *tables[at];
+                std::unique_lock lock(table.mutex_);
 #ifdef CHUNKDB_FAILPOINTS
-            if (!unpinned(table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
+                if (!unpinned(table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
 #endif
-            if (!wait(table, lock, [&] { return unpinned(table); })) return {};
-            table.migration_health_->Check();
-            close(table);
-            checked = &table;
+                if (!wait(table, lock, [&] { return unpinned(table); })) return {};
+            }
+            for (const auto at : check->tables) {
+                auto& table = *tables[at];
+                {
+                    const std::lock_guard lock(table.mutex_);
+                    table.migration_health_->Check();
+                    if (!unpinned(table)) break;
+                    close(table);
+                    checked.push_back(&table);
+                }
+                table.cv_.notify_all();
+            }
         }
-        table.cv_.notify_all();
-        {
-            std::unique_lock lock(table.mutex_);
-            const auto drained = [&] { return table.active_leases_.load(std::memory_order_seq_cst) == 0U; };
+        for (auto* const table : checked) {
+            std::unique_lock lock(table->mutex_);
+            const auto drained = [&] { return table->active_leases_.load(std::memory_order_seq_cst) == 0U; };
 #ifdef CHUNKDB_FAILPOINTS
             if (!drained()) WaitTestHook::Notify(WaitTestHook::Point::kLeases);
 #endif
-            if (!wait(table, lock, drained)) return {};
+            if (!wait(*table, lock, drained)) return {};
             // Under this lock no entry is half applied.
-            checked_clock = table.store_->version_clock_.load(std::memory_order_seq_cst);
+            checked_clocks.push_back(table->store_->version_clock_.load(std::memory_order_seq_cst));
         }
-        check->run(*table.store_);
+        for (auto* const table : checked) check->run(*table->store_);
     }
     while (busy != tables.size()) {
         // One wait at a time, with every table open. An earlier one can change
         // meanwhile, so each is looked at again as it closes. Nothing pins the
-        // checked one, because it is busy.
+        // checked ones, because they are busy.
         for (const auto& table : tables) {
-            if (table.get() == checked) continue;
+            if (is_checked(table.get())) continue;
             std::unique_lock lock(table->mutex_);
 #ifdef CHUNKDB_FAILPOINTS
             if (!unpinned(*table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
@@ -1507,7 +1527,7 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
             return {};
         }
         for (const auto& table : tables) {
-            if (table.get() == checked) {
+            if (is_checked(table.get())) {
                 ++busy;
                 continue;
             }
@@ -1542,8 +1562,9 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
         ++held;
     }
     // Only an entry whose statement stopped waiting can have come after the check.
-    if (checked != nullptr && checked->store_->version_clock_.load(std::memory_order_seq_cst) != checked_clock)
-        check->run(*checked->store_);
+    for (std::size_t i = 0U; i < checked.size(); ++i)
+        if (checked[i]->store_->version_clock_.load(std::memory_order_seq_cst) != checked_clocks[i])
+            check->run(*checked[i]->store_);
     std::vector<std::shared_ptr<ChunkStore>> stores;
     stores.reserve(tables.size());
     undo.Dismiss();
@@ -2569,6 +2590,10 @@ std::size_t TableCatalog::TableCount() const {
 }
 
 std::string TableCatalog::FencedMessage(std::string_view table, std::string_view reason) {
+    // The statement does not run in a group, and no other table is sharded.
+    if (const auto part = ParsePartName(table))
+        return "range " + std::to_string(part->second) + " of table '" + part->first + "' is fenced: " + std::string(reason) +
+            "; restart the server";
     return "table '" + std::string(table) + "' is fenced: " + std::string(reason) +
            "; run RECOVER TABLE " + std::string(table);
 }
@@ -3480,17 +3505,22 @@ void RemoveUnpublishedIndex(const std::string& table, const std::filesystem::pat
 
 void TableCatalog::CreateIndex(std::string_view table_name, std::string name, std::string_view column, bool if_not_exists,
     const std::function<void(bool)>& refresh, std::uint32_t prefix, std::uint64_t leader_term) {
-    const auto prepare = [&](const IndexCaptured& captured) {
-        return PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix, captured);
-    };
     if (managed_writes_ && leader_term != 0U) {
-        // Before every member scans the part.
-        if (const auto table = Find(table_name); table && table->part() != nullptr)
-            replication_group_->writes->RequireServingRange(*table->part());
-        replication_group_->writes->CreateIndex(leader_term, prepare, refresh);
+        replication_group_->writes->CreateIndex(leader_term, [&](const auto& offering, auto& builds) {
+            const auto index = PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix,
+                [&](const PreparedIndex& captured, const ChangeTable& change) {
+                    offering.add(captured);
+                    ChangeEntry entry;
+                    entry.tables.push_back(change);
+                    offering.offer(std::move(entry));
+                });
+            if (!index) return false;
+            builds.push_back(index);
+            return true;
+        }, [&](std::span<const PreparedIndex> builds) { PublishIndex(builds.front(), refresh); });
         return;
     }
-    if (const auto index = prepare({})) PublishIndex(index, refresh);
+    if (const auto index = PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix)) PublishIndex(index, refresh);
 }
 
 PreparedIndex TableCatalog::PrepareIndex(std::string_view table_name, std::string name, std::string_view column,
@@ -3543,7 +3573,7 @@ PreparedIndex TableCatalog::PrepareIndex(std::string_view table_name, std::strin
 }
 
 PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
-    const IndexCaptured& captured) {
+    const IndexCaptured& captured, std::shared_ptr<ServerByteBudget> capture_budget) {
     RequireWritable("CREATE INDEX");
     auto metadata = LockFeatureMetadataShared();
     std::unique_lock ddl(table->ddl_mutex_);
@@ -3559,14 +3589,15 @@ PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, co
     RequireDiskRoom(table.get());
     if (!TableIndexSlotAvailable(table->dir_, table->store_id_, definition.id))
         throw std::invalid_argument("the index directory is occupied");
-    return BuildIndex(table, definition, metadata, ddl, {}, captured);
+    return BuildIndex(table, definition, metadata, ddl, {}, captured, std::move(capture_budget));
 }
 
 PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, TableIndexDefinition definition,
     std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl, std::stop_token stop,
-    const IndexCaptured& captured) {
+    const IndexCaptured& captured, std::shared_ptr<ServerByteBudget> capture_budget) {
     const auto id = definition.id;
     const auto build = std::make_shared<TableIndexBuild>();
+    build->capture_budget = std::move(capture_budget);
     build->definition = std::move(definition);
     const std::stop_callback stop_statement(StatementStopToken(), [&] { build->stop.request_stop(); });
     const std::stop_callback stop_change(std::move(stop), [&] { build->stop.request_stop(); });
@@ -3680,6 +3711,44 @@ void TableCatalog::PublishIndex(const PreparedIndex& index, const std::function<
     EndIndexBuild(index, /*publish=*/true, refresh);
 }
 
+void TableCatalog::RequireReadyBuild(const PreparedIndex& index) const {
+    if (index.build->state() == TableIndexBuild::State::kReady) return;
+    CheckStatementCancellation();
+    std::exception_ptr failure;
+    {
+        const std::lock_guard lock(index.build->mutex);
+        failure = index.build->failure;
+    }
+    if (index.build->stop.stop_requested()) throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
+    if (failure) std::rethrow_exception(failure);
+    throw TableArgumentError("index_build_cancelled", "table changed during its index build");
+}
+
+void TableCatalog::FinishIndexFiles(ChunkStore& store, TableIndexBuild& build) {
+    if (build.store_owner.lock().get() != &store || build.state() != TableIndexBuild::State::kReady)
+        throw TableArgumentError("index_build_cancelled", "table changed during its index build");
+    // Later passes of an eviction for another table see that maintenance is stopped.
+    { const std::unique_lock eviction(store.resources_->stores_mutex_); }
+    const std::lock_guard layers(store.secondary_indexes_->mutex);
+    const auto staged = std::ranges::find(store.secondary_indexes_->indexes, build.definition.id, &TableSecondaryIndexes::Index::id);
+    staged->layers->PublishBuildBase(build.base);
+    // What was captured beside the scan. Each chunk names its revision, so the open reads
+    // only those again that miss here.
+    staged->layers->Flush();
+}
+
+void TableCatalog::EndPublishedBuild(Table& table, const std::shared_ptr<TableIndexBuild>& build) {
+    {
+        const std::lock_guard lock(table.mutex_);
+        if (table.index_build_ == build) table.index_build_.reset();
+    }
+    {
+        const std::lock_guard lock(build->mutex);
+        build->finished = true;
+    }
+    build->completed.notify_all();
+}
+
 void TableCatalog::DiscardIndex(const PreparedIndex& index) {
     EndIndexBuild(index, /*publish=*/false, {});
 }
@@ -3692,11 +3761,12 @@ PreparedIndex TableCatalog::CurrentIndexBuild(const std::shared_ptr<Table>& tabl
 
 void TableCatalog::StopIndexBuild(Table& table) const {
     const auto& build = table.index_build_;
-    if (!managed_writes_ || !build) return;
+    // The change that closes the table publishes the build itself.
+    if (!managed_writes_ || !build || build->taken.load()) return;
     if (ReplicationWrites::DecidingChange() && !build->stop.stop_requested() &&
             replication_group_->writes->Indexes().Leads(*build))
         throw TableArgumentError("index_build_in_progress", "index '" + build->definition.name + "' of table '" +
-            table.name_ + "' is being built; wait for it, or end it with DROP INDEX");
+            table.table_name_ + "' is being built; wait for it, or end it with DROP INDEX");
     // The log goes on without a scan that this member was asked for. It can begin
     // again once the change is made.
     if (!ReplicationWrites::DecidingChange()) build->interrupted.store(true);

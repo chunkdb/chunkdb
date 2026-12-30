@@ -1,6 +1,7 @@
 # CHECK TABLE
 
 Run CHECK TABLE on a writer with ADMIN on the table or with MONITOR. The optional CHUNK or AREA selector takes the table's full coordinate arity.
+On a [sharded table](range-statements.md) `RANGE n` after the table name, or the selector, names the range to check.
 CHECK TABLE runs the `chunkdb_verify` checks on the image and WAL of each chunk with files, one chunk at a time, while the table serves.
 Statements on other chunks do not wait; a statement on a cached chunk waits while that chunk is checked.
 It checks the files, not memory: changes not yet written to the WAL are checked once they are.

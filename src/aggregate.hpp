@@ -7,15 +7,17 @@
 #include <vector>
 
 #include "chunkdb/chunk_layout.hpp"
+#include "chunkdb/chunk_vars.hpp"
 #include "cql.hpp"
 
-// AGGREGATE (docs/reference/aggregate/aggregate.md): COUNT(*), SUM, MIN, MAX and AVG
+// AGGREGATE (docs/reference/aggregate/aggregate.md): COUNT, SUM, MIN, MAX and AVG
 // over the present blocks of chunks.
 namespace chunkdb {
 
 // The functions of one AGGREGATE over the blocks added so far.
 //
-// COUNT(*) counts present blocks. SUM, MIN, MAX and AVG take an integer or
+// COUNT(*) counts present blocks, and COUNT of a column those where it is not
+// NULL. SUM, MIN, MAX and AVG take an integer or
 // float column and skip NULL values; over no value they are NULL. Integer
 // SUM is exact in 128 bits and refused with std::out_of_range beyond them;
 // integer AVG is that sum and the count, each rounded to f64, divided in
@@ -27,9 +29,11 @@ class Aggregator {
     // no integer or float values. `layout` outlives the aggregator.
     Aggregator(const ChunkLayout& layout, std::span<const cql::AggregateFunction> functions);
 
+    // Whether Add needs the text and bytes values of a chunk.
+    [[nodiscard]] bool needs_vars() const noexcept;
     // Adds the present blocks of one chunk laid out by the layout, in block
     // index order. Checks statement cancellation between groups of blocks.
-    void Add(std::span<const std::uint8_t> payload, std::span<const std::uint8_t> presence);
+    void Add(std::span<const std::uint8_t> payload, std::span<const std::uint8_t> presence, const ChunkVars& vars = {});
     // Forgets every added block.
     void Reset() noexcept;
     // The present blocks added.
@@ -45,8 +49,10 @@ class Aggregator {
   private:
     struct Accumulator {
         cql::AggregateFunction function{};
-        // The column's place in the payload; null for COUNT(*).
+        // The column's place in the payload; null for COUNT(*) and for a text or
+        // bytes column, which only COUNT takes.
         const ChunkLayout::FixedColumn* fixed = nullptr;
+        // Null for COUNT(*).
         const Column* column = nullptr;
         bool floating = false;
         // Values added, NULL values not counted.
@@ -57,6 +63,8 @@ class Aggregator {
         double number = 0.0;
     };
 
+    // Whether every block has a value that counts.
+    [[nodiscard]] static bool CountsBlocks(const Accumulator& accumulator) noexcept;
     void AddValue(Accumulator& accumulator, const std::uint8_t* payload, std::size_t block);
 
     std::size_t block_count_ = 0U;

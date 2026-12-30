@@ -2745,6 +2745,38 @@ void APreparedIndexWaitsForItsPublication() {
     assert(Refusal([&] { (void)catalog.PrepareIndex(table, index.build->definition); }) == "index_exists");
 }
 
+// Two tables take what they capture from one budget, and give it back at the end.
+void BuildsShareOneCaptureBudget() {
+    test::ScopedTempDir directory("chunkdb-index-budget");
+    TableFixture fixture(directory.path());
+    auto& catalog = *fixture.catalog;
+    assert(fixture.Run(std::string(kIndexTable)) == "+OK\r\n");
+    assert(fixture.Run("CREATE TABLE other (n u16) CHUNK 4 x 4") == "+OK\r\n");
+    const auto bytes = SecondaryIndex::StageBytes(1U, 2U);
+    const auto budget = std::make_shared<ServerByteBudget>(2U * bytes);
+    const auto prepare = [&](const std::string& name) {
+        const auto table = catalog.Require(name);
+        return catalog.PrepareIndex(table, {.name = "idx", .id = 1U, .column_id = table->Info().schema.columns.front().id}, {}, budget);
+    };
+    const auto first = prepare("t");
+    const auto second = prepare("other");
+    assert(fixture.Run("SET BLOCK 0 0 IN t n = 7").starts_with(":"));
+    assert(fixture.Run("SET BLOCK 0 0 IN other n = 7").starts_with(":"));
+    assert(budget->used() == 2U * bytes);
+    assert(first.build->state() == BuildState::kReady && second.build->state() == BuildState::kReady);
+    // The write succeeds, and only the build of its table ends.
+    assert(fixture.Run("SET BLOCK 4 0 IN other n = 7").starts_with(":"));
+    assert(first.build->state() == BuildState::kReady && second.build->state() == BuildState::kFailed);
+    assert(second.build->Outgrown() && !first.build->Outgrown());
+    catalog.DiscardIndex(second);
+    assert(budget->used() == bytes);
+    const auto again = prepare("other");
+    catalog.PublishIndex(first);
+    catalog.PublishIndex(again);
+    assert(fixture.Run(kLookupSeven).starts_with("%3\r\n$4\r\nrows\r\n*1\r\n"));
+    assert(fixture.Run("GET BLOCKS FROM other COLUMNS n WHERE n = 7").starts_with("%3\r\n$4\r\nrows\r\n*2\r\n"));
+}
+
 void ADiscardedIndexLeavesNothing() {
     test::ScopedTempDir directory("chunkdb-index-discarded");
     TableFixture fixture(directory.path());
@@ -4312,6 +4344,7 @@ int main(int argc, char** argv) {
     }
     if (all || group == "prepared") {
         run("APreparedIndexWaitsForItsPublication", APreparedIndexWaitsForItsPublication);
+        run("BuildsShareOneCaptureBudget", BuildsShareOneCaptureBudget);
         run("ADiscardedIndexLeavesNothing", ADiscardedIndexLeavesNothing);
         run("APauseForACaptureHoldsBackTheLog", APauseForACaptureHoldsBackTheLog);
     }

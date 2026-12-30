@@ -177,6 +177,7 @@ struct SessionTransaction;
 struct SessionTxnBlocks;
 struct SessionTxnRequest;
 class CommitRequestFingerprint;
+class RangeRoutes;
 struct CommitRequestBinding;
 class TxnRequestHold;
 class ReplicationWrites;
@@ -247,6 +248,9 @@ struct SessionTransaction {
     std::chrono::steady_clock::time_point started;
     // BEGIN READ ONLY: writes are refused and reads keep no read set.
     bool read_only = false;
+    // The range that the transaction uses. Its snapshot has the parts of this range
+    // only. Without one it uses tables that are not sharded.
+    std::optional<std::uint64_t> range{};
     // Capture can succeed when the directory has no tables.
     bool captured = false;
     Tables tables{};
@@ -415,6 +419,8 @@ struct SessionState {
     // READ of that user on the table of the open watch, which the feed checks
     // while it streams; null without users.
     std::shared_ptr<ReadRightCheck> watch_right;
+    // The range that `watch` follows; null for a table that is not sharded.
+    std::shared_ptr<const TablePart> watch_part{};
     // Between HELLO 3 USER and AUTH: the SCRAM exchange in progress.
     std::shared_ptr<PendingLogin> pending_login;
     // The table the last statement named, kept so the next statement on it
@@ -423,6 +429,27 @@ struct SessionState {
     // Between BEGIN and COMMIT or ROLLBACK; a closed connection rolls it
     // back.
     std::unique_ptr<SessionTransaction> transaction;
+    // The ranges as this session last saw them, and the last table that was not a
+    // sharded one then, which the next statement on it need not look up.
+    struct RangeView {
+        std::uint64_t version = 0U;
+        std::shared_ptr<const RangeRoutes> routes{};
+        std::string other_table{};
+    };
+    RangeView ranges{};
+    // Of the running statement on a sharded table: the range that answers it, or
+    // nothing if it shows the table itself. With coordinates also the smallest box
+    // around its chunks, and the chunk sizes that gave this box: of the table, and
+    // of `source`, the other table that a COPY reads.
+    struct RangeRoute {
+        bool sharded = false;
+        std::optional<std::uint64_t> range{};
+        std::optional<std::pair<ChunkCoord, ChunkCoord>> chunks{};
+        GeometryConfig shape{};
+        std::string source{};
+        GeometryConfig source_shape{};
+    };
+    RangeRoute route{};
 };
 
 class CommandEngine {
@@ -508,7 +535,7 @@ class CommandEngine {
     [[nodiscard]] static std::string LostCatalogWatchReply(bool user_dropped, std::string_view missing_right);
     // WATCH AREA changes the areas of an ordinary watch without SLOT.
     // The reply is `{epoch, revision}`, the last position read with the old areas.
-    [[nodiscard]] static std::string ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas);
+    [[nodiscard]] std::string ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas) const;
     [[nodiscard]] static std::string LostReplicationWatchReply(bool user_dropped);
     [[nodiscard]] const std::shared_ptr<MetricsRegistry>& metrics() const noexcept {
         return metrics_;
@@ -654,6 +681,25 @@ class CommandEngine {
     // The same without a lease.
     [[nodiscard]] std::shared_ptr<Table> RequireNamedTable(SessionState& session, const std::string& name,
         Right needed) const;
+
+    // Sharded tables (docs/reference/tables/range-statements.md). A part of one is
+    // found only by the route of its statement, because its name fits no statement.
+    //
+    // The ranges as they are now, or null while no table is sharded.
+    [[nodiscard]] const RangeRoutes* RoutesOf(SessionState& session) const;
+    // Decides which range answers the statement, before it reads or writes. It
+    // throws the refusal of a statement that no single range here can answer. The
+    // first such statement of a transaction binds it to its range.
+    void RouteStatement(SessionState& session, const cql::Parsed& parsed);
+    void BindTransaction(SessionState& session, SessionTransaction& txn, std::uint64_t range);
+    // The part of the range that the statement goes to.
+    [[nodiscard]] std::shared_ptr<Table> RequireRoutedPart(SessionState& session, const std::string& name) const;
+    // The last look before the statement uses the part that it leased: the part has
+    // the range and all chunks of the route. The table can have been dropped and made
+    // again with chunks of another size since then.
+    static void RequireRoutedChunks(const SessionState& session, const std::string& name, const Table& table);
+    // DESCRIBE of a sharded table without a range.
+    [[nodiscard]] std::string DescribeSharded(SessionState& session, const std::string& name) const;
     // Login (engine.cpp): HELLO 3 [USER <name> $1], then AUTH $1.
     [[nodiscard]] std::string HandleHello(
         SessionState& session,
@@ -783,7 +829,8 @@ class CommandEngine {
     // snapshot; its next statement answers CONFLICT reason=duration.
     void EndExpiredTransactions();
     [[nodiscard]] std::chrono::milliseconds TxnRemaining(const SessionTransaction& txn) const;
-    void CaptureTxnTables(SessionState& session, SessionTransaction& txn);
+    // With `range` the tables of this range alone.
+    void CaptureTxnTables(SessionState& session, SessionTransaction& txn, std::optional<std::uint64_t> range = std::nullopt);
     [[nodiscard]] static SessionTxnTable& TxnTable(SessionTransaction& txn, const std::string& table);
     [[nodiscard]] Table::Lease LeaseTxnEntry(const SessionTransaction& txn, const SessionTxnTable& table);
     // A statement leases the original table and checks that it still owns

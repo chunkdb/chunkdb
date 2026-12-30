@@ -586,6 +586,24 @@ class Parser {
         return Take().text;
     }
 
+    // Of a sharded table: AT DEFINITION '...' and ID '...', or nothing.
+    [[nodiscard]] std::optional<StoreId> DefinitionClause() {
+        if (!Accept("at")) return std::nullopt;
+        Expect("definition");
+        return HexId("AT DEFINITION");
+    }
+    [[nodiscard]] std::optional<StoreId> TableIdClause() {
+        if (!Accept("id")) return std::nullopt;
+        return HexId("ID");
+    }
+    [[nodiscard]] StoreId HexId(const std::string& clause) {
+        const auto& token = Peek();
+        const auto id = token.kind == TokenKind::kText ? ParseEpochHex(token.text) : std::nullopt;
+        if (!id || *id == StoreId{}) Fail(token.column, clause + " requires 32 quoted hex digits, not all of them 0");
+        Take();
+        return *id;
+    }
+
     [[nodiscard]] std::optional<StoreId> IfSlotEpoch() {
         if (!IsKeyword(Peek(), "if") || !IsKeyword(PeekSecond(), "epoch")) return std::nullopt;
         if (steps_) Fail(Peek().column, "MIGRATE does not take IF EPOCH");
@@ -952,10 +970,17 @@ class Parser {
         return std::make_shared<const expr::Expression>(expr::ParseConditionAt(line_, &at_, &parameters_));
     }
 
+    // After the name of a table: RANGE n, or nothing.
+    [[nodiscard]] std::optional<std::uint64_t> RangeClause() {
+        if (!Accept("range")) return std::nullopt;
+        return Unsigned("a range ID", std::numeric_limits<std::uint64_t>::max());
+    }
+
     // After GET BLOCKS FROM.
     [[nodiscard]] GetBlockValues BlockValuesRead() {
         GetBlockValues get;
         get.table = Name("a table name");
+        get.range = RangeClause();
         while (true) {
             const auto column = Peek().column;
             if (IsKeyword(Peek(), "columns")) {
@@ -1147,12 +1172,8 @@ class Parser {
             else if (Accept("avg")) function.kind = Kind::kAvg;
             else Fail(column, "expected COUNT, SUM, MIN, MAX or AVG, got " + Quote(Peek()));
             ExpectToken(TokenKind::kOpen, "(");
-            if (function.kind == Kind::kCount) {
-                if (Peek().kind != TokenKind::kStar) Fail(Peek().column, "COUNT takes *, got " + Quote(Peek()));
-                Take();
-            } else {
-                function.column = Name("a column name");
-            }
+            if (function.kind != Kind::kCount || !AcceptToken(TokenKind::kStar))
+                function.column = Name(function.kind == Kind::kCount ? "* or a column name" : "a column name");
             ExpectToken(TokenKind::kClose, ")");
             if (std::find(aggregate.functions.begin(), aggregate.functions.end(), function) != aggregate.functions.end())
                 Fail(column, AggregateFunctionName(function) + " is given twice");
@@ -1585,6 +1606,7 @@ class Parser {
                 Expect("on");
                 create.table = Name("a table name");
                 create.if_epoch = IfSlotEpoch();
+                create.at_definition = DefinitionClause();
                 while (true) {
                     const auto column = Peek().column;
                     if (Accept("owner")) {
@@ -1626,6 +1648,7 @@ class Parser {
                 create.name = Name("an index name");
                 Expect("on");
                 create.table = Name("a table name");
+                create.at_definition = DefinitionClause();
                 ExpectToken(TokenKind::kOpen, "(");
                 create.column = Name("a block column name");
                 if (Accept("prefix")) {
@@ -1683,6 +1706,11 @@ class Parser {
                     do {
                         create.options.push_back(OptionAssignment());
                     } while (AcceptToken(TokenKind::kComma));
+                } else if (Accept("in")) {
+                    if (create.map) Fail(column, "IN MAP is given twice");
+                    Expect("map");
+                    create.map = Name("a map name");
+                    create.id = TableIdClause();
                 } else break;
             }
             if (large_dims && *large_dims != create.dims) Fail(1, "CHUNK and LARGE have different dimensions");
@@ -1760,6 +1788,7 @@ class Parser {
             Expect("table");
             AlterTable alter;
             alter.table = Name("a table name");
+            alter.at_definition = DefinitionClause();
             if (Accept("add")) {
                 if (Accept("check")) {
                     alter.change = AddCheck{.check = Check()};
@@ -1846,6 +1875,7 @@ class Parser {
                 Expect("on");
                 drop.table = Name("a table name");
                 drop.if_epoch = IfSlotEpoch();
+                drop.at_definition = DefinitionClause();
                 return drop;
             }
             if (Accept("user")) {
@@ -1858,11 +1888,14 @@ class Parser {
                 drop.name = Name("an index name");
                 Expect("on");
                 drop.table = Name("a table name");
+                drop.at_definition = DefinitionClause();
                 return drop;
             }
             Expect("table");
             const bool conditional = IfExists();
-            return DropTable{.table = Name("a table name"), .if_exists = conditional};
+            DropTable drop{.table = Name("a table name"), .if_exists = conditional};
+            drop.id = TableIdClause();
+            return drop;
         }
         if (Accept("grant")) {
             return GrantOrRevoke(false);
@@ -1951,7 +1984,9 @@ class Parser {
             if (Accept("connections")) return ShowConnections{};
             if (Accept("table")) {
                 Expect("stats");
-                return ShowTableStats{.table = Name("a table name")};
+                ShowTableStats stats{.table = Name("a table name")};
+                stats.range = RangeClause();
+                return stats;
             }
             if (Accept("status")) return ShowStatus{};
             if (Accept("replication")) {
@@ -1996,7 +2031,9 @@ class Parser {
             return KillConnection{Unsigned("a connection id", std::numeric_limits<std::uint64_t>::max())};
         }
         if (Accept("describe")) {
-            return Describe{.table = Name("a table name")};
+            Describe describe{.table = Name("a table name")};
+            describe.range = RangeClause();
+            return describe;
         }
         if (Accept("recover")) {
             Expect("table");
@@ -2005,6 +2042,7 @@ class Parser {
         if (Accept("check")) {
             Expect("table");
             CheckTable check{.table = Name("a table name"), .area = {}};
+            check.range = RangeClause();
             check.area = OptionalChunkSelector();
             return check;
         }
@@ -2053,6 +2091,7 @@ class Parser {
         if (Accept("compact")) {
             Expect("tombstones");
             CompactTombstones compact{.table = Name("a table name")};
+            compact.range = RangeClause();
             Expect("before");
             compact.before = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max());
             return compact;
@@ -2111,6 +2150,7 @@ class Parser {
                 return watch;
             }
             watch.table = Name("a table name");
+            watch.range = RangeClause();
             while (true) {
                 const auto column = Peek().column;
                 if (Accept("slot")) {
@@ -2163,6 +2203,7 @@ class Parser {
             Expect("from");
             ScanChunks scan;
             scan.table = Name("a table name");
+            scan.range = RangeClause();
             if (Accept("area")) {
                 scan.has_area = true;
                 auto& area = scan.area;
@@ -2289,7 +2330,7 @@ std::string AggregateFunctionName(const AggregateFunction& function) {
     using Kind = AggregateFunction::Kind;
     const char* name = function.kind == Kind::kCount ? "count" : function.kind == Kind::kSum ? "sum"
         : function.kind == Kind::kMin ? "min" : function.kind == Kind::kMax ? "max" : "avg";
-    return std::string(name) + "(" + (function.kind == Kind::kCount ? std::string("*") : function.column) + ")";
+    return std::string(name) + "(" + (function.column.empty() ? std::string("*") : function.column) + ")";
 }
 
 HelloRequest ParseHello(std::string_view line, std::string* parsed_user) {

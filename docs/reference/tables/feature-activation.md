@@ -21,7 +21,7 @@ These features start disabled:
 | `shared_durability_log` | By default on new `fsync-wal` tables. See [below](#shared-durability-log). |
 | `wal_archive` | Starting a writer with WAL archiving. |
 | `wal_archive_time` | ENABLE FEATURE, for [restores to a point in time](../../BACKUP.md). |
-| `range_parts` | ENABLE FEATURE in a replication group. The group can then keep [ranges of sharded tables](../../storage-format/ranges.md). No statement makes them yet. |
+| `range_parts` | ENABLE FEATURE in a replication group. The group can then keep [ranges of sharded tables](../../storage-format/ranges.md). No statement makes the first range yet. |
 | `quorum_failover` | Only by the [creation of a replication group](../server/replication-group.md#create-a-group). |
 
 `catalog_revision` keeps the [catalog revision](../feed/watch-catalog.md#watch-catalog) across restarts from the next start after it is enabled.

@@ -20,6 +20,7 @@
 #include <functional>
 #include <future>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -39,6 +40,7 @@
 #include "replication_election.hpp"
 #include "replication_indexes.hpp"
 #include "replication_members.hpp"
+#include "replication_range_steps.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "scram.hpp"
@@ -98,7 +100,7 @@ void Until(const Reached& reached) {
 }
 
 // Counts the scans of all members, and holds each one at its end until it is
-// released or stopped. It has its pin until then.
+// released or stopped. It has its pin until then. Allow lets the first ones pass.
 class Scans {
   public:
     explicit Scans(bool hold = false) : released_(!hold) { SetIndexBuildHookForTests(&hook_); }
@@ -117,6 +119,11 @@ class Scans {
         released_ = true;
         changed_.notify_all();
     }
+    void Allow(int count) {
+        const std::lock_guard lock(mutex_);
+        allowed_ = count;
+        changed_.notify_all();
+    }
     [[nodiscard]] int count() const {
         const std::lock_guard lock(mutex_);
         return count_;
@@ -126,14 +133,15 @@ class Scans {
     void Run(IndexBuildTestPoint point, std::stop_token stop) {
         if (point != IndexBuildTestPoint::kAfterScan) return;
         std::unique_lock lock(mutex_);
-        ++count_;
+        const auto number = ++count_;
         changed_.notify_all();
-        (void)changed_.wait(lock, std::move(stop), [this] { return released_; });
+        (void)changed_.wait(lock, std::move(stop), [&] { return released_ || number <= allowed_; });
     }
 
     mutable std::mutex mutex_;
     std::condition_variable_any changed_;
     int count_ = 0;
+    int allowed_ = 0;
     bool released_;
     const IndexBuildTestHook hook_ = [this](IndexBuildTestPoint point, std::stop_token stop) { Run(point, std::move(stop)); };
 };
@@ -1191,6 +1199,451 @@ CatalogConfig SingleConfig(const std::filesystem::path& root) {
 }
 
 // A group of one voter decides alone, so its own threads finish a statement.
+constexpr const char* kCreateSharded = "CREATE INDEX idx ON world (n)";
+
+// A sharded table with a part for x below 32 and one for the rest. Two blocks in each
+// have the value of the lookups.
+void MakeSharded(const Cluster& group, Session& session) {
+    const auto leader = Of(group, 0U, 1U);
+    MakeCluster(leader);
+    Expect(group.Write(0U, 1U, session, "CREATE TABLE world (n u16) CHUNK 4 x 4 IN MAP terrain ID '" +
+        StoreIdHex(Number(9U)) + "'"), "+OK\r\n");
+    PlanTheSplit(leader);
+    BeginImports(leader);
+    assert(Freeze(leader));
+    HandOverAll(leader);
+    PublishTheSplit(leader);
+    for (const std::string block : {"0 0", "9 9", "32 0", "50 1"})
+        (void)Revision(group.Write(0U, 1U, session, "SET BLOCK " + block + " IN world n = 7"));
+    (void)Revision(group.Write(0U, 1U, session, "SET BLOCK 1 1 IN world n = 8"));
+    for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+}
+
+// Both parts of a member have the index of the table and find `rows` blocks with it.
+void ExpectShardedIndex(const std::shared_ptr<TableCatalog>& catalog, const std::map<RangeId, std::size_t>& rows) {
+    Session session(catalog);
+    const auto definition = catalog->Ranges()->tables.at("world").definition.manifest().indexes;
+    assert(definition.size() == 1U);
+    for (const auto& [range, count] : rows) {
+        assert(catalog->Require(PartName("world", range))->Info().indexes == definition);
+        const auto lookup = "GET BLOCKS FROM world RANGE " + std::to_string(range) + " COLUMNS n WHERE ";
+        const auto found = session.Run(lookup + "n = 7");
+        ExpectPart(found, "$4\r\nrows\r\n*" + std::to_string(count) + "\r\n");
+        Expect(found, session.Run(lookup + "NOT (NOT (n = 7)) ALLOW SCAN"));
+    }
+}
+
+void ExpectNoShardedIndex(const std::shared_ptr<TableCatalog>& catalog) {
+    assert(catalog->Ranges()->tables.at("world").definition.manifest().indexes.empty());
+    for (const auto range : {kLower, kUpper}) {
+        const auto part = catalog->Require(PartName("world", range));
+        assert(part->Info().indexes.empty() && !TableCatalog::CurrentIndexBuild(part));
+        const auto directory = catalog->data_dir() / "tables" / PartName("world", range) / "indexes";
+        if (!std::filesystem::exists(directory)) continue;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) assert(!entry.is_regular_file());
+    }
+}
+
+// One offer and one entry for all parts, and each member scans each of them once.
+void AnIndexIsInEveryRange() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Scans scans;
+    {
+        Session s(group.catalogs[0]);
+        MakeSharded(group, s);
+        const auto links = Connect(group, 0U, {1U, 2U});
+        const auto change = [&](const std::string& line, int scanned) {
+            const auto before = group[0].Status().last.index;
+            const auto count = scans.count();
+            Expect(Run(group, 0U, links, s, line), "+OK\r\n");
+            assert(group[0].Status().last.index == before + 1U);
+            for (const std::size_t member : {1U, 2U}) {
+                group.CatchUp(0U, member);
+                AwaitPreparations(group, member, 0U);
+            }
+            assert(scans.count() == count + scanned);
+            const auto entry = DecodeChangeEntry(group[1].ReadyEntry(before + 1U).payload);
+            assert(entry.tables.size() == 2U && entry.ranges && entry.tables.front().aspects == kChangeIndexes);
+        };
+        const auto expect = [&](const std::map<RangeId, std::size_t>& rows) {
+            for (std::size_t member = 0U; member < 3U; ++member) {
+                assert(!group.Writes(member).Failed());
+                ExpectShardedIndex(group.catalogs[member], rows);
+            }
+        };
+        change(kCreateSharded, 6);
+        expect({{kLower, 2U}, {kUpper, 2U}});
+        assert(group.catalogs[0]->Require(PartName("world", kFirst))->Info().indexes.empty());
+        const auto last = group[0].Status().last;
+        Expect(Run(group, 0U, links, s, "CREATE INDEX IF NOT EXISTS idx ON world (n)"), "+OK\r\n");
+        ExpectPart(Run(group, 0U, links, s, kCreateSharded), "reason=index_exists");
+        ExpectPart(Run(group, 0U, links, s, "CREATE INDEX other ON world (nothing)"), "unknown block column");
+        assert(group[0].Status().last == last);
+        // Later writes reach the index of their part.
+        (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 60 0 IN world n = 7"));
+        (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN world n = 9"));
+        for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+        expect({{kLower, 1U}, {kUpper, 3U}});
+        change("DROP INDEX idx ON world", 0);
+        for (const auto& catalog : group.catalogs) ExpectNoShardedIndex(catalog);
+        change(kCreateSharded, 6);
+        expect({{kLower, 1U}, {kUpper, 3U}});
+    }
+    for (std::size_t member = 0U; member < 3U; ++member) {
+        group.Crash(member);
+        ExpectShardedIndex(group.catalogs[member], {{kLower, 1U}, {kUpper, 3U}});
+        group.ExpectClean(member);
+    }
+}
+
+// Writes go on beside the builds, and what they change is in the index. Other
+// statements on the table are refused or end all builds.
+void OthersMeetTheBuildsOfAShardedTable() {
+    Cluster group(3U, 0U, kSeed);
+    group.options.index_idle = 0ms;
+    for (std::size_t i = 0U; i < 3U; ++i) group.Open(i);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session other(group.catalogs[0]);
+    MakeSharded(group, s);
+    const auto run = [&](const std::string& line) { return group.Write(0U, 1U, other, line); };
+    {
+        const auto links = Connect(group, 0U, {1U, 2U});
+        Scans scans(/*hold=*/true);
+        auto reply = Start(s, kCreateSharded);
+        AwaitOffer(group, 0U);
+        // The first part of the leader has its scan, and the second one not yet.
+        scans.Await(1);
+        (void)Revision(run("SET BLOCK 2 2 IN world n = 7"));
+        (void)Revision(run("SET BLOCK 40 0 IN world n = 7"));
+        ExpectPart(run("ALTER TABLE world ADD COLUMN x u8 NULL"), "reason=index_build_in_progress");
+        ExpectPart(run("CREATE INDEX second ON world (n)"), "reason=index_build_in_progress");
+        scans.Release();
+        Expect(Finish(group, 0U, links, reply), "+OK\r\n");
+        for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+        for (const auto& catalog : group.catalogs) ExpectShardedIndex(catalog, {{kLower, 3U}, {kUpper, 3U}});
+        Expect(run("DROP INDEX idx ON world"), "+OK\r\n");
+        for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+    }
+    const auto links = Connect(group, 0U, {1U});
+    const auto ended = [&](const std::string& line) {
+        Scans scans(/*hold=*/true);
+        auto reply = Start(s, kCreateSharded);
+        AwaitOffer(group, 0U);
+        (void)links.front()->Ask();
+        // One part of each member.
+        scans.Await(2);
+        Expect(run(line), "+OK\r\n");
+        ExpectPart(reply.get(), "INVALID_ARGUMENT reason=index_build_cancelled");
+        group.CatchUp(0U, 1U);
+        (void)group.Writes(1U).ExpireIndexBuilds();
+        AwaitPreparations(group, 1U, 0U);
+        assert(!group.Writes(0U).Failed() && !group.Writes(1U).Failed());
+    };
+    ended("DROP INDEX idx ON world");
+    ExpectNoShardedIndex(group.catalogs[0]);
+    ExpectNoShardedIndex(group.catalogs[1]);
+    ended("DROP TABLE world");
+    assert(!group.catalogs[1]->Ranges()->tables.contains("world"));
+}
+
+// A split that begins during the scans comes first, and no part gets the index.
+void ASplitMeetsTheBuildsOfAShardedTable() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    MakeSharded(group, s);
+    const auto links = Connect(group, 0U, {1U, 2U});
+    Scans scans(/*hold=*/true);
+    auto reply = Start(s, kCreateSharded);
+    AwaitOffer(group, 0U);
+    scans.Await(1);
+    const auto own = group.Group(0U).membership.group;
+    const bool planned = Of(group, 0U, 1U).Records([&](const RangeRecords& records) { return PlanSplit(records, kUpper, 1U, 0, own); });
+    assert(planned);
+    scans.Release();
+    ExpectPart(Finish(group, 0U, links, reply), "INVALID_ARGUMENT reason=range_busy");
+    for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+    ExpectNoShardedIndex(group.catalogs[0]);
+    ExpectPart(Run(group, 0U, links, s, kCreateSharded), "INVALID_ARGUMENT reason=range_busy");
+}
+
+std::shared_ptr<Table> PartOf(const Cluster& group, std::size_t member, RangeId range) {
+    return group.catalogs[member]->Require(PartName("world", range));
+}
+
+// The leadership ends while the parts are scanned.
+void ANewLeaderEndsTheBuildsOfAShardedTable() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session a(group.catalogs[0]);
+    MakeSharded(group, a);
+    {
+        // The leader has its first part and scans the second one.
+        Scans scans(/*hold=*/true);
+        const auto links = Connect(group, 0U, {1U, 2U});
+        auto reply = Start(a, kCreateSharded);
+        AwaitOffer(group, 0U);
+        scans.Await(1);
+        scans.Allow(1);
+        scans.Await(2);
+        for (const auto& link : links) (void)link->Ask();
+        scans.Await(4);
+        group.Elect(1U, 2U);
+        group.CatchUp(1U, 0U);
+        group.CatchUp(1U, 2U);
+        ExpectPart(reply.get(), "INVALID_ARGUMENT reason=not_leader leader_id=b");
+        for (const std::size_t i : {1U, 2U}) AwaitPreparations(group, i, 0U);
+        for (const auto& catalog : group.catalogs) ExpectNoShardedIndex(catalog);
+    }
+    Session b(group.catalogs[1]);
+    const auto links = Connect(group, 1U, {0U, 2U});
+    Expect(Run(group, 1U, links, b, kCreateSharded), "+OK\r\n");
+    group.CatchUp(1U, 0U);
+    group.CatchUp(1U, 2U);
+    for (const auto& catalog : group.catalogs) ExpectShardedIndex(catalog, {{kLower, 2U}, {kUpper, 2U}});
+}
+
+// The entry waits for a quorum when the leader goes. All members have it or none.
+void ANewLeaderDecidesTheIndexOfAShardedTable() {
+    for (const bool kept : {false, true}) {
+        Cluster group(3U, 0U, kSeed);
+        group.Elect(0U, 1U);
+        Session a(group.catalogs[0]);
+        MakeSharded(group, a);
+        Scans scans;
+        const auto links = Connect(group, 0U, {1U, 2U});
+        auto reply = Start(a, kCreateSharded);
+        Until([&] {
+            for (const auto& link : links) (void)link->Ask();
+            return group.Writes(0U).Pending() == 1U;
+        });
+        assert(scans.count() == 6 && group[0].SyncLog());
+        if (kept) {
+            const auto request = group[0].Request(Id("b")).value();
+            assert(group[1].Receive(Id("a"), group[0].instance, request).accepted);
+        }
+        group.Elect(1U, 2U);
+        group.CatchUp(1U, 2U);
+        assert(scans.count() == 6);
+        group.CatchUp(1U, 0U);
+        ExpectPart(reply.get(), "OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed");
+        for (const std::size_t i : {1U, 2U}) AwaitPreparations(group, i, 0U);
+        for (const auto& catalog : group.catalogs) {
+            if (kept) ExpectShardedIndex(catalog, {{kLower, 2U}, {kUpper, 2U}});
+            else ExpectNoShardedIndex(catalog);
+        }
+        Session b(group.catalogs[1]);
+        const auto next = Connect(group, 1U, {0U, 2U});
+        Expect(Run(group, 1U, next, b, "CREATE INDEX IF NOT EXISTS idx ON world (n)"), "+OK\r\n");
+        group.CatchUp(1U, 0U);
+        group.CatchUp(1U, 2U);
+        for (const auto& catalog : group.catalogs) ExpectShardedIndex(catalog, {{kLower, 2U}, {kUpper, 2U}});
+    }
+}
+
+// C is away during the builds. It scans both parts when the entry reaches it.
+void AMemberIsAwayDuringTheBuildsOfAShardedTable() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    MakeSharded(group, s);
+    group[0].SetPeerInstance(Id("c"), {});
+    group.Writes(0U).Indexes().Forget(Id("c"));
+    Scans scans;
+    const auto links = Connect(group, 0U, {1U});
+    Expect(Run(group, 0U, links, s, kCreateSharded), "+OK\r\n");
+    group.CatchUp(0U, 1U);
+    assert(scans.count() == 4);
+    group[0].SetPeerInstance(Id("c"), group[2].instance);
+    group.CatchUp(0U, 2U);
+    assert(scans.count() == 6);
+    for (const auto& catalog : group.catalogs) ExpectShardedIndex(catalog, {{kLower, 2U}, {kUpper, 2U}});
+}
+
+// Two writes to one part, of which the second one is too much for its capture on one
+// member. The build of that part has to be there.
+void Outgrow(const Cluster& group, Session& writer, std::size_t member, RangeId range) {
+    TableIndexTestAccess::SetCaptureBudget(PartOf(group, member, range)->Acquire()->store(),
+        SecondaryIndex::StageBytes(1U, 2U) + 1U);
+    const std::string row = range == kLower ? "2 2" : "40 0";
+    for (const char* const value : {"5", "7"})
+        (void)Revision(group.Write(0U, 1U, writer, "SET BLOCK " + row + " IN world n = " + value));
+    group.CatchUp(0U, 1U);
+}
+
+// The first part waits for the others and gets too many writes meanwhile. Only that
+// part is scanned again, on the leader and on another member.
+void APartOutgrowsItsCapture() {
+    Cluster group(3U, 0U, kSeed);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session writer(group.catalogs[0]);
+    MakeSharded(group, s);
+    const auto links = Connect(group, 0U, {1U, 2U});
+    {
+        Scans scans(/*hold=*/true);
+        auto reply = Start(s, kCreateSharded);
+        AwaitOffer(group, 0U);
+        scans.Await(1);
+        scans.Allow(1);
+        // Here the leader has the build of its first part and scans the second one.
+        scans.Await(2);
+        const auto first = TableCatalog::CurrentIndexBuild(PartOf(group, 0U, kLower));
+        assert(first.build->state() == BuildState::kReady);
+        Outgrow(group, writer, 0U, kLower);
+        assert(first.build->state() == BuildState::kFailed && first.build->Outgrown());
+        scans.Release();
+        Expect(Finish(group, 0U, links, reply), "+OK\r\n");
+        for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+        assert(scans.count() == 7);
+        for (const auto& catalog : group.catalogs) ExpectShardedIndex(catalog, {{kLower, 3U}, {kUpper, 2U}});
+        Expect(group.Write(0U, 1U, writer, "DROP INDEX idx ON world"), "+OK\r\n");
+        for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+    }
+    Scans scans;
+    auto reply = Start(s, kCreateSharded);
+    AwaitOffer(group, 0U);
+    // C is not asked, so the statement waits.
+    links[0]->AwaitState(ReportState::kReady);
+    Until([&] { return scans.count() == 4; });
+    Outgrow(group, writer, 1U, kUpper);
+    Until([&] { return scans.count() == 5; });
+    links[0]->AwaitState(ReportState::kReady);
+    Expect(Finish(group, 0U, links, reply), "+OK\r\n");
+    for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+    assert(scans.count() == 7);
+    for (const auto& catalog : group.catalogs) ExpectShardedIndex(catalog, {{kLower, 3U}, {kUpper, 3U}});
+}
+
+// One part fails for good, and then no part of any member has the index.
+void APartFailsForGood() {
+    Cluster group(3U, 0U, kSeed);
+    group.options.index_idle = 0ms;
+    for (std::size_t i = 0U; i < 3U; ++i) group.Open(i);
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    Session writer(group.catalogs[0]);
+    MakeSharded(group, s);
+    const auto links = Connect(group, 0U, {1U, 2U});
+    const auto forgotten = [&] {
+        for (const std::size_t i : {1U, 2U}) {
+            (void)group.Writes(i).ExpireIndexBuilds();
+            AwaitPreparations(group, i, 0U);
+        }
+        for (const auto& catalog : group.catalogs) ExpectNoShardedIndex(catalog);
+    };
+    // Somebody else's directory has the place of the index in the second part.
+    for (const std::size_t member : {0U, 1U}) {
+        const auto last = group[0].Status().last;
+        const auto foreign = group.Path(member) / "tables" / PartName("world", kUpper) / "indexes" / "1";
+        std::filesystem::create_directories(foreign);
+        std::ofstream(foreign / "keep") << "foreign";
+        ExpectPart(Run(group, 0U, links, s, kCreateSharded), member == 0U ? "the index directory is occupied"
+            : "INVALID_ARGUMENT reason=index_build_failed member=b");
+        assert(group[0].Status().last == last);
+        std::filesystem::remove_all(foreign);
+        forgotten();
+    }
+
+    // One that outgrows its capture again and again is given up.
+    {
+        Scans scans;
+        auto reply = Start(s, kCreateSharded);
+        AwaitOffer(group, 0U);
+        links[0]->AwaitState(ReportState::kReady);
+        Until([&] { return scans.count() == 4; });
+        for (std::size_t round = 1U; round <= kMaxPartBuilds; ++round) {
+            Outgrow(group, writer, 1U, kLower);
+            links[0]->AwaitState(round < kMaxPartBuilds ? ReportState::kReady : ReportState::kFailed);
+        }
+        ExpectPart(reply.get(), "INVALID_ARGUMENT reason=index_build_failed member=b");
+        assert(scans.count() == 7);
+        group.CatchUp(0U, 2U);
+        forgotten();
+    }
+    // The leader waits for the others after its own builds.
+    Scans scans;
+    auto reply = Start(s, kCreateSharded);
+    const auto ready = [&] {
+        const auto build = TableCatalog::CurrentIndexBuild(PartOf(group, 0U, kUpper));
+        const auto first = TableCatalog::CurrentIndexBuild(PartOf(group, 0U, kLower));
+        return build && first && build.build->state() == BuildState::kReady && first.build->state() == BuildState::kReady;
+    };
+    for (std::size_t round = 1U; round <= kMaxPartBuilds; ++round) {
+        Until(ready);
+        Outgrow(group, writer, 0U, kUpper);
+    }
+    ExpectPart(reply.get(), "INVALID_ARGUMENT reason=index_build_cancelled");
+    group.CatchUp(0U, 2U);
+    forgotten();
+}
+
+// Two groups of one cluster get the same statement. Their definitions agree, and a
+// repeat is known in both.
+void TwoGroupsBuildTheSameIndex() {
+    std::vector<StoreId> keys;
+    std::vector<TableRecord> records;
+    for (const bool first : {true, false}) {
+        Cluster group(3U, 0U, kSeed);
+        group.Elect(0U, 1U);
+        Session s(group.catalogs[0]);
+        MakeSharded(group, s);
+        const bool joined = Of(group, 0U, 1U).Records([](const RangeRecords& held) {
+            auto next = held;
+            GroupRecord other;
+            other.name = "two";
+            other.endpoints.push_back("chunks://b.example:4242/");
+            next.groups.emplace(Number(0xb2U), other);
+            return next;
+        });
+        assert(joined);
+        for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+        const auto links = Connect(group, 0U, {1U, 2U});
+        const auto table = [&] { return group.catalogs[0]->Ranges()->tables.at("world"); };
+        const auto before = StoreIdHex(DefinitionKey(table()));
+        const auto create = "CREATE INDEX idx ON world AT DEFINITION '" + before + "' (n)";
+        // The second group has other blocks and builds meanwhile.
+        if (!first) (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 60 0 IN world n = 7"));
+        ExpectPart(Run(group, 0U, links, s, kCreateSharded), "INVALID_ARGUMENT reason=definition_required");
+        Expect(Run(group, 0U, links, s, create), "+OK\r\n");
+        const auto last = group[0].Status().last;
+        Expect(Run(group, 0U, links, s, create), "+OK\r\n");
+        assert(group[0].Status().last == last);
+        for (const std::size_t member : {1U, 2U}) group.CatchUp(0U, member);
+        for (const auto& catalog : group.catalogs) ExpectShardedIndex(catalog, {{kLower, 2U}, {kUpper, first ? 2U : 3U}});
+        keys.push_back(DefinitionKey(table()));
+        records.push_back(table());
+    }
+    assert(keys[0] == keys[1] && records[0] == records[1] && records[0].version == 2U);
+}
+
+const std::vector<const char*> kShardedPoints{kAfterMarker, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_1_ONCE",
+    "CHUNKDB_FAILPOINT_CRASH_TABLE_ALTER_AFTER_RENAME_ONCE", "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_2_ONCE",
+    "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_3_ONCE", "CHUNKDB_FAILPOINT_CRASH_RANGES_BEFORE_REPLACE_ONCE",
+    "CHUNKDB_FAILPOINT_CRASH_RANGES_AFTER_REPLACE_ONCE", "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_4_ONCE",
+    "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_AFTER_OPEN_ONCE"};
+
+// B crashes while it applies the index with the builds that it has.
+int ShardedChild(const std::filesystem::path& out, const char* point) {
+    Cluster group(3U, 0U, kSeed);
+    std::ofstream(out) << group.Path(1U).string();
+    group.Elect(0U, 1U);
+    Session s(group.catalogs[0]);
+    MakeSharded(group, s);
+    auto links = Connect(group, 0U, {1U, 2U});
+    links.front()->applies = false;
+    group.Writes(1U).MakeAppliedDurable();
+    Expect(Run(group, 0U, links, s, kCreateSharded), "+OK\r\n");
+    // C changes its tables on a thread of its own, which must not meet the failpoint.
+    group.CatchUp(0U, 2U);
+    while (group[1].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 1U);
+    const txn_test::ScopedEnv failpoint(point, "1");
+    group.Drain(1U);
+    return 3;
+}
+
 void Serve(const TableCatalog& catalog) {
     const auto& group = *catalog.replication_group();
     group.writes->Start();
@@ -1316,6 +1769,26 @@ void LeaderCrashBoundaries(const std::string& executable) {
     }
 }
 
+void ShardedCrashBoundaries(const std::string& executable) {
+    const test::ScopedTempDir temp{"chunkdb-sharded-indexes"};
+    const auto out = temp.path() / "directory";
+    for (const char* const point : kShardedPoints) {
+        ExpectCrash(executable, {"--sharded-child", out.string(), point});
+        std::string line;
+        {
+            std::ifstream input(out);
+            std::getline(input, line);
+        }
+        const std::filesystem::path root(line);
+        ExpectVerified(root);
+        for (unsigned int i = 0U; i < 2U; ++i) {
+            ExpectShardedIndex(std::make_shared<TableCatalog>(SingleConfig(root)), {{kLower, 2U}, {kUpper, 2U}});
+            ExpectVerified(root);
+        }
+        std::filesystem::remove_all(root.parent_path());
+    }
+}
+
 void FollowerCrashBoundaries(const std::string& executable) {
     const test::ScopedTempDir temp{"chunkdb-group-indexes"};
     const auto out = temp.path() / "directory";
@@ -1368,9 +1841,11 @@ int main(int argc, char** argv) {
     if (argc == 6 && std::string_view(argv[1]) == "--follower-child")
         return FollowerChild(argv[2], std::string_view(argv[3]) == "drop", std::string_view(argv[4]) == "known", argv[5]);
     if (argc == 4 && std::string_view(argv[1]) == "--open-child") return OpenChild(argv[2], argv[3]);
+    if (argc == 4 && std::string_view(argv[1]) == "--sharded-child") return ShardedChild(argv[2], argv[3]);
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         LeaderCrashBoundaries(argv[0]);
         FollowerCrashBoundaries(argv[0]);
+        ShardedCrashBoundaries(argv[0]);
         return 0;
     }
     StatementsReachEveryMember();
@@ -1389,6 +1864,15 @@ int main(int argc, char** argv) {
     AnInstallationBeginsABuildAgain();
     ADropEndsABuild();
     AChangeMeetsABuildThatStarts();
+    AnIndexIsInEveryRange();
+    OthersMeetTheBuildsOfAShardedTable();
+    ASplitMeetsTheBuildsOfAShardedTable();
+    ANewLeaderEndsTheBuildsOfAShardedTable();
+    ANewLeaderDecidesTheIndexOfAShardedTable();
+    AMemberIsAwayDuringTheBuildsOfAShardedTable();
+    APartOutgrowsItsCapture();
+    APartFailsForGood();
+    TwoGroupsBuildTheSameIndex();
     AFailedMergeEndsOnlyTheBuild();
     ADefinitionInTheLogKeepsItsBuild();
     ARemovedMemberIsNotWaitedFor();

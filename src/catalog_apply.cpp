@@ -359,6 +359,9 @@ CatalogPush ReadPush(const Value& value) {
         }
         auto descriptor = Map(data);
         if (String(Field(descriptor, "table")) != name) Bad("table names disagree");
+        if (descriptor.contains("map"))
+            throw TableArgumentError("sharded_table", "the source has the sharded table '" + std::string(name) +
+                "', which has no follower; follow a source without sharded tables");
         const auto epoch = Epoch(Field(descriptor, "epoch"));
         if (!push.epochs.insert(epoch).second) Bad("duplicate table epoch");
         const auto version = Unsigned(Field(descriptor, "version"), kMaxSchemaVersions + 1U);

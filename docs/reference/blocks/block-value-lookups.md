@@ -1,7 +1,7 @@
 # Find blocks by value
 
 ```cql
-GET BLOCKS FROM table WHERE condition [COLUMNS column, ...] [LIMIT n] [AFTER 'cursor'] [ALLOW SCAN]
+GET BLOCKS FROM table [RANGE n] WHERE condition [COLUMNS column, ...] [LIMIT n] [AFTER 'cursor'] [ALLOW SCAN]
 ```
 
 The statement requires READ. Check HELLO for `block_value_lookup` before sending it. It returns a page of rows `[x, y(, z), values...]` for present blocks with coordinates in the signed 64-bit range. Values follow COLUMNS or table schema order. Options may appear in any order, once each.

@@ -22,6 +22,7 @@ A schema defines the names, types, defaults, and nullability of its columns.
 - <a name="checks"></a>[Checks](tables/checks.md)
 - [SHOW STATUS](tables/show-status.md)
 - <a name="feature-activation"></a>[Feature activation](tables/feature-activation.md)
+- [Statements on sharded tables](tables/range-statements.md)
 
 ## Statements
 

@@ -230,6 +230,9 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/range_map.cpp
     src/range_records.cpp
     src/range_change.cpp
+    src/range_route.cpp
+    src/shared_definition.cpp
+    src/table_catalog_definitions.cpp
     src/range_store.cpp
     src/table_part.cpp
     src/replication_peer_secret.cpp
@@ -954,6 +957,17 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_range_map_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_range_map_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME range_map COMMAND chunkdb_range_map_test)
+    add_executable(chunkdb_range_route_test tests/range_route_tests.cpp)
+    target_link_libraries(chunkdb_range_route_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_range_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME range_route COMMAND chunkdb_range_route_test)
+    set_tests_properties(range_route PROPERTIES TIMEOUT 300)
+
+    add_executable(chunkdb_sharded_definitions_test tests/sharded_definitions_tests.cpp)
+    target_link_libraries(chunkdb_sharded_definitions_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_sharded_definitions_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME sharded_definitions COMMAND chunkdb_sharded_definitions_test)
+    set_tests_properties(sharded_definitions PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_range_records_test tests/range_records_tests.cpp)
     target_link_libraries(chunkdb_range_records_test PRIVATE chunkdb_core)
@@ -1141,7 +1155,7 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_ranges_follower_crash chunkdb_replication_ranges_test --follower-crash)
     set_tests_properties(replication_ranges PROPERTIES TIMEOUT 300)
     # About 30 children on the leader. On the follower about 50, 30 of them with a group of three.
-    set_tests_properties(replication_ranges_crash replication_ranges_follower_crash PROPERTIES TIMEOUT 600)
+    set_tests_properties(replication_ranges_crash replication_ranges_follower_crash PROPERTIES TIMEOUT 900)
 
     add_executable(chunkdb_replication_failure_matrix_test tests/replication_failure_matrix_tests.cpp)
     target_link_libraries(chunkdb_replication_failure_matrix_test PRIVATE chunkdb_core)
@@ -1978,6 +1992,8 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_election_test
         chunkdb_replication_members_test
         chunkdb_range_map_test
+        chunkdb_range_route_test
+        chunkdb_sharded_definitions_test
         chunkdb_range_records_test
         chunkdb_range_change_test
         chunkdb_range_change_model_test
@@ -2166,6 +2182,8 @@ if(CHUNKDB_BUILD_TESTS)
         replication_election
         replication_members
         range_map
+        range_route
+        sharded_definitions
         range_records
         range_change
         range_change_model

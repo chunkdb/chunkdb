@@ -29,6 +29,9 @@ struct AreaSelection {
     std::optional<BlockBox> blocks{};
 };
 
+// Throws std::invalid_argument if a statement has other axes than its table.
+void RequireDimensions(std::uint8_t table, std::uint8_t statement);
+
 // AREA (`first` to `last`), AREA AROUND (`first` and `radius`, clipped to
 // `within`) in chunk coordinates, or with `blocks` BLOCKS (`first` to `last`)
 // in block coordinates. Throws std::invalid_argument for reversed corners, a negative

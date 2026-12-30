@@ -362,7 +362,9 @@ void Check(const ChangeTable& table) {
     CheckName(table.name, "table name is out of range");
     if (table.action != Action::kCreate && table.action != Action::kAlter && table.action != Action::kDrop)
         Refuse("unknown definition change");
-    if (table.manifest.empty() != (table.action == Action::kDrop)) Refuse("table manifest is out of range");
+    const bool part = ParsePartName(table.name).has_value();
+    if (table.manifest.empty() != (table.action == Action::kDrop || part)) Refuse("table manifest is out of range");
+    if (table.parent != StoreId{} && (!part || table.action != Action::kCreate)) Refuse("only a new part has a parent");
     if (table.action != Action::kAlter) {
         if (table.aspects != 0U || table.revision != 0U || table.schema_before != 0U || table.schema_after != 0U)
             Refuse("only an ALTER has aspects, a revision and schema versions");
@@ -477,7 +479,9 @@ std::vector<std::uint8_t> EncodeChangeEntry(const ChangeEntry& entry) {
             WriteLe64(out, table.schema_before);
             WriteLe64(out, table.schema_after);
             PutText(out, table.name);
-            PutBlock(out, table.manifest);
+            // A part has its definition in the range records.
+            if (table.parent != StoreId{}) PutBlock(out, std::span<const std::uint8_t>(table.parent));
+            else PutBlock(out, table.manifest);
         });
     for (const auto& name : entry.names)
         AddSection(out, ChangeSection::kName, [&] {
@@ -565,6 +569,12 @@ ChangeEntry DecodeChangeEntry(std::span<const std::uint8_t> payload) {
                 table.schema_after = body.U64();
                 table.name = body.Text();
                 table.manifest = TakeBlock(body);
+                if (ParsePartName(table.name) && !table.manifest.empty()) {
+                    if (table.manifest.size() != table.parent.size()) Damaged("invalid parent of a part");
+                    std::ranges::copy(table.manifest, table.parent.begin());
+                    if (table.parent == StoreId{}) Damaged("invalid parent of a part");
+                    table.manifest.clear();
+                }
                 break;
             }
             case ChangeSection::kName: {
@@ -733,6 +743,15 @@ std::optional<FeedSlotRecord> DecodeSlotRecord(const ChangeSlot& slot) {
 }
 
 namespace {
+// The ledger takes less than an entry can hold.
+void RequireLedgerRecord(const ChangeEntry& entry) {
+    try {
+        CheckMigrationRecord(RecordOf(entry.migration.value()));
+    } catch (const std::invalid_argument& error) {
+        Damaged(error.what());
+    }
+}
+
 // The parts that a migration can have together: a new table, columns, checks and
 // options of others, slots of tables that it does not create, and grants. Its
 // DROP stands alone, apart from the grants on that table.
@@ -756,38 +775,37 @@ void RequireApplicableMigration(const ChangeEntry& entry) {
             }))
             Damaged("this version applies no slot of a table that the same migration creates");
     }
-    // The ledger takes less than an entry can hold.
-    try {
-        CheckMigrationRecord(RecordOf(entry.migration.value()));
-    } catch (const std::invalid_argument& error) {
-        Damaged(error.what());
-    }
+    RequireLedgerRecord(entry);
 }
 
-// Parts that come or go with their ranges, and the rights on a table that goes.
+// Parts that come or go with their ranges, or parts and slots that change with the
+// definition of their table. The records say which of them, so a member compares both
+// before it stores the entry (FollowRanges).
 void RequireApplicableParts(const ChangeEntry& entry) {
     using Action = ChangeTable::Action;
-    if (!entry.names.empty() || !entry.slots.empty() || entry.features != 0U || entry.migration)
-        Damaged("this version changes ranges only with their parts and with users");
-    if (entry.users && RemovedTables(*entry.ranges).empty())
-        Damaged("this version changes users with ranges only for a table that goes");
+    if (!entry.names.empty() || entry.features != 0U)
+        Damaged("this version changes ranges only with their parts, with slots, with users and with a migration");
+    if (entry.migration) RequireLedgerRecord(entry);
+    if (entry.users && !entry.migration && RemovedTables(*entry.ranges).empty())
+        Damaged("this version changes users with ranges only for a table that goes or with a migration");
+    const auto altered = static_cast<std::size_t>(std::ranges::count(entry.tables, Action::kAlter, &ChangeTable::action));
+    if ((altered != 0U && altered != entry.tables.size()) || (altered != entry.tables.size() && !entry.slots.empty()))
+        Damaged("this version changes a definition only in parts that stay");
+    if ((altered != 0U || !entry.slots.empty()) && !ChangesTables(*entry.ranges))
+        Damaged("this version changes parts and their slots only with the definition of their table");
+    for (const auto& slot : entry.slots)
+        if (slot.action == ChangeSlot::Action::kOwner) Damaged("this version binds the owner of a slot only alone");
     for (const auto& table : entry.tables) {
-        const auto name = ParsePartName(table.name);
-        if (table.action == Action::kAlter || !name) Damaged("this version changes ranges only with new and dropped parts");
-        if (table.action == Action::kDrop) continue;
-        const auto image = ParseStoreManifest(table.manifest);
-        if (image.store_id != table.epoch || !image.part || image.part->range != name->second)
-            Damaged("the manifest of a new part belongs to another one");
+        if (!ParsePartName(table.name)) Damaged("this version changes ranges only with parts of sharded tables");
     }
 }
 
 // Without a range record no part comes or goes, or the directories would differ
 // from the records.
 void RequireNoParts(const ChangeEntry& entry) {
-    using Action = ChangeTable::Action;
     for (const auto& table : entry.tables)
-        if (table.action != Action::kAlter && ParsePartName(table.name))
-            Damaged("a part of a sharded table comes and goes only with its range");
+        if (ParsePartName(table.name))
+            Damaged("a part of a sharded table comes, goes and changes only with the range records");
     for (const auto& name : entry.names)
         if (ParsePartName(name.old_name) || ParsePartName(name.new_name))
             Damaged("a part of a sharded table keeps its name");

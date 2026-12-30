@@ -29,6 +29,9 @@ struct TableRuntimeStats {
     std::optional<std::uint64_t> feed_bytes{};
     std::optional<std::uint64_t> open_transactions{};
 };
+// Adds what another part of the same sharded table has. A value that one of them
+// lacks is unknown afterwards.
+void AddPart(TableRuntimeStats& table, const TableRuntimeStats& part);
 
 // Thread-safe runtime metrics with bounded label cardinality: every label
 // value comes from the fixed enums below or names a table. Rendered in the
