@@ -703,6 +703,30 @@ void TheAppliedRecordIsChecked() {
     assert(VerifyDataDirectory(fixture.root, clean).errors == 0U);
 }
 
+// Only the next installation needs the inventory. A member without it is refused
+// before that, by a start and by the verification.
+void ADamagedInventoryIsRefused() {
+    Fixture fixture;
+    fixture.Found();
+    const auto path = fixture.root / kReplicationInventoryName;
+    const auto intact = ReadTestFile(path);
+    auto damaged = intact;
+    damaged.back() ^= 1U;
+    for (const bool missing : {false, true}) {
+        if (missing) assert(std::filesystem::remove(path));
+        else AtomicWrite(path, damaged, true, true);
+        Reject([&] { TableCatalog member(Fixture::Member(fixture.root)); },
+            missing ? std::string_view(kReplicationInventoryName) : "inventory digest differs from the directory log");
+        std::ostringstream report;
+        assert(VerifyDataDirectory(fixture.root, report).errors != 0U);
+        assert(report.str().find("replication_log_invalid") != std::string::npos);
+        AtomicWrite(path, intact, true, true);
+    }
+    std::ostringstream report;
+    assert(VerifyDataDirectory(fixture.root, report).errors == 0U);
+    TableCatalog member(Fixture::Member(fixture.root));
+}
+
 std::filesystem::path StagedTrees(const std::filesystem::path& root) {
     return root / ".chunkdb.lock" / "replication.trees";
 }
@@ -1160,6 +1184,19 @@ void ADecisionIsVerified() {
     AtomicWrite(DataDirManifestPath(fixture.root), SerializeDataDirManifest(published), true, true);
     VerifyPendingDecision(fixture, published);
     (void)WriteDecision(fixture.root, published.replication_membership.value());
+    {
+        // The log is there already, so the next start needs the inventory that it names.
+        const auto inventory = fixture.root / kReplicationInventoryName;
+        const auto intact = ReadTestFile(inventory);
+        auto damaged = intact;
+        damaged.back() ^= 1U;
+        AtomicWrite(inventory, damaged, true, true);
+        std::ostringstream report;
+        assert(VerifyDataDirectory(fixture.root, report).errors != 0U);
+        assert(report.str().find("inventory digest differs from the directory log") != std::string::npos);
+        Reject([&] { SealReplicationGroup(fixture.root, {}, {}); }, "inventory digest differs from the directory log");
+        AtomicWrite(inventory, intact, true, true);
+    }
     std::filesystem::remove(fixture.root / kReplicationDirectoryLogName);
     std::filesystem::remove(fixture.root / kReplicationInventoryName);
     std::filesystem::remove_all(fixture.root / kReplicationSegmentsName);
@@ -1248,6 +1285,7 @@ int main(int argc, char** argv) {
     LogSyncErrorFencesInstance();
     LogPrefixReconciliation();
     TheAppliedRecordIsChecked();
+    ADamagedInventoryIsRefused();
     StagedTreeResumes();
     StagedTreeReusesFiles();
     CreationSettlesTheCatalog();

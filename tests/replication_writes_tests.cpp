@@ -1792,6 +1792,47 @@ void AnOvertakenCopyChangesNothing() {
     Expect(member.Run("GET BLOCK 0 0 FROM t"), Row(1U));
 }
 
+// The switch needs the inventory of C. A damaged one ends the installation while the
+// tables are still open, before the transfer or right after it.
+void ADamagedInventoryLetsNoDirectoryIn() {
+    for (const bool during : {false, true}) {
+        Cluster group;
+        group.options.retain_bytes = 1U;
+        group.Open(0U);
+        group.Elect(0U, 1U);
+        Session s(group.catalogs[0]);
+        (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 35"));
+        group.CatchUp(0U, 1U);
+        group.Writes(0U).MakeAppliedDurable();
+        for (unsigned int i = 0U; i < 3U && !group[2].WantedDirectory(); ++i) (void)group.Deliver(0U, 2U);
+        const auto path = group.Path(2U) / kReplicationInventoryName;
+        const auto intact = LoadFile(path);
+        const auto damage = [&] {
+            auto damaged = intact;
+            damaged.back() ^= 1U;
+            AtomicWrite(path, damaged, true, true);
+        };
+        if (!during) damage();
+        bool transferred = false;
+        std::string refusal;
+        try {
+            TakeDirectory(group, 0U, [&] {
+                transferred = true;
+                damage();
+            });
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        ExpectPart(refusal, "inventory digest differs from the directory log");
+        assert(transferred == during && !group.Group(2U).RecoveryRequired());
+        assert(!std::filesystem::exists(group.Path(2U) / kReplicationInstallName));
+        assert(group[2].Status().enabled && group[2].WantedDirectory());
+        Session member(group.catalogs[2]);
+        Expect(member.Run("GET BLOCK 0 0 FROM t"), Row(1U));
+        AtomicWrite(path, intact, true, true);
+    }
+}
+
 // C becomes the leader while it stages a directory it no longer needs. Its
 // write is in flight then, so nothing of its leadership may start over.
 void AnInstallLeavesANewLeaderAlone() {
@@ -2095,6 +2136,33 @@ void InstallCrashBoundaries(const std::string& executable) {
             assert(VerifyDataDirectory(damaged, findings).errors != 0U);
             ExpectPart(findings.str(), "transaction_group_invalid");
         }
+        if (point.ends_with("PARK_ONCE")) {
+            // Between the two moves the old tables are parked. No start goes on
+            // with damaged evidence, and none touches them.
+            const auto stage = root / ".chunkdb.lock" / "replication.stage";
+            const auto parked = ReadTableNamespace(stage / "prior");
+            for (const auto& [path, detail] : {
+                    std::pair{root / kReplicationInstallName, std::string_view("install guard checksum")},
+                    std::pair{stage / kReplicationAppliedName, std::string_view("guarded successor")}}) {
+                const auto intact = LoadFile(path);
+                auto damaged = intact;
+                damaged.back() ^= 1U;
+                AtomicWrite(path, damaged, true, true);
+                std::ostringstream findings;
+                assert(VerifyDataDirectory(root, findings).errors != 0U);
+                ExpectPart(findings.str(), "replication_install_invalid");
+                ExpectPart(findings.str(), detail);
+                std::string refusal;
+                try {
+                    const TableCatalog refused(SingleConfig(root));
+                } catch (const std::exception& error) {
+                    refusal = error.what();
+                }
+                ExpectPart(refusal, detail);
+                assert(!std::filesystem::exists(root / "tables") && ReadTableNamespace(stage / "prior") == parked);
+                AtomicWrite(path, intact, true, true);
+            }
+        }
         const auto member = std::make_shared<TableCatalog>(SingleConfig(root));
         const auto status = member->replication_group()->election->Status();
         assert(before ? status.committed.index == held : status.committed == cut);
@@ -2289,6 +2357,7 @@ int main(int argc, char** argv) {
     HeartbeatsPassAWaitingInstall();
     AMemberBehindTheLogTakesTheDirectory();
     AnOvertakenCopyChangesNothing();
+    ADamagedInventoryLetsNoDirectoryIn();
     AnInstallLeavesANewLeaderAlone();
     ARecoveredDropLetsADirectoryIn();
     TheAppliedPositionGetsTheLogFile();

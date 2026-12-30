@@ -1422,7 +1422,11 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             if (!log) {
                 Report(counters, false, "replication_inventory_pending", replication_inventory_path,
                     "the next start of the server finishes the publication of its replication log");
-            } else if (manifest->replication_membership) {
+            } else {
+                // The next start reads it too, also to finish a creation.
+                (void)chunkdb::ReplicationGenesis::ReadTables(replication_inventory_path, log->inventory_digest());
+            }
+            if (log && manifest->replication_membership) {
                 // The tables change with every write, so nothing compares them with
                 // the genesis. Reading the log checked every batch of it.
                 const auto users = chunkdb::CheckReplicatedHistory(*manifest->replication_membership, *log);
