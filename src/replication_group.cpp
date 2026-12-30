@@ -94,8 +94,9 @@ void CheckMembership(const ReplicationMembership& membership) {
     own.name = membership.local_member;
     own.endpoint = membership.endpoint;
     (void)EncodeMemberRecord(own);  // checks them
-    if (membership.joined ? membership.admitted < 2U : membership.admitted != 0U || !membership.admitted_by.empty())
-        Bad("a joined member has the index of its admission, and a founder has none");
+    if (membership.joined ? membership.admitted < 2U || membership.admitted_by.empty()
+                          : membership.admitted != 0U || !membership.admitted_by.empty())
+        Bad("a joined member has the index of its admission and the endpoint that gave it, and a founder has none");
     if (membership.joined) (void)EndpointKey(membership.admitted_by);  // checks it
     if (membership.founders.empty()) return;
     if (membership.joined) Bad("a joined member has no bootstrap roster");
