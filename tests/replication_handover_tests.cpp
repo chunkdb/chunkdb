@@ -280,7 +280,8 @@ void AcknowledgedPositionsGoAlong() {
         return slots.front().position.revision;
     };
     assert(acked("a") < written);
-    Expect(group.Run(kTransfer + " TO 'c'"), Leads("c", Term(group, "a") + 1U));
+    const auto term = Term(group, "a");
+    Expect(group.Run(kTransfer + " TO 'c'"), Leads("c", term + 1U));
     AwaitLeader(group, "c");
     group.Pass(2 * kBeat);
     for (const auto* const label : {"a", "b", "c"}) assert(acked(label) == written);
