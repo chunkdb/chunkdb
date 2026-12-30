@@ -618,6 +618,8 @@ struct ArchiveRestorePoint {
     // Restore the part of a commit whose other tables are left out.
     bool allow_split = false;
     ArchiveTxnReport* report = nullptr;
+    // Receives the origin of a full restore before it is published.
+    std::optional<ReplicationOrigin>* origin = nullptr;
 };
 
 struct ArchiveRestorePlan {
@@ -721,8 +723,7 @@ void RequireWholeTransactions(const std::set<std::uint64_t>& split, bool allow_s
 
 ArchiveRestorePlan ReadArchivePlan(const std::filesystem::path& archive, const StoreId& directory,
     const ArchiveRestorePoint& point, const BackupRecord& backup, const std::filesystem::path& backup_root) {
-    if (!backup.archive_anchor) throw std::runtime_error("backup has no WAL archive chain anchor");
-    const auto& anchor = *backup.archive_anchor;
+    const auto& anchor = backup.archive_anchor.value();
     ArchiveRestorePlan plan;
     const auto root = archive / WalArchiveDirectoryDirName(directory);
     std::map<StoreId, std::uint64_t> first_named;
@@ -1839,7 +1840,8 @@ void RequireNoInterruptedRestore(const std::filesystem::path& parent) {
             throw std::runtime_error("an interrupted restore temporary copy remains: " + entry.path().string());
 }
 
-void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& destination, BackupTestHook* hook);
+void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& destination,
+    const ArchiveRestorePoint& point);
 
 // A stream restore passes whether the destination existed before it unpacked
 // its input. Otherwise the check here is the first look at the destination.
@@ -1849,7 +1851,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
     const bool guarded_restore = revision_restore || point.until_ms.has_value();
     if (std::filesystem::is_regular_file(source)) {
         if (!archive.empty()) throw std::invalid_argument("archive restore requires a directory backup from BACKUP TO");
-        RestoreBackupStream(source, destination, point.hook);
+        RestoreBackupStream(source, destination, point);
         return {};
     }
     bool was_empty = false;
@@ -1862,6 +1864,10 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
 #endif
     const auto target = CanonicalBackupPath(destination);
     const auto source_record = ReadBackupRecord(backup);
+    // Before the destination is claimed, because no other archive can help.
+    if (!archive.empty() && !source_record.archive_anchor)
+        throw std::runtime_error("backup has no WAL archive chain anchor: it was taken before the first seal, or on a "
+            "member of a replication group, which never archives");
     RevisionRestoreDestination revision_destination;
     if (guarded_restore) {
         RequireDisjointBackupPaths(archive, target);
@@ -1993,6 +1999,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
         else directory_manifest.data_dir_id = NewStoreId();
         directory_manifest.features.incompat |= archived_directory_features;
         if (directory_manifest.data_dir_id == old_directory_id) throw std::runtime_error("restore generated an existing data-directory id");
+        if (point.origin) *point.origin = DataDirReplicationOrigin(directory_manifest);
         AtomicWrite(DataDirManifestPath(temporary), SerializeDataDirManifest(directory_manifest), true, true);
         if (std::filesystem::exists(temporary / kMigrationsFileName))
             AtomicWrite(temporary / kMigrationsFileName, EncodeMigrationRecords(directory_manifest.data_dir_id, migrations), true, true);
@@ -2101,7 +2108,7 @@ BackupRestoreResult RestoreBackupImpl(const std::filesystem::path& source, const
 
 // Checks the target and reclaims the inputs earlier runs abandoned.
 void RestoreBackupStream(const std::filesystem::path& stream, const std::filesystem::path& destination,
-    BackupTestHook* hook) {
+    const ArchiveRestorePoint& point) {
     const auto source = CanonicalBackupPath(stream);
     RequirePlainPath(source);
     RequireDisjointBackupPaths(source, destination);
@@ -2134,12 +2141,13 @@ void RestoreBackupStream(const std::filesystem::path& stream, const std::filesys
         throw std::runtime_error("backup stream temporary copy is already owned");
     SyncDirectoryPath(parent);
     ExtractBackupStream(source, unpacked);
-    (void)RestoreBackupImpl(unpacked, target, {}, {.hook = hook}, was_empty);
+    (void)RestoreBackupImpl(unpacked, target, {}, point, was_empty);
 }
 } // namespace
 
-void RestoreBackup(const std::filesystem::path& source, const std::filesystem::path& destination, BackupTestHook* hook) {
-    (void)RestoreBackupImpl(source, destination, {}, {.hook = hook});
+void RestoreBackup(const std::filesystem::path& source, const std::filesystem::path& destination, BackupTestHook* hook,
+    std::optional<ReplicationOrigin>* origin) {
+    (void)RestoreBackupImpl(source, destination, {}, {.hook = hook, .origin = origin});
 }
 
 std::vector<std::string> RestoreArchiveSeal(const std::filesystem::path& backup, const std::filesystem::path& target,

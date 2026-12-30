@@ -4,7 +4,7 @@ Managed members serve reads from a durable directory cut. With elections they ch
 
 ## Create a group
 
-One command turns a data directory into a group with this server as its only member. The directory can be new, in use on a standalone server, or restored from a [backup](backup-and-restore.md#back-up-a-replication-group). Stop a standalone server and its read-only servers first, and take a backup, because there is no way back except a backup and its restore.
+One command turns a data directory into a group with this server as its only member. The directory can be new, in use on a standalone server, or restored from a [backup](../../backup/replication-group.md). Stop a standalone server and its read-only servers first, and take a backup, because there is no way back except a backup and its restore.
 
 ```sh
 (umask 077 && openssl rand -base64 32 > ./peer-secret)

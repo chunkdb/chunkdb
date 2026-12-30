@@ -11,6 +11,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -39,7 +40,8 @@ constexpr const char* kUsage =
     "  as a new table named <name> (default <table>); the server must be stopped.\n"
     "  --area restores only the chunks in that range; --allow-split restores an area that splits commits\n"
     "  which also changed chunks outside it, or a table whose transactions also changed other backed-up tables.\n"
-    "  With --archive, --allow-split restores tables whose transactions also changed tables that the restore leaves out.\n";
+    "  With --archive, --allow-split restores tables whose transactions also changed tables that the restore leaves out.\n"
+    "  For a backup of a replication group, restore prints the group and the last log entry that the backup holds.\n";
 
 std::optional<std::int64_t> Coordinate(const std::string& text) {
     std::int64_t value = 0;
@@ -131,6 +133,21 @@ void PrintSplitTransactions(const Transactions& transactions) {
     std::cout << "\n";
 }
 
+// The restore itself refuses a backup without a manifest.
+std::optional<chunkdb::ReplicationOrigin> OriginOf(const std::filesystem::path& backup) {
+    if (!std::filesystem::is_directory(backup)) return std::nullopt;
+    const auto manifest = chunkdb::ReadDataDirManifest(backup);
+    if (!manifest) return std::nullopt;
+    return chunkdb::DataDirReplicationOrigin(*manifest);
+}
+
+// One stable line, so that a script can compare the backups of several members.
+void PrintOrigin(const std::optional<chunkdb::ReplicationOrigin>& origin) {
+    if (!origin) return;
+    std::cout << "replication origin: group=" << chunkdb::StoreIdHex(origin->group) << " term=" << origin->position.term
+              << " index=" << origin->position.index << "\n";
+}
+
 int RestoreTable(const Arguments& arguments) {
     const auto backup = std::filesystem::canonical(arguments.positional[0]);
     const auto data_dir = std::filesystem::weakly_canonical(std::filesystem::absolute(arguments.positional[1]));
@@ -146,6 +163,8 @@ int RestoreTable(const Arguments& arguments) {
     request.name = arguments.name;
     request.area = arguments.area;
     request.allow_split = arguments.allow_split;
+    // Read first, so that nothing can fail once the table is there.
+    const auto origin = OriginOf(backup);
     const auto result = chunkdb::RestoreTableOffline(data_dir, request);
     std::cout << "restored table " << arguments.table << " as " << result.name << ": epoch "
               << chunkdb::StoreIdHex(result.epoch) << ", parent epoch " << chunkdb::StoreIdHex(result.parent_epoch)
@@ -158,6 +177,7 @@ int RestoreTable(const Arguments& arguments) {
         std::cout << "\n";
     }
     PrintSplitTransactions(result.split_transactions);
+    PrintOrigin(origin);
     return 0;
 }
 
@@ -205,7 +225,9 @@ int main(int argc, char** argv) {
                      arguments.archive, *arguments.captured_ms, arguments.allow_split, &report))
                 std::cerr << "chunkdb_restore: " << diagnosis << '\n';
         } else {
-            chunkdb::RestoreBackup(arguments.positional[0], arguments.positional[1]);
+            std::optional<chunkdb::ReplicationOrigin> origin;
+            chunkdb::RestoreBackup(arguments.positional[0], arguments.positional[1], nullptr, &origin);
+            PrintOrigin(origin);
         }
         PrintArchiveTransactions(report);
     } catch (const chunkdb::BackupPublicationUnknownError& error) {

@@ -29,6 +29,7 @@ struct StatementLogInfo;
 struct ChunkFileContext;
 struct WalFrameBoundary;
 struct ArchiveTxnReport;
+struct ReplicationOrigin;
 
 // Copies a checked WAL prefix with the shared durability flags removed.
 void CopyNativeWal(SharedFileHandle& input, std::uint64_t size, const ChunkFileContext& source,
@@ -287,7 +288,10 @@ enum class BackupGuardSyncFailure { kReinstate, kPreserve };
 void CompleteBackupGuard(const std::filesystem::path& root, std::string_view guard, std::string_view phase,
     BackupGuardSyncFailure failure_policy = BackupGuardSyncFailure::kReinstate, BackupTestHook* hook = nullptr);
 // A directory is a BACKUP TO result; a regular file is a BACKUP STREAM container.
-void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::path& target, BackupTestHook* hook = nullptr);
+// `origin`, when set, receives the replication group that the restored
+// directory was copied from, if any.
+void RestoreBackup(const std::filesystem::path& backup, const std::filesystem::path& target, BackupTestHook* hook = nullptr,
+    std::optional<ReplicationOrigin>* origin = nullptr);
 // Extract into an empty private directory owned by the offline restore.
 void ExtractBackupStream(const std::filesystem::path& stream, const std::filesystem::path& unpacked);
 // The source is a private, validated copy with exactly this inventory.
