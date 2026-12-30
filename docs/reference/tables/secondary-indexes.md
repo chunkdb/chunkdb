@@ -21,6 +21,8 @@ Writer startup [rebuilds missing or damaged indexes](../../durability/secondary-
 IF NOT EXISTS succeeds when the index name exists, and IF EXISTS succeeds when the index name is absent. An unguarded conflict or missing name returns INVALID_ARGUMENT with `reason=index_exists` or `reason=index_not_found`.
 One build runs per server and one CREATE INDEX request can wait for it. Further requests receive BUSY with `reason=index_build_capacity`.
 
+In a [replication group](../server/replication-group.md#take-writes-with-a-quorum) with synchronous writes both statements run on the leader. CREATE INDEX returns OK when every member that follows the leader has built the index. If one of them cannot, the reply is INVALID_ARGUMENT with `reason=index_build_failed` and the `member`, and no member has the index. Until CREATE INDEX returns, other changes of the table receive `reason=index_build_in_progress`. The feature `secondary_indexes` must be enabled before the group is created.
+
 DESCRIBE adds an `indexes` array when the table has indexes.
 Each entry has `name`, `column`, `prefix` (an integer for a prefix index and null for a fixed-width index), and `state` (`building` or `ready`). A building entry includes its chunk counters.
 Publication and removal of a ready index change the committed array in [WATCH CATALOG](../feed/watch-catalog.md#watch-catalog), which emits a table `alter`.

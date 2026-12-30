@@ -244,7 +244,7 @@ void CommitNeedsAQuorum() {
     SessionState fresh;
     ExpectPart(leader.engine->Execute(fresh, "HELLO 3\r\n"), "sync_replication");
     ExpectPart(follower.Run("SET BLOCK 0 0 IN t n = 5"), "reason=not_leader leader_id=a leader_endpoint=chunks://a.example:4242/");
-    ExpectPart(leader.Run("CREATE INDEX i ON t (n)"), "reason=replication_fenced");
+    ExpectPart(leader.Run("CREATE SLOT 's' ON t"), "reason=replication_fenced");
     Expect(follower.Run("GET BLOCK 0 0 FROM t"), Row(1U));
 
     auto reply = std::async(std::launch::async, [&] { return leader.Run("SET BLOCK 0 0 IN t n = 5"); });

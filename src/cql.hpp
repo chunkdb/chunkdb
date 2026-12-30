@@ -484,6 +484,14 @@ struct ReplicationJoin {
     // Without it the member wants a vote once it has caught up.
     bool learner = false;
 };
+// The leader offers an index that this member shall build before the log has it,
+// and asks how far it is.
+struct ReplicationPrepare {
+    std::string instance{};
+    std::uint64_t term = 0;
+    // A change entry that alters the indexes of one table.
+    Parameter change{};
+};
 // A part of the leader's directory: its snapshot, or a piece of a table tree.
 struct ReplicationFetch {
     // The snapshot of this term, at this index or above.
@@ -668,6 +676,7 @@ using Statement = std::variant<
     ReplicationHello,
     ReplicationProbe,
     ReplicationJoin,
+    ReplicationPrepare,
     ReplicationFetch,
     ShowConnections,
     Cancel,

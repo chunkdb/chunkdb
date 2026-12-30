@@ -160,6 +160,18 @@ struct ElectionRead {
     std::string_view refusal{};
 };
 
+// Whom a leader waits for before it decides what the members have to prepare.
+struct ElectionFollowers {
+    // Of this leader, 0 if this member does not lead.
+    std::uint64_t term = 0;
+    MemberIdentity leader{};
+    // The latest configuration.
+    std::shared_ptr<const GroupMembers> members{};
+    // The members besides the leader, with or without a vote, that are
+    // connected and close to its log. Whoever leaves this list is not waited for.
+    std::vector<MemberIdentity> following{};
+};
+
 // What the group answers to a server that asks to join.
 struct ElectionJoin {
     enum class State {
@@ -251,6 +263,13 @@ class ReplicationElection {
     // until its upgrade, and the next failure then stops the writes. The caller
     // knows its own version.
     [[nodiscard]] bool EveryVoterKnows(const MemberVersions& needed) const;
+    [[nodiscard]] ElectionFollowers Followers() const;
+    // Whether `leader`, in this run of its server, leads this member in `term`.
+    [[nodiscard]] bool FollowsLeader(const MemberIdentity& leader, std::string_view instance_id,
+        std::uint64_t term) const;
+    // While this member scans a table for a change from the log, it lets others
+    // campaign first: as a leader it could take no write before the scan ends.
+    void DelayCampaign(bool delay);
     [[nodiscard]] std::optional<ElectionRequest> Request(const MemberIdentity& peer);
     [[nodiscard]] ElectionReply Receive(const MemberIdentity& peer, std::string_view instance_id,
         const ElectionRequest& request);

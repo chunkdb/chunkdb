@@ -79,7 +79,7 @@ A member with the role `joining` answers its users in the same way until its fir
 
 ## Synchronous writes
 
-A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` need the leader and a session that logged in during its term.
+A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE INDEX` and `DROP INDEX` need the leader and a session that logged in during its term.
 
 These are the complete replies of a member that is not the leader, of a leader without a quorum, of a leader to a session from an earlier term, and of a write that waited longer than `--replication-quorum-timeout-ms`.
 
@@ -103,9 +103,11 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
 | `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
-| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on the table of `COMPACT TOMBSTONES`, `ALTER TABLE` or `DROP TABLE`. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on the table of `COMPACT TOMBSTONES`, `ALTER TABLE`, `DROP TABLE` or an index statement. |
+| `INVALID_ARGUMENT reason=index_build_in_progress` | Not applied. The leader builds an index of the table. Wait for `CREATE INDEX`, or end it with `DROP INDEX`. |
+| `INVALID_ARGUMENT reason=index_build_failed` with `member` | Not applied. This member could not build the index, so no member has it. The server logs have the cause. |
 | `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit, or the records of the users that one statement changes, exceed 20 MiB. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every rename, swap, index, slot, migration and feature statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every rename, swap, slot, migration and feature statement, or this member failed and needs a restart. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed` | The next leader decides. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` | The local log failed after the entry was staged. This member stops. |
@@ -113,6 +115,8 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 A write with an [ID](request-ids.md) can be repeated on the serving leader after any of these. The leader answers the retained result, or performs the write if its entry was replaced. A repeat on the same leader waits for the pending entry.
 
 `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` run on the leader and get the same errors. After an unknown outcome look at `SHOW USERS` on the current leader, or repeat the statement there. A repeated `GRANT`, `REVOKE`, `ALTER USER`, `CREATE USER IF NOT EXISTS` or `DROP USER IF EXISTS` is harmless.
+
+`CREATE INDEX` answers when the log has the index. If the leadership ends during the builds, the reply is `not_leader`. After an unknown outcome look at `DESCRIBE` on the current leader, or repeat the statement there with `IF NOT EXISTS`. For `DROP INDEX` use `IF EXISTS`.
 
 ## Peer sessions
 
@@ -190,6 +194,24 @@ A receiver in that mode, or one whose applied catalog differs from the record, r
 A member with synchronous writes sends up to 1 MiB of entries at once or a single larger one, and any other member one election record. The receiver syncs what it takes before it reports a match. When its tables are far behind, it takes only the first entries of a batch, or none, and the match names the last one that it holds. Send the rest at the next heartbeat. A member with the role `joining` takes no entry, grants no vote and reports index 0. From the first statement whose commit index reaches its own admission it fetches the directory of the leader. The leader sends it heartbeats without entries meanwhile. A member refuses a [write or maintenance entry](../storage-format/replication-log.md) unless it has the same mode, which the peer HELLO reports as boolean `sync_writes`. A leader can send heartbeats on a second connection while a large append is on its way. They name a position that the peer already confirmed.
 
 Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. The reply to an append also has unsigned `applied`, the index of the last entry that the tables of the receiver have. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. If the named position lies below the receiver's own compacted base, the refusal reports its committed index with the prefix digest there. A member with synchronous writes does so for every position that it does not hold. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
+
+## Index offers
+
+```sql
+REPLICATION PREPARE 'instance' <term> $1
+```
+
+A leader with synchronous writes sends this statement on its second connection at each heartbeat while it [builds an index](../design/INDEXES.md#replication-groups). The parameter is a [change entry](../storage-format/replication-log.md#definition-entries) with one ALTER of indexes alone, which the log does not have. Its last index definition is the offered one. Its revision is the first one that the leader's table had not given when the leader began to capture writes. The same bytes ask again about the same build. Other bytes are a new offer, also for the same definition.
+
+The receiver begins the build and answers at once with a map.
+
+| Field | Contents |
+|---|---|
+| `state` | `building`, also while the receiver waits for its table, `ready`, or `failed` |
+| `done`, `total` | Chunks that the scan has read, and an estimate of all. `total` is 0 before the scan. |
+| `reason` | The cause of a failure, otherwise empty |
+
+Do not wait for a member that refuses with `INVALID_ARGUMENT reason=stale_term`, because it does not follow the sender in that term, or with `reason=replication_fenced`, because it needs a restart. The receiver drops the build if the statement does not come again within ten seconds.
 
 ## Fetch a snapshot
 

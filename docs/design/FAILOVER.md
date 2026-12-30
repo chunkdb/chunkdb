@@ -8,8 +8,8 @@ The server replicates tables asynchronously, promotes a follower table by hand, 
 | `PROMOTE TABLE` | Works on standalone servers |
 | [Managed groups](../reference/server/replication-group.md): creation, joining, bootstrap, directory log, directory transfer, elections, membership | Works |
 | [Application writes with a quorum](#synchronous-writes) | Works in a group from `--replication-create`, and with `--replication-sync-writes on` in a bootstrapped one. Without either every member refuses them. |
-| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, users and grants in such a group | Works |
-| Renames, indexes, slots, migrations and features in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
+| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, users and grants in such a group | Works |
+| Renames, slots, migrations and features in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
 
 ## Manual promotion
 
@@ -123,4 +123,4 @@ A client can act on [the exact replies](../protocol/replication-group.md#synchro
 
 ## Changes that a group refuses
 
-A group with synchronous writes answers renames, `SWAP TABLES`, index, slot and migration statements, `ENABLE FEATURE` and `RESTORE TABLE` with `replication_fenced`. A rename moves a table and its grants, so it needs an entry that has both. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).
+A group with synchronous writes answers renames, `SWAP TABLES`, slot and migration statements, `ENABLE FEATURE` and `RESTORE TABLE` with `replication_fenced`. A rename moves a table and its grants, so it needs an entry that has both. A slot has a cursor and an archive on one server only, so it is no decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).

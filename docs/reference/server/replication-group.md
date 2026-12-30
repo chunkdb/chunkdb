@@ -149,7 +149,7 @@ Keep the data directory intact, including `chunkdb.replication.install`, `.chunk
 
 ## Take writes with a quorum
 
-Create the indexes before bootstrapping the group, and drop feed slots. Later changes to them are refused, and so are renames. Users and grants can change once the group takes writes. Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
+Drop feed slots before bootstrapping the group, and enable `secondary_indexes` if you want indexes later. A running group refuses changes of slots and features, and it refuses renames. Indexes, users and grants can change once the group takes writes. Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
 
 ```sh
 chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-secret-file ./peer-secret --replication-sync-writes on
@@ -157,7 +157,7 @@ chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-c
 
 The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. The way back to standalone tables is a [backup of a member](backup-and-restore.md#back-up-a-replication-group) and its restore. Take a backup of the seed first, and keep enough members to lose one. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
 
-Send writes, including area writes and `SET CHUNKS`, to the leader, and `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE` and [user statements](../users/user-statements.md) too. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
+Send writes, including area writes and `SET CHUNKS`, to the leader, and `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, [index statements](../tables/secondary-indexes.md) and [user statements](../users/user-statements.md) too. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
 
 Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. Use an odd number of voters: a group of three keeps taking writes with one member away.
 
@@ -166,6 +166,8 @@ A member that missed more entries than [`--replication-log-retain-bytes`](../../
 `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` reach every member through the log, and open sessions notice them there as on a standalone server. Until a member has applied the change, a revoked right still works on it and a new password can fail. To be sure that a right is gone everywhere, compare `applied_index` of the members with `commit_index` of the leader. A member that takes a copy of the directory ends the sessions of a user whose password is new in it.
 
 Do not replace `chunkdb.users` in the directory of a member. The log says which users the directory has, and a member with other users does not start.
+
+`CREATE INDEX` builds the index on all members that follow the leader and answers when all of them are ready. A slow member makes the statement slower, and `CANCEL` or a statement timeout ends it. Writes and changes of other tables go on. Other changes of the same table are refused with `index_build_in_progress` until then. If one member cannot build the index, no member gets it, and the reply names that member. Read the cause in its log. A member that was away scans the table when it comes back, and it applies no later write until the scan ends.
 
 `COMPACT TOMBSTONES` and changes of a table close that table on every member, one after another. Other tables go on. A second statement of this kind, or a change of users, waits for the first one up to `--replication-quorum-timeout-ms` and then gets `no_quorum`.
 

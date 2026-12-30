@@ -210,6 +210,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/table_indexes.cpp
     src/table_stats.cpp
     src/replication_directory_log.cpp
+    src/replication_indexes.cpp
     src/replication_log_segments.cpp
     src/replication_write_entry.cpp
     src/replication_writes.cpp
@@ -986,6 +987,14 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_users_crash chunkdb_replication_users_test --crash)
     set_tests_properties(replication_users replication_users_crash PROPERTIES TIMEOUT 300)
 
+    add_executable(chunkdb_replication_indexes_test tests/replication_indexes_tests.cpp)
+    target_link_libraries(chunkdb_replication_indexes_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_indexes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_indexes COMMAND chunkdb_replication_indexes_test)
+    chunkdb_add_crash_test(replication_indexes_crash chunkdb_replication_indexes_test --crash)
+    set_tests_properties(replication_indexes PROPERTIES TIMEOUT 300)
+    set_tests_properties(replication_indexes_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -1753,6 +1762,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_backup_test
         chunkdb_replication_copy_test
         chunkdb_replication_users_test
+        chunkdb_replication_indexes_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -1921,6 +1931,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_backup
         replication_copy
         replication_users
+        replication_indexes
         migrations_engine
         feed_slot_records
         feed_archive_reader

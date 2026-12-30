@@ -551,8 +551,7 @@ void OtherStatementsAreRefused() {
     Session leader(group.catalogs[0]);
     Session follower(group.catalogs[1]);
     const auto last = group[0].Status().last;
-    for (const char* const line : {"ALTER TABLE t RENAME TO u", "SWAP TABLES t, other", "CREATE INDEX i ON t (n)",
-             "DROP INDEX i ON t", "CREATE SLOT 's' ON t", "DROP SLOT 's' ON t", "MIGRATE 'm' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4",
+    for (const char* const line : {"ALTER TABLE t RENAME TO u", "SWAP TABLES t, other", "CREATE SLOT 's' ON t", "DROP SLOT 's' ON t", "MIGRATE 'm' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4",
              "ENABLE FEATURE 'feed_slots'"}) {
         ExpectPart(leader.Run(line), "INVALID_ARGUMENT reason=replication_fenced");
         ExpectPart(follower.Run(line), "INVALID_ARGUMENT reason=not_leader leader_id=a");

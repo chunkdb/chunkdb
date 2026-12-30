@@ -38,6 +38,7 @@
 #include "replication_group.hpp"
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
+#include "replication_indexes.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "catalog_revision.hpp"
@@ -1898,8 +1899,10 @@ void TableCatalog::ChangeDirectory(CatalogChange kind, std::uint64_t session_ter
     writes.RequireLeader(session_term);
     // Every kind that no log entry carries yet is refused here and nowhere
     // else.
-    if (kind != CatalogChange::kTable && kind != CatalogChange::kUsers)
+    if (kind != CatalogChange::kTable && kind != CatalogChange::kUsers && kind != CatalogChange::kIndex)
         throw TableArgumentError("replication_fenced", "this statement has no replicated form yet");
+    // A build for an earlier leader has a name that no definition has.
+    if (kind == CatalogChange::kIndex) writes.Indexes().EndPreparations();
     writes.ChangeDefinition(session_term, change);
 }
 
@@ -3102,7 +3105,8 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     if (table == nullptr) table = Require(name);
     std::lock_guard ddl(table->ddl_mutex_);
     if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
-    StopIndexBuild(*table);
+    // Nobody can want an index of a table that goes away.
+    if (managed_writes_ && table->index_build_) table->index_build_->stop.request_stop();
     const TableOptions options = table->Info().options;
     auto store = table->BeginExclusive();
     if (!store) {
@@ -3315,13 +3319,19 @@ void RemoveUnpublishedIndex(const std::string& table, const std::filesystem::pat
 }  // namespace
 
 void TableCatalog::CreateIndex(std::string_view table_name, std::string name, std::string_view column, bool if_not_exists,
-    const std::function<void(bool)>& refresh, std::uint32_t prefix) {
-    if (const auto index = PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix))
-        PublishIndex(index, refresh);
+    const std::function<void(bool)>& refresh, std::uint32_t prefix, std::uint64_t leader_term) {
+    const auto prepare = [&](const IndexCaptured& captured) {
+        return PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix, captured);
+    };
+    if (managed_writes_ && leader_term != 0U) {
+        replication_group_->writes->CreateIndex(leader_term, prepare, refresh);
+        return;
+    }
+    if (const auto index = prepare({})) PublishIndex(index, refresh);
 }
 
 PreparedIndex TableCatalog::PrepareIndex(std::string_view table_name, std::string name, std::string_view column,
-    bool if_not_exists, const std::function<void(bool)>& refresh, std::uint32_t prefix) {
+    bool if_not_exists, const std::function<void(bool)>& refresh, std::uint32_t prefix, const IndexCaptured& captured) {
     RequireWritable("CREATE INDEX");
     if (config_.allow_multiple_processes) throw std::invalid_argument("secondary indexes require a single writer");
     if (!IsValidIndexName(name)) throw std::invalid_argument("invalid secondary index name");
@@ -3366,10 +3376,11 @@ PreparedIndex TableCatalog::PrepareIndex(std::string_view table_name, std::strin
     }
     if (id > kMaxTableIndexes) throw std::invalid_argument("no unoccupied index directory is available");
     definition.id = id;
-    return BuildIndex(table, std::move(definition), metadata, ddl);
+    return BuildIndex(table, std::move(definition), metadata, ddl, {}, captured);
 }
 
-PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition) {
+PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
+    const IndexCaptured& captured) {
     RequireWritable("CREATE INDEX");
     auto metadata = LockFeatureMetadataShared();
     std::unique_lock ddl(table->ddl_mutex_);
@@ -3384,11 +3395,12 @@ PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, co
     RequireFeature(directory->features, *FindFeature("secondary_indexes"));
     if (!TableIndexSlotAvailable(table->dir_, table->store_id_, definition.id))
         throw std::invalid_argument("the index directory is occupied");
-    return BuildIndex(table, definition, metadata, ddl);
+    return BuildIndex(table, definition, metadata, ddl, {}, captured);
 }
 
 PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, TableIndexDefinition definition,
-    std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl, std::stop_token stop) {
+    std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl, std::stop_token stop,
+    const IndexCaptured& captured) {
     const auto id = definition.id;
     const auto build = std::make_shared<TableIndexBuild>();
     build->definition = std::move(definition);
@@ -3401,6 +3413,18 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
     auto& store = pin.store();
     const auto manifest = ReadStoreManifest(table->dir_);
     if (!manifest) throw std::runtime_error("table manifest disappeared");
+    ChangeTable change;
+    if (captured) {
+        auto altered = *manifest;
+        altered.indexes.push_back(build->definition);
+        altered.features.incompat |= kFeatureSecondaryIndexes;
+        change.action = ChangeTable::Action::kAlter;
+        change.aspects = kChangeIndexes;
+        change.epoch = table->store_id_;
+        change.name = table->name_;
+        change.schema_before = change.schema_after = manifest->schema.version;
+        change.manifest = SerializeStoreManifest(altered);
+    }
     ScopeExit discard_uninstalled([&] { RemoveUnpublishedIndex(table->name_, table->dir_, table->store_id_, id); });
     auto overlay = PrepareTableIndexBuild(table->dir_, *manifest, store.geometry_.layout(), *build);
     const auto destination = overlay.layers->directory();
@@ -3410,6 +3434,7 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
         auto pause = table->PauseAdmission(StatementStopToken(), /*application=*/true);
         if (store.SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
         last = store.coordinate_index_->LastIdentity();
+        change.revision = store.CompletedRevision().value_or(0U) + 1U;
         build->chunks_total.store(store.coordinate_index_->populated_count(), std::memory_order_relaxed);
         store.StopMaintenanceThread();
         ScopeExit maintenance([&] {
@@ -3434,7 +3459,10 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
     metadata.unlock();
     SecondaryIndex::BuildBase base;
     std::exception_ptr failure;
-    try { base = build->Scan(store, last, destination, generation); }
+    try {
+        if (captured) captured({.table = table, .build = build}, change);
+        base = build->Scan(store, last, destination, generation);
+    }
     catch (const std::exception&) {
         failure = std::current_exception();
     }
@@ -3446,6 +3474,12 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
 
 PreparedIndex TableCatalog::TakeIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
     const std::stop_token& stop) {
+    // As the leader this member could take no write before its scan ends, so one
+    // that is ready should win an election. The start applies the log before
+    // there is an election.
+    auto* const election = replication_group_ ? replication_group_->election.get() : nullptr;
+    if (election) election->DelayCampaign(true);
+    const ScopeExit scanned([&] { if (election) election->DelayCampaign(false); });
     while (!stop.stop_requested()) {
         auto metadata = LockFeatureMetadataShared();
         std::unique_lock ddl(table->ddl_mutex_);
@@ -3489,7 +3523,13 @@ PreparedIndex TableCatalog::CurrentIndexBuild(const std::shared_ptr<Table>& tabl
 }
 
 void TableCatalog::StopIndexBuild(Table& table) const {
-    if (managed_writes_ && table.index_build_) table.index_build_->stop.request_stop();
+    const auto& build = table.index_build_;
+    if (!managed_writes_ || !build) return;
+    if (ReplicationWrites::DecidingChange() && !build->stop.stop_requested() &&
+            replication_group_->writes->Indexes().Leads(*build))
+        throw TableArgumentError("index_build_in_progress", "index '" + build->definition.name + "' of table '" +
+            table.name_ + "' is being built; wait for it, or end it with DROP INDEX");
+    build->stop.request_stop();
 }
 
 void TableCatalog::EndIndexBuild(const PreparedIndex& index, bool publish, const std::function<void(bool)>& refresh) {

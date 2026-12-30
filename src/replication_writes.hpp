@@ -35,14 +35,20 @@
 namespace chunkdb {
 
 class BackupCut;
+class ReplicationIndexes;
 class Table;
 class TableCatalog;
+struct IndexOffer;
+struct IndexReport;
+struct PreparedIndex;
 
 struct ReplicationWriteOptions {
     // The longest wait for a claim, and then for the quorum.
     std::chrono::milliseconds quorum_timeout{5000};
     // Payload of log entries kept for members that are away.
     std::uint64_t retain_bytes = 256ULL * 1024ULL * 1024ULL;
+    // How long a member keeps an index that the leader does not ask for.
+    std::chrono::milliseconds index_idle{10000};
 };
 
 // A staged write whose decision this statement did not see.
@@ -217,8 +223,9 @@ struct ChangedDefinitions {
 // Lock order: the catalog's gate for captures, the exclusive gate, the pins of
 // a copy, the catalog's lock for operations, the lock of the user registry, the
 // durable mutex, the apply gate, the maintenance gates of tables,
-// table leases, claims, chunk locks, the order mutex, this object's mutex, the
-// election's mutex. No disk or network wait holds one of the last four. The
+// table leases, claims, chunk locks, the order mutex, this object's mutex, that
+// of the index builds, the election's mutex. No disk or network wait holds one of
+// the last five. The
 // applying thread waits under its gate for a change of a table, and that change
 // for the pins, so nobody waits for the apply gate with pins while such a
 // change runs. An installation and Stop first stop a change that only scans. An
@@ -257,8 +264,23 @@ class ReplicationWrites {
 
     // A statement on the leader that changes definitions. `change` runs it and
     // calls DecideDefinition at the last point where it can still fail without
-    // a change.
-    void ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change);
+    // a change. `cancelled` ends the wait for the changes before this one.
+    void ChangeDefinition(std::uint64_t session_term, const std::function<void()>& change,
+        std::stop_token cancelled = {});
+    // Whether this thread runs such a statement.
+    [[nodiscard]] static bool DecidingChange() noexcept;
+    // CREATE INDEX on the leader. `prepare` checks the statement, captures the
+    // writes and scans the table, with the function that it hands to
+    // TableCatalog::PrepareIndex. The other members do the same meanwhile. The
+    // log takes the index once this member, a quorum and every member that
+    // follows are ready, and no change before that waits for a scan.
+    void CreateIndex(std::uint64_t session_term,
+        const std::function<PreparedIndex(const std::function<void(const PreparedIndex&, const ChangeTable&)>&)>& prepare,
+        const std::function<void(bool)>& refresh);
+    [[nodiscard]] ReplicationIndexes& Indexes() const noexcept { return *indexes_; }
+    // An index that the leader offers to this member. See
+    // ReplicationIndexes::Answer.
+    [[nodiscard]] IndexReport AnswerIndexOffer(const IndexOffer& offer);
     // The last step before the first effect of a change, on every member. The
     // tables of the entry are closed and their writes durable, except those
     // that it creates or drops. On the statement's thread this stages the entry
@@ -426,7 +448,10 @@ class ReplicationWrites {
 
     [[noreturn]] void Refuse(std::string_view reason) const;
     // The exclusive gate for a statement, or a refusal after the wait limit.
-    [[nodiscard]] WriteGate::Hold EnterExclusive();
+    // Empty if `cancelled` ended the wait.
+    [[nodiscard]] WriteGate::Hold EnterExclusive(std::stop_token cancelled = {});
+    // The tables of this member are further than before.
+    void NoteTables();
     // The applying thread's part of one entry. False, and nothing is applied,
     // if the entry waits for a change that stopped.
     [[nodiscard]] bool Apply(const DirectoryLogEntry& entry);
@@ -525,6 +550,7 @@ class ReplicationWrites {
     // Ends the wait of a copy for the apply gate when a change begins.
     std::stop_source cut_abort_{std::nostopstate};
     std::uint64_t passed_ = 0U;
+    std::uint64_t passed_term_ = 0U;
     std::function<void(const std::string&)> change_hook_{};
     std::function<void(DirectoryLogPosition)> entry_hook_{};
     // The work of an entry that no statement here waits for.
@@ -553,6 +579,7 @@ class ReplicationWrites {
     std::condition_variable_any background_changed_{};
     bool collect_ = false;
     bool copy_wanted_ = false;
+    bool index_offered_ = false;
     std::shared_ptr<DirectoryCopy> copy_{};
     std::chrono::steady_clock::time_point copy_used_{};
     std::stop_source copy_stop_{};
@@ -561,6 +588,8 @@ class ReplicationWrites {
 
     std::mutex observers_mutex_;
     std::map<const void*, DefinitionObserver> observers_{};
+
+    const std::unique_ptr<ReplicationIndexes> indexes_;
 
     std::vector<std::jthread> threads_{};
     bool stopped_ = false;
