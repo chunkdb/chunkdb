@@ -336,7 +336,7 @@ void ExpectSameRanges(const Cluster& group, const std::vector<std::size_t>& memb
 void EveryMemberKeepsTheRanges() {
     Cluster group;
     group.Elect(0U, 1U);
-    const auto leader = Of(group, 0U, 1U);
+    auto leader = Of(group, 0U, 1U);
     const auto same = [&] {
         group.CatchUp(0U, 1U);
         ExpectSameRanges(group, {0U, 1U});
@@ -405,6 +405,7 @@ void EveryMemberKeepsTheRanges() {
     group.CatchUp(0U, 2U);
     group.CatchUp(0U, 1U);
     ExpectSameRanges(group, {0U, 1U, 2U});
+    leader.catalog.reset();
     for (std::size_t i = 0U; i < 3U; ++i) {
         group.Crash(i);
         ExpectSameRanges(group, {0U, 1U, 2U});
