@@ -500,9 +500,11 @@ class Table : public std::enable_shared_from_this<Table> {
     // another: all serve until no backup has a pin, and then all still take
     // entries of a replication log until the last lease ends. Otherwise an entry
     // for a closed table would hold up the whole log, and with it the writers that
-    // have the others. Throws and leaves all of them open if one cannot close.
+    // have the others. The stores in the order of the tables, or none after
+    // `cancelled`. Without that token the stop of the statement throws. Throws
+    // TableNotFoundError if a table is gone. All tables are open again then.
     [[nodiscard]] static std::vector<std::shared_ptr<ChunkStore>> BeginExclusiveAll(
-        std::span<const std::shared_ptr<Table>> tables);
+        std::span<const std::shared_ptr<Table>> tables, std::stop_token cancelled = {});
     // The last step of both, under mutex_ with the table busy and no lease.
     [[nodiscard]] std::shared_ptr<ChunkStore> TakeStoreLocked(bool admitted);
     // Ends BeginExclusive: serving again with `store`, or gone when null.

@@ -1349,15 +1349,28 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
     return TakeStoreLocked(admitted != nullptr);
 }
 
-std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<const std::shared_ptr<Table>> tables) {
-    const auto cancelled = StatementStopToken();
-    CheckStatementCancellation();
-    // The caller holds the lock of the table.
-    const auto wait = [&](Table& table, std::unique_lock<std::mutex>& lock, const auto& ready) {
-        if (table.cv_.wait(lock, cancelled, ready)) return;
-        lock.unlock();
+std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<const std::shared_ptr<Table>> tables,
+    std::stop_token cancelled) {
+    const bool statement_wait = !cancelled.stop_possible();
+    if (statement_wait) {
+        cancelled = StatementStopToken();
         CheckStatementCancellation();
-        throw std::logic_error("a statement left the wait for its tables without a stop");
+    }
+    for (const auto& table : tables) {
+        table->migration_health_->Check();
+        if (auto* hook = table->migration_health_->hook.load(std::memory_order_acquire))
+            hook->Run(MigrationTestHook::Point::kBeforeTableExclusive, table->name_);
+    }
+    // The caller holds the lock of the table. False after a stop.
+    const auto wait = [&](Table& table, std::unique_lock<std::mutex>& lock, const auto& ready) {
+        if (table.cv_.wait(lock, cancelled, ready)) return true;
+        lock.unlock();
+        if (statement_wait) CheckStatementCancellation();
+        return false;
+    };
+    const auto unpinned = [](const Table& table) {
+        return (table.state_.load(std::memory_order_seq_cst) != State::kBusy && table.backup_pins_ == 0U) ||
+            table.feed_cleanup_failed_.load(std::memory_order_acquire);
     };
     // Tables that this call keeps busy, and those of them that also hold back
     // the thread that applies a log.
@@ -1387,28 +1400,33 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
     };
     ScopeExit undo(reopen);
     while (busy != tables.size()) {
-        auto& table = *tables[busy];
-        table.migration_health_->Check();
-        std::unique_lock lock(table.mutex_);
-        const auto unpinned = [&] {
-            return (table.state_.load(std::memory_order_seq_cst) != State::kBusy && table.backup_pins_ == 0U) ||
-                table.feed_cleanup_failed_.load(std::memory_order_acquire);
-        };
-        if (!unpinned()) {
-            // Nothing waits here for a copy while it closes another table.
-            lock.unlock();
-            reopen();
-            lock.lock();
-            wait(table, lock, unpinned);
-            continue;
+        // One wait at a time, with every table open. An earlier one can change
+        // meanwhile, so each is looked at again as it closes.
+        for (const auto& table : tables) {
+            std::unique_lock lock(table->mutex_);
+#ifdef CHUNKDB_FAILPOINTS
+            if (!unpinned(*table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
+#endif
+            if (!wait(*table, lock, [&] { return unpinned(*table); })) return {};
         }
-        if (table.feed_cleanup_failed_.load(std::memory_order_acquire)) throw FeedRecoveryRequiredError();
-        if (table.state_.load(std::memory_order_seq_cst) == State::kGone)
-            throw TableNotFoundError("table '" + table.name_ + "' was dropped");
-        table.state_.store(State::kBusy, std::memory_order_seq_cst);
-        ++busy;
-        lock.unlock();
-        table.cv_.notify_all();
+        if (cancelled.stop_requested()) {
+            if (statement_wait) CheckStatementCancellation();
+            return {};
+        }
+        for (const auto& table : tables) {
+            {
+                const std::lock_guard lock(table->mutex_);
+                table->migration_health_->Check();
+                if (!unpinned(*table)) break;
+                if (table->feed_cleanup_failed_.load(std::memory_order_acquire)) throw FeedRecoveryRequiredError();
+                if (table->state_.load(std::memory_order_seq_cst) == State::kGone)
+                    throw TableNotFoundError("table '" + table->name_ + "' does not exist");
+                table->state_.store(State::kBusy, std::memory_order_seq_cst);
+                ++busy;
+            }
+            table->cv_.notify_all();
+        }
+        if (busy != tables.size()) reopen();
     }
     while (held != tables.size()) {
         auto& table = *tables[held];
@@ -1423,7 +1441,7 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
 #ifdef CHUNKDB_FAILPOINTS
             if (!drained()) WaitTestHook::Notify(WaitTestHook::Point::kLeases);
 #endif
-            wait(table, lock, drained);
+            if (!wait(table, lock, drained)) return {};
             continue;
         }
         table.application_paused_ = true;

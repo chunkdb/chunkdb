@@ -118,6 +118,7 @@ bool TableCatalog::ChangeFeatures(const ChangeEntry& entry, bool decided) {
         StopIndexBuild(*table);
     }
     stores = Table::BeginExclusiveAll(tables);
+    if (stores.size() != tables.size()) throw std::runtime_error("ENABLE FEATURE cancelled");
     for (const auto& store : stores) {
         store->ThrowIfDurabilityPoisoned();
         if (store->SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();

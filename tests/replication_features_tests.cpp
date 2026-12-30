@@ -125,6 +125,17 @@ void ExpectServed(const Cluster& group, std::size_t member, const FeatureDefinit
     }
 }
 
+// Whether a new session on this member can give all its writes a tag.
+bool TakesDefaultTag(const Cluster& group, std::size_t member) {
+    CommandEngine engine(EngineConfig{.require_auth = false}, group.catalogs[member]);
+    SessionState session;
+    const auto reply = engine.Execute(session, "HELLO 3 WITH default_tag=x'41'\r\n");
+    const bool applied = session.hello_options.default_tag.has_value();
+    ExpectPart(reply, applied ? "$11\r\ndefault_tag\r\n$1\r\nA\r\n$11\r\nnot_applied\r\n%0\r\n"
+        : "$11\r\nnot_applied\r\n%1\r\n$11\r\ndefault_tag\r\n%1\r\n$6\r\nreason\r\n$16\r\nfeature_disabled\r\n");
+    return applied;
+}
+
 std::string Verified(const Path& root) {
     std::ostringstream report;
     if (VerifyDataDirectory(root, report).errors != 0U) Expect(report.str(), "a clean directory");
@@ -161,6 +172,7 @@ void EveryFeatureReachesEveryMember() {
             for (std::size_t i = 0U; i < 2U; ++i) {
                 ExpectServed(group, i, feature);
                 assert(!std::filesystem::exists(group.Path(i) / kFeaturePendingFileName));
+                assert(TakesDefaultTag(group, i) == Enabled(group.Path(i), "write_tags"));
             }
             // It is on already.
             Expect(run(line), "+OK\r\n");
@@ -524,6 +536,45 @@ void AStartRefusesForeignMetadata() {
     group.ExpectClean(1U);
 }
 
+// Takes the bit out of the manifest of one table, as an older copy of it would.
+void PutBack(const Path& table, std::uint32_t feature) {
+    auto manifest = ReadStoreManifest(table).value();
+    manifest.features.incompat &= ~feature;
+    AtomicWrite(StoreManifestPath(table), SerializeStoreManifest(manifest), true, true);
+}
+
+// Nothing brings a table the bit of a finished entry again. That is an error also
+// if the log no longer has the entry, as long as another table shows the bit.
+void VerifyFindsATableThatWasPutBack() {
+    enum class Log { kApplied, kBeforeTheMarker, kDropped };
+    for (const auto state : {Log::kApplied, Log::kBeforeTheMarker, Log::kDropped}) {
+        Cluster group(3U, 0U, {}, {}, kLacking);
+        if (state == Log::kDropped) {
+            group.options.retain_bytes = 1U;
+            group.Open(1U);
+        }
+        group.Elect(0U, 1U);
+        Session s(group.catalogs[0]);
+        Expect(group.Write(0U, 1U, s, Enable("write_tags")), "+OK\r\n");
+        if (state == Log::kBeforeTheMarker) Expect(group.Write(0U, 1U, s, Enable("secondary_indexes")), "+OK\r\n");
+        group.CatchUp(0U, 1U);
+        if (state != Log::kBeforeTheMarker) group.Writes(1U).MakeAppliedDurable();
+        group.Kill(1U);
+        const auto root = group.Path(1U);
+        (void)Verified(root);
+        PutBack(root / "tables" / "t", kFeatureWriteTags);
+        std::ostringstream report;
+        assert(VerifyDataDirectory(root, report).errors != 0U);
+        ExpectPart(report.str(), "feature_owner_missing");
+        assert(report.str().find("replication_copy_pending") == std::string::npos);
+        if (state != Log::kDropped) continue;
+        // Without any sign of the entry this looks like an installation that
+        // stopped after the bits of the directory.
+        for (const char* const table : {"mortal", "other", "words"}) PutBack(root / "tables" / table, kFeatureWriteTags);
+        ExpectPart(Verified(root), "replication_copy_pending");
+    }
+}
+
 // Stops a copy or a backup after its cut, until the test lets it go.
 class HeldCopy final : public BackupTestHook {
   public:
@@ -557,7 +608,9 @@ class HeldCopy final : public BackupTestHook {
 // A copy and a backup have the features of their cut, also if the group enables
 // more while they link their files. The member with the copy keeps its vote, gets
 // the later feature from the log and can lead. The restored backup is a
-// standalone directory, which enables features by itself again.
+// standalone directory, which enables features by itself again. While the copy has
+// table t, a feature of the directory alone does not wait for it. The one that
+// waits closes no other table.
 void ACopyHasTheFeaturesOfItsCut() {
     // No restore takes a table without its lineage.
     Cluster group(3U, 0U, {}, {}, kLacking & ~kFeatureTableLineage);
@@ -570,19 +623,25 @@ void ACopyHasTheFeaturesOfItsCut() {
     group.Writes(0U).MakeAppliedDurable();
     for (unsigned int i = 0U; i < 3U && !group[2].WantedDirectory(); ++i) (void)group.Deliver(0U, 2U);
     const auto wanted = group[2].WantedDirectory().value();
-    const auto held_copy = [&](const std::function<void()>& copy, const std::string& feature) {
+    std::uint64_t value = 0U;
+    const auto held_copy = [&](const std::function<void()>& copy, const std::string& directory, const std::string& feature) {
         HeldCopy held(*group.catalogs[0]);
         auto copying = std::async(std::launch::async, copy);
         held.Wait();
-        auto reply = std::async(std::launch::async, [&] { return s->Run(Enable(feature)); });
+        Expect(group.Write(0U, 1U, *s, Enable(directory)), "+OK\r\n");
+        auto reply = test::RunUntilWaiting(test::WaitPoint::kTablePins, [&] { return s->Run(Enable(feature)); });
+        Session other(group.catalogs[0]);
+        (void)Revision(group.Write(0U, 1U, other, "SET BLOCK 0 0 IN mortal n = " + std::to_string(++value)));
+        Expect(other.Run("GET BLOCK 0 0 FROM mortal"), "*2\r\n:" + std::to_string(value) + "\r\n_\r\n");
+        assert(reply.wait_for(0s) == std::future_status::timeout && copying.wait_for(0s) == std::future_status::timeout);
         held.Release();
         copying.get();
         Expect(group.Pump(0U, 1U, [&] { return reply.get(); }), "+OK\r\n");
     };
 
     const auto base = std::filesystem::canonical(group.temp.path());
-    held_copy([&] { (void)group.catalogs[0]->BackupTo(base / "backup", {}); }, "messages");
-    assert(Enabled(group.Path(0U), "messages"));
+    held_copy([&] { (void)group.catalogs[0]->BackupTo(base / "backup", {}); }, "migrations", "messages");
+    assert(Enabled(group.Path(0U), "messages") && !Enabled(base / "backup", "migrations"));
     RestoreBackup(base / "backup", base / "restored");
     assert(Enabled(base / "restored", "write_tags") && !Enabled(base / "restored", "messages"));
     {
@@ -595,20 +654,21 @@ void ACopyHasTheFeaturesOfItsCut() {
     }
     assert(Enabled(base / "restored", "messages"));
 
-    held_copy([&] { group.Writes(0U).MakeCopy(); }, "feed_slots");
+    held_copy([&] { group.Writes(0U).MakeCopy(); }, "secondary_indexes", "feed_slots");
     PeerSession peer(group, 0U);
     const ReplicationQuery query = [&](std::string_view statement) { return peer.Query(statement); };
     auto observed = wanted.position.index;
     auto snapshot = ReceiveReplicationSnapshot(*group.Group(2U).membership, query, wanted.term, observed);
     assert((snapshot.commits->features & kFeatureMessages) != 0U && (snapshot.commits->features & kFeatureFeedSlots) == 0U);
+    assert((snapshot.commits->features & kFeatureSecondaryIndexes) == 0U && !TakesDefaultTag(group, 2U));
     const auto vote = group[2].Status().state;
     group.catalogs[2]->InstallElectionDirectory(wanted, snapshot,
         [&](const ReplicationTree& tree, const TableNamespace& names) { StageTreeFromPeer(group.Path(2U), query, tree, names); });
     for (const char* const name : {"write_tags", "messages"}) ExpectServed(group, 2U, *FindFeature(name));
-    assert(!Enabled(group.Path(2U), "feed_slots"));
+    assert(!Enabled(group.Path(2U), "feed_slots") && TakesDefaultTag(group, 2U));
     assert(ReadDataDirManifest(group.Path(2U)).value().replication_term_vote == vote);
     group.CatchUp(0U, 2U);
-    ExpectServed(group, 2U, *FindFeature("feed_slots"));
+    for (const char* const name : {"feed_slots", "secondary_indexes"}) ExpectServed(group, 2U, *FindFeature(name));
 
     s.reset();
     group.Elect(2U, 1U);
@@ -837,6 +897,7 @@ int main(int argc, char** argv) {
     ARightIsCheckedAgain();
     NoVoteAndNoBitIsLost();
     AStartRefusesForeignMetadata();
+    VerifyFindsATableThatWasPutBack();
     ACopyHasTheFeaturesOfItsCut();
     return 0;
 }
