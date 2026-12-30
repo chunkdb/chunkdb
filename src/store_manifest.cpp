@@ -450,7 +450,7 @@ std::filesystem::path StoreManifestPath(const std::filesystem::path& data_dir) {
 void RequireNoPendingNativeWalConversion(const std::filesystem::path& data_dir) {
     if (std::filesystem::symlink_status(data_dir / kNativeWalConversionFileName).type() != std::filesystem::file_type::not_found)
         throw std::runtime_error("native WAL conversion is pending for " + data_dir.string() +
-            "; resume it with --print-replication-genesis --convert-shared-durability-log");
+            "; start chunkdb_server with the flags of its replication group to finish it");
 }
 
 void AlignManifestSchemaDomains(

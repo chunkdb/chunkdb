@@ -91,8 +91,7 @@ void CrashCase(const char* executable, DurabilityMode mode, const char* step) {
 std::shared_ptr<TableCatalog> ServeMember(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     auto catalog = std::make_shared<TableCatalog>(config);
     const auto& group = *catalog->replication_group();
     group.writes->Start();

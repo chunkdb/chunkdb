@@ -361,7 +361,7 @@ void TheQuorumIsKept() {
     JoinedGroup group;
     Form(group, 3U);
     // B is connected, but has confirmed nothing since then.
-    group["a"].Election().SetPeerInstance(group["b"].Identity(), "another run", true,
+    group["a"].Election().SetPeerInstance(group["b"].Identity(), "another run",
         {kReplicationEntryVersion, kKnownFeatures.incompat});
     const auto status = group.Status();
     assert(status.peers.front().connected && status.peers.front().matched == 0U && status.failures_tolerated == 0U);

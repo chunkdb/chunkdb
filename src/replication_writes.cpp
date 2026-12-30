@@ -311,7 +311,7 @@ void ReplicationWrites::Refuse(std::string_view reason) const {
 void ReplicationWrites::RequireLeader(std::uint64_t session_term) const {
     if (Failed()) Refuse("replication_fenced");
     if (!background_writer) {
-        if (const auto reason = election_->ApplicationFence(session_term); !reason.empty()) Refuse(reason);
+        if (const auto reason = election_->WriteFence(session_term); !reason.empty()) Refuse(reason);
     }
     std::unique_lock lock(mutex_);
     // A new leader first applies everything its log inherited.
@@ -1939,7 +1939,7 @@ class ReplicationWrites::CopyCut final : public BackupCut {
         const auto position = owner_.cursor_;
         const auto prefix = owner_.election_->AppliedCut(position);
         if (!prefix) owner_.Refuse("replication_fenced");
-        const auto& membership = owner_.catalog_.replication_group()->membership.value();
+        const auto& membership = owner_.catalog_.replication_group()->membership;
         BackupReplicationCut cut{.group = membership.group, .genesis = membership.genesis,
             .member = membership.local_member, .term = position.term, .index = position.index, .prefix = *prefix};
         if (sample_) sample_(position);
@@ -1990,7 +1990,7 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
         // that keeps the apply gate.
         if (ServingTerm() == 0U) throw std::runtime_error("only a leader copies its directory for another member");
         const auto& root = catalog_.data_dir();
-        const auto& membership = catalog_.replication_group()->membership.value();
+        const auto& membership = catalog_.replication_group()->membership;
         const auto copies = root / ".chunkdb.lock" / kCopiesName;
         (void)EnsureDirectoryPathExists(copies, /*durable_sync=*/false);
         const auto copy = std::make_shared<DirectoryCopy>(copies / StoreIdHex(NewStoreId()));
@@ -2029,7 +2029,7 @@ void ReplicationWrites::MakeCopy(std::stop_token stop) {
             copy->records.tree = DescribeReplicationTree(tables, sink);
         }, false, false, nullptr, nullptr, false);
         copy->snapshot = EncodeReplicationSnapshot(root, membership, *boundary,
-            {.records = copy->records, .version_floor = version_floor}, ReadTableNamespace(tables), users, &commits);
+            {.records = copy->records, .version_floor = version_floor}, ReadTableNamespace(tables), users, commits);
         copy->digest = crypto::Sha256Of(copy->snapshot);
         LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "copied the directory for a member behind the log",
             {{"index", std::to_string(copy->position.index)},

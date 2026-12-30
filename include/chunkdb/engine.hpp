@@ -70,7 +70,7 @@ struct PendingLogin;
 class PeerSecret;
 class ReplicationWaiting;
 struct MemberRecord;
-struct ReplicationSnapshotStream;
+struct DirectoryCopy;
 struct ReplicationPushValue;
 enum class Right : std::uint8_t;
 enum class ServerRight : std::uint8_t;
@@ -392,7 +392,7 @@ struct SessionState {
     // The last answer to REPLICATION JOIN. Only another one is audited, because a
     // server that waits for its place asks every second.
     std::string replication_join{};
-    std::shared_ptr<const ReplicationSnapshotStream> replication_snapshot{};
+    std::shared_ptr<const DirectoryCopy> replication_snapshot{};
     // The incarnation of that user at login, also the incarnation of
     // `user_ticket` (UserRegistry::FindIncarnation).
     std::uint64_t user_incarnation = 0U;
@@ -704,7 +704,7 @@ class CommandEngine {
     // Commits one write with its ID on a leased store.
     void CommitEdit(SessionState& session, ChunkStore& store, const std::string& table, const TxnRequestHold* once,
         bool publishes_message, TxnGroupEdit& edit);
-    // Every write of a group with synchronous writes. The user still needs the
+    // Every write of a replication group. The user still needs the
     // right to each written table, and to read `source`, when the entry is staged.
     [[nodiscard]] std::optional<CommitGroupDecision> CommitReplicated(SessionState& session, ReplicationWrites& writes,
         std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining, const CommitRequestBinding* request,
@@ -798,7 +798,7 @@ class CommandEngine {
         std::unique_ptr<ReplyContinuation>* continuation = nullptr,
         const std::function<void(std::size_t)>* reserve_reply = nullptr,
         const TxnRequestHold* once = nullptr);
-    // Writes of a directory with synchronous replication, or null.
+    // Writes of a member of a replication group, or null.
     [[nodiscard]] ReplicationWrites* ManagedWrites() const noexcept;
     // Leases on the two tables of a COPY, in one cohort, and the index of the
     // source's lease.

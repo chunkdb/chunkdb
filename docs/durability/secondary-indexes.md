@@ -4,7 +4,7 @@ An index is derived from committed chunk state, so a lost or damaged index never
 
 CREATE INDEX builds in private files while writes are captured for the index. It syncs the finished index first and then the definition. A crash before the definition is in the table manifest discards the build at the next writer start, and you can submit CREATE INDEX again. If the definition survived, writer startup reconciles the index with the recovered chunks. A cancelled build has no durable definition.
 
-In a replication group with synchronous writes every member builds the index before the log takes its definition. A crash before that leaves no index anywhere. A committed definition survives with the log, and a member that crashed finishes the change at its next start.
+In a replication group every member builds the index before the log takes its definition. A crash before that leaves no index anywhere. A committed definition survives with the log, and a member that crashed finishes the change at its next start.
 
 DROP INDEX syncs removal of the definition before it removes the index files. An interrupted cleanup finishes at the next writer start.
 

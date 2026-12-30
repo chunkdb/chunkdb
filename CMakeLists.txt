@@ -937,8 +937,7 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_replication_election_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_election_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_election COMMAND chunkdb_replication_election_test)
-    chunkdb_add_crash_test(replication_election_crash chunkdb_replication_election_test --crash)
-    set_tests_properties(replication_election replication_election_crash PROPERTIES TIMEOUT 300)
+    set_tests_properties(replication_election PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_replication_members_test tests/replication_members_tests.cpp)
     target_link_libraries(chunkdb_replication_members_test PRIVATE chunkdb_core)
@@ -1189,10 +1188,10 @@ if(CHUNKDB_BUILD_TESTS)
         add_dependencies(chunkdb_server_process_test chunkdb_restore)
         if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
             target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-            add_test(NAME replication_election_process COMMAND chunkdb_server_process_test --replication-elections
+            add_test(NAME replication_failover_process COMMAND chunkdb_server_process_test --replication-failover
                 $<TARGET_FILE:chunkdb_server>)
-            set_tests_properties(replication_election_process PROPERTIES TIMEOUT 240)
-            add_test(NAME replication_writes_process COMMAND chunkdb_server_process_test --replication-sync-writes
+            set_tests_properties(replication_failover_process PROPERTIES TIMEOUT 240)
+            add_test(NAME replication_writes_process COMMAND chunkdb_server_process_test --replication-writes
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_writes_process PROPERTIES TIMEOUT 180)
             add_test(NAME replication_create_process COMMAND chunkdb_server_process_test --replication-create

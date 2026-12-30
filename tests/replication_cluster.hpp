@@ -1,6 +1,6 @@
 #pragma once
 
-// A replication group with synchronous writes in one process. Every message,
+// A replication group in one process. Every message,
 // log sync and application is an explicit step, so a test stops a write at any
 // point. Only a waiting statement has a thread.
 
@@ -166,16 +166,15 @@ struct Cluster {
             users.Create("reader", verifier, false);
             users.Grant("reader", "words", Right::kRead);
         }
-        std::ofstream roster(temp.path() / "roster");
-        roster << "group a0123456789abcdef0123456789abcde\ngenesis " << PrintReplicationGenesis(seed) << '\n';
+        const auto genesis = SettleTestSeed(seed);
+        std::vector<MemberRecord> founding;
         for (std::size_t i = 0U; i < members; ++i)
-            roster << (i + learners < members ? "voter " : "learner ") << names[i] << ' '
-                   << (endpoints.empty() ? "chunks://" + names[i] + ".example:4242/" : endpoints.at(i)) << '\n';
-        roster.close();
-        assert(roster);
+            founding.push_back(TestMember(names[i], i + learners < members, endpoints.empty() ? std::string{} : endpoints.at(i)));
+        const auto group = TestMembers(std::move(founding));
         for (std::size_t i = 0U; i < members; ++i) {
             std::filesystem::copy(seed, Path(i), std::filesystem::copy_options::recursive);
-            Open(i, true);
+            MakeTestMember(Path(i), genesis, group, names[i]);
+            Open(i);
         }
     }
 
@@ -184,28 +183,24 @@ struct Cluster {
     ReplicationElection& operator[](std::size_t i) const { return *Group(i).election; }
     ReplicationWrites& Writes(std::size_t i) const { return *Group(i).writes; }
 
-    CatalogConfig Config(std::size_t i, bool bootstrap = false) {
+    CatalogConfig Config(std::size_t i) {
         CatalogConfig config;
         config.data_dir = Path(i);
-        if (bootstrap) {
-            config.replication_bootstrap = temp.path() / "roster";
-            config.replication_member = names[i];
-        }
-        auto election = std::make_shared<ReplicationElectionOptions>();
-        election->now = [this, i] { return now - slow[i]; };
-        election->seed = 10U + i;
-        config.replication_elections = std::move(election);
+        ReplicationOptions replication;
+        replication.election.now = [this, i] { return now - slow[i]; };
+        replication.election.seed = 10U + i;
+        replication.writes = options;
+        config.replication = std::make_shared<const ReplicationOptions>(std::move(replication));
         // Tests start each expiry sweep.
         config.expiry_interval = 0ms;
         config.maintenance_workers = 1U;
         config.min_free_disk_bytes = min_free_disk_bytes;
-        config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(options);
         return config;
     }
 
-    void Open(std::size_t i, bool bootstrap = false) {
+    void Open(std::size_t i) {
         catalogs[i].reset();
-        catalogs[i] = std::make_shared<TableCatalog>(Config(i, bootstrap));
+        catalogs[i] = std::make_shared<TableCatalog>(Config(i));
         for (std::size_t j = 0U; j < members; ++j) {
             if (j == i || !catalogs[j]) continue;
             Greet(j, i);
@@ -215,7 +210,7 @@ struct Cluster {
 
     // `at` connects to `member` and learns what program that is.
     void Greet(std::size_t at, std::size_t member) const {
-        (*this)[at].SetPeerInstance(Id(names[member]), (*this)[member].instance, true, programs[member]);
+        (*this)[at].SetPeerInstance(Id(names[member]), (*this)[member].instance, programs[member]);
     }
 
     // Leaves the files as they were at this moment, without the clean stop
@@ -342,7 +337,7 @@ struct PeerSession {
         : engine(EngineConfig{.require_auth = false}, group.catalogs[source]) {
         (void)engine.Execute(session, "HELLO 3\r\n");
         session.replication_peer = std::make_shared<const MemberRecord>(
-            group.Group(source).membership->founders.at(member));
+            group[source].Member(Id(group.names.at(member))).value());
     }
     ChunkReplyMap Query(std::string_view statement, const Parameters& parameters = {}) {
         const auto wire = engine.Execute(session, std::string(statement) + "\r\n", parameters);
@@ -366,7 +361,7 @@ inline void TakeDirectory(const Cluster& group, std::size_t source, const std::f
     const auto wanted = group[2].WantedDirectory().value();
     const auto receive = [&] {
         auto observed = wanted.position.index;
-        return ReceiveReplicationSnapshot(*group.Group(2U).membership, query, wanted.term, observed);
+        return ReceiveReplicationSnapshot(group.Group(2U).membership, query, wanted.term, observed);
     };
     // The first request only starts the copy.
     bool pending = false;

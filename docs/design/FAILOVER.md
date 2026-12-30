@@ -1,14 +1,14 @@
 # Replication and failover
 
-The server replicates tables asynchronously, promotes a follower table by hand, and runs managed groups that elect a leader and change their membership. A managed group started with synchronous writes also takes application writes on its leader and confirms each one after a majority has it.
+The server replicates tables asynchronously, promotes a follower table by hand, and runs replication groups. A group elects a leader, which takes the writes and confirms each one after a majority has it.
 
 | Part | State |
 | --- | --- |
 | Table replication with [WATCH REPLICATION](REPLICATION_FEED.md) and [APPLY](REPLICATION_APPLY.md) | Works on standalone servers |
 | `PROMOTE TABLE` | Works on standalone servers |
-| [Managed groups](../reference/server/replication-group.md): creation, joining, bootstrap, directory log, directory transfer, elections, membership | Works |
-| [Application writes with a quorum](#synchronous-writes) | Works in a group from `--replication-create`, and with `--replication-sync-writes on` in a bootstrapped one. Without either every member refuses them. |
-| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, renames, swaps, `CREATE INDEX`, `DROP INDEX`, `MIGRATE`, users, grants and features in such a group | Works |
+| [Replication groups](../reference/server/replication-group.md): creation, joining, directory log, directory transfer, elections, membership | Works |
+| [Application writes with a quorum](#synchronous-writes) in a group | Works |
+| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, renames, swaps, `CREATE INDEX`, `DROP INDEX`, `MIGRATE`, users, grants and features in a group | Works |
 | [Slots](SYNCHRONOUS_WRITES.md#slots) in a group | Work. The leader delivers them. |
 
 ## Manual promotion
@@ -37,13 +37,13 @@ Keep a returning old primary fenced from writers and replication traffic, includ
 
 Go, JS and the CLI support ordered endpoint lists, authenticated HELLO and table-aware primary discovery. They can reject ambiguous observations from the servers they can reach. Manual promotion still requires operator fencing. Rediscovery after a follower refusal or lost connection preserves unknown write outcomes. Watch clients use the last delivered position when supported and honor resync when the new source cannot prove continuity.
 
-## Managed groups
+## Replication groups
 
 [Operating a group](../reference/server/replication-group.md) gives the steps, [the protocol](../protocol/replication-group.md) the statements, and [the storage format](../storage-format/replication-membership.md) the files.
 
 ### Creation
 
-`--replication-create` makes a group of one from a stopped directory. The group ID and the member identity are random, so two directories never make the same group, also not from one backup. The directory then has the same files as a bootstrapped one, with elections and synchronous writes from the start.
+`--replication-create` makes a group of one from a stopped directory. The group ID and the member identity are random, so two directories never make the same group, also not from one backup. The genesis digest covers the directory at that moment and stays the mark of the group. The first start stores the decision with these values before it publishes the membership, and an interrupted one resumes from it. The directory then has the feature `quorum_failover` and never serves standalone writes again.
 With a peer list a server first asks every listed one, because a second group beside the first would split the data. It creates only if all of them answer without a group and agree on the list. The answers name one creator: a server with tables, then the lower member ID.
 An answer can be older than a restart of its server with other flags. So the creator first tells everyone that it creates, and then asks all of them once more. Of two servers that both do this, at least one sees the other and steps back.
 A server that waits remembers a group that a member reported to it, and tells it to the others. So the only member that comes back without its volume does not start over beside its own group. The memory ends with the process, except for a server that asked the group for a place. That one has the group ID in its request on disk.
@@ -57,27 +57,20 @@ A new identity takes the member ID of a learner that has been away for an electi
 The answer has the directory manifest and the catalog record, because the tables of all members have the same commit owner. The tables and the users come with a copy of the leader's directory. The entries since the genesis would not do, also if the leader still has all of them, because the founder can have had tables before the first one. So the member takes no entry before the copy.
 The copy is a [guarded installation](../storage-format/replication-membership.md#guarded-directory-installation) like that of a member that fell behind. Until it is complete the member has the role `joining`, answers no reads and never campaigns.
 
-### Bootstrap
-
-All members of a bootstrapped group start from byte-identical copies of one stopped directory. The genesis digest covers that copy.
-The first start stores the digest, the group ID, the local member ID and the roster in a synced decision before it publishes the membership. The directory then has the feature `quorum_failover` and never serves standalone writes again.
-A roster entry binds a member ID to an endpoint. The roster is the list of members before the first election. From then on every election record in the log names all members with their identities and endpoints, and the newest one counts. With synchronous writes other servers can [join](#joining) later. Without them a learner that starts later must already be in the roster.
-An interrupted bootstrap keeps the directory fenced and resumes from its decision.
-
 ### Directory log
 
-`chunkdb.replication.log` is one checked file of at most 64 MiB and 65,536 entries. The writer replaces it atomically for every append, together with the commit index. A group with synchronous writes stores its entries in [append-only segments](SYNCHRONOUS_WRITES.md#log-version-4) instead.
+`chunkdb.replication.log` is a small checked header, and the entries are in [append-only segments](SYNCHRONOUS_WRITES.md#the-log). Every election record in the log names all members with their identities and endpoints, and the newest one counts.
 
 - An append must match the previous term, index and prefix digest. A conflicting uncommitted tail is replaced. A committed entry never is.
 - The commit index can rise only to the last position that the request matched or supplied.
-- A committed entry is applied under a checked decision that names its term and index. Startup finishes an interrupted apply before it serves.
-- The applied prefix is compacted into a base record at 64 entries or 32 MiB.
+- A committed entry is applied in the order of the log. Startup finishes an interrupted change before it serves.
+- Entries that every table has durably leave the log once it is larger than its bound. A base record then names the members at that position.
 
 ### Catch-up
 
 The leader sends a member the entries that it misses. A member whose missing entries are no longer in the leader's log takes a copy of the leader's directory, which starts with a snapshot of its metadata.
 The member stages the snapshot beside its tables and rechecks the term and its own position before it installs it. A guard finishes an interrupted installation at the next start. Reads see the old cut or the new one.
-A snapshot names the tables by a digest. The files travel separately in pieces of at most 1 MiB, so the size of the tables has no fixed limit, and an interrupted transfer continues. A learner whose catalog is older than the group's joins in this way.
+A snapshot names the tables by a digest. The files travel separately in pieces of at most 1 MiB, so the size of the tables has no fixed limit, and an interrupted transfer continues. A new member gets its first tables in this way.
 
 ### Elections
 
@@ -96,7 +89,7 @@ A peer session checks the login, the group, the genesis digest, the member's own
 ### Membership changes
 
 Every change of the voters first commits a joint configuration of old and new voters, then the final one. One change can move several votes. Each member uses the newest configuration in its own log, committed or not. Learners count in no majority, so one entry adds or removes them.
-A learner must hold the leader's committed cut before it can become a voter. With synchronous writes it can be up to 1,024 entries behind, but it must have confirmed a position to this leader. The final configuration no longer lists a removed member, and its identity cannot return. A leader refuses a statement that takes itself out.
+A learner must have caught up before it can become a voter. It can be up to 1,024 entries behind, but it must have confirmed a position to this leader. The final configuration no longer lists a removed member, and its identity cannot return. A leader refuses a statement that takes itself out.
 The leader refuses a change if the healthy voters, which are connected and at most 1,024 entries behind, are no majority of the old and of the new set. A connection alone is not enough, because a voter that is far behind confirms no write.
 
 The wish for a vote and the voter to replace are in the log, so the next leader goes on with both. The leader looks at each tick for learners that want a vote:
@@ -170,4 +163,4 @@ A client can act on [the exact replies](../protocol/replication-group.md#synchro
 
 ## Statements for a standalone server
 
-`APPLY`, `PROMOTE TABLE`, `RECOVER TABLE` and `RESTORE TABLE` have no place in a group with synchronous writes and get `replication_fenced`. A group has no follower tables, a member recovers a table by a restart or a copy of the directory, and the data of a restored table does not fit into the log. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).
+`APPLY`, `PROMOTE TABLE`, `RECOVER TABLE` and `RESTORE TABLE` have no place in a group and get `replication_fenced`. A group has no follower tables, a member recovers a table by a restart or a copy of the directory, and the data of a restored table does not fit into the log. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).

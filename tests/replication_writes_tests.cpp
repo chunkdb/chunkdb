@@ -156,7 +156,8 @@ void SegmentedLog() {
     const auto segment = dir.path() / kReplicationSegmentsName / "segment-0000000000000001";
     {
         ReplicationLogSegments log(dir.path(), directory, membership);
-        log.Create(4U, std::vector{entry(1U, 5U)});
+        log.Create(4U, 1U);
+        append(log, 4U, 4U, {entry(1U, 5U)});
         append(log, 5U, 5U, {entry(1U, 6U), entry(1U, 7U)});
         // A new leader's suffix replaces entries after the commit index.
         append(log, 5U, 5U, {entry(2U, 6U)});
@@ -240,7 +241,7 @@ void CommitNeedsAQuorum() {
     group.Elect(0U, 1U);
     Session leader(group.catalogs[0]);
     Session follower(group.catalogs[1]);
-    ExpectPart(leader.Run("SHOW REPLICATION GROUP"), "$11\r\nsynchronous\r\n");
+    ExpectPart(leader.Run("SHOW REPLICATION GROUP"), "$4\r\nrole\r\n$6\r\nleader\r\n");
     SessionState fresh;
     ExpectPart(leader.engine->Execute(fresh, "HELLO 3\r\n"), "sync_replication");
     ExpectPart(follower.Run("SET BLOCK 0 0 IN t n = 5"), "reason=not_leader leader_id=a leader_endpoint=chunks://a.example:4242/");
@@ -796,8 +797,8 @@ void ACopyOfAFollowerGivesWayToATableChange() {
     const auto cut = copy.replication.value();
     assert(expected.contains(cut.index) && CopiedRevision(copy, "t") == expected.at(cut.index));
     assert(ReadStoreManifest(CopyPath(group) / "tables" / "t")->schema.columns.size() == 2U);
-    assert(cut.member == "b" && cut.group == group.Group(1U).membership->group);
-    assert(group[0].CutAt({cut.term, cut.index})->covered == cut.prefix);
+    assert(cut.member == "b" && cut.group == group.Group(1U).membership.group);
+    assert(group[0].CutAt({cut.term, cut.index})->prefix == cut.prefix);
     Session follower(group.catalogs[1]);
     Expect(follower.Run("GET BLOCK 0 0 FROM t"), "*2\r\n:5\r\n:6\r\n");
 }
@@ -1773,7 +1774,7 @@ void AnOvertakenCopyChangesNothing() {
     } catch (const std::runtime_error& error) {
         superseded = std::string_view(error.what()).find("superseded") != std::string_view::npos;
     }
-    assert(superseded && group[2].Status().enabled && group[2].Status().committed.index == 0U);
+    assert(superseded && group[2].Status().enabled && group[2].Status().committed.index == 1U);
     Session member(group.catalogs[2]);
     Expect(member.Run("GET BLOCK 0 0 FROM t"), Row(1U));
 }
@@ -1940,8 +1941,7 @@ int Child(const std::string& command) {
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 
@@ -2010,13 +2010,13 @@ int InstallChild(const std::filesystem::path& root, const std::filesystem::path&
     DirectoryLogPosition cut;
     std::ifstream(copy / "position") >> cut.term >> cut.index;
     auto snapshot = DecodeReplicationSnapshot(LoadFile(copy / "snapshot"), manifest.replication_membership.value(), cut);
-    PersistReplicationTermVote(root, manifest, {.term = cut.term, .participating = true, .synchronous = true});
+    PersistReplicationTermVote(root, manifest, {.term = cut.term, .voted_for = {}});
     txn_test::ScopedEnv failpoint(point, "1");
     StageElectionDirectory(root, manifest, snapshot, [&](const ReplicationTree& tree, const TableNamespace&) {
-        const auto staged = StageLocalReplicationTree(root, copy / "tables");
+        const auto staged = StageLocalTree(root, copy / "tables");
         assert(staged == tree);
     });
-    (void)InstallElectionDirectory(root, manifest, log, snapshot);
+    InstallElectionDirectory(root, manifest, log, snapshot);
     return 3;
 }
 

@@ -1,5 +1,5 @@
-// ALTER TABLE ... RENAME TO and SWAP TABLES in a replication group with
-// synchronous writes (docs/design/SYNCHRONOUS_WRITES.md, Renames and swaps): one
+// ALTER TABLE ... RENAME TO and SWAP TABLES in a replication group
+// (docs/design/SYNCHRONOUS_WRITES.md, Renames and swaps): one
 // entry with the moves, the version floor and the grants, tables that every
 // later step finds by their epoch, and restarts at every step.
 //
@@ -1147,8 +1147,7 @@ void ExpectState(const std::shared_ptr<TableCatalog>& catalog, const Move& move,
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 

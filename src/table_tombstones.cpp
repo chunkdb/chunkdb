@@ -32,7 +32,7 @@ class ScopeExit {
 
 std::uint64_t TableCatalog::CompactTombstones(std::string_view name, std::uint64_t before, std::uint64_t leader_term) {
     RequireWritable("COMPACT TOMBSTONES");
-    if (replication_group_ && replication_group_->writes)
+    if (replication_group_)
         return replication_group_->writes->CompactTombstones(Require(name), before, leader_term);
     return CompactTableTombstones(Require(name), before, std::nullopt).value();
 }

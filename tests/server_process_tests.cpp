@@ -64,15 +64,12 @@
 #include "feature_flags.hpp"
 #include "login_helpers.hpp"
 #include "process_lock.hpp"
-#include "replication_catalog_replay.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_election.hpp"
-#include "replication_genesis.hpp"
 #include "replication_group.hpp"
 #include "replication_peer_secret.hpp"
-#include "replication_snapshot.hpp"
 #include "replication_startup.hpp"
-#include "replication_tree.hpp"
+#include "replication_test_members.hpp"
 #include "replication_write_entry.hpp"
 #include "scram.hpp"
 #include "server_socket.hpp"
@@ -512,6 +509,21 @@ void TestRemovedServerFlags(const std::string& binary) {
         assert(error.find("unknown argument: " + flag) != std::string::npos);
         assert(!std::filesystem::exists(data));
     }
+    // Development builds made groups with these. The error says what to do now.
+    const std::pair<std::string, std::string_view> replaced[]{
+        {"--replication-bootstrap", "--replication-create"},
+        {"--print-replication-genesis", "--replication-create"},
+        {"--convert-shared-durability-log", "--replication-create"},
+        {"--replication-elections", "every replication group has elections"},
+        {"--replication-sync-writes", "every replication group has elections and synchronous writes"},
+    };
+    for (const auto& [flag, instead] : replaced) {
+        assert(help.find(flag) == std::string::npos);
+        const auto data = dir.path() / flag.substr(2);
+        const auto error = RunToExit(binary, log, {"--data-dir", data.string(), flag, "on"});
+        assert(error.find(flag + " is not a flag any more: ") != std::string::npos);
+        assert(error.find(instead) != std::string::npos && !std::filesystem::exists(data));
+    }
 }
 
 void TestFeedLingerFlag(const std::string& binary) {
@@ -851,201 +863,6 @@ void TestTlsMinVersionFlag(const std::string& binary) {
     assert(RunToExit(binary, log, {"--help"}, 0).find("--tls-min-version") != std::string::npos);
 }
 
-void TestReplicationTransport(const std::string& binary) {
-    using namespace chunkdb;
-    constexpr std::string_view kReaderPassword = "reader-secret";
-    test::ScopedTempDir dir("chunkdb-process-replication-transport");
-    const auto data = dir.path() / "data";
-    const auto log = dir.path() / "server.log";
-    const auto roster = dir.path() / "roster";
-    CatalogConfig config;
-    config.data_dir = data;
-    config.default_options.wal_group_commit_updates = kProcessWalGroupCommitUpdates;
-    {
-        auto seed = std::make_shared<TableCatalog>(config);
-        const auto users = test::MakeUsers(data, "admin", "secret");
-        users->Create("reader", test::PrepareLoginVerifier(kReaderPassword, crypto::RandomBytes(16U),
-            scram::kMinIterations), false);
-        users->Grant("reader", "blocks", Right::kRead, 0U);
-        CommandEngine engine(EngineConfig{.require_auth = false}, seed);
-        SessionState session;
-        assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
-        assert(engine.Execute(session, "CREATE TABLE blocks (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
-        assert(engine.Execute(session, "SET BLOCK 0 0 IN blocks n = 42\r\n").starts_with(':'));
-        assert(engine.Execute(session, "FLUSH WAL\r\n") == "+OK\r\n");
-    }
-    const auto genesis = PrintReplicationGenesis(data);
-    WriteFile(roster, "group a0123456789abcdef0123456789abcde\ngenesis " + genesis +
-        "\nvoter a chunks://localhost:4242/\n");
-    const auto refuse_plaintext = [&] {
-        // If the transport check regresses, this audit path still makes the
-        // process exit before listening.
-        const auto reply = RunToExit(binary, log, {"--data-dir", data.string(), "--audit-log",
-            (dir.path() / "missing" / "audit.log").string()});
-        assert(reply.find("managed replication requires SCRAM authentication and a TLS listener") != std::string::npos);
-    };
-#ifdef CHUNKDB_WITH_OPENSSL
-    const auto files_at_cut = [&] {
-        std::map<std::filesystem::path, std::optional<std::string>> files;
-        for (auto it = std::filesystem::recursive_directory_iterator(data);
-                it != std::filesystem::recursive_directory_iterator(); ++it) {
-            if (it->path().filename() == ".chunkdb.lock") {
-                it.disable_recursion_pending();
-                continue;
-            }
-            const auto name = it->path().lexically_relative(data);
-            if (name == kDataDirManifestFileName || name == kReplicationDirectoryLogName ||
-                name == kReplicationInventoryName) continue;
-            if (it->is_directory()) files.emplace(name, std::nullopt);
-            else {
-                assert(it->is_regular_file());
-                files.emplace(name, ReadFile(it->path()));
-            }
-        }
-        return files;
-    };
-    const auto seed_files = files_at_cut();
-    const auto seed_manifest = ReadFile(DataDirManifestPath(data));
-    const auto cert = dir.path() / "cert.pem";
-    const auto key = dir.path() / "key.pem";
-    test::WriteTestTlsFiles(cert, key);
-    const auto bad_key = dir.path() / "bad.key";
-    WriteFile(bad_key, "invalid TLS key");
-    for (const auto& invalid : {bad_key, dir.path() / "missing.key"}) {
-        const auto reply = RunToExit(binary, log, {"--data-dir", data.string(), "--replication-bootstrap", roster.string(),
-            "--replication-member", "a", "--listen-uri", "chunks://127.0.0.1:0/", "--tls-cert", cert.string(),
-            "--tls-key", invalid.string()});
-        assert(reply.find("failed to load TLS private key") != std::string::npos);
-        const auto manifest = *ReadDataDirManifest(data);
-        assert((manifest.features.incompat & kFeatureQuorumFailover) == 0U && !manifest.replication_membership);
-        assert(!ReadFeatureActivationJournal(data) && !std::filesystem::exists(data / kReplicationGenesisFileName));
-    }
-    {
-        using namespace slot_socket_test;
-        ServerProcess reader(binary, data, {"--auth", "scram", "--read-only"});
-        Client client(reader.port());
-        ExpectType(client.LoginReply("reader", kReaderPassword), '%');
-        const Reply block{'*', "1", {{':', "42", {}}}};
-        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"), block);
-        const auto refusal = RunToExit(binary, log, {"--data-dir", data.string(), "--replication-bootstrap", roster.string(),
-            "--replication-member", "a", "--listen-uri", "chunks://127.0.0.1:0/", "--tls-cert", cert.string(),
-            "--tls-key", key.string(), "--audit-log", (dir.path() / "missing" / "audit.log").string()});
-        assert(refusal.find("replication serving lease is held") != std::string::npos);
-        assert(ReadFile(DataDirManifestPath(data)) == seed_manifest);
-        assert(!ReadFeatureActivationJournal(data) && !std::filesystem::exists(data / kReplicationGenesisFileName));
-        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"), block);
-        const int status = reader.Terminate();
-        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    }
-    {
-        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE", "1");
-        (void)RunToExit(binary, log, {"--data-dir", data.string(), "--replication-bootstrap", roster.string(),
-            "--replication-member", "a", "--listen-uri", "chunks://127.0.0.1:0/", "--tls-cert", cert.string(),
-            "--tls-key", key.string()}, 86);
-    }
-    const auto pending_manifest = *ReadDataDirManifest(data);
-    assert(!pending_manifest.replication_membership && ReadReplicationDecision(data, pending_manifest));
-    refuse_plaintext();
-    const auto after_refusal = *ReadDataDirManifest(data);
-    assert(!after_refusal.replication_membership && ReadReplicationDecision(data, after_refusal));
-    const auto check_serving = [&](std::uint16_t port) {
-        using namespace slot_socket_test;
-        Client client(port, true);
-        const auto binding = client.ChannelBinding(scram::kTlsServerEndPoint);
-        assert(!binding.empty());
-        ExpectType(client.LoginReply("admin", "secret", scram::kTlsServerEndPoint, binding), '%');
-        const auto group = client.Command("SHOW REPLICATION GROUP");
-        assert(Field(group, "state").value == "bootstrapped" && Field(group, "member_id").value == "a");
-        assert(Field(group, "genesis").value == genesis && Boolean(Field(group, "writes_fenced")));
-        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"), {'*', "1", {{':', "42", {}}}});
-        const auto fenced = client.Command("SET BLOCK 0 0 IN blocks n = 43");
-        assert(fenced.type == '-' && fenced.value.find("replication_fenced") != std::string::npos);
-    };
-    const std::vector<std::string> tls_options{"--listen-uri", "chunks://127.0.0.1:0/",
-        "--tls-cert", cert.string(), "--tls-key", key.string()};
-    {
-        auto options = tls_options;
-        options.insert(options.end(), {"--data-dir", data.string(), "--audit-log",
-            (dir.path() / "missing" / "audit.log").string()});
-        const auto failure = RunToExit(binary, log, std::move(options));
-        assert(failure.find("audit log") != std::string::npos);
-        const auto published = ReadDataDirManifest(data).value();
-        assert(published.replication_term_vote == ReplicationTermVote{});
-        assert(!ReadReplicationDecision(data, published));
-    }
-    {
-        ServerProcess managed(binary, data, tls_options);
-        check_serving(managed.port());
-        managed.Kill();
-    }
-    assert(files_at_cut() == seed_files);
-    const auto published_manifest = ReadFile(DataDirManifestPath(data));
-    const auto published_log = ReadFile(data / kReplicationDirectoryLogName);
-    const auto published_inventory = ReadFile(data / kReplicationInventoryName);
-    {
-        ServerProcess managed(binary, data, tls_options);
-        check_serving(managed.port());
-        const int status = managed.Terminate();
-        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    }
-    assert(files_at_cut() == seed_files);
-    assert(ReadFile(DataDirManifestPath(data)) == published_manifest);
-    assert(ReadFile(data / kReplicationDirectoryLogName) == published_log);
-    assert(ReadFile(data / kReplicationInventoryName) == published_inventory);
-    auto baseline = *ReadDataDirManifest(data);
-    baseline.features.incompat &= ~kFeatureQuorumFailover;
-    baseline.replication_membership.reset();
-    baseline.replication_term_vote.reset();
-    const auto normalized = SerializeDataDirManifest(baseline);
-    assert(std::string(normalized.begin(), normalized.end()) == seed_manifest);
-    {
-        const ProcessLock lock(data);
-        const auto manifest = ReadDataDirManifest(data).value();
-        const auto before_users = ReadUsersFileImage(data).value();
-        auto users = DecodeUsers(before_users);
-        ApplyGrant(users.users.at("reader"), "blocks", Right::kRead, 0U, /*revoke=*/true);
-        const auto before_catalog = ReadCatalogRevision(data).value();
-        auto after_catalog = before_catalog;
-        ++after_catalog.revision;
-        const std::array entries{DirectoryLogEntry{{1U, 1U}, EncodeManagedCatalogEntry({
-            .before_users = crypto::Sha256Of(before_users), .before_catalog = before_catalog,
-            .after_catalog = after_catalog, .after_users = EncodeUsers(users),
-        })}};
-        auto history = ReplicationDirectoryLog::Read(data, manifest, std::nullopt).value();
-        assert(history.Append({}, entries, 1U) == entries.back().position);
-    }
-    {
-        using namespace slot_socket_test;
-        ServerProcess managed(binary, data, tls_options);
-        Client client(managed.port(), true);
-        const auto binding = client.ChannelBinding(scram::kTlsServerEndPoint);
-        ExpectType(client.LoginReply("reader", kReaderPassword, scram::kTlsServerEndPoint, binding), '%');
-        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"),
-            {'-', "ERR NO_TABLE reason=no_table table 'blocks' does not exist; use SHOW TABLES to list accessible tables", {}});
-        const auto refusal = RunToExit(binary, dir.path() / "reader-refused.log",
-            {"--data-dir", data.string(), "--auth", "scram", "--read-only", "--audit-log",
-                (dir.path() / "missing" / "audit.log").string()});
-        assert(refusal.find("replication serving lease is held") != std::string::npos);
-        check_serving(managed.port());
-        const int status = managed.Terminate();
-        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    }
-#else
-    {
-        // Populate the same durable state through the library for a server
-        // built without TLS, then exercise the plaintext restart refusal.
-        config.replication_bootstrap = roster;
-        config.replication_member = "a";
-        TableCatalog managed(config);
-    }
-#endif
-    const auto published = ReadDataDirManifest(data).value().replication_membership.value();
-    assert(published.local_member == "a");
-    refuse_plaintext();
-    assert(ReadDataDirManifest(data).value().replication_membership == published);
-}
-
-#ifdef CHUNKDB_WITH_OPENSSL
 constexpr std::string_view kPeerSecret = "a-secret-of-this-group";
 
 // Replaces the file as a whole, because a running server reads it at any time.
@@ -1059,6 +876,136 @@ std::filesystem::path WritePeerSecret(const std::filesystem::path& directory,
     return path;
 }
 
+// A directory becomes a member only where the server can take TLS connections, and
+// no member starts without them.
+void TestReplicationTransport(const std::string& binary) {
+    using namespace chunkdb;
+    test::ScopedTempDir dir("chunkdb-process-replication-transport");
+    const auto data = dir.path() / "data";
+    const auto log = dir.path() / "server.log";
+    const auto secret = WritePeerSecret(dir.path());
+    CatalogConfig config;
+    config.data_dir = data;
+    config.default_options.wal_group_commit_updates = kProcessWalGroupCommitUpdates;
+    {
+        auto seed = std::make_shared<TableCatalog>(config);
+        (void)test::MakeUsers(data, "admin", "secret");
+        CommandEngine engine(EngineConfig{.require_auth = false}, seed);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+        assert(engine.Execute(session, "CREATE TABLE blocks (n u8) CHUNK 2 x 2\r\n") == "+OK\r\n");
+        assert(engine.Execute(session, "SET BLOCK 0 0 IN blocks n = 42\r\n").starts_with(':'));
+        assert(engine.Execute(session, "FLUSH WAL\r\n") == "+OK\r\n");
+    }
+    // If a check regresses, the missing directory of the audit log still makes the
+    // process exit before listening.
+    const auto refused = [&](std::vector<std::string> options, std::string_view detail) {
+        options.insert(options.end(), {"--data-dir", data.string(), "--audit-log",
+            (dir.path() / "missing" / "audit.log").string()});
+        const auto output = RunToExit(binary, log, std::move(options));
+        assert(output.find(detail) != std::string::npos);
+    };
+    const auto refuse_plaintext = [&] {
+        refused({"--replication-peer-secret-file", secret.string()},
+            "managed replication requires SCRAM authentication and a TLS listener");
+        refused({}, "a member of a replication group needs --replication-peer-secret-file");
+    };
+#ifdef CHUNKDB_WITH_OPENSSL
+    const auto cert = dir.path() / "cert.pem";
+    const auto key = dir.path() / "key.pem";
+    test::WriteTestTlsFiles(cert, key);
+    const auto tls = [&](const std::filesystem::path& private_key) {
+        return std::vector<std::string>{"--listen-uri", "chunks://127.0.0.1:0/", "--tls-cert", cert.string(),
+            "--tls-key", private_key.string(), "--replication-peer-secret-file", secret.string()};
+    };
+    const auto create = [&](const std::filesystem::path& private_key) {
+        auto options = tls(private_key);
+        options.insert(options.end(), {"--replication-create", "--replication-member", "a", "--replication-endpoint",
+            "chunks://localhost:4242/"});
+        return options;
+    };
+    const auto standalone = [&] {
+        const auto manifest = ReadDataDirManifest(data).value();
+        return (manifest.features.incompat & kFeatureQuorumFailover) == 0U && !manifest.replication_membership &&
+            !ReadFeatureActivationJournal(data) && !std::filesystem::exists(data / kReplicationGenesisFileName);
+    };
+    const auto bad_key = dir.path() / "bad.key";
+    WriteFile(bad_key, "invalid TLS key");
+    for (const auto& invalid : {bad_key, dir.path() / "missing.key"}) {
+        refused(create(invalid), "failed to load TLS private key");
+        assert(standalone());
+    }
+    {
+        using namespace slot_socket_test;
+        ServerProcess reader(binary, data, {"--auth", "scram", "--read-only"});
+        Client client(reader.port());
+        client.Login();
+        const Reply block{'*', "1", {{':', "42", {}}}};
+        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"), block);
+        refused(create(key), "replication serving lease is held");
+        assert(standalone());
+        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"), block);
+        const int status = reader.Terminate();
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    {
+        txn_test::ScopedEnv crash("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE", "1");
+        auto options = create(key);
+        options.insert(options.end(), {"--data-dir", data.string()});
+        (void)RunToExit(binary, log, std::move(options), 86);
+    }
+    const auto decided = ReadReplicationDecision(data, ReadDataDirManifest(data).value()).value();
+    const auto files = [&] {
+        std::map<std::filesystem::path, std::optional<std::string>> found;
+        for (auto it = std::filesystem::recursive_directory_iterator(data);
+                it != std::filesystem::recursive_directory_iterator(); ++it) {
+            const auto name = it->path().filename().string();
+            if (name == ".chunkdb.lock" || name.starts_with("chunkdb.replication.")) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (it->path() == DataDirManifestPath(data)) continue;
+            found.emplace(it->path().lexically_relative(data),
+                it->is_directory() ? std::nullopt : std::optional(ReadFile(it->path())));
+        }
+        return found;
+    };
+    const auto before = files();
+    refuse_plaintext();
+    const auto pending = ReadDataDirManifest(data).value();
+    assert(!pending.replication_membership && ReadReplicationDecision(data, pending) == decided);
+    // The rest of the creation needs no flag of the first start, and touches no
+    // table and no user.
+    refused(tls(key), "audit log");
+    const auto finished = ReadDataDirManifest(data).value();
+    assert(finished.replication_membership == decided && finished.replication_term_vote == ReplicationTermVote{});
+    assert(!ReadReplicationDecision(data, finished) && files() == before);
+    {
+        using namespace slot_socket_test;
+        ServerProcess member(binary, data, tls(key));
+        Client client(member.port(), true);
+        client.Login();
+        const auto group = client.Command("SHOW REPLICATION GROUP");
+        assert(Field(group, "state").value == "bootstrapped" && Field(group, "member_id").value == "a");
+        assert(Field(group, "genesis").value == ReplicationDigestHex(decided.genesis));
+        ExpectSameReply(client.Command("GET BLOCK 0 0 FROM blocks"), {'*', "1", {{':', "42", {}}}});
+        // Nobody else reads the directory of a member.
+        refused({"--auth", "scram", "--read-only"}, "replication serving lease is held");
+        const int status = member.Terminate();
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+#else
+    // A server without TLS can make no group. It refuses the directory of one all
+    // the same.
+    SealReplicationGroup(data, "a", "chunks://localhost:4242/");
+#endif
+    const auto published = ReadDataDirManifest(data).value().replication_membership.value();
+    assert(published.local_member == "a");
+    refuse_plaintext();
+    assert(ReadDataDirManifest(data).value().replication_membership == published);
+}
+
+#ifdef CHUNKDB_WITH_OPENSSL
 // Takes one connection of a member and refuses its login with an answer that
 // only another member may give. Whether the caller got as far as its login.
 bool RefuseAsRemoved(int listener, SSL_CTX* context) {
@@ -1091,23 +1038,14 @@ void TestReplicationPeerAdmission(const std::string& binary) {
     using namespace slot_socket_test;
     test::ScopedTempDir dir("chunkdb-process-replication-peer");
     const auto data = dir.path() / "data";
-    const auto roster = dir.path() / "roster";
     const auto cert = dir.path() / "cert.pem";
     const auto key = dir.path() / "key.pem";
-    constexpr std::string_view group_id = "a0123456789abcdef0123456789abcde";
     CatalogConfig config;
     config.data_dir = data;
     {
         TableCatalog catalog(config);
         (void)test::MakeUsers(data, "admin", "secret");
     }
-    const auto genesis = PrintReplicationGenesis(data);
-    WriteFile(roster, "group " + std::string(group_id) + "\ngenesis " + genesis +
-        "\nvoter a chunks://127.0.0.1:1/\nvoter b chunks://127.0.0.1:2/\n");
-    config.replication_bootstrap = roster;
-    config.replication_member = "a";
-    { TableCatalog catalog(config); }
-    const auto membership = ReadReplicationBootstrap(roster, "b");
     test::WriteTestTlsFiles(cert, key);
     const auto secret = WritePeerSecret(dir.path());
     std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
@@ -1121,10 +1059,16 @@ void TestReplicationPeerAdmission(const std::string& binary) {
         const auto refused = RunToExit(binary, dir.path() / "refused.log", std::move(arguments));
         assert(refused.find(detail) != std::string::npos);
     };
-    refuse_start({"--replication-peer-secret-file", secret.string()}, "require --replication-elections on");
-    refuse_start({"--replication-peer-ca-file", cert.string()}, "require --replication-elections on");
-    options.insert(options.end(), {"--replication-elections", "on"});
-    refuse_start({}, "elections require --replication-peer-secret-file");
+    const std::string_view no_member = "belong to a member of a replication group, and this directory is none";
+    refuse_start({"--replication-peer-secret-file", secret.string()}, no_member);
+    refuse_start({"--replication-peer-ca-file", cert.string()}, no_member);
+    // B never starts, so A leads nothing.
+    const auto genesis = replication_test::SettleTestSeed(data);
+    const auto a = replication_test::TestMember("a", true, "chunks://127.0.0.1:1/");
+    const auto b = replication_test::TestMember("b", true, "chunks://127.0.0.1:2/");
+    replication_test::MakeTestMember(data, genesis, replication_test::TestMembers({a, b}), "a");
+    const auto membership = ReadDataDirManifest(data).value().replication_membership.value();
+    refuse_start({}, "a member of a replication group needs --replication-peer-secret-file");
     options.insert(options.end(), {"--replication-peer-secret-file", secret.string(),
         "--replication-peer-ca-file", cert.string()});
     (void)WritePeerSecret(dir.path(), "too-short\n");
@@ -1138,7 +1082,7 @@ void TestReplicationPeerAdmission(const std::string& binary) {
         return peer.Read();
     };
     const auto admit = [&](Client& peer, const ReplicationMembership& sender) {
-        return admit_as(peer, sender, membership.founders.back());
+        return admit_as(peer, sender, b);
     };
     auto other_genesis = membership;
     other_genesis.genesis.fill(0x11U);
@@ -1176,8 +1120,8 @@ void TestReplicationPeerAdmission(const std::string& binary) {
         assert(refuses(admit(peer, other_group), "reason=peer_mismatch"));
         assert(refuses(peer.Command("REPLICATION FETCH SNAPSHOT 0 0"), "reason=peer_required"));
         const auto greeting = admit(peer, membership);
-        assert(Field(greeting, "member_id").value == "a" && greeting.items.size() == 34U);
-        assert(Field(greeting, "identity").value == StoreIdHex(membership.founders.front().identity));
+        assert(Field(greeting, "member_id").value == "a" && greeting.items.size() == 30U);
+        assert(Field(greeting, "identity").value == StoreIdHex(a.identity));
         assert(Number(Field(greeting, "configuration_index")) == 1U);
         assert(Number(Field(greeting, "entry_version")) == kReplicationEntryVersion);
         assert(Number(Field(greeting, "known_features")) == kKnownFeatures.incompat);
@@ -1240,7 +1184,7 @@ void TestReplicationPeerAdmission(const std::string& binary) {
     }
 }
 
-// The parent keeps the roster endpoint bound across source restarts. A
+// The parent keeps the endpoint of a member bound across source restarts. A
 // short-lived relay child forwards opaque TLS bytes to each ephemeral listener.
 class RosterListener {
   public:
@@ -1331,105 +1275,139 @@ chunkdb::CatalogConfig MemberConfig(const std::filesystem::path& directory) {
     return config;
 }
 
-void BootstrapMember(const std::filesystem::path& directory, const std::filesystem::path& roster, std::string member) {
-    auto config = MemberConfig(directory);
-    config.replication_bootstrap = roster;
-    config.replication_member = std::move(member);
-    chunkdb::TableCatalog tables(config);
-}
+// Servers of one group whose directories are made without a server, one after the
+// other from the same seed. The relays keep the endpoints that the log names.
+class GroupServers {
+  public:
+    GroupServers(const std::string& binary, const std::vector<std::string>& tables, std::size_t members,
+        std::size_t learners = 0U) : binary_(binary), secret_(WritePeerSecret(temp_.path())) {
+        using namespace chunkdb;
+        test::WriteTestTlsFiles(cert_, key_);
+        const auto seed = temp_.path() / "seed";
+        {
+            auto catalog = std::make_shared<TableCatalog>(MemberConfig(seed));
+            CommandEngine engine(EngineConfig{.require_auth = false}, catalog);
+            SessionState session;
+            assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+            for (const auto& table : tables) assert(engine.Execute(session, table + "\r\n") == "+OK\r\n");
+            (void)test::MakeUsers(seed, "admin", "secret");
+        }
+        const auto genesis = replication_test::SettleTestSeed(seed);
+        std::vector<MemberRecord> records;
+        for (std::size_t i = 0U; i < members; ++i)
+            records.push_back(replication_test::TestMember(kNames.at(i), i + learners < members,
+                "chunks://127.0.0.1:" + std::to_string(listeners_.at(i).port()) + "/"));
+        const auto group = replication_test::TestMembers(std::move(records));
+        for (std::size_t i = 0U; i < members; ++i) {
+            std::filesystem::copy(seed, Path(i), std::filesystem::copy_options::recursive);
+            replication_test::MakeTestMember(Path(i), genesis, group, kNames.at(i));
+        }
+    }
 
-void CommitTo(const std::filesystem::path& directory, chunkdb::DirectoryLogPosition previous,
-              std::span<const chunkdb::DirectoryLogEntry> entries, std::uint64_t index) {
-    using namespace chunkdb;
-    const ProcessLock owner(directory);
-    const ProcessLock publication(directory, ProcessLock::Mode::kServingManaged);
-    const auto manifest = ReadDataDirManifest(directory).value();
-    auto log = ReplicationDirectoryLog::Read(directory, manifest, std::nullopt).value();
-    assert(log.Append(previous, entries, index) == entries.back().position);
-}
+    [[nodiscard]] std::filesystem::path Path(std::size_t i) const { return temp_.path() / kNames.at(i); }
+    [[nodiscard]] static std::string Name(std::size_t i) { return kNames.at(i); }
+    [[nodiscard]] bool Runs(std::size_t i) const { return servers_.at(i) != nullptr; }
+    ServerProcess& Server(std::size_t i) { return *servers_.at(i); }
 
+    // With `cut`, each relay closes the first connection to carry that many bytes
+    // of the server.
+    void Start(std::size_t i, const std::filesystem::path& log = {},
+        std::size_t cut = std::numeric_limits<std::size_t>::max()) {
+        const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/", "--tls-cert", cert_.string(),
+            "--tls-key", key_.string(), "--replication-log-retain-bytes", "1048576",
+            "--replication-peer-secret-file", secret_.string(), "--replication-peer-ca-file", cert_.string()};
+        servers_.at(i) = std::make_unique<ServerProcess>(binary_, Path(i), options, log);
+        // Each peer has a control and a heartbeat connection here, and one more
+        // fetches the directory.
+        for (std::size_t j = 0U; j < 7U; ++j)
+            relays_.at(i).push_back(std::make_unique<RosterRelay>(listeners_.at(i), servers_.at(i)->port(), cut));
+    }
+    void Kill(std::size_t i) {
+        servers_.at(i)->Kill();
+        servers_.at(i).reset();
+        relays_.at(i).clear();
+    }
+    [[nodiscard]] std::unique_ptr<chunkdb::slot_socket_test::Client> Connect(std::size_t i) {
+        auto client = std::make_unique<chunkdb::slot_socket_test::Client>(servers_.at(i)->port(), true);
+        client->Login();
+        return client;
+    }
+    // The member that takes writes. A session belongs to the term it logged in
+    // under, so each question has a new one.
+    std::size_t Leader() {
+        using namespace chunkdb::slot_socket_test;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (std::chrono::steady_clock::now() < until) {
+            for (std::size_t i = 0U; i < servers_.size(); ++i) {
+                if (!servers_[i]) continue;
+                const auto status = Connect(i)->Command("SHOW REPLICATION GROUP");
+                if (Boolean(Field(status, "writes_fenced"))) continue;
+                assert(Field(status, "role").value == "leader" && Field(status, "leader_id").value == kNames[i]);
+                assert(Number(Field(status, "term")) == Number(Field(status, "commit_term")));
+                return i;
+            }
+        }
+        throw std::runtime_error("no member takes writes");
+    }
+    // Repeats a statement that no second run changes until a leader confirms it.
+    void Change(const std::string& line) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        for (;;) {
+            const auto reply = Connect(Leader())->Command(line);
+            if (reply.value == "OK") return;
+            if (std::chrono::steady_clock::now() >= until) throw std::runtime_error(line + ": " + reply.value);
+        }
+    }
+
+  private:
+    static constexpr std::array<const char*, 4U> kNames{"a", "b", "c", "d"};
+    chunkdb::test::ScopedTempDir temp_{"chunkdb-group-process"};
+    const std::string binary_;
+    const std::filesystem::path cert_ = temp_.path() / "cert.pem";
+    const std::filesystem::path key_ = temp_.path() / "key.pem";
+    const std::filesystem::path secret_;
+    std::array<RosterListener, 4U> listeners_{};
+    std::array<std::unique_ptr<ServerProcess>, 4U> servers_{};
+    // Declared last, so that they end first.
+    std::array<std::vector<std::unique_ptr<RosterRelay>>, 4U> relays_{};
+};
+
+// The leader dies, and the other two take it out of the group. A member that comes
+// back alone does not lead.
 void TestLiveElections(const std::string& binary) {
     using namespace chunkdb;
     using namespace slot_socket_test;
-    test::ScopedTempDir temp{"chunkdb-election-process"};
-    const auto seed = temp.path() / "seed";
-    const auto roster = temp.path() / "roster";
-    const auto cert = temp.path() / "cert.pem";
-    const auto key = temp.path() / "key.pem";
-    const auto secret = WritePeerSecret(temp.path());
-    test::WriteTestTlsFiles(cert, key);
-    constexpr std::array names{"a", "b", "c"};
-    std::array<RosterListener, 3> listeners;
-    {
-        TableCatalog tables(MemberConfig(seed));
-        (void)test::MakeUsers(seed, "admin", "secret");
+    GroupServers group(binary, {}, 3U);
+    for (std::size_t i = 0U; i < 3U; ++i) group.Start(i);
+    const auto first = group.Leader();
+    const auto before = group.Connect(first)->Command("SHOW REPLICATION GROUP");
+    assert(group.Connect(first)->Command("REPLICATION VOTE 'x' 42 0 0 'x'").value.find("peer_required") !=
+        std::string::npos);
+    group.Kill(first);
+    const auto second = group.Leader();
+    assert(second != first);
+    assert(Number(Field(group.Connect(second)->Command("SHOW REPLICATION GROUP"), "term")) > Number(Field(before, "term")));
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto removed = [&] {
+        const auto status = group.Connect(group.Leader())->Command("SHOW REPLICATION GROUP");
+        return Field(status, "voters").items.size() == 2U && Field(status, "incoming_voters").items.empty();
+    };
+    while (!removed()) {
+        if (std::chrono::steady_clock::now() >= until) throw std::runtime_error("the lost member was not removed");
+        (void)group.Connect(group.Leader())->Command("ALTER REPLICATION GROUP REMOVE MEMBER '" + GroupServers::Name(first) +
+            "'");
     }
-    std::string contents = "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(seed) + "\n";
-    for (std::size_t i = 0; i < names.size(); ++i)
-        contents += "voter " + std::string(names[i]) + " chunks://127.0.0.1:" +
-            std::to_string(listeners[i].port()) + "/\n";
-    WriteFile(roster, contents);
-    std::array<std::unique_ptr<ServerProcess>, 3> servers;
-    std::array<std::unique_ptr<Client>, 3> clients;
-    std::vector<std::unique_ptr<RosterRelay>> relays;
-    const auto start = [&](std::size_t i, bool bootstrap) {
-        const auto directory = temp.path() / names[i];
-        if (bootstrap) {
-            std::filesystem::copy(seed, directory, std::filesystem::copy_options::recursive);
-            BootstrapMember(directory, roster, names[i]);
-        }
-        const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
-            "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
-            "--replication-peer-secret-file", secret.string(),
-            "--replication-peer-ca-file", cert.string()};
-        servers[i] = std::make_unique<ServerProcess>(binary, directory, options);
-        clients[i] = std::make_unique<Client>(servers[i]->port(), true);
-        clients[i]->Login();
-    };
-    for (std::size_t i = 0; i < names.size(); ++i) start(i, true);
-    // The existing opaque relay holds one TLS stream per peer.
-    for (std::size_t i = 0; i < names.size(); ++i)
-        for (std::size_t j = 1; j < names.size(); ++j)
-            relays.push_back(std::make_unique<RosterRelay>(listeners[i], servers[i]->port()));
-    const auto leader = [&](std::uint64_t after) {
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (std::chrono::steady_clock::now() < until) {
-            for (std::size_t i = 0; i < names.size(); ++i) {
-                if (!clients[i]) continue;
-                const auto status = clients[i]->Command("SHOW REPLICATION GROUP");
-                if (Boolean(Field(status, "writes_fenced")) || Number(Field(status, "term")) <= after) continue;
-                assert(Field(status, "role").value == "leader" && Field(status, "leader_id").value == names[i]);
-                assert(Number(Field(status, "term")) == Number(Field(status, "commit_term")));
-                return std::make_pair(i, Number(Field(status, "term")));
-            }
-        }
-        throw std::runtime_error("no serving leader after term " + std::to_string(after));
-    };
-    const auto [first, term] = leader(0U);
-    assert(clients[first]->Command("REPLICATION VOTE 'x' 42 0 0 'x'").value.find("peer_required") != std::string::npos);
-    clients[first].reset();
-    servers[first]->Kill();
-    const auto [second, successor] = leader(term);
-    assert(second != first && successor > term);
-    Client admin(servers[second]->port(), true);
-    admin.Login();
-    admin.Ok("ALTER REPLICATION GROUP REMOVE MEMBER '" + std::string(names[first]) + "'");
-    const auto result = admin.Command("SHOW REPLICATION GROUP");
-    assert(Field(result, "voters").items.size() == 2 && Field(result, "incoming_voters").items.empty());
-    assert(Number(Field(result, "applied_index")) == Number(Field(result, "commit_index")));
     // The removed server returns with a log that still gives it a vote. The
     // others no longer contact it, so it learns the change from their answer.
-    start(first, false);
+    group.Start(first);
     const auto told = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (Field(clients[first]->Command("SHOW REPLICATION GROUP"), "role").value != "removed")
+    while (Field(group.Connect(first)->Command("SHOW REPLICATION GROUP"), "role").value != "removed")
         if (std::chrono::steady_clock::now() >= told) throw std::runtime_error("the removed member was not told");
-    clients[first].reset();
-    servers[first]->Kill();
-    relays.clear();
-    clients[second].reset();
-    servers[second]->Kill();
-    start(second, false);
-    const auto restarted = clients[second]->Command("SHOW REPLICATION GROUP");
+    const auto last = group.Leader();
+    const auto result = group.Connect(last)->Command("SHOW REPLICATION GROUP");
+    for (std::size_t i = 0U; i < 3U; ++i) group.Kill(i);
+    group.Start(last);
+    const auto restarted = group.Connect(last)->Command("SHOW REPLICATION GROUP");
     assert(Field(restarted, "voters") == Field(result, "voters"));
     assert(Boolean(Field(restarted, "writes_fenced")));
 }
@@ -1437,71 +1415,11 @@ void TestLiveElections(const std::string& binary) {
 // Three servers over real sockets: concurrent writers on the leader, its
 // death, and its return as a follower with everything acknowledged. By then
 // the log lacks what it missed, so it takes a copy of the directory first.
-void TestSynchronousWrites(const std::string& binary) {
+void TestWritesOverTheNetwork(const std::string& binary) {
     using namespace chunkdb;
     using namespace slot_socket_test;
-    test::ScopedTempDir temp{"chunkdb-writes-process"};
-    const auto seed = temp.path() / "seed";
-    const auto roster = temp.path() / "roster";
-    const auto cert = temp.path() / "cert.pem";
-    const auto key = temp.path() / "key.pem";
-    const auto secret = WritePeerSecret(temp.path());
-    test::WriteTestTlsFiles(cert, key);
-    constexpr std::array names{"a", "b", "c"};
-    std::array<RosterListener, 3> listeners;
-    {
-        auto tables = std::make_shared<TableCatalog>(MemberConfig(seed));
-        {
-            CommandEngine engine(EngineConfig{.require_auth = false}, tables);
-            SessionState session;
-            assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
-            assert(engine.Execute(session, "CREATE TABLE t (n u32) CHUNK 4 x 4\r\n") == "+OK\r\n");
-            assert(engine.Execute(session, "CREATE TABLE large (n u32) CHUNK 128 x 128\r\n") == "+OK\r\n");
-        }
-        (void)test::MakeUsers(seed, "admin", "secret");
-    }
-    std::string contents = "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(seed) + "\n";
-    for (std::size_t i = 0; i < names.size(); ++i)
-        contents += "voter " + std::string(names[i]) + " chunks://127.0.0.1:" +
-            std::to_string(listeners[i].port()) + "/\n";
-    WriteFile(roster, contents);
-    std::array<std::unique_ptr<ServerProcess>, 3> servers;
-    std::array<std::vector<std::unique_ptr<RosterRelay>>, 3> relays;
-    const auto start = [&](std::size_t i, bool bootstrap) {
-        const auto directory = temp.path() / names[i];
-        if (bootstrap) {
-            std::filesystem::copy(seed, directory, std::filesystem::copy_options::recursive);
-            BootstrapMember(directory, roster, names[i]);
-        }
-        const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
-            "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
-            "--replication-sync-writes", "on", "--replication-log-retain-bytes", "1048576",
-            "--replication-peer-secret-file", secret.string(),
-            "--replication-peer-ca-file", cert.string()};
-        servers[i] = std::make_unique<ServerProcess>(binary, directory, options);
-        // Each peer has a control and a heartbeat connection here, and one
-        // more fetches the directory.
-        for (std::size_t j = 0; j < 5U; ++j)
-            relays[i].push_back(std::make_unique<RosterRelay>(listeners[i], servers[i]->port()));
-    };
-    const auto connect = [&](std::size_t i) {
-        auto client = std::make_unique<Client>(servers[i]->port(), true);
-        client->Login();
-        return client;
-    };
-    for (std::size_t i = 0; i < names.size(); ++i) start(i, true);
-    // A session belongs to the term it logged in under, so ask a new one.
-    const auto leader = [&] {
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (std::chrono::steady_clock::now() < until) {
-            for (std::size_t i = 0; i < names.size(); ++i) {
-                if (!servers[i]) continue;
-                auto client = connect(i);
-                if (client->Command("SET BLOCK 1000 0 IN t n = 1").type == ':') return i;
-            }
-        }
-        throw std::runtime_error("no leader accepted a synchronous write");
-    };
+    GroupServers group(binary, {"CREATE TABLE t (n u32) CHUNK 4 x 4", "CREATE TABLE large (n u32) CHUNK 128 x 128"}, 3U);
+    for (std::size_t i = 0U; i < 3U; ++i) group.Start(i);
     // A busy machine can change the leader. Setting a value again is harmless,
     // so each writer goes on with the next one.
     const auto write = [&](std::uint64_t base) {
@@ -1510,11 +1428,11 @@ void TestSynchronousWrites(const std::string& binary) {
         for (std::uint64_t w = 0U; w < 4U; ++w)
             writers.emplace_back([&, w] {
                 try {
-                    auto client = connect(leader());
+                    auto client = group.Connect(group.Leader());
                     for (std::uint64_t n = 0U; n < 16U; ++n) {
                         const auto x = std::to_string(4U * (w * 16U + n));
                         const auto line = "SET BLOCK " + x + " 0 IN t n = " + std::to_string(base + n);
-                        while (client->Command(line).type != ':') client = connect(leader());
+                        while (client->Command(line).type != ':') client = group.Connect(group.Leader());
                     }
                 } catch (const std::exception&) {
                     ++failed;
@@ -1524,7 +1442,7 @@ void TestSynchronousWrites(const std::string& binary) {
         assert(failed.load() == 0U);
     };
     const auto check = [&](std::size_t server, std::uint64_t base) {
-        const auto client = connect(server);
+        const auto client = group.Connect(server);
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         const auto complete = [&] {
             for (std::uint64_t i = 0U; i < 64U; ++i) {
@@ -1536,69 +1454,59 @@ void TestSynchronousWrites(const std::string& binary) {
         while (!complete()) assert(std::chrono::steady_clock::now() < until);
     };
     write(100U);
-    const auto first = leader();
-    // Users go through the same log. A change on another leader is repeated.
-    const auto change = [&](const std::string& line) {
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (connect(leader())->Command(line).value != "OK") assert(std::chrono::steady_clock::now() < until);
-    };
+    const auto first = group.Leader();
+    // Users go through the same log.
     const auto verifier = [](const std::string& password) {
         return scram::FormatVerifier(test::PrepareLoginVerifier(password, crypto::RandomBytes(16U), scram::kMinIterations));
     };
-    change("CREATE USER IF NOT EXISTS app VERIFIER '" + verifier("first") + "'");
-    change("GRANT READ ON t TO app");
-    servers[first]->Kill();
-    servers[first].reset();
-    relays[first].clear();
-    check(leader(), 100U);
+    group.Change("CREATE USER IF NOT EXISTS app VERIFIER '" + verifier("first") + "'");
+    group.Change("GRANT READ ON t TO app");
+    group.Kill(first);
+    check(group.Leader(), 100U);
     write(200U);
-    change("CREATE USER IF NOT EXISTS late VERIFIER '" + verifier("late") + "'");
-    change("GRANT READ ON t TO late");
+    group.Change("CREATE USER IF NOT EXISTS late VERIFIER '" + verifier("late") + "'");
+    group.Change("GRANT READ ON t TO late");
     // More than the log retains: each statement rewrites a chunk of 64 KiB.
     {
-        auto client = connect(leader());
+        auto client = group.Connect(group.Leader());
         for (unsigned int n = 1U; n <= 24U; ++n) {
             const auto line = "SET BLOCKS 0 0 TO 127 127 IN large n = pos_x + " + std::to_string(1000U * n) +
                 " WHERE NOT EXISTS OR n >= 0";
-            while (client->Command(line).type != '%') client = connect(leader());
+            while (client->Command(line).type != '%') client = group.Connect(group.Leader());
         }
     }
     // A barrier makes the tables durable, and then the log can drop entries.
-    const auto second = leader();
-    assert(second != first && connect(second)->Command("FLUSH WAL").value == "OK");
-    start(first, false);
-    for (std::size_t i = 0; i < names.size(); ++i) check(i, 200U);
-    ExpectSameReply(connect(first)->Command("GET BLOCK 127 127 FROM large"), {'*', "1", {{':', "24127", {}}}});
+    const auto second = group.Leader();
+    assert(second != first && group.Connect(second)->Command("FLUSH WAL").value == "OK");
+    group.Start(first);
+    for (std::size_t i = 0U; i < 3U; ++i) check(i, 200U);
+    ExpectSameReply(group.Connect(first)->Command("GET BLOCK 127 127 FROM large"), {'*', "1", {{':', "24127", {}}}});
     // The copy of the directory brought the user that it missed, and the log
     // brings the next change of that user.
     const auto reads = [&](std::size_t server, const std::string& table, char type) {
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        const auto admin = connect(server);
+        const auto admin = group.Connect(server);
         const auto known = [&] {
             const auto users = admin->Command("SHOW USERS");
             return std::ranges::any_of(users.items, [](const Reply& user) { return Field(user, "name").value == "late"; });
         };
         while (!known()) assert(std::chrono::steady_clock::now() < until);
-        Client client(servers[server]->port(), true);
+        Client client(group.Server(server).port(), true);
         client.Login("late", "late");
         while (client.Command("GET BLOCK 0 0 FROM " + table).type != type) assert(std::chrono::steady_clock::now() < until);
     };
     reads(first, "t", '*');
-    change("GRANT READ ON large TO late");
-    for (std::size_t i = 0; i < names.size(); ++i) reads(i, "large", '*');
-    change("REVOKE READ ON t FROM late");
-    for (std::size_t i = 0; i < names.size(); ++i) reads(i, "t", '-');
+    group.Change("GRANT READ ON large TO late");
+    for (std::size_t i = 0U; i < 3U; ++i) reads(i, "large", '*');
+    group.Change("REVOKE READ ON t FROM late");
+    for (std::size_t i = 0U; i < 3U; ++i) reads(i, "t", '-');
     write(300U);
-    for (std::size_t i = 0; i < names.size(); ++i) check(i, 300U);
+    for (std::size_t i = 0U; i < 3U; ++i) check(i, 300U);
 
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        relays[i].clear();
-        servers[i]->Kill();
-        servers[i].reset();
-    }
-    const auto returned = temp.path() / names[first];
+    for (std::size_t i = 0U; i < 3U; ++i) group.Kill(i);
+    const auto returned = group.Path(first);
     const auto log = ReplicationDirectoryLog::Read(returned, ReadDataDirManifest(returned).value(), std::nullopt).value();
-    assert(log.segmented() && log.base_covers_writes());
+    assert(log.snapshot().entry.position.index > 1U);
 }
 
 // Servers that make a group from their flags alone. The relays keep the endpoints,
@@ -1742,7 +1650,7 @@ void TestCreateAlone(const std::string& binary) {
 
     servers.Start(0U, servers.Options(0U, true, {}));
     const auto first = servers.Await(0U, "role", "leader");
-    assert(Field(first, "state").value == "bootstrapped" && Field(first, "mode").value == "synchronous");
+    assert(Field(first, "state").value == "bootstrapped");
     assert(Field(first, "voters").items.size() == 1U && Number(Field(first, "failures_tolerated")) == 0U);
     (void)servers.Await(0U, "writes_fenced", "f");
     servers.Connect(0U)->Ok("CREATE TABLE t (n u32) CHUNK 4 x 4");
@@ -2706,194 +2614,73 @@ void TestTwoPopulatedServersRefuse(const std::string& binary) {
     }
 }
 
-// Members built up to a compacted election log without sockets. The clock
-// stands still, so each election takes only its durable writes.
-class OfflineElections {
-  public:
-    void Open(const std::filesystem::path& root, std::uint64_t seed) {
-        using namespace chunkdb;
-        auto config = MemberConfig(root);
-        auto options = std::make_shared<ReplicationElectionOptions>();
-        options->now = [this] { return now_; };
-        options->seed = seed;
-        config.replication_elections = std::move(options);
-        members_.push_back(std::make_unique<TableCatalog>(config));
-        identities_.push_back(members_.back()->replication_group()->membership->identity);
-        for (std::size_t i = 0; i + 1U < members_.size(); ++i) {
-            Election(i).SetPeerInstance(identities_.back(), Election(members_.size() - 1U).instance);
-            Election(members_.size() - 1U).SetPeerInstance(identities_[i], Election(i).instance);
-        }
-    }
-    [[nodiscard]] chunkdb::ReplicationElection& Election(std::size_t i) const {
-        return *members_[i]->replication_group()->election;
-    }
-    void Deliver(std::size_t from, std::size_t to) const {
-        const auto request = Election(from).Request(identities_[to]).value();
-        const auto reply = Election(to).Receive(identities_[from], Election(from).instance, request);
-        Election(from).Observe(identities_[to], request, reply);
-    }
-    // The first member wins every term with the vote of the second one.
-    void Lead() {
-        for (unsigned i = 0U; i < 2U && Election(0).Status().role != "candidate"; ++i) {
-            now_ = std::max(now_, Election(0).Status().deadline);
-            Election(0).Tick();
-        }
-        Deliver(0, 1);
-        Deliver(0, 1);
-        assert(Election(0).Status().serving);
-        Deliver(0, 1);
-    }
-
-  private:
-    chunkdb::ElectionClock::time_point now_{};
-    std::vector<std::unique_ptr<chunkdb::TableCatalog>> members_{};
-    std::vector<chunkdb::MemberIdentity> identities_{};
-};
-
-// Over real sockets, C returns behind the compacted log of the group and gets
-// its base. D joins with the sealed cut and gets users, catalog and tables.
-void TestElectionDirectoryTransfer(const std::string& binary) {
+// The learner D has nothing of what the group wrote, and the log no longer has it
+// either. The connection of its copy breaks in the middle, and the copy goes on.
+void TestDirectoryTransfer(const std::string& binary) {
     using namespace chunkdb;
     using namespace slot_socket_test;
-    test::ScopedTempDir temp{"chunkdb-election-directory"};
-    const auto seed = temp.path() / "seed";
-    const auto roster = temp.path() / "roster";
-    const auto cert = temp.path() / "cert.pem";
-    const auto key = temp.path() / "key.pem";
-    const auto secret = WritePeerSecret(temp.path());
-    test::WriteTestTlsFiles(cert, key);
-    constexpr std::array names{"a", "b", "c", "d"};
-    std::array<RosterListener, 4> listeners;
-    const auto execute = [](const std::filesystem::path& root, const std::vector<std::string>& statements) {
-        auto tables = std::make_shared<TableCatalog>(MemberConfig(root));
-        CommandEngine engine(EngineConfig{.require_auth = false}, tables);
-        SessionState session;
-        assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
-        for (const auto& statement : statements) assert(!engine.Execute(session, statement + "\r\n").starts_with('-'));
-        assert(engine.Execute(session, "FLUSH WAL\r\n") == "+OK\r\n");
-    };
-    {
-        TableCatalog tables(MemberConfig(seed));
-        (void)test::MakeUsers(seed, "admin", "secret");
-    }
-    execute(seed, {"CREATE TABLE blocks (n u8) CHUNK 2 x 2", "SET BLOCK 0 0 IN blocks n = 42"});
-    std::string contents = "group a0123456789abcdef0123456789abcde\ngenesis " + PrintReplicationGenesis(seed) + "\n";
-    for (std::size_t i = 0; i < names.size(); ++i)
-        contents += std::string(i == 3U ? "learner " : "voter ") + names[i] + " chunks://127.0.0.1:" +
-            std::to_string(listeners[i].port()) + "/\n";
-    WriteFile(roster, contents);
-    const auto prepared = temp.path() / "prepared";
-    std::filesystem::copy(seed, prepared, std::filesystem::copy_options::recursive);
-    execute(prepared, {"DROP TABLE blocks", "CREATE TABLE blocks (n u8) CHUNK 2 x 2",
-        "SET BLOCK 0 0 IN blocks n = 91", "CREATE TABLE extra (n u8) CHUNK 2 x 2", "SET BLOCK 0 0 IN extra n = 7"});
-    // More than one piece. Hexadecimal noise stays large even if it is
-    // compressed.
+    GroupServers group(binary, {"CREATE TABLE noise (n u8 DEFAULT 0, label text(1000)) CHUNK 16 x 16"}, 4U, 1U);
+    // Inside the second piece of the tables.
     constexpr std::size_t kCut = 1310720U;
-    {
-        std::vector<std::string> statements{"CREATE TABLE noise (n u8 DEFAULT 0, label text(1000)) CHUNK 16 x 16"};
-        std::mt19937_64 random(7U);
-        constexpr std::string_view digits = "0123456789abcdef";
-        for (std::size_t x = 0U; x < 192U; ++x) {
-            for (std::size_t y = 0U; y < 16U; ++y) {
-                std::string label;
-                for (std::size_t i = 0U; i < 1000U; ++i) label.push_back(digits[static_cast<std::size_t>(random() & 15U)]);
-                statements.push_back("SET BLOCK " + std::to_string(x) + " " + std::to_string(y) +
-                    " IN noise label = '" + label + "'");
+    for (std::size_t i = 0U; i < 3U; ++i) group.Start(i, {}, kCut);
+    // Hexadecimal noise stays large even if it is compressed.
+    constexpr std::size_t kWriters = 8U;
+    constexpr std::size_t kBlocks = 256U;
+    std::vector<std::thread> writers;
+    std::atomic<unsigned int> failed{0U};
+    for (std::size_t w = 0U; w < kWriters; ++w)
+        writers.emplace_back([&, w] {
+            try {
+                std::mt19937_64 random(w);
+                constexpr std::string_view digits = "0123456789abcdef";
+                auto client = group.Connect(group.Leader());
+                for (std::size_t n = 0U; n < kBlocks; ++n) {
+                    std::string label;
+                    for (std::size_t i = 0U; i < 1000U; ++i)
+                        label.push_back(digits[static_cast<std::size_t>(random() & 15U)]);
+                    const auto line = "SET BLOCK " + std::to_string(16U * w + n % 16U) + " " + std::to_string(n / 16U) +
+                        " IN noise label = '" + label + "'";
+                    while (client->Command(line).type != ':') client = group.Connect(group.Leader());
+                }
+            } catch (const std::exception&) {
+                ++failed;
             }
-        }
-        execute(prepared, statements);
-        assert(DescribeReplicationTree(prepared / "tables").content_bytes > kCut);
-    }
-    const auto users = ReadUsersFileImage(seed).value();
-    ManagedCatalogEntry change{.before_users = crypto::Sha256Of(users), .before_catalog = ReadCatalogRevision(seed).value(),
-        .after_catalog = ReadCatalogRevision(seed).value(), .after_users = users};
-    ++change.after_catalog.revision;
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        const auto directory = temp.path() / names[i];
-        std::filesystem::copy(seed, directory, std::filesystem::copy_options::recursive);
-        BootstrapMember(directory, roster, names[i]);
-        if (i == 3U) continue;
-        const std::array entries{DirectoryLogEntry{{1U, 1U}, PrepareManagedTableEntry(directory, directory / "tables",
-            prepared / "tables", DataDirVersionFloor(ReadDataDirManifest(prepared).value()),
-            EncodeManagedCatalogEntry(change))}};
-        CommitTo(directory, {}, entries, 1U);
-    }
-    {
-        OfflineElections group;
-        for (std::size_t i = 0; i < 3U; ++i) group.Open(temp.path() / names[i], 20U + i);
-        group.Lead();
-        for (unsigned i = 0; i < 4U && group.Election(2).Status().committed != group.Election(0).Status().committed; ++i)
-            group.Deliver(0, 2);
-        assert(group.Election(2).Status().committed.index == 2U);
-        while (group.Election(0).Status().committed.index < 64U) group.Lead();
-        assert(group.Election(1).Status().committed.index == 64U);
-    }
-    const auto learner_log_path = temp.path() / "learner.log";
-    std::array<std::unique_ptr<ServerProcess>, 4> servers;
-    std::array<std::unique_ptr<Client>, 4> clients;
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        const std::vector<std::string> options{"--listen-uri", "chunks://127.0.0.1:0/",
-            "--tls-cert", cert.string(), "--tls-key", key.string(), "--replication-elections", "on",
-            "--replication-peer-secret-file", secret.string(),
-            "--replication-peer-ca-file", cert.string()};
-        servers[i] = std::make_unique<ServerProcess>(binary, temp.path() / names[i], options,
-            i == 3U ? learner_log_path : std::filesystem::path{});
-        clients[i] = std::make_unique<Client>(servers[i]->port(), true);
-        clients[i]->Login();
-    }
-    ExpectSameReply(clients[3]->Command("GET BLOCK 0 0 FROM blocks"), {'*', "1", {{':', "42", {}}}});
-    std::vector<std::unique_ptr<RosterRelay>> relays;
-    // Three control streams reach each member, and D opens one more stream to
-    // the leader for the directory. Only that one carries enough to be cut,
-    // inside its second piece.
-    for (std::size_t i = 0; i < names.size(); ++i)
-        for (std::size_t j = 0; j < names.size(); ++j)
-            relays.push_back(std::make_unique<RosterRelay>(listeners[i], servers[i]->port(), kCut));
-    const auto applied = [&](std::size_t i) {
-        return Number(Field(clients[i]->Command("SHOW REPLICATION GROUP"), "applied_index"));
+        });
+    for (auto& writer : writers) writer.join();
+    assert(failed.load() == 0U);
+    // A barrier makes the tables durable, and then every log can drop entries.
+    for (std::size_t i = 0U; i < 3U; ++i) assert(group.Connect(i)->Command("FLUSH WAL").value == "OK");
+    const auto index = [&](std::size_t i, std::string_view field) {
+        return Number(Field(group.Connect(i)->Command("SHOW REPLICATION GROUP"), field));
     };
+    const auto cut = index(group.Leader(), "commit_index");
+    const auto learner_log = group.Path(3U).parent_path() / "learner.log";
+    group.Start(3U, learner_log);
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (applied(2) < 65U || applied(3) < 65U)
-        if (std::chrono::steady_clock::now() >= until) throw std::runtime_error("a member did not catch up");
-    ExpectSameReply(clients[3]->Command("GET BLOCK 0 0 FROM blocks"), {'*', "1", {{':', "91", {}}}});
-    ExpectSameReply(clients[3]->Command("GET BLOCK 0 0 FROM extra"), {'*', "1", {{':', "7", {}}}});
-    assert(Field(clients[3]->Command("SHOW REPLICATION GROUP"), "role").value == "learner");
-    // Now D shares the catalog of the voters and can become one.
+    while (index(3U, "applied_index") < cut)
+        if (std::chrono::steady_clock::now() >= until) throw std::runtime_error("the learner did not catch up");
+    const auto last = "GET BLOCK " + std::to_string(16U * kWriters - 1U) + " 15 FROM noise";
+    assert(group.Connect(3U)->Command(last) == group.Connect(group.Leader())->Command(last));
+    assert(Field(group.Connect(3U)->Command("SHOW REPLICATION GROUP"), "role").value == "learner");
+    // It has what the voters have, so it can become one.
     const auto voters = [&] {
-        // Any voter can lead by now, including C.
-        for (std::size_t i = 0; i < 3U; ++i) {
-            const auto status = clients[i]->Command("SHOW REPLICATION GROUP");
-            if (Field(status, "voters").items.size() == names.size()) return true;
-            if (Boolean(Field(status, "writes_fenced"))) continue;
-            // The leader can still wait for the last receipt from D, or lose
-            // its term. The committed members alone end the loop.
-            Client admin(servers[i]->port(), true);
-            admin.Login();
-            (void)admin.Command("ALTER REPLICATION GROUP ADD MEMBER 'd'");
-        }
-        return false;
+        const auto status = group.Connect(group.Leader())->Command("SHOW REPLICATION GROUP");
+        return Field(status, "voters").items.size() == 4U && Field(status, "incoming_voters").items.empty();
     };
-    while (!voters())
-        if (std::chrono::steady_clock::now() >= until) throw std::runtime_error("the learner was not admitted");
-
-    relays.clear();
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        clients[i].reset();
-        if (i != 3U) servers[i]->Kill();
+    while (!voters()) {
+        if (std::chrono::steady_clock::now() >= until) throw std::runtime_error("the learner got no vote");
+        // The leader can still wait for the last receipt from D, or lose its term.
+        (void)group.Connect(group.Leader())->Command("ALTER REPLICATION GROUP ADD MEMBER 'd'");
     }
-    // An orderly end writes out the log of D. Its transfer lost the connection
-    // on the way and went on with the next one.
-    const int status = servers[3]->Terminate();
+    // An orderly end writes out the log of D.
+    const int status = group.Server(3U).Terminate();
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    assert(ReadFile(learner_log_path).find("replication source connection lost; resuming") != std::string::npos);
-    for (const std::size_t i : {std::size_t{2}, std::size_t{3}}) {
-        const auto directory = temp.path() / names[i];
-        const auto log = ReplicationDirectoryLog::Read(directory, ReadDataDirManifest(directory).value(), std::nullopt).value();
-        assert(log.snapshot().entry.position.index >= 64U);
-        assert(ReadTableNamespace(directory / "tables") == ReadTableNamespace(prepared / "tables"));
-        std::ostringstream output;
-        assert(VerifyDataDirectory(directory, output).errors == 0U);
-    }
+    assert(ReadFile(learner_log).find("replication source connection lost; resuming") != std::string::npos);
+    const auto directory = group.Path(3U);
+    const auto log = ReplicationDirectoryLog::Read(directory, ReadDataDirManifest(directory).value(), std::nullopt).value();
+    assert(log.snapshot().entry.position.index > 1U);
+    std::ostringstream output;
+    assert(VerifyDataDirectory(directory, output).errors == 0U);
 }
 #endif
 
@@ -3632,9 +3419,10 @@ int main(int argc, char** argv) {
     // SIGPIPE, whose default action would end the test without a word. A server
     // starts with the default action.
     if (argc == 3 && std::string_view(argv[1]).starts_with("--replication-")) signal(SIGPIPE, SIG_IGN);
-    if (argc == 3 && std::string_view(argv[1]) == "--replication-elections") {
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-failover") {
         TestLiveElections(argv[2]);
-        TestElectionDirectoryTransfer(argv[2]);
+        TestDirectoryTransfer(argv[2]);
+        std::puts("replication failover tests passed");
         return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-create") {
@@ -3666,9 +3454,9 @@ int main(int argc, char** argv) {
         std::puts("replication group votes test passed");
         return 0;
     }
-    if (argc == 3 && std::string_view(argv[1]) == "--replication-sync-writes") {
-        TestSynchronousWrites(argv[2]);
-        std::puts("synchronous replicated write test passed");
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-writes") {
+        TestWritesOverTheNetwork(argv[2]);
+        std::puts("replicated write test passed");
         return 0;
     }
 #endif

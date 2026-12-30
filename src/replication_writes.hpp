@@ -56,6 +56,12 @@ struct ReplicationWriteOptions {
     std::chrono::milliseconds handover_pause{2000};
 };
 
+// How a member takes part in its replication group.
+struct ReplicationOptions {
+    ReplicationElectionOptions election{};
+    ReplicationWriteOptions writes{};
+};
+
 struct HandoverRequest {
     // The term of the caller, in which this member has to lead.
     std::uint64_t term = 0U;

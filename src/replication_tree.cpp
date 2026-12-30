@@ -549,21 +549,6 @@ ReplicationTree DescribeReplicationTree(const Path& tables, const AtomicFileSink
     return digest.Finish();
 }
 
-ReplicationTree StageLocalReplicationTree(const Path& root, const Path& tables) {
-    const auto file = Trees(root) / "local.records";
-    ReplicationTreeRecords records{.file = file};
-    AtomicWriteStream(file, [&](const AtomicFileSink& sink) { records.tree = DescribeReplicationTree(tables, sink); },
-        true, true, nullptr, nullptr, false);
-    const ReplicationTreeSource source{
-        .records = [&](std::uint64_t offset, std::size_t limit) { return ReadTreeRecords(records, offset, limit); },
-        .content = [&](std::uint64_t position, std::uint64_t offset, std::size_t limit) {
-            return ReadTreeContent(records, tables, position, offset, limit);
-        }};
-    StageReplicationTree(root, records.tree, source, {});
-    std::filesystem::remove(file);
-    return records.tree;
-}
-
 void PruneReplicationTrees(const Path& root, std::span<const Digest> keep, bool reuse) {
     const auto trees = Trees(root);
     if (!Present(trees)) return;

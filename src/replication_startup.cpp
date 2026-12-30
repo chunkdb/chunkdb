@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -97,7 +98,7 @@ ReplicationDirectoryState InspectReplicationDirectory(const std::filesystem::pat
     }
     const auto decision = ReadReplicationDecision(root, *manifest);
     state.membership = manifest->replication_membership ? manifest->replication_membership : decision;
-    state.unfinished = decision && state.created();
+    state.unfinished = decision.has_value();
     state.tables = HasTables(root);
     state.users = std::filesystem::exists(root / kUsersFileName);
     return state;
@@ -432,7 +433,8 @@ void ReplicationJoin::Admit(const ReplicationJoinRequest& request, const Replica
     next.catalog = answer.catalog;
     // What the last step publishes has to fit, because there is no way back.
     manifest.replication_membership = membership;
-    manifest.replication_term_vote = ReplicationTermVote{.term = 0U, .voted_for = {}, .participating = true, .synchronous = true};
+    manifest.replication_term_vote = ReplicationTermVote{};
+    SetDataDirVersionFloor(&manifest, std::numeric_limits<std::uint64_t>::max());
     (void)SerializeDataDirManifest(manifest);
     DecideReplicationJoin(root_, next);
     decision_ = std::move(next);
@@ -587,11 +589,8 @@ void CreateReplicationGroup(CatalogConfig standalone, const std::optional<FirstA
         RemoveUnpublishedDecision(root);
     }
     if (!Activated(root)) {
-        standalone.replication_bootstrap.clear();
-        standalone.replication_member.clear();
         standalone.replication_transport_check = {};
-        standalone.replication_elections.reset();
-        standalone.replication_sync_writes.reset();
+        standalone.replication.reset();
         // A start finishes what a crash left, and refuses a damaged chunk, because it
         // reads all of them. It changes nothing else before the check, so a refused
         // directory stays a standalone one.

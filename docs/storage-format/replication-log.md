@@ -1,22 +1,23 @@
-# Segmented replication log
+# Replication log
 
-A member with [synchronous writes](../reference/server/replication-group.md#take-writes-with-a-quorum) keeps its directory log in version 4. The first start in that mode converts the [version 2 or 3 file](replication-membership.md#managed-directory-log). Integers are little-endian.
+Each member of a [replication group](../reference/server/replication-group.md) keeps the entries of the group in its directory log. Integers are little-endian.
 
 ## Header
 
-`chunkdb.replication.log` is a small checked file that is replaced atomically. It names the segments that are in force.
+`chunkdb.replication.log` is a small checked file that is replaced atomically. It names the segments that are in force and the base, which is the position before their first entry.
 
 | Order | Field |
 |---|---|
-| 1 | `CKRL` (4 bytes), version `4` (`u16`), reserved zero (`u16`) |
+| 1 | `CKRL` (4 bytes), version `5` (`u16`), reserved zero (`u16`) |
 | 2 | Data-directory ID (16 bytes), [member digest](replication-membership.md) (32 bytes), SHA-256 of `chunkdb.replication.inventory` (32 bytes) |
-| 3 | Base index (`u64`) twice, reserved zero (`u32`), base term (`u64`) |
-| 4 | The preceding prefix digest, genesis users digest, catalog flag and genesis catalog digest of a version 3 base |
-| 5 | Length of the base record (`u32`), flag for a base that covers writes (`u8`), prefix digest at the base (32 bytes), number of the first segment (`u64`) |
-| 6 | The base record |
-| 7 | CRC32 of every preceding byte (`u32`) |
+| 3 | Base term and base index (`u64` each), [prefix digest](#prefix-digest) at the base (32 bytes) |
+| 4 | Number of the first segment (`u64`) |
+| 5 | Length of the base record (`u32`), then the base record |
+| 6 | CRC32 of every preceding byte (`u32`) |
 
-Without the flag the base record is the entry at the base, as in version 3. With the flag it is an [election record](replication-membership.md#election-catalog-records) that names the members at the base, and the entry itself is gone. A directory copy from the leader installs such a base with a new, empty segment.
+A new log has the base index 0, with a zero term and digest and no record. Entries start at index 1 and are contiguous, and their terms never go down. The record of a later base is an [election record](replication-membership.md#election-catalog-records) that names the members at the base. The entry at that position itself is gone. A directory copy from the leader installs such a base with a new, empty segment. Only development builds wrote other versions, and they are refused. Create such a group again.
+
+The creation of a group can end with an empty log beside its [decision](replication-genesis.md). A published membership requires a valid log, and only it can take entries.
 
 ## Segments
 
@@ -103,8 +104,8 @@ The leader writes at most one of these entries every 100 ms, and only when a slo
 
 ## Prefix digest
 
-The prefix digest of a write, maintenance, definition or slot progress entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. Other entries keep the version 1 digest.
+The prefix digest binds a position to everything before it. It starts at 32 zero bytes. That of a write, maintenance, definition or slot progress entry is SHA-256 over the ASCII domain `chunkdb replication applied prefix v2`, the preceding digest, the entry's term, index and length, and the SHA-256 of its payload. That of an election record is SHA-256 over the ASCII domain `chunkdb replication applied prefix v1`, the preceding digest, and the term, index, length and payload as in a batch.
 
-## Applied position
+## Together with the tables
 
-`chunkdb.replication.applied` keeps its format. In this mode it means that all tables and [retained request IDs](request-ids.md) are durable through its index. Keep it, the header, the segments and the tables together. The tables can hold part of later entries, and the next start applies the rest.
+Keep the header, the segments, the [applied position](replication-membership.md#applied-position-and-change-marker) and the tables together. The tables can hold part of later entries, and the next start applies the rest.

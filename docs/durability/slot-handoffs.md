@@ -8,7 +8,7 @@ Other tables default to a 100 ms frontier interval. An explicit `--slot-sync-ms`
 
 With the shared durability log, `fsync-wal` keeps the 100 ms default. After the first pass, the default periodic worker can skip locking every resident chunk because completed writes have already flushed their native WAL batches. It still syncs the tracked native WAL files and directories and waits for overlapping WAL boundary syncs before persisting the frontier.
 
-A member of a [replication group](../reference/feed/slot-delivery.md#in-a-replication-group) with synchronous writes needs no sync for its frontier. The log on a majority has every change that the member has applied, so the frontier is the applied revision. The [positions](../design/SYNCHRONOUS_WRITES.md#slots) go through the log too, and the retry window and the forced record publication below do not apply.
+A member of a [replication group](../reference/feed/slot-delivery.md#in-a-replication-group) needs no sync for its frontier. The log on a majority has every change that the member has applied, so the frontier is the applied revision. The [positions](../design/SYNCHRONOUS_WRITES.md#slots) go through the log too, and the retry window and the forced record publication below do not apply.
 
 ## Periodic ACKs
 

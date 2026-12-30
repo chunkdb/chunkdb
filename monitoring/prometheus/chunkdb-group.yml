@@ -41,7 +41,7 @@ groups:
           severity: critical
         annotations:
           summary: "{{ $labels.instance }} takes no part in its group"
-          description: "Its log write failed, or it runs without the election flags. Read its log and restart it."
+          description: "A write or an entry of its log failed. Read its server log and restart it."
 
       - alert: ChunkdbGroupWritesStuck
         expr: chunkdb_group_undecided_writes > 0 and changes(chunkdb_group_commit_index[1m]) == 0

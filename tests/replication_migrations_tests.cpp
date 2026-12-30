@@ -1,4 +1,4 @@
-// MIGRATE in a replication group with synchronous writes
+// MIGRATE in a replication group
 // (docs/design/SYNCHRONOUS_WRITES.md, Migrations): one entry for all steps on
 // every member, the ledger, leaders that change, the check of stored values,
 // copies and backups, and a crash at every durable step.
@@ -930,8 +930,7 @@ void ExpectState(const std::shared_ptr<TableCatalog>& catalog, const Change& cha
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 

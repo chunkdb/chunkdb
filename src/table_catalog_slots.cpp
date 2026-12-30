@@ -1,6 +1,5 @@
 // CREATE SLOT, DROP SLOT and the first owner of a slot in a replication group
-// with synchronous writes (docs/design/SYNCHRONOUS_WRITES.md, Slots). The log entry
-// is the journal. Positions go through the log apart from this
+// (docs/design/SYNCHRONOUS_WRITES.md, Slots). The log entry is the journal. Positions go through the log apart from this
 // (ReplicationWrites::StageSlotProgress).
 
 #include <array>

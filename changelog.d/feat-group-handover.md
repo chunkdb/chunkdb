@@ -1,4 +1,4 @@
-- `ALTER REPLICATION GROUP TRANSFER LEADERSHIP [TO 'b']` moves the leadership of a replication group with synchronous writes to a member that has caught up, and answers with the new leader. Writes on their way end with their result, and writes that wait are refused without an effect and name the new leader. (#485)
+- `ALTER REPLICATION GROUP TRANSFER LEADERSHIP [TO 'b']` moves the leadership of a replication group to a member that has caught up, and answers with the new leader. Writes on their way end with their result, and writes that wait are refused without an effect and name the new leader. (#485)
 - A leader that gets SIGTERM or SIGINT hands over before it stops. `--replication-handover-ms` limits the time, 5000 by default, and a second signal stops the server at once. (#485)
 - A leader that is to be replaced by another member hands over before it loses its vote. (#485)
 - A candidate of a replication group asks for votes at once, and a new leader commits its first entry at once, so a failover takes up to 0.4 seconds less. (#485)

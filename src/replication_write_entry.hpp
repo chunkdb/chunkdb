@@ -292,7 +292,7 @@ inline constexpr std::size_t kSlotProgressHeaderBytes = 12U;
 [[nodiscard]] SlotProgressEntry DecodeSlotProgressEntry(std::span<const std::uint8_t> payload);
 [[nodiscard]] bool IsSlotProgressEntry(const DirectoryLogEntry& entry) noexcept;
 
-// Any of the four kinds. Only members with synchronous writes have them.
+// Any of the four kinds. The others are election records.
 [[nodiscard]] inline bool IsTableEntry(const DirectoryLogEntry& entry) noexcept {
     return IsWriteEntry(entry) || IsMaintenanceEntry(entry) || IsDefinitionEntry(entry) ||
         IsSlotProgressEntry(entry);

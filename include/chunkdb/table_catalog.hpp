@@ -41,12 +41,10 @@ struct ChangeEntry;
 struct ChangeTable;
 struct FeatureDefinition;
 class ReplicationGroup;
-struct ReplicationElectionOptions;
-struct ReplicationWriteOptions;
+struct ReplicationOptions;
 struct ReplicationTree;
 struct ElectionDirectory;
 struct ReceivedSnapshot;
-class ReplicationGenesis;
 struct DirectoryLogEntry;
 struct BackupOptions;
 struct BackupResult;
@@ -182,16 +180,11 @@ struct CatalogConfig {
     std::chrono::milliseconds disk_check_interval{1000};
     // Continuous WAL archiving; a writer only.
     WalArchiveConfig wal_archive{};
-    std::filesystem::path replication_bootstrap{};
-    std::string replication_member{};
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
-    // The election owns the directory log.
-    std::shared_ptr<const ReplicationElectionOptions> replication_elections{};
-    // Switches a managed directory to synchronous writes for good, and holds
-    // their limits afterwards. Requires elections.
-    std::shared_ptr<const ReplicationWriteOptions> replication_sync_writes{};
+    // For a directory that is a member of a replication group, and only for one.
+    std::shared_ptr<const ReplicationOptions> replication{};
     // Ends the start between two tables, between two entries of the log and
     // during the scan of a table for an index from the log.
     std::stop_token startup_stop{};
@@ -908,8 +901,8 @@ class TableCatalog {
     // own methods go through the log.
     void AttachUsers(std::shared_ptr<UserRegistry> users);
     // Runs `change`, the part of a statement that changes this directory. A
-    // replication group with synchronous writes takes it on the leader of
-    // `session_term` only, as one entry of its log.
+    // replication group takes it on the leader of `session_term` only, as one
+    // entry of its log.
     void ChangeDirectory(CatalogChange kind, std::uint64_t session_term, const std::function<void()>& change);
     // CREATE SLOT and DROP SLOT on this very table, also when it has another name
     // by then (table_catalog_slots.cpp). In a group they run inside
@@ -922,8 +915,8 @@ class TableCatalog {
     // through the log.
     [[nodiscard]] std::string BindFeedSlotOwner(SlotWatch& watch, const std::shared_ptr<Table>& table,
         std::uint64_t session_term, const std::function<void(std::string_view)>& authorize_owner);
-    // What a slot watch needs of the leader of a group in this term. Null without
-    // synchronous writes.
+    // What a slot watch needs of the leader of a group in this term. Null on a
+    // standalone server.
     [[nodiscard]] std::shared_ptr<const SlotLeadership> LeadSlots(std::uint64_t session_term) const;
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
@@ -946,7 +939,7 @@ class TableCatalog {
     // `cancelled` ends the wait for a running feature activation or backup.
     void RecoverTable(std::string_view name, std::stop_token cancelled = {});
     // Drops collected deletion identities older than before and reopens the table.
-    // `leader_term` is the caller's term in a group with synchronous writes.
+    // `leader_term` is the caller's term in a replication group.
     [[nodiscard]] std::uint64_t CompactTombstones(std::string_view name, std::uint64_t before,
         std::uint64_t leader_term = 0U);
 
@@ -980,7 +973,7 @@ class TableCatalog {
     void SetOptions(std::string_view name, const TableOptionsUpdate& update);
     // Replaces every option.
     void SetOptions(std::string_view name, const TableOptions& options);
-    // With `leader_term`, the caller's term in a group with synchronous writes,
+    // With `leader_term`, the caller's term in a replication group,
     // the other members build the index too, and the log takes it only once
     // they are ready (ReplicationWrites::CreateIndex).
     void CreateIndex(std::string_view table, std::string name, std::string_view column, bool if_not_exists,
@@ -1152,9 +1145,8 @@ class TableCatalog {
     // Raises the data directory's version floor (chunkdb.manifest) durably,
     // under operations_mutex_ or at startup.
     void RaiseVersionFloor(std::uint64_t floor);
-    // Both need exclusive publication and table admission, or startup.
+    // Needs exclusive publication and table admission.
     void CloseReplicatedTables();
-    void SetReplicatedInventory(std::shared_ptr<const ReplicationGenesis> inventory);
     // Records `floor` as the name floor of the ordinary table in `dir`
     // (ChunkStore::ReportedVersion) durably, when it is higher, before the
     // table takes a name another table may have held. The directory's version
@@ -1222,7 +1214,7 @@ class TableCatalog {
     // Serves the closed tables again as they were, or retires them once the
     // catalog is fenced.
     void ReleaseUnit(std::map<std::string, MigrationMember>& members);
-    // The parts of MIGRATE in a replication group with synchronous writes
+    // The parts of MIGRATE in a replication group
     // (table_catalog_group_migrations.cpp). The entry of the log is the journal.
     //
     // MIGRATE with DROP TABLE alone. The caller holds shared topology admission.
@@ -1347,10 +1339,9 @@ class TableCatalog {
     // Shared writer admission excludes exclusive recovery without authorizing it.
     std::unique_ptr<ProcessLock> shared_process_lock_;
     std::unique_ptr<ProcessLock> replication_serving_lease_;
-    // The managed directory is verified and settled. Makes the mode durable.
-    void EnableSynchronousWrites();
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
-    // Tables and users change only by applying the replication log.
+    // A member of a replication group: its tables and users change only by applying
+    // the replication log.
     bool managed_writes_ = false;
     // On a member of a replication group, under operations_mutex_. Null until a
     // server opened them. The start applies the log before that.

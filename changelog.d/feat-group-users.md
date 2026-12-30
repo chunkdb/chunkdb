@@ -1,3 +1,3 @@
-- `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` work in a replication group with synchronous writes. The leader takes them, every member applies them from the log, and open sessions on every member follow. (#483)
+- `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` work in a replication group. The leader takes them, every member applies them from the log, and open sessions on every member follow. (#483)
 - A leader answers a statement that changes nothing only after a quorum confirmed that it still leads, and a write that waited behind a `REVOKE` or `DROP USER` is refused. (#483)
 - `DROP TABLE` in a replication group removes the grants on its table in the same log entry. The refusal with `reason=table_grants` is gone. (#483)

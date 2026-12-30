@@ -1232,9 +1232,7 @@ void TestPeerStatements() {
     const auto entries = Get<cql::ReplicationRpc>(append + " ENTRIES $1", 1U);
     assert(entries.payload.index == 1U && !entries.snapshot);
     const auto snapshot = Get<cql::ReplicationRpc>(append + " SNAPSHOT $1", 1U);
-    assert(snapshot.payload.index == 1U && snapshot.snapshot && snapshot.preceding.empty());
-    assert(Get<cql::ReplicationRpc>(append + " SNAPSHOT '" + digest + "' $1", 1U).preceding == digest);
-    ExpectError(append + " SNAPSHOT 'ab' $1", "expected a 32-byte digest in hex");
+    assert(snapshot.payload.index == 1U && snapshot.snapshot);
     ExpectError(append + " SNAPSHOT '" + digest + "'", "SNAPSHOT takes a parameter");
     const auto transfer = "REPLICATION TRANSFER 'i' 3 2 7 '" + digest + "'";
     const auto asked = Get<cql::ReplicationRpc>(transfer);

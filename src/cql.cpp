@@ -1916,11 +1916,6 @@ class Parser {
                     rpc.commit = Unsigned("a committed index", limit);
                     if (Accept("snapshot")) {
                         rpc.snapshot = true;
-                        if (Peek().kind == TokenKind::kText) {
-                            const auto column = Peek().column;
-                            rpc.preceding = text();
-                            if (rpc.preceding.size() != 64U) Fail(column, "expected a 32-byte digest in hex");
-                        }
                         rpc.payload = IdParameter("SNAPSHOT");
                     } else if (Accept("entries")) {
                         rpc.payload = IdParameter("ENTRIES");

@@ -1540,8 +1540,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::WriteArea>(statement) || std::holds_alternative<cql::CopyArea>(statement);
 }
 
-// The other statements that belong to the log of a group with synchronous
-// writes, so that only its leader takes them.
+// The other statements that belong to the log of a group, so that only its leader
+// takes them.
 [[nodiscard]] bool ChangesDirectory(const cql::Statement& statement) {
     // A group has no follower tables.
     if (const auto* create = std::get_if<cql::CreateTable>(&statement))
@@ -1555,8 +1555,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::DropUser>(statement) || std::holds_alternative<cql::GrantRight>(statement);
 }
 
-// What every member of a group with synchronous writes runs besides writes:
-// it reads or copies the member's applied cut, or changes only the connection.
+// What every member of a group runs besides writes: it reads or copies the
+// member's applied cut, or changes only the connection.
 // The rest has no place in a group: it needs a follower table, or changes this
 // directory alone.
 [[nodiscard]] bool ManagedMember(const cql::Statement& statement) {
@@ -2822,13 +2822,6 @@ std::string CommandEngine::ExecuteStatement(
         if (RefusedWhileJoining(catalog_->replication_group(), session, parsed.statement)) return NoCopyYet();
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
             if (!AvailableReadOnly(parsed.statement)) {
-                if (const auto* group = catalog_->replication_group()) {
-                    // BACKUP needs no leader, so leadership is not its reason.
-                    const auto fence = group->election && !std::holds_alternative<cql::Backup>(parsed.statement)
-                        ? group->election->WriteFence(session.replication_term) : std::string_view{};
-                    return Protocol::Error("INVALID_ARGUMENT", "managed replication has fenced writes",
-                        {{"reason", fence.empty() ? "replication_fenced" : fence}});
-                }
                 StatementLogInfo described;
                 DescribeStatement(parsed.statement, described);
                 return Protocol::Error(
@@ -5219,7 +5212,7 @@ std::string CommandEngine::ExecuteStatement(
                     }
                     const auto* group = catalog_->replication_group();
                     const auto directory = ReadDataDirManifest(catalog_->data_dir());
-                    if (!group || !group->membership || !directory)
+                    if (!group || !directory)
                         return Protocol::Error("INVALID_ARGUMENT", "this server is in no replication group",
                             {{"reason", "replication_fenced"}});
                     AppendReplicationProbe(reply, *group, directory->features.incompat);
@@ -5243,14 +5236,11 @@ std::string CommandEngine::ExecuteStatement(
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRightOnEveryTable(session, Right::kAdmin);
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->election)
-                        return Protocol::Error("INVALID_ARGUMENT", "membership changes require elections",
+                    if (!group)
+                        return Protocol::Error("INVALID_ARGUMENT", "this server is in no replication group",
                             {{"reason", "replication_fenced"}});
                     using Change = cql::AlterReplicationGroup::Change;
                     if (change.change == Change::kTransfer) {
-                        if (!group->writes)
-                            return Protocol::Error("INVALID_ARGUMENT", "a transfer requires synchronous writes",
-                                {{"reason", "replication_fenced"}});
                         HandoverRequest asked;
                         asked.term = session.replication_term;
                         asked.target = change.successor;
@@ -5295,7 +5285,7 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
                             {{"reason", "peer_required"}});
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->election || !group->election->Status().enabled)
+                    if (!group || !group->election->Status().enabled)
                         return Protocol::Error("INVALID_ARGUMENT", "replication elections are fenced",
                             {{"reason", "replication_fenced"}});
                     return HandleReplicationRpc(*group->election, *session.replication_peer, rpc, parameters);
@@ -5306,7 +5296,7 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
                             {{"reason", "peer_required"}});
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->election || !group->writes)
+                    if (!group)
                         return Protocol::Error("INVALID_ARGUMENT", "this member takes no offer of an index",
                             {{"reason", "replication_fenced"}});
                     return HandleReplicationPrepare(*group, *session.replication_peer, prepare, parameters);
@@ -5314,7 +5304,7 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::ReplicationHello& hello) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     const auto* group = catalog_->replication_group();
-                    if (!group || !group->membership)
+                    if (!group)
                         return Protocol::Error("INVALID_ARGUMENT", "replication peer admission is fenced",
                             {{"reason", "replication_fenced"}});
                     if (!session.peer_login)
@@ -5329,7 +5319,7 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("AUTH_FAILED", "this member was removed from the group",
                             {{"reason", "member_removed"}});
                     if (admitted == ReplicationGroup::Admission::kMismatch)
-                        return Protocol::Error("AUTH_FAILED", "peer identity or bootstrap does not match",
+                        return Protocol::Error("AUTH_FAILED", "peer identity or group does not match",
                             {{"reason", "peer_mismatch"}});
                     if (admitted == ReplicationGroup::Admission::kFull)
                         return Protocol::Error("BUSY", "too many members that this log does not name yet",
@@ -5350,17 +5340,15 @@ std::string CommandEngine::ExecuteStatement(
                             {{"reason", "replication_fenced"}});
                     // An open connection outlives the removal of its member and
                     // a change of the peer secret.
-                    if (group->election)
-                        if (auto refused = RefuseRemovedPeer(*group->election, *session.replication_peer))
-                            return std::move(*refused);
+                    if (auto refused = RefuseRemovedPeer(*group->election, *session.replication_peer))
+                        return std::move(*refused);
                     if (!fetch.tree.empty()) {
                         const auto limit = std::min<std::uint64_t>(fetch.limit, kReplicationPieceBytes);
                         // Admit the piece before reading it.
                         if (reserve_reply) (*reserve_reply)(static_cast<std::size_t>(limit) + 512U);
-                        return group->FetchTree(catalog_->data_dir(), fetch.tree, fetch.record, fetch.offset, limit);
+                        return group->FetchTree(fetch.tree, fetch.record, fetch.offset, limit);
                     }
-                    return group->FetchSnapshot(catalog_->data_dir(), fetch.term, fetch.index, fetch.offset,
-                        session.replication_snapshot);
+                    return group->FetchSnapshot(fetch.term, fetch.index, fetch.offset, session.replication_snapshot);
                 },
                 [&](const cql::ShowStatus&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

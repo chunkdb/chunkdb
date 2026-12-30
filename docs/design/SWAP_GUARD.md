@@ -1,6 +1,6 @@
 # SWAP TABLES without an atomic exchange
 
-The Windows server swaps tables as this note describes. A member of a [replication group with synchronous writes](SYNCHRONOUS_WRITES.md#renames-and-swaps) does so on every platform where the file system has no atomic exchange.
+The Windows server swaps tables as this note describes. A member of a [replication group](SYNCHRONOUS_WRITES.md#renames-and-swaps) does so on every platform where the file system has no atomic exchange.
 
 SWAP TABLES uses an atomic directory exchange on Linux and macOS where the file system supports it ([table restore](RESTORE_TABLE.md#swap)).
 On Windows, three ordinary renames use one durable guard record to decide the swap.

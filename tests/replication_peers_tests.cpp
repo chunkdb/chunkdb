@@ -163,7 +163,7 @@ void AMemberIsNoUser() {
         ExpectPart(planned.reject_response, "reason=peer_connection");
         ExpectPart(engine.Execute(member, "REPLICATION VOTE 'x' 1 0 0 'x'\r\n"), "reason=peer_required");
 
-        const auto hello = PeerHelloStatement(*group.Group(1U).membership, group[1].Self());
+        const auto hello = PeerHelloStatement(group.Group(1U).membership, group[1].Self());
         const Parameters record{std::string(hello.parameter->begin(), hello.parameter->end())};
         SessionState admin;
         assert(LogIn(engine, admin, "admin", "secret").starts_with('%') && !admin.peer_login);
@@ -193,7 +193,7 @@ void AMemberIsNoUser() {
         std::filesystem::remove(path);
         ExpectPart(PeerLogin(engine, kNext), "INTERNAL reason=peer_secret");
     }
-    // A server without elections has no secret. The others dial it all the
+    // A server that is in no group has no secret. The others dial it all the
     // time, which must not ban the users behind their address.
     config.peer_secret.reset();
     config.audit.reset();
@@ -254,7 +254,7 @@ void AVoterElectsAMemberItsLogDoesNotName() {
     const ElectionRequest vote{.vote = true, .term = last.term + 1U, .previous = {last.term, last.index + 3U}};
 
     // The secret alone is not enough: the member says who it is first.
-    voter.SetPeerInstance(candidate.identity, "e", true);
+    voter.SetPeerInstance(candidate.identity, "e");
     assert(!voter.Receive(candidate.identity, "e", vote).accepted && voter.Status().state.term == last.term);
     const auto peers = voter.Peers();
     assert(voter.Introduce(candidate) == Introduction::kMember && voter.Introduce(candidate) == Introduction::kMember);
@@ -268,7 +268,7 @@ void AVoterElectsAMemberItsLogDoesNotName() {
     assert(*voter.Status().members == *before.members);
     // The vote needs the process that B sees at that endpoint.
     assert(!voter.Receive(candidate.identity, "e", vote).accepted && voter.Status().state.term == last.term);
-    voter.SetPeerInstance(candidate.identity, "e", true);
+    voter.SetPeerInstance(candidate.identity, "e");
     assert(voter.Receive(candidate.identity, "e", vote).accepted);
     assert(voter.Status().voted_for == "e" && voter.Status().state.term == last.term + 1U);
 
@@ -310,7 +310,7 @@ void AnIntroductionCountsInNoQuorum() {
     const auto committed = leader.Status().committed.index;
     const auto stranger = Newcomer(1U, committed + 1U);
     assert(leader.Introduce(stranger) == Introduction::kMember);
-    leader.SetPeerInstance(stranger.identity, "e", true);
+    leader.SetPeerInstance(stranger.identity, "e");
     const auto status = leader.Status();
     assert(status.peers.size() == 2U && status.failures_tolerated == 0U && leader.Peers().members.size() == 3U);
     assert(!leader.Request(stranger.identity) && !leader.Pulse(stranger.identity));
@@ -320,7 +320,7 @@ void AnIntroductionCountsInNoQuorum() {
     // As a candidate it does not ask for that vote either, and takes none.
     auto& voter = group[1];
     assert(voter.Introduce(stranger) == Introduction::kMember);
-    voter.SetPeerInstance(stranger.identity, "e", true);
+    voter.SetPeerInstance(stranger.identity, "e");
     group.now = std::max(group.now, voter.Status().deadline);
     voter.Tick();
     assert(voter.Status().role == "candidate" && !voter.Request(stranger.identity));
@@ -349,7 +349,7 @@ void AnIntroductionEndsWithTheCommittedLog() {
     Session peer(group.catalogs[0]);
     peer.state.peer_login = true;
     const auto greet = [&](const MemberRecord& member) {
-        const auto hello = PeerHelloStatement(*group.Group(0U).membership, member);
+        const auto hello = PeerHelloStatement(group.Group(0U).membership, member);
         const Parameters record{std::string(hello.parameter->begin(), hello.parameter->end())};
         return peer.Run(hello.line, record);
     };
@@ -370,26 +370,42 @@ void AnIntroductionEndsWithTheCommittedLog() {
     assert(leader.Member(returned.identity) == returned);
 }
 
-// Nothing is committed in a new group, but its founders are known. Another
-// bootstrap file cannot add one.
+// Nothing is committed in a new group, but its founder is known. Nobody else can
+// claim to have been there from the start.
 void AStrangerIsNoFounder() {
-    Cluster group;
-    auto& voter = group[1];
+    const test::ScopedTempDir temp{"chunkdb-founder"};
+    CatalogConfig config;
+    config.data_dir = temp.path() / "a";
+    {
+        const TableCatalog standalone(config);
+        const auto verifier = scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations);
+        const UserRegistry users(config.data_dir, std::make_pair(std::string("admin"), verifier),
+            std::array<std::uint8_t, 32>{});
+    }
+    SealReplicationGroup(config.data_dir, "a", "chunks://a.example:4242/");
+    ElectionClock::time_point now{};
+    ReplicationOptions options;
+    options.election.now = [&now] { return now; };
+    config.replication = std::make_shared<const ReplicationOptions>(std::move(options));
+    const TableCatalog catalog(config);
+    auto& founder = *catalog.replication_group()->election;
     const auto stranger = Newcomer(1U, 1U);
-    const auto before = voter.Peers();
-    assert(voter.Status().committed.index == 0U && before.members.size() == 2U);
-    assert(voter.Introduce(stranger) == Introduction::kMismatch);
-    assert(voter.Peers().version == before.version && !voter.Member(stranger.identity));
-    voter.SetPeerInstance(stranger.identity, "e", true);
+    const auto before = founder.Peers();
+    assert(founder.Status().committed.index == 0U && before.members.empty());
+    assert(founder.Introduce(stranger) == Introduction::kMismatch);
+    assert(founder.Peers().version == before.version && !founder.Member(stranger.identity));
+    founder.SetPeerInstance(stranger.identity, "e");
     const ElectionRequest vote{.vote = true, .term = 1U};
-    assert(!voter.Receive(stranger.identity, "e", vote).accepted && voter.Status().state.term == 0U);
-    assert(voter.Introduce(voter.Member(Id("a")).value()) == Introduction::kMember);
+    assert(!founder.Receive(stranger.identity, "e", vote).accepted && founder.Status().state.term == 0U);
+    assert(founder.Introduce(founder.Self()) == Introduction::kMember);
     // A later admission can still be on its way.
-    assert(voter.Introduce(Newcomer(2U, 2U)) == Introduction::kMember);
-    // Now the log would name every founder that is still a member.
-    group.Elect(0U, 1U);
-    group.CatchUp(0U, 1U);
-    assert(voter.Introduce(stranger) == Introduction::kRemoved);
+    assert(founder.Introduce(Newcomer(2U, 2U)) == Introduction::kMember);
+    // Now the log names every member that was there from the start.
+    now = founder.Status().deadline;
+    founder.Tick();
+    while (founder.SyncLog()) {}
+    assert(founder.Status().committed.index == 1U);
+    assert(founder.Introduce(stranger) == Introduction::kRemoved);
 }
 
 // A connection from before the removal stays open, and serves nothing more.
@@ -423,7 +439,7 @@ void EveryVoterReportsItsVersion() {
     group.Elect(0U, 1U);
     auto& leader = group[0];
     const auto report = [&](std::size_t member, MemberVersions versions) {
-        leader.SetPeerInstance(Id(group.names[member]), group[member].instance, true, versions);
+        leader.SetPeerInstance(Id(group.names[member]), group[member].instance, versions);
     };
     for (const std::size_t member : {1U, 2U}) report(member, {});
     assert(!leader.EveryVoterKnows({.entry_version = 1U, .known_features = 0U}));

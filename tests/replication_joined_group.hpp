@@ -59,7 +59,7 @@ struct JoinedServer {
     [[nodiscard]] const ReplicationGroup& Group() const { return *catalog->replication_group(); }
     [[nodiscard]] ReplicationElection& Election() const { return *Group().election; }
     [[nodiscard]] ReplicationWrites& Writes() const { return *Group().writes; }
-    [[nodiscard]] const MemberIdentity& Identity() const { return Group().membership->identity; }
+    [[nodiscard]] const MemberIdentity& Identity() const { return Group().membership.identity; }
     [[nodiscard]] ElectionStatus Status() const { return Election().Status(); }
     // In a session of its own, because a session belongs to the term of its login.
     std::string Run(const std::string& line) {
@@ -116,13 +116,12 @@ class JoinedGroup {
         auto config = Standalone(label);
         config.maintenance_workers = 1U;
         config.expiry_interval = 0ms;
-        auto election = std::make_shared<ReplicationElectionOptions>();
-        election->now = [this] { return now; };
-        election->seed = 10U + static_cast<unsigned char>(label.front());
-        config.replication_elections = std::move(election);
-        config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(
-            ReplicationWriteOptions{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U, .handover_time = 60s,
-                .handover_pause = 60s});
+        ReplicationOptions replication;
+        replication.election.now = [this] { return now; };
+        replication.election.seed = 10U + static_cast<unsigned char>(label.front());
+        replication.writes = {.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U, .handover_time = 60s,
+            .handover_pause = 60s};
+        config.replication = std::make_shared<const ReplicationOptions>(std::move(replication));
         servers_[label] = std::make_unique<JoinedServer>(std::move(config));
         labels_[servers_.at(label)->Identity()] = label;
         Link();
@@ -380,7 +379,7 @@ class JoinedGroup {
             return;
         }
         assert(answer == Introduction::kMember);
-        here.Election().SetPeerInstance(to, there.Election().instance, true,
+        here.Election().SetPeerInstance(to, there.Election().instance,
             {kReplicationEntryVersion, kKnownFeatures.incompat});
     }
     void Unlink(const std::string& label) const {
@@ -404,7 +403,7 @@ class JoinedGroup {
         };
         const auto receive = [&] {
             auto observed = wanted.position.index;
-            return ReceiveReplicationSnapshot(*member.Group().membership, query, wanted.term, observed);
+            return ReceiveReplicationSnapshot(member.Group().membership, query, wanted.term, observed);
         };
         // The first request only starts the copy, unless one of this term is there.
         std::optional<ReceivedSnapshot> snapshot;

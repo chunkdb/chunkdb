@@ -25,7 +25,7 @@
 
 namespace chunkdb {
 
-// How a server comes into a replication group without a bootstrap file. It either
+// How a server comes into a replication group. It either
 // makes its directory the only member of a new group, or waits until another
 // server has one. While it waits it answers its peers and says why.
 
@@ -47,7 +47,7 @@ struct ReplicationStartupRequest {
 
 // How far a directory is on its way into a group.
 struct ReplicationDirectoryState {
-    // Published, or decided by a creation or bootstrap that did not finish.
+    // Published, or decided by a creation that did not finish.
     std::optional<ReplicationMembership> membership{};
     // SealReplicationGroup has to finish a creation before the catalog opens.
     bool unfinished = false;
@@ -59,9 +59,6 @@ struct ReplicationDirectoryState {
     // It asked to join a group. With an admission `membership` is set too, and
     // FinishReplicationJoin has to finish it before the catalog opens.
     std::optional<ReplicationJoinDecision> join{};
-    // A member that no bootstrap file made has elections and synchronous writes
-    // without a flag.
-    [[nodiscard]] bool created() const noexcept { return membership && membership->founders.empty(); }
 };
 // Reads only. A directory that does not exist yet is an empty one.
 [[nodiscard]] ReplicationDirectoryState InspectReplicationDirectory(const std::filesystem::path& root);

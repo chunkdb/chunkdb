@@ -15,7 +15,7 @@ Store the applied position atomically with your own output to prevent duplicate 
 
 ## In a replication group
 
-In a [replication group](../server/replication-group.md) with synchronous writes every member keeps each slot, its positions and the history that they need. Only the leader delivers a slot. `WATCH ... SLOT`, CREATE SLOT and DROP SLOT on another member receive `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint`. SHOW SLOTS works on every member.
+In a [replication group](../server/replication-group.md) every member keeps each slot, its positions and the history that they need. Only the leader delivers a slot. `WATCH ... SLOT`, CREATE SLOT and DROP SLOT on another member receive `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint`. SHOW SLOTS works on every member.
 
 The leader puts the accepted ACKs of all slots into one log entry, at most every 100 ms. A position counts once a majority has the entry and the leader has applied it. Until then SHOW SLOTS shows the old `acked`. UNWATCH, a takeover and a member rebalance answer after that. An ACK never delays a write.
 

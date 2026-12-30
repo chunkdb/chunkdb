@@ -186,13 +186,13 @@ void ExpectSameChunk(TableCatalog& source, TableCatalog& restored, const Chunk& 
 }
 
 void ExpectStandalone(const Cluster& group, std::size_t member, const std::filesystem::path& backup, const Position& cut) {
-    assert(cut.group == StoreIdHex(group.Group(member).membership->group) && cut.member == group.names[member]);
+    assert(cut.group == StoreIdHex(group.Group(member).membership.group) && cut.member == group.names[member]);
     const auto manifest = ReadDataDirManifest(backup).value();
     assert((manifest.features.incompat & kFeatureQuorumFailover) == 0U && !manifest.replication_membership);
     assert(!manifest.replication_term_vote);
     const auto origin = DataDirReplicationOrigin(manifest).value();
-    assert(origin.group == group.Group(member).membership->group);
-    assert(origin.genesis == group.Group(member).membership->genesis);
+    assert(origin.group == group.Group(member).membership.group);
+    assert(origin.genesis == group.Group(member).membership.genesis);
     assert(origin.position == cut.entry && origin.prefix == group[member].AppliedCut(cut.entry).value());
     for (const auto& entry : std::filesystem::recursive_directory_iterator(backup)) {
         const auto name = entry.path().filename().string();
@@ -405,8 +405,7 @@ void ARemovedMemberHasABackup() {
     assert(cut.member == "c" && cut.entry.index == group.Writes(2U).Applied());
 }
 
-// A member whose log failed has no cut, and one without synchronous writes has
-// no log to take it from. Neither refuses because of who leads.
+// A member whose log failed has no cut. It does not refuse because of who leads.
 void AMemberWithoutACutRefuses() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -426,13 +425,6 @@ void AMemberWithoutACutRefuses() {
         refused(member.Run("BACKUP TO 'failed'"));
         assert(!std::filesystem::exists(Backups(group) / "failed" / kBackupMarkerName));
     }
-    const auto plain = Root(group) / "plain";
-    std::filesystem::copy(group.temp.path() / "seed", plain, std::filesystem::copy_options::recursive);
-    auto config = group.Config(0U, true);
-    config.data_dir = plain;
-    config.replication_sync_writes = nullptr;
-    Server member(group, std::make_shared<TableCatalog>(config));
-    refused(member.Run("BACKUP TO 'plain'"));
 }
 
 // Restore refuses a table without table_lineage, so no backup may promise it.
@@ -719,7 +711,7 @@ int MeasurePause(std::size_t chunks) {
     Cluster group(1U);
     group.catalogs[0].reset();
     auto config = group.Config(0U);
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     const auto catalog = std::make_shared<TableCatalog>(config);
     const auto& member = *catalog->replication_group();
     member.writes->Start();

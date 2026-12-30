@@ -102,7 +102,7 @@ ALTER TABLE that drops, renames or changes the type of an indexed column is refu
 
 ## Replication groups
 
-In a [group with synchronous writes](SYNCHRONOUS_WRITES.md#index-definitions) the log gets an index only when the members have built it. If the log took the definition first, every member would hold up the later writes of the table for the whole scan.
+In a [replication group](SYNCHRONOUS_WRITES.md#index-definitions) the log gets an index only when the members have built it. If the log took the definition first, every member would hold up the later writes of the table for the whole scan.
 
 1. The leader checks CREATE INDEX, picks the index ID, begins its capture and its scan, and offers the definition to every connected member with [REPLICATION PREPARE](../protocol/replication-group.md#index-offers). It repeats the offer at each heartbeat, and the answer says how far the member is.
 2. A member waits until its directory has `secondary_indexes` and its table has every write and every change of columns and indexes that the leader's table had at the start of the capture. Then it begins the same capture and scan. Its thread for the log goes on, so writes reach all tables meanwhile.

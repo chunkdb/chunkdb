@@ -1,4 +1,4 @@
-// ENABLE FEATURE in a replication group with synchronous writes
+// ENABLE FEATURE in a replication group
 // (docs/design/SYNCHRONOUS_WRITES.md, Features). The log entry has the bits and is
 // the journal, so chunkdb.feature.pending of a standalone directory never exists
 // here.
@@ -181,7 +181,7 @@ void TableCatalog::RequireMembersKnow(std::uint32_t features) const {
 }
 
 void TableCatalog::PublishDirectoryFeatures(std::uint32_t features) {
-    if (replication_group_ && replication_group_->election) {
+    if (replication_group_) {
         // The same file holds this member's vote.
         replication_group_->election->EnableFeatures(features);
         return;

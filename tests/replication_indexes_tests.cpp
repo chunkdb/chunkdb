@@ -1,4 +1,4 @@
-// CREATE INDEX and DROP INDEX in a replication group with synchronous writes
+// CREATE INDEX and DROP INDEX in a replication group
 // (docs/design/INDEXES.md, Replication groups): the build on every member before
 // the log publishes it, members that are away, slow or fail, a new leader at each
 // point, other statements beside a build, and crashes.
@@ -528,7 +528,7 @@ void AMemberThatLeavesIsNotWaitedFor() {
 
     // As a leader C could take no write before its scan ends, so it lets the
     // others campaign first.
-    group[0].SetPeerInstance(Id("c"), group[2].instance, true);
+    group[0].SetPeerInstance(Id("c"), group[2].instance);
     Scans scans(/*hold=*/true);
     while (group[2].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 2U);
     while (group.Writes(2U).Step()) {}
@@ -574,7 +574,7 @@ void ALearnerBuildsButDoesNotCount() {
     group[0].SetPeerInstance(Id("b"), {});
     links[1]->AwaitState(ReportState::kReady);
     assert(reply.wait_for(0s) != std::future_status::ready && group.Writes(0U).Pending() == 0U);
-    group[0].SetPeerInstance(Id("b"), group[1].instance, true);
+    group[0].SetPeerInstance(Id("b"), group[1].instance);
     Expect(Finish(group, 0U, links, reply), "+OK\r\n");
 }
 
@@ -1063,7 +1063,7 @@ void AStopEndsAStart() {
     group.Writes(2U).MakeAppliedDurable();
     group[0].SetPeerInstance(Id("c"), {});
     Expect(Run(group, 0U, Connect(group, 0U, {1U}), s, kCreate), "+OK\r\n");
-    group[0].SetPeerInstance(Id("c"), group[2].instance, true);
+    group[0].SetPeerInstance(Id("c"), group[2].instance);
     while (group[2].Status().committed != group[0].Status().committed) (void)group.Deliver(0U, 2U);
     // This entry tells the log of C that the one before is committed.
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 8 0 IN t n = 7"));
@@ -1186,8 +1186,7 @@ void ABuildLosesItsRight() {
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 

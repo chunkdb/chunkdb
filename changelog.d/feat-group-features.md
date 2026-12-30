@@ -1,3 +1,3 @@
-- `ENABLE FEATURE` works in a replication group with synchronous writes. The leader takes it once every voter has reported that its program knows the feature, and every member gets the feature from the log or with a copy of the directory. `reason=member_feature` names the members that stand in the way. (#483)
+- `ENABLE FEATURE` works in a replication group. The leader takes it once every voter has reported that its program knows the feature, and every member gets the feature from the log or with a copy of the directory. `reason=member_feature` names the members that stand in the way. (#483)
 - A replication group refuses `shared_durability_log`, `wal_archive` and `wal_archive_time` with `reason=feature_unavailable`. (#483)
 - `ENABLE FEATURE` checks the right of its user again before the change is decided. (#483)

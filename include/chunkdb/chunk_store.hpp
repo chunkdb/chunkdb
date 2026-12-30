@@ -1853,7 +1853,7 @@ class ChunkStore {
     std::optional<TableLineage> lineage_;
     // The follower option's base revision; std::nullopt for an ordinary table.
     std::optional<std::uint64_t> follower_base_;
-    // A table of a replication group with synchronous writes.
+    // A table of a replication group.
     bool managed_ = false;
     std::uint64_t managed_clock_floor_ = 0U;
     // A managed table's last revision without a chunk, and what its position
@@ -3000,7 +3000,7 @@ class StoreResources {
     friend struct TableIndexTestAccess;
 
     [[nodiscard]] std::shared_ptr<MaintenancePool> MaintenanceWorkers();
-    // Where expiry sweeps run. With synchronous writes a deletion waits for
+    // Where expiry sweeps run. In a replication group a deletion waits for
     // its application, which can wait for a checkpoint queued on the shared
     // workers. Sweeps then have a worker of their own.
     [[nodiscard]] std::shared_ptr<MaintenancePool> ExpiryWorkers();
@@ -3010,10 +3010,8 @@ class StoreResources {
     std::shared_ptr<MaintenancePool> expiry_pool_;
     // Set before any catalog stores register. Standalone stores have no catalog fence.
     std::shared_ptr<const std::atomic<bool>> catalog_fenced_{};
-    // Set during managed catalog admission, before the process serves reads.
-    std::shared_ptr<const ReplicationGenesis> replication_genesis_{};
-    // How background work writes in a directory with synchronous writes. Set
-    // by the catalog before it starts any.
+    // How background work writes on a member of a replication group. Set by the
+    // catalog before it starts any.
     struct ManagedHooks {
         std::function<bool()> leading{};
         std::function<void(ChunkStore&, TxnGroupEdit&)> commit{};

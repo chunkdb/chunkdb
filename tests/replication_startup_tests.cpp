@@ -1,4 +1,4 @@
-// How a server comes into a replication group without a bootstrap file: which of
+// How a server comes into a replication group: which of
 // several servers creates the group, what the others answer while they wait, and
 // how a directory with or without tables becomes a group of one.
 
@@ -507,8 +507,7 @@ CatalogConfig Standalone(const std::filesystem::path& root) {
 
 CatalogConfig MemberConfig(const std::filesystem::path& root) {
     auto config = Standalone(root);
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 
@@ -583,7 +582,7 @@ void ExpectServes(const std::filesystem::path& root, bool populated) {
     Expect(session.Run("CREATE TABLE late (n u16) CHUNK 4 x 4"), "+OK\r\n");
     Expect(session.Run("DROP TABLE late"), "+OK\r\n");
     const auto status = group.election->Status();
-    assert(status.synchronous && status.members->members.size() == 1U && status.failures_tolerated == 0U);
+    assert(status.members->members.size() == 1U && status.failures_tolerated == 0U);
 }
 
 void AnEmptyDirectoryBecomesAGroup() {
@@ -594,12 +593,12 @@ void AnEmptyDirectoryBecomesAGroup() {
     Create(root);
     const auto membership = Membership(root);
     assert(membership.local_member == "a" && membership.endpoint == Endpoint("a"));
-    assert(!membership.joined && membership.founders.empty() && membership.identity != MemberIdentity{});
+    assert(!membership.joined && membership.identity != MemberIdentity{});
     assert(ReadUsersFile(root)->users.at("admin").manages_users);
     assert(!OpensStandalone(root));
     ExpectVerified(root);
     const auto state = InspectReplicationDirectory(root);
-    assert(state.created() && !state.unfinished && !state.tables && state.users);
+    assert(state.membership && !state.unfinished && !state.tables && state.users);
     ExpectServes(root, false);
     ExpectVerified(root);
     // The same command again changes nothing.
@@ -877,11 +876,11 @@ void ADecisionHasItsKind() {
         other[field] = 3U;
         WriteLe32(other, Crc32(other));
         AtomicWrite(path, other, true, true);
-        Refused("invalid bootstrap decision header", [&] { (void)InspectReplicationDirectory(root); });
+        Refused("invalid decision header", [&] { (void)InspectReplicationDirectory(root); });
     }
     AtomicWrite(path, decision, true, true);
     const auto state = InspectReplicationDirectory(root);
-    assert(state.unfinished && state.created() && state.membership == membership);
+    assert(state.unfinished && state.membership == membership);
     Refused("is not finished", [&] { (void)TableCatalog(MemberConfig(root)); });
     // The flags do not count any more.
     CreateReplicationGroup(Standalone(root), std::nullopt, {});
@@ -972,9 +971,8 @@ void CrashBoundaries(const std::string& executable) {
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_INVENTORY_AFTER_RENAME_ONCE", Left::kDecided},
-        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_BEFORE_RENAME_ONCE", Left::kDecided},
-        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_RENAME_ONCE", Left::kDecided},
-        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_SYNC_ONCE", Left::kDecided},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_BEFORE_RENAME_ONCE", Left::kDecided},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_AFTER_RENAME_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_MEMBERSHIP_ONCE", Left::kDecided},

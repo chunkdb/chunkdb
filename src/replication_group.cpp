@@ -43,8 +43,7 @@
 namespace chunkdb {
 namespace {
 
-constexpr std::size_t kMaxBootstrapBytes = 32768U;
-// A bootstrap file of that size and the fixed fields of its records.
+// With room for the sections of a later version.
 constexpr std::size_t kMaxMembershipBytes = 40960U;
 constexpr std::array<std::uint8_t, 4> kDecisionMagic{'C', 'K', 'R', 'G'};
 constexpr std::uint16_t kDecisionVersion = 2U;
@@ -62,13 +61,10 @@ constexpr std::uint8_t kMembershipVersion = 6U;
 constexpr std::uint8_t kFounderOrigin = 1U;
 constexpr std::uint8_t kJoinedOrigin = 2U;
 constexpr std::uint16_t kRequiredSection = 1U;
-// Roster and mode of a directory that a bootstrap file made. A membership
-// without it has elections and synchronous writes.
+// Development builds before 2.0.0 put the members of a bootstrap file here.
 constexpr std::uint16_t kBootstrapSection = 1U;
 // The admitted index of a joined member, and the endpoint that admitted it.
 constexpr std::uint16_t kAdmissionSection = 2U;
-constexpr std::uint8_t kParticipating = 1U;
-constexpr std::uint8_t kSynchronous = 2U;
 
 [[noreturn]] void Bad(std::string_view reason) {
     throw std::invalid_argument("replication group: " + std::string(reason));
@@ -99,19 +95,6 @@ void CheckMembership(const ReplicationMembership& membership) {
                           : membership.admitted != 0U || !membership.admitted_by.empty())
         Bad("a joined member has the index of its admission and the endpoint that gave it, and a founder has none");
     if (membership.joined) (void)EndpointKey(membership.admitted_by);  // checks it
-    if (membership.founders.empty()) return;
-    if (membership.joined) Bad("a joined member has no bootstrap roster");
-    std::string_view previous;
-    bool local = false;
-    for (const auto& record : membership.founders) {
-        if (!previous.empty() && previous >= record.name) Bad("unordered or duplicate member ID");
-        if (record.incoming || record.wants_vote) Bad("a bootstrap roster has no change in progress");
-        previous = record.name;
-        local = local || (record.identity == membership.identity && record.name == membership.local_member &&
-            record.endpoint == membership.endpoint);
-    }
-    CheckGroupMembers(FoundingMembers(membership));
-    if (!local) Bad("local member is missing from the voter roster");
 }
 
 void PutText(std::vector<std::uint8_t>& bytes, std::string_view text) {
@@ -155,7 +138,6 @@ class MembershipReader {
 
 void CheckTermVote(const ReplicationTermVote& state) {
     if (state.voted_for != MemberIdentity{} && state.term == 0U) Bad("invalid persisted replication vote");
-    if (state.synchronous && !state.participating) Bad("synchronous writes require elections");
 }
 
 void RequireSettledCut(const std::filesystem::path& root) {
@@ -169,15 +151,8 @@ void RequireNoOrphanedReplicationArtifacts(const std::filesystem::path& root) {
     for (const auto name : {kReplicationDirectoryLogName, kReplicationSegmentsName, kReplicationInventoryName, kReplicationApplyName,
             kReplicationAppliedName, kReplicationInstallName}) {
         if (std::filesystem::symlink_status(root / name).type() != std::filesystem::file_type::not_found)
-            Bad("replication artifact has no bootstrap or membership owner");
+            Bad("replication artifact has no membership owner");
     }
-}
-
-// What a member starts with. A bootstrap file leaves elections and synchronous
-// writes to later starts.
-ReplicationTermVote InitialTermVote(const ReplicationMembership& membership) {
-    const bool created = membership.founders.empty();
-    return {.term = 0U, .voted_for = {}, .participating = created, .synchronous = created};
 }
 
 // The file chunkdb.replication.pending.
@@ -202,19 +177,19 @@ std::vector<std::uint8_t> EncodeDecisionFile(const DecisionFile& decision) {
 
 std::optional<DecisionFile> ReadDecisionFile(const std::filesystem::path& root) {
     const auto bytes = ReadOptionalRegularFile(root / kReplicationGenesisFileName, kMaxDecisionBytes,
-        "replication bootstrap decision");
+        "replication group decision");
     if (!bytes) return std::nullopt;
     if (bytes->size() < kDecisionHeaderBytes + 4U || !std::ranges::equal(kDecisionMagic, std::span(*bytes).first(4U)) ||
         ReadLe16(*bytes, 4U) != kDecisionVersion)
-        Bad("invalid bootstrap decision header");
+        Bad("invalid decision header");
     DecisionFile decision;
     decision.kind = (*bytes)[6U];
     decision.stage = (*bytes)[7U];
     const bool known = decision.kind == kCreateDecision ? decision.stage == 0U : decision.kind == kJoinDecision &&
         (decision.stage == kJoinRequested || decision.stage == kJoinAdmitted);
-    if (!known) Bad("invalid bootstrap decision header");
+    if (!known) Bad("invalid decision header");
     const auto end = bytes->size() - 4U;
-    if (ReadLe32(*bytes, end) != Crc32(bytes->data(), end)) Bad("bootstrap decision checksum");
+    if (ReadLe32(*bytes, end) != Crc32(bytes->data(), end)) Bad("decision checksum");
     std::ranges::copy(std::span(*bytes).subspan(8U, decision.directory.size()), decision.directory.begin());
     const auto payload = std::span(*bytes).subspan(kDecisionHeaderBytes, end - kDecisionHeaderBytes);
     decision.payload.assign(payload.begin(), payload.end());
@@ -225,7 +200,7 @@ std::vector<std::uint8_t> EncodeDecision(const StoreId& directory, const Replica
     DecisionFile decision;
     decision.kind = kCreateDecision;
     decision.directory = directory;
-    decision.payload = EncodeReplicationMembership(membership, InitialTermVote(membership));
+    decision.payload = EncodeReplicationMembership(membership);
     return EncodeDecisionFile(decision);
 }
 
@@ -248,7 +223,7 @@ DecisionFile MakeJoinDecision(const ReplicationJoinDecision& join) {
         WriteLe32(payload, static_cast<std::uint32_t>(part.size()));
         payload.insert(payload.end(), part.begin(), part.end());
     };
-    const auto membership = EncodeReplicationMembership(*join.membership, InitialTermVote(*join.membership));
+    const auto membership = EncodeReplicationMembership(*join.membership);
     add(membership);
     add(join.manifest);
     add(join.catalog);
@@ -279,7 +254,7 @@ ReplicationJoinDecision ReadJoinDecision(const DecisionFile& decision) {
     join.catalog = part();
     const auto& membership = *join.membership;
     const auto manifest = ParseDataDirManifest(join.manifest);
-    if (!reader.End() || !membership.joined || state != InitialTermVote(membership) ||
+    if (!reader.End() || !membership.joined || state != ReplicationTermVote{} ||
         manifest.data_dir_id != decision.directory || manifest.replication_membership ||
         (manifest.features.incompat & kFeatureQuorumFailover) == 0U || DecodeCatalogRevision(join.catalog).in_progress)
         Bad("invalid admission to a group");
@@ -313,10 +288,12 @@ void CheckReplicationSeed(const std::filesystem::path& root, const DataDirManife
     auto prospective = manifest;
     prospective.features.incompat |= kFeatureQuorumFailover;
     prospective.replication_membership = requested;
-    prospective.replication_term_vote = InitialTermVote(requested);
+    prospective.replication_term_vote = ReplicationTermVote{};
+    // Its first raise must fit, or no start of the group would succeed.
+    SetDataDirVersionFloor(&prospective, std::numeric_limits<std::uint64_t>::max());
     (void)SerializeDataDirManifest(prospective);
     if ((manifest.features.incompat & kFeatureCatalogRevision) == 0U || !HasSettledCatalog(ReadCatalogRevision(root)))
-        Bad("settle the catalog baseline with --print-replication-genesis before bootstrapping");
+        Bad("a group requires catalog_revision and a settled catalog");
     if (!ReadUsersFile(root)) Bad("the genesis needs a users file");
 }
 
@@ -327,22 +304,6 @@ std::vector<std::uint8_t> EncodeReplicationMembership(const ReplicationMembershi
     CheckMembership(membership);
     CheckTermVote(state);
     std::vector<std::uint8_t> sections;
-    if (!membership.founders.empty()) {
-        std::vector<std::uint8_t> roster;
-        roster.push_back(static_cast<std::uint8_t>((state.participating ? kParticipating : 0U) |
-            (state.synchronous ? kSynchronous : 0U)));
-        roster.push_back(static_cast<std::uint8_t>(membership.founders.size()));
-        for (const auto& founder : membership.founders) {
-            const auto record = EncodeMemberRecord(founder);
-            roster.insert(roster.end(), record.begin(), record.end());
-        }
-        WriteLe16(sections, kBootstrapSection);
-        WriteLe16(sections, kRequiredSection);
-        WriteLe32(sections, static_cast<std::uint32_t>(roster.size()));
-        sections.insert(sections.end(), roster.begin(), roster.end());
-    } else if (!state.synchronous) {
-        Bad("a membership without a bootstrap roster has synchronous writes");
-    }
     if (membership.joined) {
         WriteLe16(sections, kAdmissionSection);
         WriteLe16(sections, kRequiredSection);
@@ -381,7 +342,7 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
     const auto origin = reader.Byte();
     if (origin != kFounderOrigin && origin != kJoinedOrigin) Bad("unknown membership origin");
     membership.joined = origin == kJoinedOrigin;
-    ReplicationTermVote decoded{.term = reader.Number(8U), .participating = true, .synchronous = true};
+    ReplicationTermVote decoded{.term = reader.Number(8U), .voted_for = {}};
     reader.Copy(decoded.voted_for);
     MembershipReader sections(reader.Take(static_cast<std::size_t>(reader.Number(2U))));
     if (!reader.End()) Bad("trailing membership bytes");
@@ -399,24 +360,14 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
             if (!admission.End()) Bad("trailing membership bytes");
             continue;
         }
-        if (type != kBootstrapSection) {
-            if (flags == kRequiredSection) Bad("unknown required membership section");
-            WriteLe16(membership.unknown, static_cast<std::uint16_t>(type));
-            WriteLe16(membership.unknown, static_cast<std::uint16_t>(flags));
-            WriteLe32(membership.unknown, static_cast<std::uint32_t>(content.size()));
-            membership.unknown.insert(membership.unknown.end(), content.begin(), content.end());
-            continue;
-        }
-        MembershipReader roster(content);
-        const auto mode = roster.Byte();
-        if ((mode & ~(kParticipating | kSynchronous)) != 0) Bad("unknown membership mode");
-        decoded.participating = (mode & kParticipating) != 0U;
-        decoded.synchronous = (mode & kSynchronous) != 0U;
-        const auto count = roster.Byte();
-        if (count == 0U || count > kMaxGroupMembers) Bad("expected 1 to 64 voters");
-        membership.founders.reserve(count);
-        for (std::size_t i = 0; i < count; ++i) membership.founders.push_back(roster.Record());
-        if (!roster.End()) Bad("trailing membership bytes");
+        if (type == kBootstrapSection)
+            Bad("a development build made this group from a bootstrap file; take a backup with that build, restore it "
+                "and create the group again with --replication-create");
+        if (flags == kRequiredSection) Bad("unknown required membership section");
+        WriteLe16(membership.unknown, static_cast<std::uint16_t>(type));
+        WriteLe16(membership.unknown, static_cast<std::uint16_t>(flags));
+        WriteLe32(membership.unknown, static_cast<std::uint32_t>(content.size()));
+        membership.unknown.insert(membership.unknown.end(), content.begin(), content.end());
     }
     CheckMembership(membership);
     CheckTermVote(decoded);
@@ -424,80 +375,17 @@ ReplicationMembership DecodeReplicationMembership(std::span<const std::uint8_t> 
     return membership;
 }
 
-ReplicationMembership ReadReplicationBootstrap(const std::filesystem::path& path, std::string member) {
-    const auto bytes = ReadOptionalRegularFile(path, kMaxBootstrapBytes, "replication bootstrap");
-    if (!bytes) Bad("bootstrap file is missing");
-    std::istringstream input(std::string(bytes->begin(), bytes->end()));
-    ReplicationMembership membership;
-    membership.local_member = std::move(member);
-    std::string line;
-    std::string key, value, extra;
-    const auto next_record = [&] {
-        constexpr std::string_view whitespace = " \t\r\n\f\v";
-        while (std::getline(input, line)) {
-            const auto comment = line.find('#');
-            if (comment == 0U || (comment != line.npos && whitespace.find(line[comment - 1U]) != whitespace.npos))
-                line.resize(comment);
-            if (line.find_first_not_of(whitespace) != line.npos) return true;
-        }
-        return false;
-    };
-    if (!next_record()) Bad("bootstrap group line is missing");
-    std::istringstream group(line);
-    if (!(group >> key >> value) || key != "group" || group >> extra) Bad("expected group ID line");
-    membership.group = ParseHex<StoreId{}.size()>(value);
-    if (!next_record()) Bad("bootstrap genesis line is missing");
-    std::istringstream genesis(line);
-    if (!(genesis >> key >> value) || key != "genesis" || genesis >> extra) Bad("expected genesis digest line");
-    membership.genesis = ParseHex<crypto::Sha256Digest{}.size()>(value);
-    while (next_record()) {
-        std::istringstream voter_line(line);
-        MemberRecord founder;
-        if (!(voter_line >> key >> founder.name >> founder.endpoint) || (key != "voter" && key != "learner") ||
-                voter_line >> extra)
-            Bad("expected voter MEMBER ENDPOINT line");
-        founder.identity = BootstrapIdentity(membership.group, founder.name);
-        founder.voter = key == "voter";
-        founder.admitted = 1U;
-        membership.founders.push_back(std::move(founder));
-        if (membership.founders.size() > kMaxGroupMembers) Bad("too many voters");
-    }
-    std::ranges::sort(membership.founders, {}, &MemberRecord::name);
-    const auto local = std::ranges::find(membership.founders, membership.local_member, &MemberRecord::name);
-    if (local == membership.founders.end()) Bad("local member is missing from the voter roster");
-    membership.identity = local->identity;
-    membership.endpoint = local->endpoint;
-    CheckMembership(membership);
-    return membership;
-}
-
-MemberIdentity BootstrapIdentity(const StoreId& group, std::string_view name) {
-    crypto::Sha256 hash;
-    hash.Update("chunkdb bootstrap member v1");
-    hash.Update(group);
-    hash.Update(name);
-    const auto digest = hash.Finish();
-    MemberIdentity identity{};
-    std::ranges::copy(std::span(digest).first(identity.size()), identity.begin());
-    return identity;
-}
-
 GroupMembers FoundingMembers(const ReplicationMembership& membership) {
     GroupMembers result;
     if (membership.joined) return result;
     result.index = 1U;
-    if (membership.founders.empty()) {
-        MemberRecord founder;
-        founder.identity = membership.identity;
-        founder.voter = true;
-        founder.admitted = 1U;
-        founder.name = membership.local_member;
-        founder.endpoint = membership.endpoint;
-        result.members.push_back(std::move(founder));
-        return result;
-    }
-    result.members = membership.founders;
-    std::ranges::sort(result.members, {}, &MemberRecord::identity);
+    MemberRecord founder;
+    founder.identity = membership.identity;
+    founder.voter = true;
+    founder.admitted = 1U;
+    founder.name = membership.local_member;
+    founder.endpoint = membership.endpoint;
+    result.members.push_back(std::move(founder));
     return result;
 }
 
@@ -521,33 +409,6 @@ std::string ReplicationDigestHex(const crypto::Sha256Digest& digest) {
     return hex;
 }
 
-std::string PrintReplicationGenesis(const std::filesystem::path& root, bool convert_shared_logs) {
-    RequireNotBackupDirectory(root, AccessMode::kReadWrite);
-    if (!ReadDataDirManifest(root)) Bad("genesis needs an initialized directory");
-    const ProcessLock lock(root);
-    RequireNotBackupDirectory(root, AccessMode::kReadWrite);
-    RequireStandaloneMutation(root);
-    RequireSettledCut(root);
-    const auto manifest = ReadDataDirManifest(root);
-    if (!manifest) Bad("directory manifest disappeared");
-    RequireOpenableFeatures(manifest->features, AccessMode::kReadWrite);
-    if ((manifest->features.incompat & kFeatureCatalogRevision) == 0U)
-        Bad("new replication seeds require catalog_revision");
-    std::optional<ProcessLock> serving;
-    if (convert_shared_logs || !HasSettledCatalog(ReadCatalogRevision(root)))
-        serving.emplace(root, ProcessLock::Mode::kServingManaged);
-    if (convert_shared_logs) ReplicationGenesis::ConvertSharedLogs(root, lock);
-    SettleCatalogBaseline(root);
-    return ReplicationDigestHex(ReplicationGenesis::Digest(root, *manifest, false));
-}
-
-void ValidateReplicationSeed(const std::filesystem::path& root, const DataDirManifest& manifest,
-    const ReplicationMembership& requested) {
-    CheckReplicationSeed(root, manifest, requested);
-    if (ReplicationGenesis::Digest(root, manifest, false) != requested.genesis)
-        Bad("directory differs from the requested genesis cut");
-}
-
 std::optional<ReplicationMembership> ReadReplicationDecision(
     const std::filesystem::path& root, const DataDirManifest& directory) {
     if (std::filesystem::symlink_status(root / kReplicationInstallName).type() !=
@@ -563,18 +424,17 @@ std::optional<ReplicationMembership> ReadReplicationDecision(
     if (decision->kind == kJoinDecision && decision->stage != kJoinAdmitted)
         Bad("a directory with a manifest asks to join a group");
     if ((directory.features.incompat & kFeatureQuorumFailover) == 0U)
-        Bad("bootstrap decision requires quorum_failover");
+        Bad("decision requires quorum_failover");
     if (directory.data_dir_id != decision->directory)
-        Bad("bootstrap decision belongs to another directory");
-    ReplicationTermVote state{.term = 0U, .voted_for = {}, .participating = true, .synchronous = true};
+        Bad("decision belongs to another directory");
+    ReplicationTermVote state;
     auto membership = decision->kind == kJoinDecision ? ReadJoinDecision(*decision).membership.value()
         : DecodeReplicationMembership(decision->payload, &state);
-    if (membership.joined != (decision->kind == kJoinDecision)) Bad("bootstrap decision has the wrong kind");
+    if (membership.joined != (decision->kind == kJoinDecision)) Bad("decision has the wrong kind");
     if (directory.replication_membership && *directory.replication_membership != membership)
-        Bad("bootstrap decision differs from published membership");
-    const auto initial = InitialTermVote(membership);
-    if (state != initial || directory.replication_term_vote.value_or(initial) != initial)
-        Bad("term and vote require a retired bootstrap decision");
+        Bad("decision differs from published membership");
+    if (state != ReplicationTermVote{} || directory.replication_term_vote.value_or(state) != state)
+        Bad("term and vote require a retired decision");
     return membership;
 }
 
@@ -644,6 +504,76 @@ void CheckGroupDirectory(const std::filesystem::path& root) {
     }
 }
 
+namespace {
+
+// The last steps of a creation and of a join, and of what a crash left of them.
+// Both exclusive locks are held. The genesis is the cut of the founder, `created`
+// without an earlier decision. A joined directory starts without tables and
+// users, and a copy of the leader's directory follows.
+void PublishReplicationMembership(const std::filesystem::path& root, DataDirManifest& manifest,
+    const std::optional<ReplicationMembership>& created, const std::optional<ReplicationMembership>& pending) {
+    RequireSettledCut(root);
+    if ((manifest.features.incompat & kFeatureQuorumFailover) == 0U)
+        Bad("a membership requires completed feature activation");
+    const auto& selected = pending ? pending.value() : created.value();
+    auto log = ReplicationDirectoryLog::Read(root, manifest, pending);
+    if (!log && std::filesystem::symlink_status(root / kReplicationApplyName).type() != std::filesystem::file_type::not_found)
+        Bad("apply decision requires a committed directory log");
+
+    // Reclaim interrupted log and manifest replacements before publication
+    // needs space for a new temporary, even when their process ID belongs to
+    // another live process now.
+    CleanupAtomicTmpArtifacts(root / kReplicationDirectoryLogName, /*exclusively_owned=*/true);
+    CleanupAtomicTmpArtifacts(DataDirManifestPath(root), /*exclusively_owned=*/true);
+    const bool publish = !manifest.replication_membership;
+    if (publish) {
+        // Confirm the feature manifest and journal retirement before sealing,
+        // including a restart that observed the journal removal after a crash.
+        SyncFilePath(DataDirManifestPath(root));
+        SyncDirectoryPath(root);
+        if (!pending) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_GENESIS_ONCE");
+    }
+    if (log) {
+        if (!selected.joined && ReplicationGenesis::Digest(root, manifest, publish) != selected.genesis)
+            Bad("directory differs from the sealed genesis cut");
+        (void)ReplicationGenesis::ReadTables(root / kReplicationInventoryName, log->inventory_digest());
+        log->Confirm();
+    } else {
+        const auto digest = ReplicationGenesis::Seal(root, manifest, publish,
+            selected.joined ? ReplicationGenesis::Digest(root, manifest, false) : selected.genesis, [&] {
+                if (pending) return;
+                AtomicWrite(root / kReplicationGenesisFileName, EncodeDecision(manifest.data_dir_id, selected),
+                    true, true, nullptr, nullptr, false, {}, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE");
+                CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE");
+            });
+        (void)ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, selected, digest);
+    }
+    if (publish) {
+        auto replacement = manifest;
+        replacement.replication_membership = selected;
+        replacement.replication_term_vote = ReplicationTermVote{};
+        const auto manifest_bytes = SerializeDataDirManifest(replacement);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE");
+        AtomicWrite(DataDirManifestPath(root), manifest_bytes, true, true, nullptr, nullptr, false, {},
+            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE");
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_MEMBERSHIP_ONCE");
+        manifest = std::move(replacement);
+    }
+    // A process may have died after replacement but before its directory
+    // sync. A surviving matching decision is retired only after both syncs.
+    SyncFilePath(DataDirManifestPath(root));
+    SyncDirectoryPath(root);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_DECISION_REMOVE_ONCE");
+    if (!std::filesystem::remove(root / kReplicationGenesisFileName)) Bad("the decision disappeared");
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_DECISION_AFTER_UNLINK_ONCE");
+    SyncDirectoryPath(root);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_DECISION_REMOVE_ONCE");
+    CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
+    CleanupAtomicTmpArtifacts(root / kReplicationInventoryName);
+}
+
+}  // namespace
+
 void SealReplicationGroup(const std::filesystem::path& root, const std::string& member, const std::string& endpoint) {
     RequireNotBackupDirectory(root, AccessMode::kReadWrite);
     const ProcessLock writer(root);
@@ -691,7 +621,7 @@ void SealReplicationGroup(const std::filesystem::path& root, const std::string& 
         ReplicationGenesis::ConvertSharedLogs(root, writer);
         created->genesis = ReplicationGenesis::Digest(root, manifest, false);
     }
-    (void)AdmitReplicationMembership(root, manifest, created, pending);
+    PublishReplicationMembership(root, manifest, created, pending);
     const auto& membership = manifest.replication_membership.value();
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "replication group created",
         {{"group_id", StoreIdHex(membership.group)}, {"member", membership.local_member},
@@ -776,7 +706,7 @@ void FinishReplicationJoin(const std::filesystem::path& root) {
     (void)EnsureDirectoryPathExists(root / "tables", /*durable_sync=*/true);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_JOIN_BEFORE_SEAL_ONCE");
     // The same steps as for a founder.
-    (void)AdmitReplicationMembership(root, *manifest, std::nullopt, ReadReplicationDecision(root, *manifest));
+    PublishReplicationMembership(root, *manifest, std::nullopt, ReadReplicationDecision(root, *manifest));
     const auto& membership = manifest->replication_membership.value();
     LogMessage(LogLevel::kInfo, LogComponent::kStore, "joined the replication group",
         {{"group_id", StoreIdHex(membership.group)}, {"member", membership.local_member},
@@ -790,12 +720,10 @@ void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManife
     if (!live || live->data_dir_id != expected.data_dir_id || !live->replication_membership ||
             live->replication_membership != expected.replication_membership ||
             ReadReplicationDecision(root, *live))
-        Bad("term and vote require the admitted membership and retired bootstrap decision");
+        Bad("term and vote require the published membership and a retired decision");
     if (live->replication_term_vote != expected.replication_term_vote)
         Bad("replication term and vote changed since admission; restart required");
     const auto& current = live->replication_term_vote.value();
-    if (current.participating && !next.participating) Bad("cannot disable election participation");
-    next.synchronous = next.synchronous || current.synchronous;
     if (next.term < current.term) Bad("replication term cannot regress");
     if (next.term == current.term && current.voted_for != MemberIdentity{} && next.voted_for != current.voted_for)
         Bad("replication vote already recorded for this term");
@@ -813,105 +741,9 @@ void PersistReplicationTermVote(const std::filesystem::path& root, DataDirManife
     expected = std::move(*live);
 }
 
-AdmittedReplicationMembership AdmitReplicationMembership(
-    const std::filesystem::path& root, DataDirManifest& manifest,
-    const std::optional<ReplicationMembership>& requested, const std::optional<ReplicationMembership>& pending) {
-    RequireSettledCut(root);
-    const bool active = (manifest.features.incompat & kFeatureQuorumFailover) != 0U;
-    if (!active) Bad("bootstrap requires completed feature activation");
-    const auto& published = manifest.replication_membership;
-    if (requested && ((published && published != requested) || (pending && pending != requested)))
-        Bad("startup membership differs from the recorded bootstrap");
-    auto log = ReplicationDirectoryLog::Read(root, manifest, pending);
-    if (!log && std::filesystem::symlink_status(root / kReplicationApplyName).type() != std::filesystem::file_type::not_found)
-        Bad("apply decision requires a committed directory log");
-    const auto selected = published ? published : pending ? pending : requested;
-    if (!selected) return {};
-
-    // Both exclusive locks are held. Reclaim interrupted log and manifest
-    // replacements before publication needs space for a new temporary, even
-    // when their process ID belongs to another live process now.
-    CleanupAtomicTmpArtifacts(root / kReplicationDirectoryLogName, /*exclusively_owned=*/true);
-    CleanupAtomicTmpArtifacts(DataDirManifestPath(root), /*exclusively_owned=*/true);
-    const bool publish = !published;
-    if (publish) {
-        // Confirm the feature manifest and journal retirement before sealing,
-        // including a restart that observed the journal removal after a crash.
-        SyncFilePath(DataDirManifestPath(root));
-        SyncDirectoryPath(root);
-        if (!pending) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_GENESIS_ONCE");
-    }
-    // The genesis is the cut of the founders. A joined directory starts without
-    // tables and users, and a copy of the leader's directory follows.
-    const bool founder = !selected->joined;
-    if (log && pending && founder && ReplicationGenesis::Digest(root, manifest, publish) != selected->genesis)
-        Bad("directory differs from the sealed genesis cut");
-    const auto digest = log ? log->inventory_digest()
-        : ReplicationGenesis::Seal(root, manifest, publish,
-            founder ? selected->genesis : ReplicationGenesis::Digest(root, manifest, false), [&] {
-            if (!publish || pending) return;
-            AtomicWrite(root / kReplicationGenesisFileName, EncodeDecision(manifest.data_dir_id, *selected),
-                true, true, nullptr, nullptr, false, {}, "CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE");
-            CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE");
-        });
-    std::shared_ptr<const ReplicationGenesis> inventory;
-    if (log) {
-        log->Confirm();
-        inventory = ReplayManagedCatalog(root, manifest, *log);
-    } else {
-        log = ReplicationDirectoryLog::Initialize(root, manifest.data_dir_id, *selected, digest);
-        inventory = ReplicationGenesis::Read(root, manifest, digest);
-    }
-    if (publish) {
-        auto replacement = manifest;
-        replacement.replication_membership = selected;
-        replacement.replication_term_vote = InitialTermVote(*selected);
-        const auto manifest_bytes = SerializeDataDirManifest(replacement);
-        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE");
-        AtomicWrite(DataDirManifestPath(root), manifest_bytes, true, true, nullptr, nullptr, false, {},
-            "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE");
-        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_MEMBERSHIP_ONCE");
-        manifest = std::move(replacement);
-    }
-    if (pending || publish) {
-        // A process may have died after replacement but before its directory
-        // sync. A surviving matching decision is retired only after both syncs.
-        SyncFilePath(DataDirManifestPath(root));
-        SyncDirectoryPath(root);
-        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_DECISION_REMOVE_ONCE");
-        if (!std::filesystem::remove(root / kReplicationGenesisFileName)) Bad("bootstrap decision disappeared");
-        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_DECISION_AFTER_UNLINK_ONCE");
-        SyncDirectoryPath(root);
-        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_DECISION_REMOVE_ONCE");
-    }
-    CleanupAtomicTmpArtifacts(root / kReplicationGenesisFileName);
-    CleanupAtomicTmpArtifacts(root / kReplicationInventoryName);
-    // Only a member that can still receive tables keeps staged files.
-    const auto& state = manifest.replication_term_vote.value();
-    const bool receives = state.participating;
-    PruneManagedTables(root, *log, std::nullopt, receives);
-    if (!receives) DiscardUnfinishedReplicationTree(root);
-    // Without elections nothing records the term of a received entry. Adopt it
-    // as the floor, and preserve a vote in the same or a higher term across
-    // restart.
-    const auto log_term = log->last().term;
-    if (state.participating && state.term < log_term) Bad("election term is behind the durable log");
-    if (state.term < log_term) {
-        PersistReplicationTermVote(root, manifest, {.term = log_term});
-    } else {
-        SyncFilePath(DataDirManifestPath(root));
-        SyncDirectoryPath(root);
-    }
-    return {.inventory = std::move(inventory), .committed = log->applied_position()};
-}
-
-ReplicationGroup::ReplicationGroup(std::optional<ReplicationMembership> value,
-    std::optional<DirectoryLogPosition> cut, std::optional<std::uint64_t> current_term)
-    : membership(std::move(value)), committed(cut), term(current_term) {}
-
 ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view group, std::string_view identity,
     std::string_view genesis, std::span<const std::uint8_t> member, std::shared_ptr<const MemberRecord>& ticket) const {
-    if (!membership || group != StoreIdHex(membership->group) || genesis != ReplicationDigestHex(membership->genesis))
+    if (group != StoreIdHex(membership.group) || genesis != ReplicationDigestHex(membership.genesis))
         return Admission::kMismatch;
     MemberRecord sender;
     try {
@@ -920,32 +752,22 @@ ReplicationGroup::Admission ReplicationGroup::AdmitPeer(std::string_view group, 
         return Admission::kMismatch;
     }
     // Only a request to join has no admitted index.
-    if (sender.identity == membership->identity || identity != StoreIdHex(sender.identity) || sender.admitted == 0U)
+    if (sender.identity == membership.identity || identity != StoreIdHex(sender.identity) || sender.admitted == 0U)
         return Admission::kMismatch;
-    if (election) {
-        switch (election->Introduce(sender)) {
-            case ReplicationElection::Introduction::kMember: break;
-            case ReplicationElection::Introduction::kMismatch: return Admission::kMismatch;
-            case ReplicationElection::Introduction::kRemoved: return Admission::kRemoved;
-            case ReplicationElection::Introduction::kFull: return Admission::kFull;
-        }
-    } else {
-        const auto founding = FoundingMembers(*membership);
-        const auto* const known = founding.Find(sender.identity);
-        if (known == nullptr || known->name != sender.name || known->endpoint != sender.endpoint)
-            return Admission::kMismatch;
+    switch (election->Introduce(sender)) {
+        case ReplicationElection::Introduction::kMember: break;
+        case ReplicationElection::Introduction::kMismatch: return Admission::kMismatch;
+        case ReplicationElection::Introduction::kRemoved: return Admission::kRemoved;
+        case ReplicationElection::Introduction::kFull: return Admission::kFull;
     }
-    auto prepared = std::make_shared<const MemberRecord>(std::move(sender));
-    std::lock_guard lock(mutex_);
-    auto& current = live_[prepared->identity];
     // A partition can leave a dead session holding its ticket until the idle
     // deadline. Election messages carry an instance checked at the registered
     // endpoint, so a member can reconnect without waiting for that deadline.
-    if (ticket || (!election && !current.expired())) return Admission::kDuplicate;
+    if (ticket) return Admission::kDuplicate;
+    auto prepared = std::make_shared<const MemberRecord>(std::move(sender));
     // No fallible work follows the decision before the session owns the ticket.
     EnterStatementDecision();
     ticket = std::move(prepared);
-    current = ticket;
     return Admission::kAccepted;
 }
 
@@ -954,69 +776,33 @@ bool ReplicationGroup::RecoveryRequired() const {
     return recovery_required;
 }
 
-struct ReplicationSnapshotStream {
-    DirectoryLogPosition position{};
-    std::vector<std::uint8_t> bytes{};
-    crypto::Sha256Digest digest{};
-    // Holds the bytes instead, for a directory with synchronous writes.
-    std::shared_ptr<const DirectoryCopy> copy{};
-    [[nodiscard]] std::span<const std::uint8_t> view() const { return copy ? copy->snapshot : bytes; }
-};
-
-std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, std::uint64_t log_term,
-    std::uint64_t index, std::uint64_t offset, std::shared_ptr<const ReplicationSnapshotStream>& stream) const {
-    // Only the serving leader supplies its last committed record.
-    const auto elected = election && !writes ? election->CommittedCut() : std::nullopt;
-    DirectoryLogPosition committed;
-    if (writes) {
-        // The live tables change with every write, so the leader serves a
-        // private copy. It takes a while to make the first one.
-        if (offset == 0U) {
-            stream.reset();
-            auto copy = writes->RequestCopy(log_term, index);
-            if (!copy && writes->ServingTerm() == log_term && log_term != 0U) {
-                const auto end = election->Status().committed;
-                std::string reply;
-                Protocol::AppendMapHeader(reply, 3U);
-                Protocol::AppendBulk(reply, "state");
-                Protocol::AppendBulk(reply, "preparing");
-                Protocol::AppendBulk(reply, "commit_term");
-                Protocol::AppendInteger(reply, end.term);
-                Protocol::AppendBulk(reply, "commit_index");
-                Protocol::AppendInteger(reply, end.index);
-                return reply;
-            }
-            if (copy) {
-                auto cut = std::make_shared<ReplicationSnapshotStream>();
-                cut->position = copy->position;
-                cut->digest = copy->digest;
-                cut->copy = std::move(copy);
-                stream = std::move(cut);
-            }
-        }
-        if (stream) committed = stream->position;
-    } else if (elected) committed = elected->entry.position;
-    if (!membership || (!inventory && !writes) || !committed.index || log_term != committed.term || index > committed.index)
-        return Protocol::Error("INVALID_ARGUMENT", "snapshot unavailable at that term and index",
-            {{"reason", "replication_fenced"}});
-    if (offset == 0U && !writes) {
+std::string ReplicationGroup::FetchSnapshot(std::uint64_t log_term, std::uint64_t index, std::uint64_t offset,
+    std::shared_ptr<const DirectoryCopy>& stream) const {
+    // The live tables change with every write, so the leader serves a private
+    // copy. It takes a while to make the first one.
+    if (offset == 0U) {
         stream.reset();
-        std::lock_guard lock(mutex_);
-        // Peers that ask for one cut share its bytes.
-        stream = snapshot_.lock();
-        if (!stream || stream->position != committed) {
-            auto cut = std::make_shared<ReplicationSnapshotStream>();
-            cut->position = committed;
-            cut->bytes = EncodeReplicationSnapshot(root, *membership, elected.value(), inventory->tables());
-            cut->digest = crypto::Sha256Of(cut->bytes);
-            stream = std::move(cut);
-            snapshot_ = stream;
+        stream = writes->RequestCopy(log_term, index);
+        if (!stream && writes->ServingTerm() == log_term && log_term != 0U) {
+            const auto end = election->Status().committed;
+            std::string reply;
+            Protocol::AppendMapHeader(reply, 3U);
+            Protocol::AppendBulk(reply, "state");
+            Protocol::AppendBulk(reply, "preparing");
+            Protocol::AppendBulk(reply, "commit_term");
+            Protocol::AppendInteger(reply, end.term);
+            Protocol::AppendBulk(reply, "commit_index");
+            Protocol::AppendInteger(reply, end.index);
+            return reply;
         }
     }
-    if (!stream || stream->position.term != log_term || index > stream->position.index || offset >= stream->view().size())
+    if (!stream || log_term != stream->position.term || index > stream->position.index)
+        return Protocol::Error("INVALID_ARGUMENT", "snapshot unavailable at that term and index",
+            {{"reason", "replication_fenced"}});
+    const std::span<const std::uint8_t> bytes = stream->snapshot;
+    if (offset >= bytes.size())
         return Protocol::Error("INVALID_ARGUMENT", "invalid snapshot offset", {{"reason", "replication_offset"}});
     const auto start = static_cast<std::size_t>(offset);
-    const auto bytes = stream->view();
     const auto size = std::min(bytes.size() - start, kReplicationFetchBytes);
     std::string reply;
     reply.reserve(512U + size);
@@ -1027,8 +813,8 @@ std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, s
     Protocol::AppendMapHeader(reply, 9U);
     Protocol::AppendBulk(reply, "state");
     Protocol::AppendBulk(reply, "snapshot");
-    number("commit_term", committed.term);
-    number("commit_index", committed.index);
+    number("commit_term", stream->position.term);
+    number("commit_index", stream->position.index);
     number("snapshot_term", stream->position.term);
     number("snapshot_index", stream->position.index);
     number("snapshot_size", bytes.size());
@@ -1041,21 +827,17 @@ std::string ReplicationGroup::FetchSnapshot(const std::filesystem::path& root, s
     return reply;
 }
 
-std::string ReplicationGroup::FetchTree(const std::filesystem::path& root, std::string_view digest,
-    std::optional<std::uint64_t> record, std::uint64_t offset, std::uint64_t limit) const {
-    if ((!inventory && !writes) || !election)
-        return Protocol::Error("INVALID_ARGUMENT", "table fetch is fenced", {{"reason", "replication_fenced"}});
+std::string ReplicationGroup::FetchTree(std::string_view digest, std::optional<std::uint64_t> record,
+    std::uint64_t offset, std::uint64_t limit) const {
     const auto committed = election->Status().committed;
     // The copy stays complete while this reads it, even if it is replaced.
-    const auto copy = writes ? writes->CurrentCopy() : nullptr;
-    const auto records = copy ? copy->records : inventory ? inventory->tables().records : ReplicationTreeRecords{};
-    const auto tables = copy ? copy->directory / "tables" : root / "tables";
-    const bool served = (copy || inventory) && digest == ReplicationDigestHex(records.tree.digest);
+    const auto copy = writes->CurrentCopy();
+    const bool served = copy && digest == ReplicationDigestHex(copy->records.tree.digest);
     std::vector<std::uint8_t> data;
     if (served) {
         const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(limit, kReplicationPieceBytes));
-        data = record ? ReadTreeContent(records, tables, *record, offset, size)
-            : ReadTreeRecords(records, offset, size);
+        data = record ? ReadTreeContent(copy->records, copy->directory / "tables", *record, offset, size)
+            : ReadTreeRecords(copy->records, offset, size);
     }
     std::string reply;
     reply.reserve(512U + data.size());
@@ -1095,13 +877,8 @@ ReplicationStatement ReplicationRpcStatement(const std::string& instance, const 
     // Everything through the position of a transfer is committed.
     if (!request.vote && !request.transfer) line += " " + std::to_string(request.commit);
     if (request.snapshot) {
-        line += " SNAPSHOT";
-        // Only a member without synchronous writes installs the record itself
-        // and has to know the digest before it.
-        if (request.snapshot->preceding != request.prefix)
-            line += " '" + ReplicationDigestHex(request.snapshot->preceding) + "'";
-        line += " $1";
-        statement.parameter = request.snapshot->payload;
+        line += " SNAPSHOT $1";
+        statement.parameter = request.snapshot;
     } else if (!request.entries.empty()) {
         line += " ENTRIES $1";
         statement.parameter = ReplicationLogSegments::EncodeBatch(request.previous.index, request.commit, request.entries);
@@ -1127,8 +904,7 @@ std::string HandleReplicationRpc(ReplicationElection& election, const MemberReco
         if (!bytes) Bad("ENTRIES and SNAPSHOT must not be NULL");
         const auto raw = crypto::Bytes(*bytes);
         if (rpc.snapshot)
-            request.snapshot = ElectionSnapshot{rpc.preceding.empty() ? request.prefix : ParseHex<32U>(rpc.preceding),
-                {raw.begin(), raw.end()}};
+            request.snapshot.emplace(raw.begin(), raw.end());
         else
             request.entries = ReplicationLogSegments::DecodeBatch({raw.begin(), raw.end()}, rpc.previous_index);
     }
@@ -1240,92 +1016,76 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
     const bool show = kind == ReplicationGroupReply::kShow;
     const auto view = ViewReplicationGroup(*group);
     const auto& status = view.status;
-    const auto term = view.term.value_or(0U);
+    const auto term = status.state.term;
     const auto& members = view.members;
-    map.Text("state", membership ? "bootstrapped" : "bootstrap_required");
+    map.Text("state", "bootstrapped");
     map.Flag("writes_fenced", !view.writable);
-    map.Flag("elections_fenced", !status || !status->enabled);
-    if (membership) {
-        map.Text("group_id", StoreIdHex(membership->group));
-        map.Text("member_id", membership->local_member);
-        map.Text("identity", StoreIdHex(membership->identity));
-        map.Text("genesis", ReplicationDigestHex(membership->genesis));
-        map.Number("configuration_index", members.index);
-    }
+    map.Flag("elections_fenced", !status.enabled);
+    map.Text("group_id", StoreIdHex(membership.group));
+    map.Text("member_id", membership.local_member);
+    map.Text("identity", StoreIdHex(membership.identity));
+    map.Text("genesis", ReplicationDigestHex(membership.genesis));
+    map.Number("configuration_index", members.index);
     if (kind == ReplicationGroupReply::kPeerHello) {
         map.Number("entry_version", kReplicationEntryVersion);
         map.Number("known_features", kKnownFeatures.incompat);
     }
-    if (status || (show && view.term)) map.Number("term", term);
-    if (status) {
-        map.Text("role", status->role);
-        map.Text("leader_id", status->leader);
-        map.Text("leader_endpoint", status->leader_endpoint);
-        map.Text("mode", status->synchronous ? "synchronous" : "membership");
-        if (kind == ReplicationGroupReply::kPeerHello) {
-            map.Flag("sync_writes", status->synchronous);
-            map.Text("instance_id", group->election->instance);
-        }
-        if (show) {
-            map.Text("voted_for", status->voted_for);
-            map.Number("last_term", status->last.term);
-            map.Number("last_index", status->last.index);
-            map.Number("applied_index", view.applied);
-        }
-        if (show && status->synchronous) {
-            map.Number("durable_index", status->durable);
-            map.Number("applied_durable_index", status->applied_durable);
-            std::vector<ReplyMap> progress;
-            for (const auto& peer : status->peers) {
-                auto& entry = progress.emplace_back();
-                entry.Text("member_id", peer.member);
-                entry.Text("identity", StoreIdHex(peer.identity));
-                entry.Flag("connected", peer.connected);
-                entry.Number("matched_index", peer.matched);
-                entry.Number("applied_index", peer.applied);
-                entry.Flag("needs_snapshot", peer.needs_snapshot);
-            }
-            map.Array("progress", progress);
-            if (status->failures_tolerated) map.Number("failures_tolerated", *status->failures_tolerated);
-            if (status->role == "leader") {
-                std::vector<ReplyMap> joining;
-                for (const auto& member : status->joining) {
-                    auto& entry = joining.emplace_back();
-                    entry.Text("member_id", member.name);
-                    entry.Text("identity", StoreIdHex(member.identity));
-                    entry.Text("endpoint", member.endpoint);
-                }
-                map.Array("joining", joining);
-            }
-        }
-    }
-    if (show && view.committed) {
-        map.Number("commit_term", view.committed->term);
-        map.Number("commit_index", view.committed->index);
-    }
+    map.Number("term", term);
+    map.Text("role", status.role);
+    map.Text("leader_id", status.leader);
+    map.Text("leader_endpoint", status.leader_endpoint);
+    if (kind == ReplicationGroupReply::kPeerHello) map.Text("instance_id", group->election->instance);
     if (show) {
+        map.Text("voted_for", status.voted_for);
+        map.Number("last_term", status.last.term);
+        map.Number("last_index", status.last.index);
+        map.Number("applied_index", view.applied);
+        map.Number("durable_index", status.durable);
+        map.Number("applied_durable_index", status.applied_durable);
+        std::vector<ReplyMap> progress;
+        for (const auto& peer : status.peers) {
+            auto& entry = progress.emplace_back();
+            entry.Text("member_id", peer.member);
+            entry.Text("identity", StoreIdHex(peer.identity));
+            entry.Flag("connected", peer.connected);
+            entry.Number("matched_index", peer.matched);
+            entry.Number("applied_index", peer.applied);
+            entry.Flag("needs_snapshot", peer.needs_snapshot);
+        }
+        map.Array("progress", progress);
+        if (status.failures_tolerated) map.Number("failures_tolerated", *status.failures_tolerated);
+        if (status.role == "leader") {
+            std::vector<ReplyMap> joining;
+            for (const auto& member : status.joining) {
+                auto& entry = joining.emplace_back();
+                entry.Text("member_id", member.name);
+                entry.Text("identity", StoreIdHex(member.identity));
+                entry.Text("endpoint", member.endpoint);
+            }
+            map.Array("joining", joining);
+        }
+        map.Number("commit_term", status.committed.term);
+        map.Number("commit_index", status.committed.index);
         const auto learns = [](const MemberRecord& member) { return !member.voter && !member.incoming; };
         map.Array("voters", MemberMaps(members, [](const MemberRecord& member) { return member.voter; }));
-        if (status || std::ranges::any_of(members.members, learns)) {
-            map.Array("incoming_voters", MemberMaps(members, [](const MemberRecord& member) { return member.incoming; }));
-            map.Array("learners", MemberMaps(members, learns));
-        }
+        map.Array("incoming_voters", MemberMaps(members, [](const MemberRecord& member) { return member.incoming; }));
+        map.Array("learners", MemberMaps(members, learns));
     }
     map.AppendTo(reply);
     return term;
 }
 
 void AppendReplicationProbe(std::string& reply, const ReplicationGroup& group, std::uint32_t features) {
-    const auto& membership = group.membership.value();
-    const auto status = group.election ? std::optional{group.election->Status()} : std::nullopt;
+    const auto& membership = group.membership;
+    const auto status = group.election->Status();
     ReplyMap map;
     map.Text("state", "member");
     map.Text("member_id", membership.local_member);
     map.Text("endpoint", membership.endpoint);
     map.Text("group_id", StoreIdHex(membership.group));
     map.Text("genesis", ReplicationDigestHex(membership.genesis));
-    map.Text("leader_id", status ? status->leader : std::string{});
-    map.Text("leader_endpoint", status ? status->leader_endpoint : std::string{});
+    map.Text("leader_id", status.leader);
+    map.Text("leader_endpoint", status.leader_endpoint);
     map.Number("features", features);
     map.AppendTo(reply);
 }
@@ -1335,9 +1095,7 @@ std::string HandleReplicationJoin(const ReplicationGroup& group, const std::file
     const auto refuse = [](std::string_view reason, std::string_view detail) {
         return Protocol::Error("INVALID_ARGUMENT", detail, {{"reason", reason}});
     };
-    if (!group.membership || !group.election)
-        return refuse("replication_fenced", "only a member with elections admits another one");
-    const auto& membership = *group.membership;
+    const auto& membership = group.membership;
     if (!join.group.empty() && join.group != StoreIdHex(membership.group))
         return refuse("group_mismatch", "this server belongs to another replication group");
     const auto& bytes = parameters[join.member.index - 1U];

@@ -70,11 +70,10 @@ There are three questions, and each has its own check.
 |---|---|---|---|
 | Standalone | yes | yes | yes |
 | Started with `--read-only` | yes | yes | no |
-| Leader with a quorum, with synchronous writes | yes | yes | yes |
+| Leader with a quorum | yes | yes | yes |
 | Leader without a quorum, or one that still applies older entries | yes | yes | no |
 | Follower, candidate or learner | yes | yes | no |
-| Leader while fewer than a majority of the voters run with synchronous writes | yes | yes | no |
-| Member that failed, was removed, or runs without elections | yes | no | no |
+| Member that failed or was removed | yes | no | no |
 | Member while it switches to a copy of the leader's directory | yes | no | no |
 | Member whose switch failed, so that it needs a restart | no | no | no |
 

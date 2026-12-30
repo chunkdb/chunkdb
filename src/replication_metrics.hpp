@@ -1,12 +1,10 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
 #include <string>
 
 #include "replication_election.hpp"
 #include "replication_group.hpp"
-#include "replication_log_entry.hpp"
 #include "replication_members.hpp"
 
 namespace chunkdb {
@@ -14,14 +12,10 @@ namespace chunkdb {
 // One look at this member. SHOW REPLICATION GROUP, HELLO and the metrics
 // report the same fields of it.
 struct ReplicationGroupView {
-    // Nothing without an election.
-    std::optional<ElectionStatus> status{};
-    std::optional<std::uint64_t> term{};
-    std::optional<DirectoryLogPosition> committed{};
-    // The last entry that the tables have. Never above `committed`.
+    ElectionStatus status{};
+    // The last entry that the tables have. Never above the committed one.
     std::uint64_t applied = 0U;
-    // Whether a write gets no refusal here now: one to a table with synchronous
-    // writes, and a change of the members without them.
+    // Whether a write to a table gets no refusal here now.
     bool writable = false;
     // The members at the committed position.
     GroupMembers members{};

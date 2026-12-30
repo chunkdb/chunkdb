@@ -1,4 +1,4 @@
-// Slots in a replication group with synchronous writes
+// Slots in a replication group
 // (docs/design/SYNCHRONOUS_WRITES.md, Slots): their statements, the entries with
 // acknowledged positions, the archive of each member, and a consumer that goes on
 // with the next leader.
@@ -846,8 +846,7 @@ void NoTermBeginsAfterAStop() {
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 

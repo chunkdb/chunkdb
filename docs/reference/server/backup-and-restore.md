@@ -34,7 +34,7 @@ CANCEL, KILL CONNECTION or a statement timeout stops RESTORE TABLE only before i
 
 ### Back up a replication group
 
-Every member with synchronous writes runs both backup forms: the leader, a follower and a member without a quorum. The backup holds what this member has applied, the same log entry for every table. Every later leader keeps these entries. A write acknowledged after the cut, or one that this member has not applied yet, is not in the backup. Compare `term` and `index` with `SHOW REPLICATION GROUP` on the leader to see how old the copy is.
+Every member runs both backup forms: the leader, a follower and a member without a quorum. The backup holds what this member has applied, the same log entry for every table. Every later leader keeps these entries. A write acknowledged after the cut, or one that this member has not applied yet, is not in the backup. Compare `term` and `index` with `SHOW REPLICATION GROUP` on the leader to see how old the copy is.
 
 Prefer a follower. While files are linked, a write to a chunk with a full checkpoint backlog and the collection of empty chunks can wait. On the leader that can delay other writes.
 

@@ -21,7 +21,7 @@ These features start disabled:
 | `shared_durability_log` | By default on new `fsync-wal` tables. See [below](#shared-durability-log). |
 | `wal_archive` | Starting a writer with WAL archiving. |
 | `wal_archive_time` | ENABLE FEATURE, for [restores to a point in time](../../BACKUP.md). |
-| `quorum_failover` | Only by [replication bootstrap at startup](../server/replication-group.md#bootstrap-a-group). |
+| `quorum_failover` | Only by the [creation of a replication group](../server/replication-group.md#create-a-group). |
 
 `catalog_revision` keeps the [catalog revision](../feed/watch-catalog.md#watch-catalog) across restarts from the next start after it is enabled.
 `commit_groups` lets one [transaction](../transactions/transaction-statements.md) write several tables.
@@ -38,7 +38,7 @@ A table without `max_disk_bytes` reserves `--shared-durability-segment-bytes` pe
 
 ## In a replication group
 
-In a [group with synchronous writes](../server/replication-group.md#take-writes-with-a-quorum) run ENABLE FEATURE on the leader. Every member then gets the feature, also one that is away or joins later.
+In a [replication group](../server/replication-group.md#take-writes-with-a-quorum) run ENABLE FEATURE on the leader. Every member then gets the feature, also one that is away or joins later.
 
 Upgrade every member first. Each voter must have been connected to the leader since the last election and know the feature. A learner that is away does not matter. The error names the members that stand in the way.
 
@@ -62,7 +62,7 @@ The server checks the feature name first, then `startup_required`, `feature_requ
 | INVALID_ARGUMENT reason=unknown_feature | The server has no feature of that name. |
 | INVALID_ARGUMENT reason=feature_unavailable | A replication group cannot use the feature named by `feature`. |
 | INVALID_ARGUMENT reason=member_feature | The members in the text have not said that they know the feature. Start or upgrade them. |
-| INVALID_ARGUMENT reason=startup_required | `quorum_failover` is enabled only by replication bootstrap at startup. |
+| INVALID_ARGUMENT reason=startup_required | `quorum_failover` is enabled only by a start that creates or joins a replication group. |
 | OUTCOME_UNKNOWN stage=barrier_sync | Syncing a table before activation failed. The feature is not enabled, and that table is fenced until RECOVER TABLE. |
 | OUTCOME_UNKNOWN stage=feature_activation | The activation may have been published. Restart the server to finish it. |
 

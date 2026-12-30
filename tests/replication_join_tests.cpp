@@ -141,7 +141,7 @@ struct Member {
     [[nodiscard]] const ReplicationGroup& Group() const { return *catalog->replication_group(); }
     [[nodiscard]] ReplicationElection& Election() const { return *Group().election; }
     [[nodiscard]] ReplicationWrites& Writes() const { return *Group().writes; }
-    [[nodiscard]] const ReplicationMembership& Self() const { return *Group().membership; }
+    [[nodiscard]] const ReplicationMembership& Self() const { return Group().membership; }
     std::string Run(const std::string& line) { return engine.Execute(session, line + "\r\n"); }
     std::string Ask(const std::string& line, const Parameters& parameters = {}) {
         return engine.Execute(peer, line + "\r\n", parameters);
@@ -173,12 +173,11 @@ class Group {
         auto config = Standalone(Root(name));
         config.maintenance_workers = 1U;
         config.expiry_interval = 0ms;
-        auto election = std::make_shared<ReplicationElectionOptions>();
-        election->now = [this] { return now; };
-        election->seed = 7U;
-        config.replication_elections = std::move(election);
-        config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(
-            ReplicationWriteOptions{.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U});
+        ReplicationOptions replication;
+        replication.election.now = [this] { return now; };
+        replication.election.seed = 7U;
+        replication.writes = {.quorum_timeout = 60s, .retain_bytes = 64U * 1024U * 1024U};
+        config.replication = std::make_shared<const ReplicationOptions>(std::move(replication));
         return std::make_unique<Member>(std::move(config));
     }
     // A group of one needs nobody for its election.
@@ -266,7 +265,7 @@ class Group {
         const auto greet = [](const Member& here, const Member& there) {
             const auto self = there.Election().Self();
             assert(here.Election().Introduce(self) == ReplicationElection::Introduction::kMember);
-            here.Election().SetPeerInstance(self.identity, there.Election().instance, true,
+            here.Election().SetPeerInstance(self.identity, there.Election().instance,
                 {kReplicationEntryVersion, kKnownFeatures.incompat});
         };
         greet(member, *leader);
@@ -496,7 +495,7 @@ void ANameIsTakenOnlyFromALostLearner() {
     assert(group.Ask(second).state == Join::kWaiting);
     // A connection counts for as long as it stands, and for a while after.
     auto& election = group.leader->Election();
-    election.SetPeerInstance(first.self.identity, "instance", true);
+    election.SetPeerInstance(first.self.identity, "instance");
     group.now += 10 * kSilence;
     assert(group.Ask(second).state == Join::kWaiting);
     election.SetPeerInstance(first.self.identity, {});
@@ -550,7 +549,7 @@ void AnEmptyDirectoryJoins() {
         assert(Membership(root) == membership);
         assert(Throws([&] { (void)TableCatalog(Standalone(root)); }));
         const auto state = InspectReplicationDirectory(root);
-        assert(state.created() && !state.unfinished && !state.join);
+        assert(state.membership && !state.unfinished && !state.join);
         CheckReplicationStartup(Request("b"), state);
 
         auto member = group.Open("b");
@@ -704,7 +703,7 @@ void TheDecisionIsChecked() {
     decision.asked = kTestGroupId;
     DecideReplicationJoin(root, decision);
     auto state = InspectReplicationDirectory(root);
-    assert(state.join && !state.membership && !state.used && !state.created());
+    assert(state.join && !state.membership && !state.used);
     assert(state.join->self == decision.self && state.join->group == decision.group && state.join->asked == decision.asked);
     ExpectPart([&] {
         std::ostringstream report;
@@ -730,13 +729,13 @@ void TheDecisionIsChecked() {
     auto damaged = stored;
     damaged[30U] ^= 1U;
     AtomicWrite(path, damaged, true, true);
-    Refused("bootstrap decision checksum", [&] { (void)InspectReplicationDirectory(root); });
+    Refused("decision checksum", [&] { (void)InspectReplicationDirectory(root); });
     auto later = stored;
     later.resize(later.size() - 4U);
     later[7U] = 3U;
     WriteLe32(later, Crc32(later));
     AtomicWrite(path, later, true, true);
-    Refused("invalid bootstrap decision header", [&] { (void)InspectReplicationDirectory(root); });
+    Refused("invalid decision header", [&] { (void)InspectReplicationDirectory(root); });
     AtomicWrite(path, stored, true, true);
 
     // The answer of another group is not taken.
@@ -1015,16 +1014,14 @@ void CrashBoundaries(const std::string& executable) {
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_JOIN_CATALOG_AFTER_RENAME_ONCE", Left::kAdmitted},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_JOIN_BEFORE_SEAL_ONCE", Left::kAdmitted},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_INVENTORY_AFTER_RENAME_ONCE", Left::kAdmitted},
-        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_BEFORE_RENAME_ONCE", Left::kAdmitted},
-        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_RENAME_ONCE", Left::kAdmitted},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_BEFORE_RENAME_ONCE", Left::kAdmitted},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_AFTER_RENAME_ONCE", Left::kAdmitted},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE", Left::kAdmitted},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE", Left::kAdmitted},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_DECISION_REMOVE_ONCE", Left::kAdmitted},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_DECISION_AFTER_UNLINK_ONCE", Left::kMember},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_DECISION_REMOVE_ONCE", Left::kMember},
-        // The first start as a member, and its first copy.
-        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_BEFORE_RENAME_ONCE", Left::kMember},
-        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_AFTER_RENAME_ONCE", Left::kMember},
+        // The first copy.
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_TREE_PIECE_ONCE", Left::kMember},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_TREE_STAGED_ONCE", Left::kMember},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_INSTALL_BEFORE_GUARD_ONCE", Left::kMember},

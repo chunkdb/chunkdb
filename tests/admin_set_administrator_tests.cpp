@@ -29,7 +29,6 @@
 #include "login_helpers.hpp"
 #include "process_lock.hpp"
 #include "replication_group.hpp"
-#include "replication_test_members.hpp"
 #include "user_registry.hpp"
 
 namespace {
@@ -219,14 +218,7 @@ void RefusesMember(const std::string& admin) {
     const Tool tool(admin);
     { TableCatalog catalog(tool.Config()); }
     (void)test::MakeUsers(tool.data, "admin", "secret");
-    const auto roster = tool.root / "roster";
-    std::ofstream(roster, std::ios::binary) << "group " << replication_test::kTestGroup << "\ngenesis "
-        << PrintReplicationGenesis(tool.data) << "\nvoter a chunks://a.example:4242/\nvoter b chunks://b.example:4242/\n"
-        << "voter c chunks://c.example:4242/\n";
-    auto config = tool.Config();
-    config.replication_bootstrap = roster;
-    config.replication_member = "a";
-    { TableCatalog member(config); }
+    SealReplicationGroup(tool.data, "a", "chunks://a.example:4242/");
     tool.Refuses("managed replication fences offline mutations");
 }
 

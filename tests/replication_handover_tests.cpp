@@ -161,7 +161,7 @@ void TheBestMemberIsChosen() {
         return election.ChooseSuccessor(term, std::nullopt, tried, false);
     };
     // B is connected, but has confirmed nothing since then.
-    election.SetPeerInstance(group["b"].Identity(), "another run", true, {kReplicationEntryVersion, kKnownFeatures.incompat});
+    election.SetPeerInstance(group["b"].Identity(), "another run", {kReplicationEntryVersion, kKnownFeatures.incompat});
     assert(choose({}).member == "c");
     const std::vector<MemberIdentity> tried{group["c"].Identity()};
     assert(choose(tried).refusal == "transfer_failed");

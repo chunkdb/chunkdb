@@ -1,6 +1,6 @@
 # Replication group membership
 
-Managed members serve reads from a durable directory cut. With elections they choose a leader, change voting membership and bring a member that has fallen behind up to date. With [synchronous writes](#take-writes-with-a-quorum) the leader also takes application writes. Without them a member answers statements as a read-only server does, so BEGIN, WATCH, FLUSH WAL and BACKUP are refused too. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
+The members of a replication group have the same tables, users and definitions. They elect a leader, which takes the writes and confirms each one after a majority has it. Every member serves reads and watches. A member that has fallen behind catches up by itself. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
 
 ## Create a group
 
@@ -14,7 +14,9 @@ chunkdb_server --data-dir ./member-a --replication-create --replication-member a
   --admin-user admin --admin-password-file ./admin-password
 ```
 
-The server gives the group a random ID, elects itself and takes writes. A group of one has one copy of the data, and `SHOW REPLICATION GROUP` reports `failures_tolerated` 0. The same command serves every later start and changes nothing then. The administrator is needed only for a directory without users.
+The server gives the group a random ID, elects itself and takes writes. A group of one has one copy of the data, and `SHOW REPLICATION GROUP` reports `failures_tolerated` 0. The same command serves every later start and changes nothing then. The administrator is needed only for a directory without users. For a member that exists, the data directory, the listener with its TLS files and the peer secret are enough.
+
+The member ID uses the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). The endpoint is a `chunks://` server URI of up to 255 bytes with the root path and no credentials. The other members connect to it, so route it to this member alone. It cannot change later. An IPv4 address and its IPv4-mapped IPv6 form count as the same host. The peer secret admits a server to the group and to all its data, so make it from random bytes and keep the file as safe as the data.
 
 The first start enables the features `feature_activation`, `commit_groups`, `catalog_revision` and `table_lineage` where they are missing, and moves tables with the [shared durability log](../../storage-format/shared-durability-log.md) to native WAL. It first checks the directory and reads every table completely, and it refuses one with a follower table, a damaged table or a file that it cannot read. [Slots](../feed/slot-delivery.md#in-a-replication-group) keep their positions and their history. Those of a restored backup start at its cut, and their next watch starts with `resync`. A refused directory stays a standalone one, so correct the cause and start again. After that it reads all data twice more. Files at the top of the directory that chunkdb did not create, such as `lost+found` on a volume, are ignored. If the start is interrupted, run the same command again. Until the server logs `replication group created`, the directory can already be closed to a standalone server.
 
@@ -95,64 +97,15 @@ ALTER REPLICATION GROUP REPLACE MEMBER 'c' WITH 'd'
 
 The old member leaves the group for good. If it comes back, it shows the role `removed`. Stop it. To use the machine again, give it an empty directory.
 
-## Bootstrap a group
+## Run the members
 
-1. Start a standalone directory with at least one user who manages users. Enable `feature_activation` if the directory lacks it. If the directory contains tables, run `ENABLE FEATURE 'commit_groups'` to establish checked catalog ownership. Enable `catalog_revision` if the directory lacks it. Finish any pending recovery, run `FLUSH WAL`, and stop the writer and all independent read-only servers on the seed. Managed replication requires native WAL tables. Use `--no-shared-durability-log` when creating new `fsync-wal` tables for a seed, or convert existing shared-log tables on the stopped seed with `chunkdb_server --data-dir ./seed --print-replication-genesis --convert-shared-durability-log`. The conversion checkpoints the tables and preserves their durability modes and retained feed history. Rerun the same command if it is interrupted.
-2. Use the genesis digest printed by the conversion, or compute it on the stopped directory with the following command. Genesis printing creates a settled `chunkdb.catalog` baseline if the record is absent, interrupted or out of revisions. Copy the seed after the command succeeds.
+Members need to reach each other in both directions, each with the CA that verifies the endpoints of the others. Nothing between them may end TLS, because each login is bound to its connection. Never restore an older copy of the directory of a member or start two processes with the same directory or a copy of it. No read-only server can open the directory of a member, so stop one before the directory becomes a member.
 
-   ```sh
-   chunkdb_server --data-dir ./seed --print-replication-genesis
-   ```
+Keep every `chunkdb.replication.*` file with the data directory, also after an interrupted start. A missing or damaged one prevents the start. Check the directory of a stopped member with `chunkdb_verify` if the start reports damage. The member drops the part of its log that it no longer needs by itself.
 
-3. Copy the stopped seed to a new empty destination for each member. Exclude `.chunkdb.lock` directories, which contain local writer metadata. A copied `writer.meta` from another host causes startup to refuse the destination. Leave the source lock metadata in place.
+A learner or a member that has fallen too far behind copies the directory of the leader. The tables arrive in pieces of at most 1 MiB, each within 30 seconds. A copy that does not fit on the disk is refused. If a copy fails, the server logs the error, keeps the pieces that arrived and tries again after a pause of one second, which doubles up to one minute. A failure after the new files begin to replace the old ones stops the server with exit status 1. Restart it to finish.
 
-   ```sh
-   rsync -a --exclude='.chunkdb.lock/' ./seed/ a.example:/srv/chunkdb/member-a/
-   ```
-
-   Choose a nonzero group ID made of 32 lowercase hexadecimal digits. Create the same bootstrap file for every member using the printed digest in place of `<genesis-sha256>`.
-
-   ```text
-   group 3a78d434c7124ad8a8baa1b094e8b041
-   genesis <genesis-sha256>
-   voter a chunks://a.example:4242/
-   voter b chunks://b.example:4242/
-   voter c chunks://c.example:4242/
-   ```
-
-4. Start each copy with its own member ID, TLS certificate and private key. Keep the bootstrap file, TLS files, and logs outside the data directories.
-
-   ```sh
-   chunkdb_server --data-dir /srv/chunkdb/member-a --replication-bootstrap ./voters.txt --replication-member a \
-     --listen-uri chunks://a.example:4242/ --tls-cert ./a.pem --tls-key ./a.key
-   ```
-
-The bootstrap file accepts 1 to 64 identities with at least one voter. To reserve a nonvoting member, include a line such as `learner d chunks://d.example:4242/` on every member before bootstrap. Member IDs use the [table-name syntax](../../storage-format/directory-layout.md#directory-layout). Use a different ID and endpoint for each member. Endpoints are `chunks://` server URIs up to 255 bytes with the root path and no credentials. An IPv4 address and its IPv4-mapped IPv6 form count as the same host. Blank lines and `#` comments are allowed. Start an inline comment after whitespace. Member lines can appear in any order. Each server stores them in member-ID order.
-
-After membership is published, restart with the data directory, SCRAM authentication, and a `chunks://` listener with a valid certificate and key. If you repeat the bootstrap flags, the group ID, local ID, genesis and roster must match the stored values. If bootstrap is interrupted, start the member again with the same flags. An independent read-only server on the same live directory blocks a managed member, so stop it first. [Replication group bootstrap durability](../../durability/replication-group.md)
-
-Keep every `chunkdb.replication.*` file with the member's data directory, also after an interrupted startup. Startup checks the sealed file names, lengths and metadata and completes any checked replay before serving. Reads check the image and WAL contents as they load chunks. A missing or invalid required file prevents startup. Check the directory with `chunkdb_verify` if startup or a read reports damage. The member compacts the applied part of its log by itself.
-
-## Elect a leader and change voters
-
-Start every voter and learner at its registered endpoint. Use the same settled catalog cut on each voter. A learner can start from an older cut, down to the sealed genesis. Give every member the same file with the peer secret, and the CA that verifies the endpoints of the members. The secret admits a server to the group and to all its data, so make it from random bytes and keep the file as safe as the data.
-
-```sh
-(umask 077 && openssl rand -base64 32 > ./peer-secret)
-```
-
-```sh
-chunkdb_server --data-dir /srv/chunkdb/member-a \
-  --listen-uri chunks://a.example:4242/ --tls-cert ./a.pem --tls-key ./a.key \
-  --replication-elections on --replication-peer-secret-file ./peer-secret \
-  --replication-peer-ca-file ./group-ca.pem
-```
-
-Election admission is recorded in that directory for good. Keep the election flags on restart. Omitting them opens a fenced reader. Never restore an older copy of a voting directory or start two processes with the same identity. Keep each endpoint routed to one member. Members need bidirectional peer connectivity. Nothing between them may end TLS, because each login is bound to its connection. The leader restores a member that has fallen behind its compacted log without operator action. A voter whose catalog cut differs from the group cannot store its entries. Start every voter from a copy of the same seed.
-
-A learner with an older cut gets the leader's users, catalog and tables while elections run. It serves its old cut during the transfer. Allow space for a second copy of the tables on the same filesystem. A transfer that does not fit is refused. The tables arrive in pieces of at most 1 MiB, each within 30 seconds. If the transfer fails, the server logs the error, keeps the pieces that arrived and tries again after a pause of one second, which doubles up to one minute. A failure after publication has begun fences statements and stops the server with exit status 1. Restart it to finish recovery.
-
-In a group with synchronous writes a new server can always [join over the network](#join-a-group). In a group without them, to replace a voter whose disk is lost, keep its identity out of service. Provision spare learners at bootstrap, because such a group takes no other server later. Copy the saved genesis seed to a new directory, bootstrap it as an unused learner, and start it with elections on. After `applied_index` reaches the leader's `commit_index`, add the learner and then remove the lost voter.
+## Change voters
 
 Use `SHOW REPLICATION GROUP` to locate the leader, then open a fresh session there. Wait for `role=leader` and `writes_fenced=false`. With ADMIN on `*`, give a learner that has caught up a vote at once, or remove a voter or a learner. Issue each change separately and wait for `OK` before the next.
 
@@ -161,7 +114,7 @@ ALTER REPLICATION GROUP ADD MEMBER 'd'
 ALTER REPLICATION GROUP REMOVE MEMBER 'c'
 ```
 
-Keep majorities of the old and the new voters reachable during the transition. The leader refuses a change with `would_lose_quorum` if the voters that are connected and at most 1,024 entries behind would be no majority of the new set. It does not remove itself. [Move the leadership](#move-the-leadership) first and send the statement to the new leader. A removed member leaves the list, shows `role` as `removed` once it reaches another member, and cannot return. Stop it, and do not start its directory again. A server that has not yet heard that the group admitted it asks again after its removal and gets a new place, so stop it before you remove it. Editing the bootstrap file cannot grant voting rights or introduce a member.
+Keep majorities of the old and the new voters reachable during the transition. The leader refuses a change with `would_lose_quorum` if the voters that are connected and at most 1,024 entries behind would be no majority of the new set. It does not remove itself. [Move the leadership](#move-the-leadership) first and send the statement to the new leader. A removed member leaves the list, shows `role` as `removed` once it reaches another member, and cannot return. Stop it, and do not start its directory again. A server that has not yet heard that the group admitted it asks again after its removal and gets a new place, so stop it before you remove it.
 
 A script can decide from a list of members that changes meanwhile. End ADD, REMOVE or REPLACE with the `configuration_index` from SHOW, and the leader refuses the change with `configuration_changed` if the members are others by now. So a repeat after an unknown outcome does nothing twice.
 
@@ -218,13 +171,7 @@ Keep the data directory intact, including `chunkdb.replication.install`, `.chunk
 
 ## Take writes with a quorum
 
-Tables, their names, indexes, slots, users, grants and [features](../tables/feature-activation.md#in-a-replication-group) can change once the group takes writes, also by [`MIGRATE`](../migrations/migrate.md#in-a-replication-group). Bring every member to the same log end with elections on, then restart one member after another with synchronous writes:
-
-```sh
-chunkdb_server --data-dir ./member-a --listen-uri chunks://0.0.0.0:4242/ --tls-cert cert.pem --tls-key key.pem --replication-elections on --replication-peer-secret-file ./peer-secret --replication-sync-writes on
-```
-
-The first such start reads every byte of the tables against the genesis and changes the directory for good. Older servers cannot open it afterwards. The leader takes writes once a majority runs in this mode. The way back to standalone tables is a [backup of a member](backup-and-restore.md#back-up-a-replication-group) and its restore. Take a backup of the seed first, and keep enough members to lose one. `SHOW REPLICATION GROUP` then reports `mode` as `synchronous`.
+Tables, their names, indexes, slots, users, grants and [features](../tables/feature-activation.md#in-a-replication-group) can change while the group runs, also by [`MIGRATE`](../migrations/migrate.md#in-a-replication-group). The way back to a standalone server is a [backup of a member](backup-and-restore.md#back-up-a-replication-group) and its restore.
 
 Send writes, including area writes, `COPY`, `MOVE` and `SET CHUNKS`, to the leader, and `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `MIGRATE`, `ENABLE FEATURE`, [index statements](../tables/secondary-indexes.md) and [user statements](../users/user-statements.md) too. Another member refuses them with the leader's ID and endpoint. Log in again after a leadership change. Use a write [ID](../../protocol/request-ids.md) where a repeat after an unknown outcome must not apply twice. [Errors](../../protocol/replication-group.md#synchronous-writes)
 
@@ -246,4 +193,4 @@ A member whose disk is slower than the writes holds up the group if the majority
 
 ## Inspect membership
 
-Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`, and one that looks for its group `state=waiting` or `state=joining` with the `reason`. Managed servers report `state=bootstrap_required` or `state=bootstrapped`, the write and election fences and the voters, of which there are none before bootstrap. Check `role`, `leader_id`, `term` and `voted_for` for election progress. A member with the role `joining` still copies its first directory and serves no data. Compare `last_index`, `commit_index` and `applied_index` for lag. With synchronous writes the leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. The [metrics](metrics.md#replication-group) have the same values, with [dashboards, alerts and health checks](../../MONITORING.md). During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)
+Run `SHOW REPLICATION GROUP` with MONITOR or ADMIN on `*`. A standalone server returns only `state=standalone`, and one that looks for its group `state=waiting` or `state=joining` with the `reason`. A member reports `state=bootstrapped`, the write and election fences and the voters. Check `role`, `leader_id`, `term` and `voted_for` for election progress. A member with the role `joining` still copies its first directory and serves no data. Compare `last_index`, `commit_index` and `applied_index` for lag. The leader lists the other members in `progress` and reports in `failures_tolerated` how many more voters can fail before writes stop. Wait until it is at least 1 before you restart a member. The [metrics](metrics.md#replication-group) have the same values, with [dashboards, alerts and health checks](../../MONITORING.md). During a committed joint change, both `voters` and `incoming_voters` are populated. [All fields and error reasons](../../protocol/replication-group.md)

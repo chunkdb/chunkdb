@@ -490,8 +490,6 @@ struct ReplicationRpc {
     // an election record that states the members there.
     Parameter payload{};
     bool snapshot = false;
-    // The digest before that record, if the receiver can install it alone.
-    std::string preceding{};
 };
 struct ReplicationHello {
     std::string group;

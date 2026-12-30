@@ -1,4 +1,4 @@
-- `CREATE SLOT` and `DROP SLOT` work in a replication group with synchronous writes, with all their options. The leader takes them and delivers the slots. Every member has the slots, their positions and their history. (#483)
+- `CREATE SLOT` and `DROP SLOT` work in a replication group, with all their options. The leader takes them and delivers the slots. Every member has the slots, their positions and their history. (#483)
 - A slot consumer continues on the new leader of a replication group after its last committed position. The old leader ends the watch with `reason=not_leader`. Changes after that position come again. (#483)
 - ACKs in a replication group go through the log together, in at most one small entry every 100 ms, so frequent ACKs do not slow writes. (#483)
 - `--replication-create` accepts a directory with slots, also a restored one. (#483)

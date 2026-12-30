@@ -1,4 +1,4 @@
-// Users and grants of a replication group with synchronous writes
+// Users and grants of a replication group
 // (docs/design/SYNCHRONOUS_WRITES.md, Users and grants): one entry for each
 // statement on every member, the digest that election records repeat, restarts
 // with any users file, copies and backups, and the sessions that are open.
@@ -805,7 +805,7 @@ void ACopyHasTheUsersOfItsCut() {
     PeerSession peer(group, 0U);
     const ReplicationQuery query = [&](std::string_view statement) { return peer.Query(statement); };
     auto observed = wanted.position.index;
-    auto snapshot = ReceiveReplicationSnapshot(*group.Group(2U).membership, query, wanted.term, observed);
+    auto snapshot = ReceiveReplicationSnapshot(group.Group(2U).membership, query, wanted.term, observed);
     assert(DecodeUsers(snapshot.users) == cut);
     group.catalogs[2]->InstallElectionDirectory(wanted, snapshot,
         [&](const ReplicationTree& tree, const TableNamespace& names) { StageTreeFromPeer(group.Path(2U), query, tree, names); });
@@ -854,8 +854,7 @@ std::vector<Change> Changes() {
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 

@@ -328,7 +328,7 @@ CommandEngine::CommandEngine(
     catalog_feed_ = std::make_shared<CatalogFeed>(
         [this](const CatalogScope& scope) { return ReadCatalog(scope); }, catalog_->feed_buffer_bytes(),
         std::make_unique<CatalogClock>(catalog_->data_dir(), mode, [this] { return CatalogDigest(); }));
-    if (const auto* group = catalog_->replication_group(); group && group->writes) {
+    if (const auto* group = catalog_->replication_group()) {
         // Definitions and users that another member decided reach the catalog
         // watches of this one too.
         group->writes->ObserveDefinitions(this, [feed = catalog_feed_](const ChangedDefinitions& changed, bool before) {
@@ -339,7 +339,7 @@ CommandEngine::CommandEngine(
 }
 
 CommandEngine::~CommandEngine() {
-    if (const auto* group = catalog_->replication_group(); group && group->writes)
+    if (const auto* group = catalog_->replication_group())
         group->writes->ObserveDefinitions(this, {});
 }
 
@@ -494,7 +494,7 @@ std::string CommandEngine::ExecutePlanned(
     // An install that waits for a long statement holds new ones back. Behind
     // it, this member would hear no heartbeat and depose a healthy leader.
     // A health check would take it for dead.
-    if (const auto* group = catalog_->replication_group(); group && !(group->election && PeerContact(session, line))) {
+    if (const auto* group = catalog_->replication_group(); group && !PeerContact(session, line)) {
         publication = std::shared_lock(group->publication, std::try_to_lock);
         if (!publication && !NeedsNoDirectory(session, config_.require_auth, line)) {
             if (held_back) {
@@ -1285,11 +1285,11 @@ std::string CommandEngine::HandleHello(
             {{"reason", "channel_binding"}});
     }
     const bool peer = user == cql::kPeerLogin;
-    // Members with elections dial one that runs without them again and again.
-    // That is no failed login, or their address would be banned here.
+    // The members of a group dial a server that left it for another directory again
+    // and again. That is no failed login, or their address would be banned here.
     if (peer && config_.peer_secret == nullptr) {
         return Protocol::Error("INVALID_ARGUMENT",
-            "this server takes no login of a group member, because it runs without replication elections",
+            "this server takes no login of a group member, because it is in no replication group",
             {{"reason", "replication_fenced"}});
     }
     if (peer && !bound) {
@@ -1506,14 +1506,13 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
         const auto features = in_wire_order(std::to_array<Feature>({{"zulu"}, {"middle", 0}, {"alpha"}}));
         return features[0].name == "middle" && features[1].name == "alpha" && features[2].name == "zulu";
     }(), "unnumbered HELLO features must follow the frozen prefix in name order");
-    const bool synchronous = group && group->writes;
     // A client of the group must not take a server without one for a standalone
     // server.
     const bool managed = group || config_.waiting;
-    Protocol::AppendArrayHeader(reply, kFeatures.size() + (managed ? 1U : 0U) + (synchronous ? 1U : 0U));
+    Protocol::AppendArrayHeader(reply, kFeatures.size() + (managed ? 1U : 0U) + (group ? 1U : 0U));
     for (const auto& feature : kFeatures) Protocol::AppendBulk(reply, feature.name);
     if (managed) Protocol::AppendBulk(reply, "quorum_failover");
-    if (synchronous) Protocol::AppendBulk(reply, "sync_replication");
+    if (group) Protocol::AppendBulk(reply, "sync_replication");
     Protocol::AppendBulk(reply, "options");
     Protocol::AppendMapHeader(reply, 1U + (session.hello_options.client_name ? 1U : 0U) +
         (session.hello_options.default_tag && !defer_tag ? 1U : 0U) +
@@ -1560,13 +1559,13 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     Protocol::AppendBulk(reply, "replication");
     Protocol::AppendMapHeader(reply, managed ? 3U : 2U);
     Protocol::AppendBulk(reply, "role");
-    const bool leads = synchronous && group->writes->ServingTerm() != 0U;
+    const bool leads = group && group->writes->ServingTerm() != 0U;
     // Without its first copy a member has nothing to read.
     const bool unready = config_.waiting || (group && group->joining.load(std::memory_order_relaxed));
     Protocol::AppendBulk(reply, unready ? std::string_view("unknown")
-        : synchronous ? std::string_view(leads ? "primary" : "follower") : catalog_->ReplicationRole());
+        : group ? std::string_view(leads ? "primary" : "follower") : catalog_->ReplicationRole());
     Protocol::AppendBulk(reply, "read_only");
-    Protocol::AppendBoolean(reply, synchronous ? !leads
+    Protocol::AppendBoolean(reply, group ? !leads
         : config_.waiting || catalog_->access_mode() == AccessMode::kReadOnly);
     if (config_.waiting) {
         // A readiness check reads the state here. It has to tell a server without

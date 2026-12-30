@@ -71,7 +71,7 @@ Block and chunk writes and unknown commands receive `SYNTAX` with the step numbe
 
 ## In a replication group
 
-In a [group with synchronous writes](../server/replication-group.md#take-writes-with-a-quorum) the leader takes MIGRATE. Every member applies all steps or none, and SHOW MIGRATIONS works on all of them.
+In a [replication group](../server/replication-group.md#take-writes-with-a-quorum) the leader takes MIGRATE. Every member applies all steps or none, and SHOW MIGRATIONS works on all of them.
 
 - After `OUTCOME_UNKNOWN stage=replication_quorum` repeat the same statement on the current leader. It returns `skipped` if the group has the migration, and applies it otherwise.
 - During a check of stored values the checked table takes no statements. Other tables go on, also those that later steps change.

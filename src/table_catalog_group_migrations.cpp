@@ -1,4 +1,4 @@
-// MIGRATE in a replication group with synchronous writes
+// MIGRATE in a replication group
 // (docs/design/SYNCHRONOUS_WRITES.md, Migrations). One entry of the log has the
 // tables, slots and users of all steps and the record of the ledger. It is the
 // journal, so chunkdb.migration.pending of a standalone directory never exists
