@@ -389,6 +389,9 @@ struct SessionState {
     ChannelBindings channel_bindings;
     std::shared_ptr<const MemberRecord> replication_peer{};
     std::uint64_t replication_term = 0U;
+    // The last answer to REPLICATION JOIN. Only another one is audited, because a
+    // server that waits for its place asks every second.
+    std::string replication_join{};
     std::shared_ptr<const ReplicationSnapshotStream> replication_snapshot{};
     // The incarnation of that user at login, also the incarnation of
     // `user_ticket` (UserRegistry::FindIncarnation).

@@ -1,6 +1,6 @@
 # SWAP TABLES without an atomic exchange
 
-The Windows server swaps tables as this note describes.
+The Windows server swaps tables as this note describes. A member of a [replication group with synchronous writes](SYNCHRONOUS_WRITES.md#renames-and-swaps) does so on every platform where the file system has no atomic exchange.
 
 SWAP TABLES uses an atomic directory exchange on Linux and macOS where the file system supports it ([table restore](RESTORE_TABLE.md#swap)).
 On Windows, three ordinary renames use one durable guard record to decide the swap.
@@ -36,7 +36,7 @@ Its name starts with a dot and is not a table name: listing and opening skip it,
 
 Names follow table-name rules and appear in strictly increasing order; identities are nonzero and differ.
 Publication writes and syncs a temporary file, moves it without replacing, and syncs the data directory.
-The Windows swap requires the exclusive writer lock and holds the catalog's table operations while it closes, moves and reopens the stores. An existing record refuses publication.
+The guarded swap requires the exclusive writer lock and holds the catalog's table operations while it closes, moves and reopens the stores. An existing record refuses publication.
 Windows, Linux and macOS builds recognize the record. It uses no feature bit. PROMOTE TABLE uses version 2 of the same record on every platform. See [Table directory guard](../storage-format/table-directory-guard.md).
 
 ## Steps and crash points
@@ -69,6 +69,7 @@ Writer startup finishes a recorded swap after migration recovery and before inte
 It validates the record and the directory identity, reads the three entries, writes and syncs a fresh copy of the decision, runs the remaining steps and removes the record. A crash during recovery repeats it from the state it finds.
 Read-only opening refuses a directory with a record, as it refuses a pending migration; a catalog opened by several processes refuses it without the exclusive writer lock.
 `chunkdb_verify` reports the record as recovery pending and checks its structure.
+A member of a replication group refuses RECOVER TABLE, so there only the restart finishes the swap.
 ENABLE FEATURE refuses while a record exists, because its table inventory would miss a parked table, as it refuses beside a migration decision.
 
 ## Failures in the running server
@@ -84,6 +85,6 @@ A rename refused by another process holding a handle inside a table directory, s
 
 ## Platforms
 
-Windows takes the guarded renames. Linux and macOS require a supported atomic directory exchange to start a swap.
+Windows takes the guarded renames. Linux and macOS require a supported atomic directory exchange to start a swap. In a replication group they take the guarded renames without one, because the group has decided the swap before a member tries it.
 The statement, its rights, its reply, epochs, slots, grants and watch endings are the same on both paths; only the steps between closing and reopening the stores differ.
 Version clocks and grants of the reopened stores are decided after step 8 and do not depend on the path.

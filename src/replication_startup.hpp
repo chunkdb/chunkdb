@@ -20,6 +20,7 @@
 #include "chunkdb/table_catalog.hpp"
 #include "process_lock.hpp"
 #include "replication_group.hpp"
+#include "replication_members.hpp"
 #include "scram.hpp"
 
 namespace chunkdb {
@@ -37,8 +38,10 @@ struct ReplicationStartupRequest {
     bool create = false;
     // No other group will do.
     std::optional<StoreId> group{};
+    // A server that joins stays without a vote until an operator gives it one.
+    bool learner = false;
     [[nodiscard]] bool given() const noexcept {
-        return !member.empty() || !endpoint.empty() || !peers.empty() || create || group.has_value();
+        return !member.empty() || !endpoint.empty() || !peers.empty() || create || group.has_value() || learner;
     }
 };
 
@@ -50,6 +53,12 @@ struct ReplicationDirectoryState {
     bool unfinished = false;
     bool tables = false;
     bool users = false;
+    // Something of chunkdb is there, perhaps without a table. Then the server joins
+    // no group.
+    bool used = false;
+    // It asked to join a group. With an admission `membership` is set too, and
+    // FinishReplicationJoin has to finish it before the catalog opens.
+    std::optional<ReplicationJoinDecision> join{};
     // A member that no bootstrap file made has elections and synchronous writes
     // without a flag.
     [[nodiscard]] bool created() const noexcept { return membership && membership->founders.empty(); }
@@ -115,6 +124,71 @@ struct ReplicationStartupChoice {
 [[nodiscard]] ReplicationStartupChoice ChooseReplicationStart(const ReplicationStartupRequest& request, bool tables,
     std::span<const ReplicationProbeAnswer> answers);
 
+// What a server sends with REPLICATION JOIN.
+struct ReplicationJoinRequest {
+    // The ID of the group that a peer named.
+    std::string group{};
+    MemberRecord self{};
+    bool learner = false;
+};
+[[nodiscard]] ReplicationStatement ReplicationJoinStatement(const ReplicationJoinRequest& request);
+
+struct ReplicationJoinAnswer {
+    // kFailed: no answer came. kRefused: an error reply. The others are those of
+    // ElectionJoin.
+    enum class State { kFailed, kRefused, kNoLeader, kRedirect, kPending, kWaiting, kAdmitted };
+    State state = State::kFailed;
+    // Of the first two.
+    std::string detail{};
+    std::string leader_endpoint{};
+    // Of an admission.
+    std::string group{};
+    std::string genesis{};
+    std::uint64_t admitted = 0U;
+    std::vector<std::uint8_t> manifest{};
+    std::vector<std::uint8_t> catalog{};
+};
+// Throws std::runtime_error for a reply that no server gives.
+[[nodiscard]] ReplicationJoinAnswer ReadJoinReply(const ChunkReplyMap& reply);
+// Asks one member. Returns a failure and does not throw.
+using ReplicationPeerJoin = std::function<ReplicationJoinAnswer(const std::string& endpoint,
+    const ReplicationJoinRequest& request, std::stop_token stop)>;
+
+// The way of an empty directory into a group that a listed peer named. The caller
+// holds its writer lock.
+class ReplicationJoin {
+  public:
+    // Goes on with an earlier request of this directory.
+    ReplicationJoin(std::filesystem::path root, const ReplicationStartupRequest& request, ReplicationPeerJoin ask);
+
+    struct Step {
+        // The admission is durable, and FinishReplicationJoin does the rest.
+        bool admitted = false;
+        // Otherwise why the server has to ask again, and which server said so.
+        std::string_view reason{};
+        std::string about{};
+        std::string detail{};
+    };
+    // Asks the leader once. `peer` is the position of the member that named the
+    // group. Before the first question the identity of this server is durable, so
+    // that the group never admits it twice. Throws std::invalid_argument, and
+    // writes nothing, if the directory is not empty or this program is too old.
+    [[nodiscard]] Step Ask(std::span<const ReplicationProbeAnswer> answers, std::size_t peer, std::stop_token stop);
+    // The group that this directory asked first, also before a restart.
+    [[nodiscard]] std::optional<StoreId> asked() const {
+        return decision_ ? std::optional(decision_->asked) : std::nullopt;
+    }
+
+  private:
+    // `endpoint` is the leader that gave the answer.
+    void Admit(const ReplicationJoinRequest& request, const ReplicationJoinAnswer& answer, const std::string& endpoint);
+
+    const std::filesystem::path root_;
+    const ReplicationStartupRequest request_;
+    const ReplicationPeerJoin ask_;
+    std::optional<ReplicationJoinDecision> decision_;
+};
+
 // A server that has no group yet. Safe for concurrent use.
 class ReplicationWaiting {
   public:
@@ -129,11 +203,12 @@ class ReplicationWaiting {
     void AppendStatus(std::string& reply, bool detailed = true) const;
 
     // Asks the other peers again and again. True once this server may create the
-    // group, and false after a stop. Throws std::invalid_argument when waiting
-    // cannot help. The pause between two rounds grows while the answers stay the
-    // same.
+    // group, or with `join` once a group has admitted it, and false after a stop.
+    // Throws std::invalid_argument when waiting cannot help. The pause between two
+    // rounds grows while the answers stay the same, but not once this server asks
+    // for a place: then it must notice a new leader and its admission soon.
     [[nodiscard]] bool AwaitCreate(const ReplicationPeerProbe& probe, std::stop_token stop,
-        std::chrono::milliseconds pause = std::chrono::milliseconds(1000));
+        std::chrono::milliseconds pause = std::chrono::milliseconds(1000), ReplicationJoin* join = nullptr);
 
   private:
     // Whether that is news.
@@ -146,6 +221,8 @@ class ReplicationWaiting {
     mutable std::mutex mutex_;
     std::condition_variable_any timer_;
     bool creating_ = false;
+    // A listed peer is in a group that will do, and this server asks for a place.
+    bool joining_ = false;
     std::string reason_{};
     std::string detail_{};
     std::string about_{};

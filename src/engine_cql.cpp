@@ -1494,6 +1494,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
            std::holds_alternative<cql::ReplicationRpc>(statement) ||
            std::holds_alternative<cql::ReplicationHello>(statement) ||
            std::holds_alternative<cql::ReplicationProbe>(statement) ||
+           std::holds_alternative<cql::ReplicationJoin>(statement) ||
+           std::holds_alternative<cql::ReplicationPrepare>(statement) ||
            std::holds_alternative<cql::ReplicationFetch>(statement) ||
            std::holds_alternative<cql::ShowAppliedCatalog>(statement) ||
            std::holds_alternative<cql::ReloadTls>(statement) || std::holds_alternative<cql::Ping>(statement) ||
@@ -1504,12 +1506,14 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 // What a connection between members of a replication group runs.
 [[nodiscard]] bool PeerStatement(const cql::Statement& statement) {
     return std::holds_alternative<cql::Ping>(statement) || std::holds_alternative<cql::ReplicationHello>(statement) ||
-           std::holds_alternative<cql::ReplicationProbe>(statement) ||
-           std::holds_alternative<cql::ReplicationRpc>(statement) || std::holds_alternative<cql::ReplicationFetch>(statement);
+           std::holds_alternative<cql::ReplicationProbe>(statement) || std::holds_alternative<cql::ReplicationJoin>(statement) ||
+           std::holds_alternative<cql::ReplicationRpc>(statement) || std::holds_alternative<cql::ReplicationPrepare>(statement) ||
+           std::holds_alternative<cql::ReplicationFetch>(statement);
 }
 
-// What a server runs that has no replication group yet. Its catalog is an empty
-// stand-in, so nothing may read, change or back up that.
+// What a server runs that has no replication group yet, and what a user can run on
+// a joined member before its first copy. The catalog is empty, so nothing may read,
+// change or back up that.
 [[nodiscard]] bool WaitingStatement(const cql::Statement& statement) {
     return std::holds_alternative<cql::Ping>(statement) || std::holds_alternative<cql::ReplicationProbe>(statement) ||
            std::holds_alternative<cql::ShowReplicationGroup>(statement);
@@ -1518,6 +1522,18 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 [[nodiscard]] std::string RefusedWhileWaiting() {
     return Protocol::Error("INVALID_ARGUMENT", "this server has no replication group yet; SHOW REPLICATION GROUP says "
         "what it waits for", {{"reason", "replication_fenced"}});
+}
+
+// The other members go on with their statements, which bring the copy.
+[[nodiscard]] bool RefusedWhileJoining(const ReplicationGroup* group, const SessionState& session,
+    const cql::Statement& statement) {
+    return group != nullptr && group->joining.load(std::memory_order_relaxed) &&
+           !CommandEngine::PeerConnection(session) && !WaitingStatement(statement);
+}
+
+[[nodiscard]] std::string NoCopyYet() {
+    return Protocol::Error("INVALID_ARGUMENT", "this member still copies the directory of its replication group; use "
+        "another member", {{"reason", "replication_fenced"}});
 }
 
 [[nodiscard]] std::string ReservedForPeers() {
@@ -2009,6 +2025,8 @@ void DescribeStatement(const cql::Statement& statement, StatementLogInfo& info) 
             [&](const cql::ReplicationRpc& rpc) { info.verb = rpc.vote ? "REPLICATION VOTE" : "REPLICATION APPEND"; },
             [&](const cql::ReplicationHello&) { info.verb = "REPLICATION HELLO"; info.audit_event = "replication_hello"; },
             [&](const cql::ReplicationProbe&) { info.verb = "REPLICATION PROBE"; },
+            [&](const cql::ReplicationJoin&) { info.verb = "REPLICATION JOIN"; info.audit_event = "replication_join"; },
+            [&](const cql::ReplicationPrepare&) { info.verb = "REPLICATION PREPARE"; },
             [&](const cql::ReplicationFetch&) { info.verb = "REPLICATION FETCH"; },
             [&](const cql::ShowAppliedCatalog&) { info.verb = "SHOW APPLIED CATALOG"; },
             [&](const cql::ShowConnections&) { info.verb = "SHOW CONNECTIONS"; },
@@ -2482,6 +2500,7 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     }
     if (PeerConnection(session) && !PeerStatement(parsed.statement)) return reject(ReservedForPeers());
     if (config_.waiting && !WaitingStatement(parsed.statement)) return reject(RefusedWhileWaiting());
+    if (RefusedWhileJoining(catalog_->replication_group(), session, parsed.statement)) return reject(NoCopyYet());
     // The table as it is now: the one the session last used may have been
     // dropped and created again with other columns or chunk sizes.
     // A table the user has no right on reads as one that does not exist. The
@@ -2637,9 +2656,30 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
         request.plan = PayloadPlan::kParameters;
         return request;
     }
+    if (const auto* prepare = std::get_if<cql::ReplicationPrepare>(&parsed.statement)) {
+        if (!session.replication_peer)
+            return reject(Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
+                {{"reason", "peer_required"}}));
+        if (prepare->change.index != 1U || parsed.parameters != 1U)
+            return reject(Protocol::Error("SYNTAX", "REPLICATION PREPARE takes $1"));
+        request.parameter_limits = {kMaxWriteEntryBytes};
+        request.parameter_bytes_limit = kMaxWriteEntryBytes;
+        request.plan = PayloadPlan::kParameters;
+        return request;
+    }
     if (const auto* hello = std::get_if<cql::ReplicationHello>(&parsed.statement)) {
         if (hello->member.index != 1U || parsed.parameters != 1U)
             return reject(Protocol::Error("SYNTAX", "REPLICATION HELLO takes $1"));
+        request.parameter_limits = {kMaxMembersEntryBytes};
+        request.plan = PayloadPlan::kParameters;
+        return request;
+    }
+    if (const auto* join = std::get_if<cql::ReplicationJoin>(&parsed.statement)) {
+        if (!session.peer_login)
+            return reject(Protocol::Error("AUTH_FAILED", "a request to join requires a login with the peer secret",
+                {{"reason", "peer_required"}}));
+        if (join->member.index != 1U || parsed.parameters != 1U)
+            return reject(Protocol::Error("SYNTAX", "REPLICATION JOIN takes $1"));
         request.parameter_limits = {kMaxMembersEntryBytes};
         request.plan = PayloadPlan::kParameters;
         return request;
@@ -2785,6 +2825,7 @@ std::string CommandEngine::ExecuteStatement(
         }
         if (PeerConnection(session) && !PeerStatement(parsed.statement)) return ReservedForPeers();
         if (config_.waiting && !WaitingStatement(parsed.statement)) return RefusedWhileWaiting();
+        if (RefusedWhileJoining(catalog_->replication_group(), session, parsed.statement)) return NoCopyYet();
         if (catalog_->access_mode() == AccessMode::kReadOnly) {
             if (!AvailableReadOnly(parsed.statement)) {
                 if (const auto* group = catalog_->replication_group()) {
@@ -4386,9 +4427,11 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateIndex& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    change_directory(CatalogChange::kIndex, create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
+                    // In a group only the publication takes its turn among the
+                    // changes of the log, so the catalog enters it by itself.
+                    change_catalog(create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {
                         catalog_->CreateIndex(create.table, create.name, create.column, create.if_not_exists,
-                            [&](bool uncertain) { catalog_refresh.Publish(uncertain); }, create.prefix);
+                            [&](bool uncertain) { catalog_refresh.Publish(uncertain); }, create.prefix, session.replication_term);
                     });
                     return Protocol::SimpleString("OK");
                 },
@@ -5136,8 +5179,7 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::EnableFeature& enable) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    RequireRightOnEveryTable(session, Right::kAdmin);
-                    catalog_->ChangeDirectory(CatalogChange::kFeature, session.replication_term,
+                    change_directory(CatalogChange::kFeature, {}, [&] { RequireRightOnEveryTable(session, Right::kAdmin); },
                         [&] { (void)catalog_->EnableFeature(enable.name); });
                     return Protocol::SimpleString("OK");
                 },
@@ -5167,6 +5209,20 @@ std::string CommandEngine::ExecuteStatement(
                     AppendReplicationProbe(reply, *group, directory->features.incompat);
                     return reply;
                 },
+                [&](const cql::ReplicationJoin& join) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!session.peer_login)
+                        return Protocol::Error("AUTH_FAILED", "a request to join requires a login with the peer secret",
+                            {{"reason", "peer_required"}});
+                    const auto* group = catalog_->replication_group();
+                    if (!group)
+                        return Protocol::Error("INVALID_ARGUMENT", "this server is in no replication group",
+                            {{"reason", "replication_fenced"}});
+                    auto answer = HandleReplicationJoin(*group, catalog_->data_dir(), join, parameters);
+                    if (std::exchange(session.replication_join, answer) == answer && info != nullptr)
+                        info->audit_event = nullptr;
+                    return answer;
+                },
                 [&](const cql::AlterReplicationGroup& change) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRightOnEveryTable(session, Right::kAdmin);
@@ -5193,6 +5249,17 @@ std::string CommandEngine::ExecuteStatement(
                         return Protocol::Error("INVALID_ARGUMENT", "replication elections are fenced",
                             {{"reason", "replication_fenced"}});
                     return HandleReplicationRpc(*group->election, *session.replication_peer, rpc, parameters);
+                },
+                [&](const cql::ReplicationPrepare& prepare) {
+                    command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (!session.replication_peer)
+                        return Protocol::Error("AUTH_FAILED", "replication control requires an admitted peer",
+                            {{"reason", "peer_required"}});
+                    const auto* group = catalog_->replication_group();
+                    if (!group || !group->election || !group->writes)
+                        return Protocol::Error("INVALID_ARGUMENT", "this member takes no offer of an index",
+                            {{"reason", "replication_fenced"}});
+                    return HandleReplicationPrepare(*group, *session.replication_peer, prepare, parameters);
                 },
                 [&](const cql::ReplicationHello& hello) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;

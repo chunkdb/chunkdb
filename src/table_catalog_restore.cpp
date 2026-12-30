@@ -5,6 +5,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -27,10 +29,13 @@
 #include "feed_slot_partitions.hpp"
 #include "feed_slot_records.hpp"
 #include "file_permissions.hpp"
+#include "replication_write_entry.hpp"
+#include "replication_writes.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "table_swap_guard.hpp"
 #include "user_registry.hpp"
+#include "users.hpp"
 #include "verify.hpp"
 
 namespace chunkdb {
@@ -573,7 +578,7 @@ void TableCatalog::SwapTables(std::string_view first, std::string_view second, s
 }
 
 void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
-    std::optional<std::pair<StoreId, StoreId>> follower_epochs) {
+    std::optional<std::pair<StoreId, StoreId>> follower_epochs, const ChangeEntry* replicated) {
     RequireWritable("SWAP TABLES");
     RequireValidTableName(first);
     RequireValidTableName(second);
@@ -598,18 +603,16 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
         RequireCatalogFollower(*tables[0], follower_epochs->first);
         RequireCatalogFollower(*tables[1], follower_epochs->second);
     }
+    for (const auto& table : tables) StopIndexBuild(*table);
     const std::array<TableOptions, 2U> options{tables[0]->Info().options, tables[1]->Info().options};
     std::array<std::shared_ptr<ChunkStore>, 2U> stores;
     ScopeExit serving([&] {
         for (std::size_t i = 0; i < stores.size(); ++i)
             if (stores[i]) tables[i]->EndExclusive(std::move(stores[i]), options[i]);
     });
-    for (std::size_t i = 0; i < stores.size(); ++i) {
-        stores[i] = tables[i]->BeginExclusive(/*closing=*/false, cancelled);
-        if (stores[i]) continue;
-        if (cancelled.stop_requested()) throw std::runtime_error("SWAP TABLES cancelled");
-        throw TableNotFoundError("table '" + names[i] + "' does not exist");
-    }
+    auto closed = Table::BeginExclusiveAll(tables, cancelled);
+    if (closed.empty()) throw std::runtime_error("SWAP TABLES cancelled");
+    std::ranges::move(closed, stores.begin());
     std::lock_guard operations(operations_mutex_);
     migration_health_->Check();
     for (std::size_t i = 0; i < stores.size(); ++i) {
@@ -618,19 +621,32 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
             throw TableFencedError("table '" + names[i] + "' is fenced: " + reason + "; run RECOVER TABLE " + names[i]);
     }
     RequireNoPendingTableSwap(config_.data_dir);
+    // The decision of a group calls every earlier write durable, so no
+    // checkpoint may leave a file without a sync after the barrier.
+    ScopeExit maintenance([&] {
+        for (const auto& store : stores) {
+            try { store->StartMaintenanceThread(); }
+            catch (const std::exception& error) { store->PoisonDurability("cannot resume maintenance: " + std::string(error.what())); }
+        }
+    });
+    if (managed_writes_)
+        for (const auto& store : stores) store->StopMaintenanceThread();
     // Everything acknowledged becomes durable under the old names first.
     // A failed barrier stops the swap before it publishes a name floor.
     for (std::size_t i = 0U; i < stores.size(); ++i) {
         try {
             stores[i]->WalBarrier();
+            // As in RenameAdmitted.
+            if (managed_writes_) stores[i]->PersistManagedPosition();
         } catch (const WriteOutcomeUnknownError& error) {
             throw WriteOutcomeUnknownError(error, {tables[i], &tables[i]->name()});
         }
     }
     // An ordinary table must not accept tokens from either old table: the
     // version floor rises above both clocks durably before the exchange.
-    const auto floor = std::max({version_floor_, stores[0]->VersionClockCeilingForNameMove(),
-        stores[1]->VersionClockCeilingForNameMove()});
+    // The ceilings of two members differ, so all of them take the leader's.
+    const auto floor = replicated ? replicated->version_floor : std::max({version_floor_, std::uint64_t{1U},
+        stores[0]->VersionClockCeilingForNameMove(), stores[1]->VersionClockCeilingForNameMove()});
     if (!stores[0]->follower() || !stores[1]->follower()) ChunkStore::RequireWritableNameFloor(floor);
     RaiseVersionFloor(floor);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_VERSION_FLOOR_ONCE");
@@ -651,12 +667,22 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
         const auto start = store.FeedStartClock(store.version_clock_.load(std::memory_order_seq_cst));
         if (store.lineage_ && store.lineage_->fork_revision == start - 1U) fork_starts[i] = start;
     }
+    if (managed_writes_) {
+        // Grants stay with the names.
+        ChangeEntry decision;
+        decision.version_floor = floor;
+        for (std::size_t i = 0U; i < tables.size(); ++i)
+            decision.names.push_back({.epoch = tables[i]->store_id(), .old_name = names[i], .new_name = names[1U - i]});
+        if (decision.names[1].epoch < decision.names[0].epoch) std::swap(decision.names[0], decision.names[1]);
+        (void)ReplicationWrites::DecideDefinition({}, std::move(decision));
+    }
     // Accept a stop before changing either table manifest. Once closed, any
     // table served again reads its floor from disk even if the exchange fails.
     EnterStatementDecision();
     std::array<std::atomic<bool>, 2U> sync_failed{};
     std::array<DurabilitySyncState, 2U> sync_states{
         DurabilitySyncState(sync_failed[0]), DurabilitySyncState(sync_failed[1])};
+    maintenance.Dismiss();
     serving.Dismiss();
     for (std::size_t i = 0; i < stores.size(); ++i) {
         stores[i]->HandOverUnsyncedOnClose(unsynced[i]);
@@ -688,9 +714,7 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
     std::array<bool, 2U> uncertain_floor{};
     std::error_code exchanged;
     std::exception_ptr failure;
-#ifdef _WIN32
     bool swap_recovery_required = false;
-#endif
     try {
         for (const auto& pending : unsynced)
             if (pending->durability_failed_on_close)
@@ -698,6 +722,7 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
         for (std::size_t i = 0; i < dirs.size(); ++i) {
             const ScopedDurabilitySync sync_scope(&sync_states[i]);
             RecordNameFloor(dirs[i], floor, &uncertain_floor[i]);
+            if (i == 0U) CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_FIRST_NAME_FLOOR_ONCE");
         }
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_AFTER_NAME_FLOOR_ONCE");
         for (std::size_t i = 0; i < dirs.size(); ++i) {
@@ -707,17 +732,25 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
         if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_SLOT_MARK_FAIL_ONCE"))
             throw std::runtime_error("injected failure marking swapped slots");
         CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_SWAP_TABLES_BEFORE_EXCHANGE_ONCE");
+        const auto guarded = [&] {
+            SwapTableDirectoriesGuarded(config_.data_dir, names, {tables[0]->store_id(), tables[1]->store_id()},
+                swap_recovery_required);
+        };
 #ifdef _WIN32
-        SwapTableDirectoriesGuarded(config_.data_dir, names, {tables[0]->store_id(), tables[1]->store_id()},
-            swap_recovery_required);
+        guarded();
 #else
         exchanged = ConsumeFailpointEnv("CHUNKDB_FAILPOINT_SWAP_TABLES_EXCHANGE_UNSUPPORTED_ONCE")
             ? std::make_error_code(std::errc::function_not_supported) : ExchangeDirectories(dirs[0], dirs[1]);
+        // The file systems of two members can differ, and none of them can
+        // refuse what the group has decided.
+        if (managed_writes_ && exchanged == std::errc::function_not_supported) {
+            exchanged.clear();
+            guarded();
+        }
 #endif
     } catch (const std::exception&) {
         failure = std::current_exception();
     }
-#ifdef _WIN32
     if (failure && swap_recovery_required) {
         for (std::size_t i = 0; i < stores.size(); ++i) {
             fences[i].mapped().reason = kFenceSwapPending;
@@ -732,7 +765,6 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
         }
         throw TableFencedError(kFenceSwapPending);
     }
-#endif
     if (exchanged || failure) {
         // Nothing moved. Healthy participants reopen under their old names
         // with any recorded floors.
@@ -817,13 +849,16 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
     }
     // Connections holding the old tables find the swapped ones; their
     // watches end, and a watch by name resumes by lineage or resyncs.
+    {
+        // Both at once, because entries of a replication log and open
+        // sessions find a table by its epoch.
+        std::unique_lock lock(tables_mutex_);
+        for (std::size_t i = 0; i < swapped.size(); ++i)
+            if (swapped[i]) tables_[names[i]] = swapped[i];
+    }
     for (std::size_t i = 0; i < swapped.size(); ++i) {
         tables[i]->watch_end_cause_.store(FeedEndCause::kSwapped, std::memory_order_release);
         if (swapped[i]) {
-            {
-                std::unique_lock lock(tables_mutex_);
-                tables_[names[i]] = swapped[i];
-            }
             tables[i]->EndExclusive(nullptr, options[i]);
         } else {
             fences[i].mapped().reason = kFenceSwapReopen;
@@ -856,7 +891,7 @@ void TableCatalog::RenameTable(std::string_view name, std::string_view new_name,
 }
 
 void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users,
-    std::stop_token cancelled, std::optional<StoreId> follower_epoch) {
+    std::stop_token cancelled, std::optional<StoreId> follower_epoch, const ChangeEntry* replicated) {
     RequireWritable("ALTER TABLE ... RENAME TO");
     RequireValidTableName(name);
     RequireNewTableName(new_name);
@@ -871,6 +906,7 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     const auto table = Require(from);
     std::lock_guard ddl(table->ddl_mutex_);
     if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
+    StopIndexBuild(*table);
     const TableOptions options = table->Info().options;
     auto store = table->BeginExclusive(/*closing=*/false, cancelled);
     if (!store) {
@@ -894,13 +930,18 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     // Everything acknowledged becomes durable under the old name first.
     try {
         store->WalBarrier();
+        // A rename takes no revision, so after the reopen only this file has
+        // that of the last change or collection of the table.
+        if (managed_writes_) store->PersistManagedPosition();
     } catch (const WriteOutcomeUnknownError& error) {
         throw WriteOutcomeUnknownError(error, {table, &table->name()});
     }
     // As DROP TABLE: a table created later under the old name must not issue
     // this table's tokens, and an ordinary table taking the new name must
     // not issue those of a table dropped under it.
-    const auto floor = std::max(version_floor_, store->VersionClockCeilingForNameMove());
+    // The ceilings of two members differ, so all of them take the leader's.
+    const auto floor = replicated ? replicated->version_floor
+        : std::max({version_floor_, std::uint64_t{1U}, store->VersionClockCeilingForNameMove()});
     if (!store->follower()) ChunkStore::RequireWritableNameFloor(floor);
     RaiseVersionFloor(floor);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_AFTER_VERSION_FLOOR_ONCE");
@@ -936,7 +977,7 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
     // dropped with the journal when the rename does not happen. Inside
     // catalog admission, so a statement creating or granting either name
     // follows the whole rename.
-    const auto grants = follower_epoch ? nullptr : PrepareGrantJournal(users, *table, /*rename=*/true, to, [&](Users& next) {
+    const auto move_grants = [&](Users& next) {
         bool changed = false;
         for (auto& [_, user] : next.users) {
             const auto granted = user.grants.find(from);
@@ -949,8 +990,28 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
             else existing->second = std::max(existing->second, right);
         }
         return changed;
-    });
-    if (grants && std::filesystem::exists(std::filesystem::symlink_status(new_dir))) throw destination_exists();
+    };
+    const auto grants = follower_epoch || managed_writes_ ? nullptr
+        : PrepareGrantJournal(users, *table, /*rename=*/true, to, move_grants);
+    if ((grants || managed_writes_) && std::filesystem::exists(std::filesystem::symlink_status(new_dir)))
+        throw destination_exists();
+    std::optional<DecidedUsersChange> decided_users;
+    if (managed_writes_) {
+        // The entry has the move and the grants, so a group needs no journal.
+        // A restart that finds the move changes the users.
+        ChangeEntry decision;
+        if (!replicated) {
+            decided_users.emplace(config_.data_dir, users_.get());
+            if (auto patch = decided_users->Plan([&](Users& next) { (void)move_grants(next); }))
+                decision.users = MakeChangeUsers(std::move(*patch));
+        } else if (replicated->users) {
+            decided_users.emplace(config_.data_dir, users_.get());
+            decided_users->Plan(UsersPatchOf(*replicated->users));
+        }
+        decision.version_floor = floor;
+        decision.names.push_back({.epoch = table->store_id(), .old_name = from, .new_name = to});
+        (void)ReplicationWrites::DecideDefinition({}, std::move(decision));
+    }
     // Accept a stop before publishing the grant journal or the name floor.
     EnterStatementDecision();
     // A failure here still serves the table unchanged.
@@ -1042,9 +1103,10 @@ void TableCatalog::RenameAdmitted(std::string_view name, std::string_view new_na
         throw;
     }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_RENAME_TABLE_AFTER_SYNC_ONCE");
-    if (grants) {
+    if (grants || decided_users) {
         try {
-            CompleteGrantJournal(*grants);
+            if (grants) CompleteGrantJournal(*grants);
+            else decided_users->Publish();
         } catch (const std::exception& error) {
             table->watch_end_cause_.store(FeedEndCause::kRenamed, std::memory_order_release);
             FenceTable(*table, options, std::move(fence));

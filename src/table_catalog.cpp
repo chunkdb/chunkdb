@@ -38,6 +38,7 @@
 #include "replication_group.hpp"
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
+#include "replication_indexes.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "catalog_revision.hpp"
@@ -1347,6 +1348,119 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
         return nullptr;
     }
     if (admitted) *admitted = true;
+    return TakeStoreLocked(admitted != nullptr);
+}
+
+std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<const std::shared_ptr<Table>> tables,
+    std::stop_token cancelled) {
+    const bool statement_wait = !cancelled.stop_possible();
+    if (statement_wait) {
+        cancelled = StatementStopToken();
+        CheckStatementCancellation();
+    }
+    for (const auto& table : tables) {
+        table->migration_health_->Check();
+        if (auto* hook = table->migration_health_->hook.load(std::memory_order_acquire))
+            hook->Run(MigrationTestHook::Point::kBeforeTableExclusive, table->name_);
+    }
+    // The caller holds the lock of the table. False after a stop.
+    const auto wait = [&](Table& table, std::unique_lock<std::mutex>& lock, const auto& ready) {
+        if (table.cv_.wait(lock, cancelled, ready)) return true;
+        lock.unlock();
+        if (statement_wait) CheckStatementCancellation();
+        return false;
+    };
+    const auto unpinned = [](const Table& table) {
+        return (table.state_.load(std::memory_order_seq_cst) != State::kBusy && table.backup_pins_ == 0U) ||
+            table.feed_cleanup_failed_.load(std::memory_order_acquire);
+    };
+    // Tables that this call keeps busy, and those of them that also hold back
+    // the thread that applies a log.
+    std::size_t busy = 0U;
+    std::size_t held = 0U;
+    const auto admit_application = [&] {
+        for (; held != 0U; --held) {
+            auto& table = *tables[held - 1U];
+            {
+                const std::lock_guard lock(table.mutex_);
+                table.application_paused_ = false;
+            }
+            table.cv_.notify_all();
+        }
+    };
+    const auto reopen = [&] {
+        admit_application();
+        for (; busy != 0U; --busy) {
+            auto& table = *tables[busy - 1U];
+            {
+                const std::lock_guard lock(table.mutex_);
+                table.state_.store(table.feed_cleanup_failed_.load(std::memory_order_acquire) ? State::kFailed : State::kOpen,
+                    std::memory_order_seq_cst);
+            }
+            table.cv_.notify_all();
+        }
+    };
+    ScopeExit undo(reopen);
+    while (busy != tables.size()) {
+        // One wait at a time, with every table open. An earlier one can change
+        // meanwhile, so each is looked at again as it closes.
+        for (const auto& table : tables) {
+            std::unique_lock lock(table->mutex_);
+#ifdef CHUNKDB_FAILPOINTS
+            if (!unpinned(*table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
+#endif
+            if (!wait(*table, lock, [&] { return unpinned(*table); })) return {};
+        }
+        if (cancelled.stop_requested()) {
+            if (statement_wait) CheckStatementCancellation();
+            return {};
+        }
+        for (const auto& table : tables) {
+            {
+                const std::lock_guard lock(table->mutex_);
+                table->migration_health_->Check();
+                if (!unpinned(*table)) break;
+                if (table->feed_cleanup_failed_.load(std::memory_order_acquire)) throw FeedRecoveryRequiredError();
+                if (table->state_.load(std::memory_order_seq_cst) == State::kGone)
+                    throw TableNotFoundError("table '" + table->name_ + "' does not exist");
+                table->state_.store(State::kBusy, std::memory_order_seq_cst);
+                ++busy;
+            }
+            table->cv_.notify_all();
+        }
+        if (busy != tables.size()) reopen();
+    }
+    while (held != tables.size()) {
+        auto& table = *tables[held];
+        std::unique_lock lock(table.mutex_);
+        const auto drained = [&] { return table.active_leases_.load(std::memory_order_seq_cst) == 0U; };
+        if (!drained()) {
+            // The writer that has this table can wait for an entry that also
+            // changes one of the others.
+            lock.unlock();
+            admit_application();
+            lock.lock();
+#ifdef CHUNKDB_FAILPOINTS
+            if (!drained()) WaitTestHook::Notify(WaitTestHook::Point::kLeases);
+#endif
+            if (!wait(table, lock, drained)) return {};
+            continue;
+        }
+        table.application_paused_ = true;
+        ++held;
+    }
+    std::vector<std::shared_ptr<ChunkStore>> stores;
+    stores.reserve(tables.size());
+    undo.Dismiss();
+    for (const auto& table : tables) {
+        const std::lock_guard lock(table->mutex_);
+        table->application_paused_ = false;
+        stores.push_back(table->TakeStoreLocked(/*admitted=*/false));
+    }
+    return stores;
+}
+
+std::shared_ptr<ChunkStore> Table::TakeStoreLocked(bool admitted) {
     store_->feed_slots_->Stop();
     if (feed_) {
         if (admitted) feed_->RunHook(FeedTestHook::Point::kBeforeLingerPause, 0U);
@@ -1538,6 +1652,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
                 "; check it with chunkdb_verify");
         }
     }
+    if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir)) && ReadReplicationJoin(config_.data_dir))
+        throw std::runtime_error("this directory is on its way into a replication group; start chunkdb_server with "
+            "--replication-peers and --replication-peer-secret-file");
     // Refuse an unconverted directory before the writer lock touches it.
     // OpenDataDirManifest repeats the check under the lock.
     if (!std::filesystem::exists(DataDirManifestPath(config_.data_dir)) && !CommitOwnerBootstrap::ReadPending(config_.data_dir)) {
@@ -1603,8 +1720,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
     const auto group_decision = ReadReplicationDecision(config_.data_dir, directory);
     // Only the server settles this one, before it opens the catalog.
     if (group_decision && group_decision->founders.empty())
-        throw std::runtime_error("the creation of a replication group is not finished; start chunkdb_server with "
-            "--replication-peer-secret-file on this directory");
+        throw std::runtime_error("the " + std::string(group_decision->joined ? "admission to" : "creation of") +
+            " a replication group is not finished; start chunkdb_server with --replication-peer-secret-file on this "
+            "directory");
     if (directory.replication_membership) {
         if (!replication_serving_lease_ || !process_lock_ || activation)
             throw std::runtime_error("replication recovery requires exclusive admission and settled features");
@@ -1708,7 +1826,7 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             throw std::runtime_error("replication with tables requires checked commit_groups catalog ownership");
         DirectoryLogPosition applied{};
         if (log) {
-            ReplicationWrites::Recover(*this, *log, repaired);
+            ReplicationWrites::Recover(*this, *log, repaired, config_.startup_stop);
             applied = log->applied_position();
             log.reset();
             // A DROP in the log can have raised the version floor there.
@@ -1738,6 +1856,9 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             };
             resources_->managed_hooks_ = std::move(hooks);
         }
+        // Its log, tables and users come with the first copy.
+        replication_group_->joining.store(managed_writes_ && replication_group_->membership &&
+            replication_group_->membership->joined && applied.index == 0U);
         replication_group_->election = std::move(election);
         replication_group_->inventory = resources_->replication_genesis_;
     }
@@ -1754,6 +1875,8 @@ TableCatalog::TableCatalog(CatalogConfig config, MigrationTestHook* startup_hook
             throw std::runtime_error("managed replication requires the exclusive writer lock");
     }
 
+    // The tables of an installed directory open later, whatever this says then.
+    config_.startup_stop = {};
     LogMessage(
         LogLevel::kInfo,
         LogComponent::kStore,
@@ -1839,6 +1962,8 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     if (writes) {
         // The retained results and the transaction counter came with the cut.
         last_txn_.store(std::max(last_txn_.load(), snapshot.commits.value().last_txn));
+        if ((snapshot.commits->features & kFeatureWriteTags) != 0U)
+            write_tags_enabled_.store(true, std::memory_order_release);
         requests_ = std::make_shared<TxnRequestLedger>(
             config_.data_dir / kTxnRequestsFile, config_.request_id_window, config_.request_id_max_bytes);
         requests_->Load(commit_owner_context_->scope().directory_id);
@@ -1854,6 +1979,7 @@ void TableCatalog::InstallElectionDirectory(const ElectionDirectory& source, Rec
     group->inventory = resources_->replication_genesis_;
     if (writes) writes->Resume(paused, snapshot.boundary.entry.position);
     group->election->FinishInstall();
+    group->joining.store(false);
     group->recovery_required = false;
     group->snapshots_installed.fetch_add(1U, std::memory_order_relaxed);
     if (writes) {
@@ -1892,8 +2018,10 @@ void TableCatalog::ChangeDirectory(CatalogChange kind, std::uint64_t session_ter
     writes.RequireLeader(session_term);
     // Every kind that no log entry carries yet is refused here and nowhere
     // else.
-    if (kind != CatalogChange::kTable && kind != CatalogChange::kUsers)
+    if (kind == CatalogChange::kSlot || kind == CatalogChange::kMigration)
         throw TableArgumentError("replication_fenced", "this statement has no replicated form yet");
+    // A build for an earlier leader has a name that no definition has.
+    if (kind == CatalogChange::kIndex) writes.Indexes().EndPreparations();
     writes.ChangeDefinition(session_term, change);
 }
 
@@ -2053,6 +2181,12 @@ void TableCatalog::RecordNameFloor(const std::filesystem::path& dir, std::uint64
     if (manifest.follower) return;
     ChunkStore::RequireWritableNameFloor(std::max(floor, manifest.name_floor));
     if (floor <= manifest.name_floor) {
+        if (managed_writes_) {
+            // A restart that repeats a change can find a replacement that
+            // nothing synced.
+            SyncFilePath(StoreManifestPath(dir));
+            SyncDirectoryPath(dir);
+        }
         return;
     }
     manifest.name_floor = floor;
@@ -2179,6 +2313,7 @@ void TableCatalog::OpenExistingTables() {
 
     for (const auto& table : tables) PublishDroppedPending(table);
     for (auto& table : tables) {
+        if (config_.startup_stop.stop_requested()) throw StartupStoppedError();
         try {
             tables_.emplace(table.name, OpenFoundTable(table));
         } catch (const IndexRecoveryError& error) {
@@ -3096,7 +3231,8 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     if (table == nullptr) table = Require(name);
     std::lock_guard ddl(table->ddl_mutex_);
     if (follower_epoch) RequireCatalogFollower(*table, *follower_epoch);
-    StopIndexBuild(*table);
+    // Nobody can want an index of a table that goes away.
+    if (managed_writes_ && table->index_build_) table->index_build_->stop.request_stop();
     const TableOptions options = table->Info().options;
     auto store = table->BeginExclusive();
     if (!store) {
@@ -3309,13 +3445,19 @@ void RemoveUnpublishedIndex(const std::string& table, const std::filesystem::pat
 }  // namespace
 
 void TableCatalog::CreateIndex(std::string_view table_name, std::string name, std::string_view column, bool if_not_exists,
-    const std::function<void(bool)>& refresh, std::uint32_t prefix) {
-    if (const auto index = PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix))
-        PublishIndex(index, refresh);
+    const std::function<void(bool)>& refresh, std::uint32_t prefix, std::uint64_t leader_term) {
+    const auto prepare = [&](const IndexCaptured& captured) {
+        return PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix, captured);
+    };
+    if (managed_writes_ && leader_term != 0U) {
+        replication_group_->writes->CreateIndex(leader_term, prepare, refresh);
+        return;
+    }
+    if (const auto index = prepare({})) PublishIndex(index, refresh);
 }
 
 PreparedIndex TableCatalog::PrepareIndex(std::string_view table_name, std::string name, std::string_view column,
-    bool if_not_exists, const std::function<void(bool)>& refresh, std::uint32_t prefix) {
+    bool if_not_exists, const std::function<void(bool)>& refresh, std::uint32_t prefix, const IndexCaptured& captured) {
     RequireWritable("CREATE INDEX");
     if (config_.allow_multiple_processes) throw std::invalid_argument("secondary indexes require a single writer");
     if (!IsValidIndexName(name)) throw std::invalid_argument("invalid secondary index name");
@@ -3360,10 +3502,11 @@ PreparedIndex TableCatalog::PrepareIndex(std::string_view table_name, std::strin
     }
     if (id > kMaxTableIndexes) throw std::invalid_argument("no unoccupied index directory is available");
     definition.id = id;
-    return BuildIndex(table, std::move(definition), metadata, ddl);
+    return BuildIndex(table, std::move(definition), metadata, ddl, {}, captured);
 }
 
-PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition) {
+PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
+    const IndexCaptured& captured) {
     RequireWritable("CREATE INDEX");
     auto metadata = LockFeatureMetadataShared();
     std::unique_lock ddl(table->ddl_mutex_);
@@ -3376,13 +3519,15 @@ PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, co
     const auto directory = ReadDataDirManifest(config_.data_dir);
     if (!directory) throw std::runtime_error("data directory manifest disappeared");
     RequireFeature(directory->features, *FindFeature("secondary_indexes"));
+    RequireDiskRoom(table.get());
     if (!TableIndexSlotAvailable(table->dir_, table->store_id_, definition.id))
         throw std::invalid_argument("the index directory is occupied");
-    return BuildIndex(table, definition, metadata, ddl);
+    return BuildIndex(table, definition, metadata, ddl, {}, captured);
 }
 
 PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, TableIndexDefinition definition,
-    std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl, std::stop_token stop) {
+    std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl, std::stop_token stop,
+    const IndexCaptured& captured) {
     const auto id = definition.id;
     const auto build = std::make_shared<TableIndexBuild>();
     build->definition = std::move(definition);
@@ -3395,6 +3540,18 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
     auto& store = pin.store();
     const auto manifest = ReadStoreManifest(table->dir_);
     if (!manifest) throw std::runtime_error("table manifest disappeared");
+    ChangeTable change;
+    if (captured) {
+        auto altered = *manifest;
+        altered.indexes.push_back(build->definition);
+        altered.features.incompat |= kFeatureSecondaryIndexes;
+        change.action = ChangeTable::Action::kAlter;
+        change.aspects = kChangeIndexes;
+        change.epoch = table->store_id_;
+        change.name = table->name_;
+        change.schema_before = change.schema_after = manifest->schema.version;
+        change.manifest = SerializeStoreManifest(altered);
+    }
     ScopeExit discard_uninstalled([&] { RemoveUnpublishedIndex(table->name_, table->dir_, table->store_id_, id); });
     auto overlay = PrepareTableIndexBuild(table->dir_, *manifest, store.geometry_.layout(), *build);
     const auto destination = overlay.layers->directory();
@@ -3404,6 +3561,7 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
         auto pause = table->PauseAdmission(StatementStopToken(), /*application=*/true);
         if (store.SecondaryIndexRecoveryRequired()) throw SecondaryIndexRecoveryRequiredError();
         last = store.coordinate_index_->LastIdentity();
+        change.revision = store.CompletedRevision().value_or(0U) + 1U;
         build->chunks_total.store(store.coordinate_index_->populated_count(), std::memory_order_relaxed);
         store.StopMaintenanceThread();
         ScopeExit maintenance([&] {
@@ -3424,13 +3582,20 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
     }
     discard_uninstalled.Dismiss();
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_INDEX_BUILD_AFTER_CAPTURE_ONCE");
-    ddl.unlock();
-    metadata.unlock();
     SecondaryIndex::BuildBase base;
     std::exception_ptr failure;
-    try { base = build->Scan(store, last, destination, generation); }
+    // Whoever gets the DDL mutex next has to find the owner of the build.
+    try { if (captured) captured({.table = table, .build = build}, change); }
     catch (const std::exception&) {
         failure = std::current_exception();
+    }
+    ddl.unlock();
+    metadata.unlock();
+    if (!failure) {
+        try { base = build->Scan(store, last, destination, generation); }
+        catch (const std::exception&) {
+            failure = std::current_exception();
+        }
     }
     // The pin goes before anyone reacquires DDL. Another table operation
     // may already hold DDL while it waits for this pin.
@@ -3440,6 +3605,12 @@ PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, Tabl
 
 PreparedIndex TableCatalog::TakeIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
     const std::stop_token& stop) {
+    // As the leader this member could take no write before its scan ends, so one
+    // that is ready should win an election. The start applies the log before
+    // there is an election.
+    auto* const election = replication_group_ ? replication_group_->election.get() : nullptr;
+    if (election) election->DelayCampaign(true);
+    const ScopeExit scanned([&] { if (election) election->DelayCampaign(false); });
     while (!stop.stop_requested()) {
         auto metadata = LockFeatureMetadataShared();
         std::unique_lock ddl(table->ddl_mutex_);
@@ -3483,7 +3654,16 @@ PreparedIndex TableCatalog::CurrentIndexBuild(const std::shared_ptr<Table>& tabl
 }
 
 void TableCatalog::StopIndexBuild(Table& table) const {
-    if (managed_writes_ && table.index_build_) table.index_build_->stop.request_stop();
+    const auto& build = table.index_build_;
+    if (!managed_writes_ || !build) return;
+    if (ReplicationWrites::DecidingChange() && !build->stop.stop_requested() &&
+            replication_group_->writes->Indexes().Leads(*build))
+        throw TableArgumentError("index_build_in_progress", "index '" + build->definition.name + "' of table '" +
+            table.name_ + "' is being built; wait for it, or end it with DROP INDEX");
+    // The log goes on without a scan that this member was asked for. It can begin
+    // again once the change is made.
+    if (!ReplicationWrites::DecidingChange()) build->interrupted.store(true);
+    build->stop.request_stop();
 }
 
 void TableCatalog::EndIndexBuild(const PreparedIndex& index, bool publish, const std::function<void(bool)>& refresh) {
@@ -3565,7 +3745,7 @@ void TableCatalog::EndIndexBuild(const PreparedIndex& index, bool publish, const
     if (!publish) return;
     CheckStatementCancellation();
     if (build->stop.stop_requested())
-        throw TableArgumentError("index_build_cancelled", "secondary index build cancelled");
+        throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
     if (build->failure) std::rethrow_exception(build->failure);
     std::unique_lock operations(operations_mutex_);
     migration_health_->Check();
@@ -4220,6 +4400,7 @@ bool TableCatalog::EnableFeature(std::string_view name) {
     if (feature->incompat == kFeatureQuorumFailover)
         throw FeatureAdmissionError("startup_required", std::string(name),
             "quorum_failover is activated by explicit replication bootstrap at startup");
+    if (managed_writes_) return EnableReplicatedFeature(*feature);
     const bool shared_log = feature->incompat == kFeatureSharedDurabilityLog;
     auto metadata = LockFeatureMetadata();
     migration_health_->Check();

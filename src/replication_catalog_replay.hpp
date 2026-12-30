@@ -66,8 +66,9 @@ struct ManagedCatalogEntry {
 // cut through writes returns no inventory.
 void StageElectionDirectory(const std::filesystem::path& root, const DataDirManifest& manifest,
     const ReceivedSnapshot& snapshot, const ReplicationTreeStager& stage);
+// The directory first gets the features of the cut, also in `manifest`.
 [[nodiscard]] std::shared_ptr<const ReplicationGenesis> InstallElectionDirectory(const std::filesystem::path& root,
-    const DataDirManifest& manifest, ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot);
+    DataDirManifest& manifest, ReplicationDirectoryLog& log, ReceivedSnapshot& snapshot);
 
 // Replace history through a committed election record supplied by the elected
 // leader. The catalog and tables stay as they are: the record names the

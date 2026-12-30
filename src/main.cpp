@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <cstdint>
@@ -11,6 +13,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -120,9 +123,20 @@ void Serve(chunkdb::ChunkServer& server, const std::shared_ptr<chunkdb::AuditLog
     server.Run();
 }
 
+// The first administrator alone, or nobody, for a server without a users file.
+chunkdb::Users UsersInMemory(const std::optional<chunkdb::FirstAdministrator>& administrator) {
+    std::array<std::uint8_t, 32> secret{};
+    std::ranges::copy(chunkdb::crypto::RandomBytes(secret.size()), secret.begin());
+    if (administrator) return chunkdb::FirstUsers(administrator->first, administrator->second, secret);
+    chunkdb::Users users;
+    users.secret = secret;
+    return users;
+}
+
 // Answers the listed peers and the first administrator while there is no group.
-// True once this server may create it, and false after a signal. `config` then has
-// the port that --port 0 found, because the peers know it.
+// True once this server may create it or a group has admitted the directory, and
+// false after a signal. `config` then has the port that --port 0 found, because
+// the peers know it.
 bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, const std::filesystem::path& root,
     chunkdb::ServerConfig& config, chunkdb::EngineConfig engine_config,
     const std::optional<chunkdb::FirstAdministrator>& administrator,
@@ -133,14 +147,8 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
     if (directory.membership) throw std::runtime_error("this directory became a member of a group during the start");
     chunkdb::CheckReplicationStartup(request, directory);
     const auto waiting = std::make_shared<chunkdb::ReplicationWaiting>(request, directory.tables);
-    std::array<std::uint8_t, 32> secret{};
-    std::ranges::copy(chunkdb::crypto::RandomBytes(secret.size()), secret.begin());
     auto users = chunkdb::ReadUsersFile(root);
-    if (!users && administrator) users = chunkdb::FirstUsers(administrator->first, administrator->second, secret);
-    if (!users) {
-        users.emplace();
-        users->secret = secret;
-    }
+    if (!users) users = UsersInMemory(administrator);
     engine_config.users = std::make_shared<chunkdb::UserRegistry>(std::move(*users));
     engine_config.waiting = waiting;
     engine_config.backup_dir.clear();
@@ -151,6 +159,11 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
     const auto engine = std::make_shared<chunkdb::CommandEngine>(std::move(engine_config),
         std::make_shared<chunkdb::TableCatalog>(std::move(empty)));
     chunkdb::ChunkServer server(config, engine, tls);
+    chunkdb::ReplicationPeerClient peers(credentials);
+    chunkdb::ReplicationJoin join(root, request,
+        [&](const std::string& endpoint, const chunkdb::ReplicationJoinRequest& asked, std::stop_token stop) {
+            return peers.Join(endpoint, asked, std::move(stop));
+        });
     bool create = false;
     std::exception_ptr failure;
     std::atomic<bool> chosen{false};
@@ -158,8 +171,8 @@ bool AwaitReplicationGroup(const chunkdb::ReplicationStartupRequest& request, co
         const std::jthread chooser([&](std::stop_token stop) {
             try {
                 create = waiting->AwaitCreate([&](const std::string& endpoint, std::stop_token asked) {
-                    return chunkdb::ProbeReplicationPeer(endpoint, credentials, std::move(asked));
-                }, stop);
+                    return peers.Probe(endpoint, std::move(asked));
+                }, stop, std::chrono::milliseconds(1000), &join);
             } catch (const std::exception&) {
                 failure = std::current_exception();
             }
@@ -262,6 +275,9 @@ void PrintUsage() {
         << "      --replication-peers only if no listed server has a group and all of them answer.\n"
         << "  --replication-peers <uri,uri,...>\n"
         << "      Where to look for the group; this server can be in the list.\n"
+        << "      A server with an empty directory joins the group that they are in.\n"
+        << "  --replication-join-as <voter|learner>\n"
+        << "      voter (default): the server asks for a vote when it joins. learner: it asks for none.\n"
         << "  --replication-group <id>\n"
         << "      Accept no other group, and create none.\n"
         << "  --replication-peer-secret-file <path> [--replication-peer-ca-file <path>]\n"
@@ -506,6 +522,11 @@ int main(int argc, char** argv) {
                 replication.peers = SplitList(require_value("--replication-peers"));
             } else if (arg == "--replication-create") {
                 replication.create = true;
+            } else if (arg == "--replication-join-as") {
+                const auto mode = require_value("--replication-join-as");
+                if (mode != "voter" && mode != "learner")
+                    throw std::invalid_argument("--replication-join-as is voter or learner, got " + mode);
+                replication.learner = mode == "learner";
             } else if (arg == "--replication-group") {
                 replication.group = chunkdb::ParseEpochHex(require_value("--replication-group"));
                 if (!replication.group || *replication.group == chunkdb::StoreId{})
@@ -715,6 +736,8 @@ int main(int argc, char** argv) {
         const auto with_directory_hint = [&](const auto& open) {
             try {
                 return open();
+            } catch (const chunkdb::StartupStoppedError&) {
+                throw;
             } catch (const std::exception& error) {
                 const std::string detail(error.what());
                 const auto hint = read_only
@@ -728,7 +751,8 @@ int main(int argc, char** argv) {
         // and then it has elections and synchronous writes.
         chunkdb::ReplicationDirectoryState group_directory;
         if (!replication_bootstrap.empty()) {
-            if (!replication.endpoint.empty() || !replication.peers.empty() || replication.create || replication.group)
+            if (!replication.endpoint.empty() || !replication.peers.empty() || replication.create || replication.group ||
+                replication.learner)
                 throw std::invalid_argument("--replication-bootstrap takes only --replication-member beside it");
         } else if (read_only) {
             if (replication.given()) throw std::invalid_argument("a member of a replication group needs write access");
@@ -736,6 +760,11 @@ int main(int argc, char** argv) {
             group_directory = with_directory_hint(
                 [&] { return chunkdb::InspectReplicationDirectory(store_config.data_dir); });
             chunkdb::CheckReplicationStartup(replication, group_directory);
+            if (group_directory.join && !group_directory.membership) {
+                // There was a group, so this server makes none beside it.
+                replication.create = false;
+                if (!replication.group) replication.group = group_directory.join->group;
+            }
         }
         const bool enter_group = !group_directory.membership && replication_bootstrap.empty() && replication.given();
         if (enter_group || group_directory.created()) {
@@ -879,20 +908,44 @@ int main(int argc, char** argv) {
                 if (!AwaitReplicationGroup(replication, store_config.data_dir, server_config, engine_config, first_admin,
                         peer_credentials, prepared_tls))
                     return 0;
+                group_directory = chunkdb::InspectReplicationDirectory(store_config.data_dir);
             }
 #ifndef _WIN32
             if (chunkdb::ConsumeFailpointEnv("CHUNKDB_FAILPOINT_TERMINATE_BEFORE_REPLICATION_CREATE_ONCE"))
                 (void)std::raise(SIGTERM);
 #endif
             if (g_shutdown_requested.load()) return 0;
-            // It runs to its end or a crash, and either leaves a directory that the
+            // Either runs to its end or a crash, and leaves a directory that the
             // next start takes.
-            chunkdb::CreateReplicationGroup(catalog_config, first_admin, replication);
+            if (group_directory.join) chunkdb::FinishReplicationJoin(store_config.data_dir);
+            else chunkdb::CreateReplicationGroup(catalog_config, first_admin, replication);
             if (g_shutdown_requested.load()) return 0;
         }
-        const auto catalog = with_directory_hint(
-            [&] { return std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config)); });
-        if (engine_config.require_auth) {
+        const auto catalog = with_directory_hint([&] {
+            // The log of a member can make its start long. The first process of a
+            // container has no default action of a signal, so the start looks for
+            // one by itself.
+            std::stop_source stopped;
+            std::jthread signal_watcher;
+            if (sync_writes) {
+                HandleSignals(true);
+                catalog_config.startup_stop = stopped.get_token();
+                signal_watcher = std::jthread([&stopped](std::stop_token opened) {
+                    std::mutex mutex;
+                    std::condition_variable_any end;
+                    std::unique_lock lock(mutex);
+                    while (!opened.stop_requested() && !g_shutdown_requested.load())
+                        (void)end.wait_for(lock, opened, std::chrono::milliseconds(50), [] { return false; });
+                    if (!opened.stop_requested()) (void)stopped.request_stop();
+                });
+            }
+            return std::make_shared<chunkdb::TableCatalog>(std::move(catalog_config));
+        });
+        if (const auto* group = catalog->replication_group(); group && group->joining.load()) {
+            // The users of the group come with the first copy of its directory.
+            engine_config.users =
+                std::make_shared<chunkdb::UserRegistry>(store_config.data_dir, UsersInMemory(first_admin));
+        } else if (engine_config.require_auth) {
             const auto secret_bytes = chunkdb::crypto::RandomBytes(32);
             std::array<std::uint8_t, 32> secret{};
             std::copy(secret_bytes.begin(), secret_bytes.end(), secret.begin());
@@ -926,13 +979,16 @@ int main(int argc, char** argv) {
                         }
                         throw;
                     }
-                });
+                }, replication.peers);
         // A member that cannot store or apply a committed write is out of the group. A
         // restart applies its log again.
         Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); });
         for (auto& worker : election_workers) worker.request_stop();
         election_workers.clear();
         return install_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;
+    } catch (const chunkdb::StartupStoppedError& stopped) {
+        chunkdb::LogMessage(chunkdb::LogLevel::kInfo, chunkdb::LogComponent::kServer, stopped.what());
+        return 0;
     } catch (const std::exception& e) {
         chunkdb::SetLogLevel(log_level);
         chunkdb::LogMessage(
