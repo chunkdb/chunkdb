@@ -53,7 +53,7 @@ A creator that stops before its decision is durable asks again at the next start
 
 A server with an empty directory asks the leader for a place with `REPLICATION JOIN`. It proves the peer secret first, and it checks the certificate of the leader and gets the proof of the secret back. The leader puts the server as a learner into the log, so a new leader knows it too. A learner counts in no majority, so a server that never arrives holds up no write. It keeps one of the 64 places of the group until another server takes its member ID.
 The identity is random and belongs to one disk. The server stores it before it asks, so a repeated question finds the same entry. A new disk is a new identity: a member that forgot its vote could otherwise vote twice in one term.
-A new identity takes the member ID of a learner that has been away for an election timeout. A member with a vote keeps its ID until an operator removes it. An empty volume that was mounted by mistake must not take a vote away.
+A new identity takes the member ID of a learner that has been away for an election timeout. A member with a vote keeps its ID until an operator removes or replaces it. An empty volume that was mounted by mistake must not take a vote away.
 The answer has the directory manifest and the catalog record, because the tables of all members have the same commit owner. The tables and the users come with a copy of the leader's directory. The entries since the genesis would not do, also if the leader still has all of them, because the founder can have had tables before the first one. So the member takes no entry before the copy.
 The copy is a [guarded installation](../storage-format/replication-membership.md#guarded-directory-installation) like that of a member that fell behind. Until it is complete the member has the role `joining`, answers no reads and never campaigns.
 
@@ -94,8 +94,22 @@ A peer session checks the login, the group, the genesis digest, the member's own
 
 ### Membership changes
 
-`ALTER REPLICATION GROUP ADD MEMBER` and `REMOVE MEMBER` first commit a joint configuration of old and new voters, then the final one. Each member uses the newest configuration in its own log, committed or not.
-A learner must hold the leader's committed cut before it can become a voter. With synchronous writes it can be up to 1,024 entries behind, but it must have confirmed a position to this leader. The final configuration no longer lists a removed member, and its identity cannot return. If the leader is removed, it steps down when the change commits.
+Every change of the voters first commits a joint configuration of old and new voters, then the final one. One change can move several votes. Each member uses the newest configuration in its own log, committed or not. Learners count in no majority, so one entry adds or removes them.
+A learner must hold the leader's committed cut before it can become a voter. With synchronous writes it can be up to 1,024 entries behind, but it must have confirmed a position to this leader. The final configuration no longer lists a removed member, and its identity cannot return. A leader refuses a statement that takes itself out.
+The leader refuses a change if the healthy voters, which are connected and at most 1,024 entries behind, are no majority of the old and of the new set. A connection alone is not enough, because a voter that is far behind confirms no write.
+
+The wish for a vote and the voter to replace are in the log, so the next leader goes on with both. The leader looks at each tick for learners that want a vote:
+
+- A learner has to follow for 2 seconds without a break. A server that comes and goes would only make writes wait.
+- A vote is given only if as many voters can fail afterwards as before. An added voter that is healthy never lowers this number, but only an odd number of voters raises it.
+- A learner that would make the number even waits up to 30 seconds for a second one. Two voters depend on both servers, and one voter only on itself, so servers that start together become three voters in one step. The wait has an end, because a group can be meant to have two members or grow by one at a time.
+- While a voter is away, the even number is not made. The group would then need the learner too for every write, and gain nothing. An administrator removes or replaces the voter, or it returns and then follows for 2 seconds without a break itself.
+- A replacement does not change the number, so it only has to catch up.
+
+Nothing takes a vote away without a statement. A short failure therefore changes no configuration, and a wrongly mounted empty volume cannot take over a vote.
+
+A replacement keeps the lost voter in the set until the new one has the data. A group of three needs two of its three voters all the time. To remove the lost one first would leave two voters that are both needed during the copy, and to add the new one first would need three of four.
+If the lost member returns before the exchange, it is a voter again and still leaves when the replacement has caught up, unless an administrator ends the replacement. If it leads at that moment, it steps down when the change commits.
 
 ### What a failure does
 
@@ -105,7 +119,8 @@ A learner must hold the leader's committed cut before it can become a voter. Wit
 | The leader stops after a majority stored it | Every later leader has the change. |
 | The network splits | The side with a majority can elect a leader. The other side accepts no change. |
 | A member returns with an old term | It learns the new term, and follows. |
-| A member loses its disk | It joins again with a new identity. A learner is replaced by itself, a voter after an operator removes it. |
+| A member loses its disk | It joins again with a new identity. A learner is replaced by itself, a voter after `REPLACE MEMBER`. |
+| The leader stops during a change of the voters | The next leader finishes the change if its log has the joint entry. Otherwise the change never happened. |
 
 ## Synchronous writes
 
