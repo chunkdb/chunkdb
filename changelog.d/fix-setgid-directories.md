@@ -1,0 +1,1 @@
+- Backups, copies and restores work in a directory with the set-group-ID bit, such as a Kubernetes volume with `fsGroup`. They failed with "filesystem did not enforce owner-only permissions". (#489)
