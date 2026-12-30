@@ -1089,10 +1089,11 @@ ReplicationStatement PeerHelloStatement(const ReplicationMembership& membership,
 ReplicationStatement ReplicationRpcStatement(const std::string& instance, const ElectionRequest& request) {
     ReplicationStatement statement;
     auto& line = statement.line;
-    line = request.vote ? "REPLICATION VOTE '" : "REPLICATION APPEND '";
+    line = request.vote ? "REPLICATION VOTE '" : request.transfer ? "REPLICATION TRANSFER '" : "REPLICATION APPEND '";
     line += instance + "' " + std::to_string(request.term) + " " + std::to_string(request.previous.term) +
         " " + std::to_string(request.previous.index) + " '" + ReplicationDigestHex(request.prefix) + "'";
-    if (!request.vote) line += " " + std::to_string(request.commit);
+    // Everything through the position of a transfer is committed.
+    if (!request.vote && !request.transfer) line += " " + std::to_string(request.commit);
     if (request.snapshot) {
         line += " SNAPSHOT";
         // Only a member without synchronous writes installs the record itself
@@ -1120,6 +1121,7 @@ std::string HandleReplicationRpc(ReplicationElection& election, const MemberReco
     if (auto refused = RefuseRemovedPeer(election, sender)) return std::move(*refused);
     ElectionRequest request{rpc.vote, rpc.term, {rpc.previous_term, rpc.previous_index},
         ParseHex<32U>(rpc.prefix), rpc.commit};
+    request.transfer = rpc.transfer;
     if (rpc.payload.index != 0U) {
         const auto& bytes = parameters[rpc.payload.index - 1U];
         if (!bytes) Bad("ENTRIES and SNAPSHOT must not be NULL");
@@ -1135,7 +1137,7 @@ std::string HandleReplicationRpc(ReplicationElection& election, const MemberReco
     Protocol::AppendMapHeader(reply, rpc.vote ? 4U : 5U);
     Protocol::AppendBulk(reply, "term");
     Protocol::AppendInteger(reply, result.term);
-    Protocol::AppendBulk(reply, rpc.vote ? "granted" : "matched");
+    Protocol::AppendBulk(reply, rpc.vote ? "granted" : rpc.transfer ? "accepted" : "matched");
     Protocol::AppendBoolean(reply, result.accepted);
     Protocol::AppendBulk(reply, "index");
     Protocol::AppendInteger(reply, result.index);

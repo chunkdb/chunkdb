@@ -19,6 +19,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -61,7 +62,12 @@ namespace {
 std::atomic<bool> g_shutdown_requested{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 
+// How many stop signals came. The second one ends a handover of the leadership.
+std::atomic<unsigned int> g_stop_signals{0U};
+static_assert(std::atomic<unsigned int>::is_always_lock_free);
+
 void OnSignal(int) {
+    g_stop_signals.fetch_add(1U);
     g_shutdown_requested.store(true);
 }
 
@@ -89,9 +95,16 @@ void HandleSignals([[maybe_unused]] bool hangups) {
 #endif
 }
 
+// What a member of a replication group does between a signal and the end of its
+// service. It returns after the limit, or after its stop.
+struct BeforeStop {
+    std::function<void(std::stop_token)> run{};
+    std::chrono::milliseconds limit{0};
+};
+
 // Serves until a signal, or until `ended` says so.
 void Serve(chunkdb::ChunkServer& server, const std::shared_ptr<chunkdb::AuditLog>& audit, bool tls_enabled,
-    const std::function<bool()>& ended) {
+    const std::function<bool()>& ended, const BeforeStop& before_stop = {}) {
     const std::jthread signal_watcher([&](std::stop_token served) {
         std::uint64_t hangups = 0;
         while (!served.stop_requested() && !g_shutdown_requested.load() && !ended()) {
@@ -117,6 +130,33 @@ void Serve(chunkdb::ChunkServer& server, const std::shared_ptr<chunkdb::AuditLog
                     }
                 }
             }
+        }
+        // On a thread of its own, so that a disk that does not answer cannot keep the
+        // server from stopping. It is joined after the stop.
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool done = false;
+        std::jthread last;
+        if (before_stop.run && !served.stop_requested() && !ended()) {
+            const auto deadline = std::chrono::steady_clock::now() + before_stop.limit;
+            try {
+                last = std::jthread([&](std::stop_token stop) {
+                    before_stop.run(std::move(stop));
+                    const std::lock_guard lock(mutex);
+                    done = true;
+                    changed.notify_all();
+                });
+            } catch (const std::system_error& error) {
+                done = true;
+                chunkdb::LogMessage(chunkdb::LogLevel::kWarn, chunkdb::LogComponent::kServer,
+                                    "stopping without a handover: its thread did not start", {{"error", error.what()}});
+            }
+            std::unique_lock lock(mutex);
+            while (!done && !served.stop_requested() && g_stop_signals.load() < 2U &&
+                   std::chrono::steady_clock::now() < deadline)
+                (void)changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return done; });
+            lock.unlock();
+            (void)last.request_stop();
         }
         server.Stop();
     });
@@ -290,6 +330,9 @@ void PrintUsage() {
         << "      Take writes on the elected leader and acknowledge them once a majority has them durable. Permanent.\n"
         << "  --replication-quorum-timeout-ms <ms>\n"
         << "      The longest wait of a write for its chunks, and then for the majority (default 5000).\n"
+        << "  --replication-handover-ms <ms>\n"
+        << "      How long a leader that is told to stop waits until another member leads (default 5000).\n"
+        << "      0 stops at once, and a second signal does too.\n"
         << "  --replication-log-retain-bytes <bytes>\n"
         << "      Log entries kept in memory and on disk for members that are away (default 256 MiB).\n"
         << "  --convert-shared-durability-log (with --print-replication-genesis)\n"
@@ -350,6 +393,7 @@ int main(int argc, char** argv) {
         bool elections = false;
         bool sync_writes = false;
         chunkdb::ReplicationWriteOptions write_options;
+        std::chrono::milliseconds handover{5000};
         bool print_replication_genesis = false;
         bool convert_shared_logs = false;
         std::optional<bool> shared_durability_log_for_new_tables;
@@ -543,6 +587,8 @@ int main(int argc, char** argv) {
                 sync_writes = mode == "on";
             } else if (arg == "--replication-quorum-timeout-ms") {
                 write_options.quorum_timeout = std::chrono::milliseconds(number(100U, 60000U));
+            } else if (arg == "--replication-handover-ms") {
+                handover = std::chrono::milliseconds(number(0U, 60000U));
             } else if (arg == "--replication-log-retain-bytes") {
                 write_options.retain_bytes = number(1024U * 1024U);
             } else if (arg == "--replication-peer-secret-file") {
@@ -982,7 +1028,12 @@ int main(int argc, char** argv) {
                 }, replication.peers);
         // A member that cannot store or apply a committed write is out of the group. A
         // restart applies its log again.
-        Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); });
+        BeforeStop before_stop;
+        if (replicated_writes && handover.count() != 0) {
+            before_stop.limit = handover;
+            before_stop.run = [&](std::stop_token stop) { replicated_writes->LeaveLeadership(handover, std::move(stop)); };
+        }
+        Serve(server, audit, tls_enabled, [&] { return replicated_writes && replicated_writes->Failed(); }, before_stop);
         for (auto& worker : election_workers) worker.request_stop();
         election_workers.clear();
         return install_failed.load() || (replicated_writes && replicated_writes->Failed()) ? 1 : 0;

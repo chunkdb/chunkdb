@@ -1003,6 +1003,15 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_votes_crash chunkdb_replication_votes_test --crash)
     set_tests_properties(replication_votes_crash PROPERTIES TIMEOUT 600)
 
+    add_executable(chunkdb_replication_handover_test tests/replication_handover_tests.cpp)
+    target_link_libraries(chunkdb_replication_handover_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_handover_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_handover COMMAND chunkdb_replication_handover_test)
+    set_tests_properties(replication_handover PROPERTIES TIMEOUT 300)
+    # Every message of a handover gets lost once, and its members die.
+    chunkdb_add_crash_test(replication_handover_crash chunkdb_replication_handover_test --crash)
+    set_tests_properties(replication_handover_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
     target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_writes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1187,6 +1196,9 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_votes_process COMMAND chunkdb_server_process_test --replication-votes
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_votes_process PROPERTIES TIMEOUT 420)
+            add_test(NAME replication_handover_process COMMAND chunkdb_server_process_test --replication-handover
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_handover_process PROPERTIES TIMEOUT 300)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1876,6 +1888,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_startup_test
         chunkdb_replication_join_test
         chunkdb_replication_votes_test
+        chunkdb_replication_handover_test
         chunkdb_replication_writes_test
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
@@ -2055,6 +2068,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_startup
         replication_join
         replication_votes
+        replication_handover
         replication_writes
         replication_changes
         replication_backup

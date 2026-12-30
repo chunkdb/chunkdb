@@ -88,6 +88,7 @@ A snapshot names the tables by a digest. The files travel separately in pieces o
 - A candidate needs a majority of its configuration. During a membership change it needs a majority of the old and of the new voters.
 - A new leader commits a first entry of its own term before it accepts changes.
 - A leader that loses contact with its majority for an election timeout stops accepting changes.
+- A candidate asks for votes at once, and a new leader sends its first entry at once. Neither waits for the next heartbeat.
 
 Terms and majorities protect the log. Clocks only decide when an election starts.
 
@@ -110,12 +111,39 @@ The wish for a vote and the voter to replace are in the log, so the next leader 
 Nothing takes a vote away without a statement. A short failure therefore changes no configuration, and a wrongly mounted empty volume cannot take over a vote.
 
 A replacement keeps the lost voter in the set until the new one has the data. A group of three needs two of its three voters all the time. To remove the lost one first would leave two voters that are both needed during the copy, and to add the new one first would need three of four.
-If the lost member returns before the exchange, it is a voter again and still leaves when the replacement has caught up, unless an administrator ends the replacement. If it leads at that moment, it steps down when the change commits.
+If the lost member returns before the exchange, it is a voter again and still leaves when the replacement has caught up, unless an administrator ends the replacement. If it leads at that moment, it hands over first, because it would step down with writes on their way. The next leader makes the change. After 10 seconds without a successor, or if no other voter follows closely, the change goes on, and the leader steps down when it commits. A leader that is elected in the middle of its own removal does the same before it writes the final configuration.
+
+### Handover
+
+A leader lets another voter lead on a [statement](../reference/server/replication-group.md#move-the-leadership), before a planned stop, and before it loses its vote.
+
+1. It chooses a voter that is connected and at most 1,024 entries behind, in its log and in its tables. Of several it takes the one with the most.
+2. It waits for its turn among the changes of tables. Then it waits until the tables of the successor have the last such change. Writes go on until here. A member that still changes a table could take no write as the leader.
+3. New writes wait now. Those on their way end with their result. The acknowledged positions of slots go into the log.
+4. When the successor has the end of the log, the leader asks it to campaign. The successor begins the next term at once and needs a majority of votes, as always. The old leader has no newer entry, so it gives its vote too.
+5. The old leader steps down with the first message of the new term. It refuses the writes that waited and names the successor. It reports the new leader once the start of the new term is committed in its own log.
+
+The question only begins an election, and terms and majorities decide it. So a term never has two leaders, whatever message is lost. The writes wait for 2 seconds at most. If the successor refuses, or its connection ends, they go on at once. A statement has 5 seconds in all, and a planned stop has `--replication-handover-ms`.
+
+A healthy handover takes no timer. From the pause of the writes to the first write on the new leader it needs one round for the writes on their way, one message, one sync of the vote on the successor and on another voter, and the commit of the first entry of the term. Without a handover the others notice the loss of a leader after 1 to 2 seconds.
+
+A server that is told to stop starts no election any more and takes no leadership, but it still votes. So two members that stop at the same time do not hand over to each other.
+
+| Failure | Result |
+| --- | --- |
+| The question gets lost | The old leader goes on. A question that arrives late finds other entries in the log and is refused. |
+| The successor stops before it campaigns | The old leader goes on in its term. |
+| The successor stops after it began its term | If the old leader heard of the term, the others elect a leader as after a crash. Otherwise it goes on, and the higher term causes one election when the successor returns. |
+| The old leader stops after the question | The successor needs the vote of another voter and leads at once. |
+| The network cuts the successor off | It gets no majority. The side with the majority keeps its leader or elects one. |
+| Two statements at once | The second one waits for the first and is refused by the old leader, which names the new one. |
+| No majority | The leader refuses the statement. |
 
 ### What a failure does
 
 | Failure | Result |
 | --- | --- |
+| A leader is told to stop | It [hands over](#handover) first. |
 | The leader stops before a majority stored a change | The next leader can keep or replace the change. The client's result is unknown. |
 | The leader stops after a majority stored it | Every later leader has the change. |
 | The network splits | The side with a majority can elect a leader. The other side accepts no change. |

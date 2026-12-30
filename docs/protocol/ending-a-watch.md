@@ -4,7 +4,7 @@ Watches have no idle timeout. UNWATCH finishes the stream with OK. A [member reb
 
 DROP TABLE ends a non-slot table watch with `NO_TABLE reason=watch_table_dropped`. A fence, recovery, swap, rename or promotion can end it with `INTERNAL reason=watch_feed_failed`. A failure on an open slot watch uses `reason=slot_watch_failed`. See [connection-closing replies](connection-closing-replies.md) for the codes and additional fields.
 
-A slot watch on the leader of a replication group ends with `INVALID_ARGUMENT reason=not_leader leader_id=... leader_endpoint=...` when the leadership moves. The slot is not lost. Attach to it again on the new leader, and expect changes after its last saved position again. See [slot delivery](../reference/feed/slot-delivery.md#in-a-replication-group).
+A slot watch on the leader of a replication group ends with `INVALID_ARGUMENT reason=not_leader leader_id=... leader_endpoint=...` when the leadership moves. After a [transfer](replication-group.md#leadership-transfer) or a planned stop the reply names the next leader. The slot is not lost. Attach to it again on the new leader, and expect changes after its last saved position again. See [slot delivery](../reference/feed/slot-delivery.md#in-a-replication-group).
 
 Reconnect with the saved epoch and revision. After a rename or swap, check which table the name now identifies and handle `resync` if the position cannot continue.
 

@@ -73,14 +73,14 @@ class WinsockSession {
 };
 #endif
 
-ElectionReply ParseReceipt(const ChunkReplyMap& fields, bool vote) {
-    const auto& accepted = Field(fields, vote ? "granted" : "matched", '#');
+ElectionReply ParseReceipt(const ChunkReplyMap& fields, const ElectionRequest& request) {
+    const auto& accepted = Field(fields, request.vote ? "granted" : request.transfer ? "accepted" : "matched", '#');
     ElectionReply result{Number(fields, "term"), accepted == "t", Number(fields, "index")};
     const auto& prefix = Field(fields, "prefix", '$');
     if (prefix.size() != result.prefix.size() || (accepted != "t" && accepted != "f"))
         throw std::runtime_error("invalid election reply");
     std::ranges::copy(prefix, result.prefix.begin());
-    if (!vote) result.applied = Number(fields, "applied");
+    if (!request.vote) result.applied = Number(fields, "applied");
     return result;
 }
 
@@ -106,6 +106,8 @@ void NoteRemoved(ReplicationElection& election, const std::string& answered_by) 
 // How long a peer has for one append: a disk sync, and a slow link for a
 // large entry. Heartbeats go on meanwhile on the second connection.
 std::chrono::milliseconds AppendTime(const ElectionRequest& request) {
+    // Its receiver stores a new term and its own vote before it answers.
+    if (request.transfer) return 10 * kReplicationHeartbeat;
     if (request.entries.empty()) return 4 * kReplicationHeartbeat;
     std::size_t bytes = 0U;
     for (const auto& entry : request.entries) bytes += entry.payload.size();
@@ -180,7 +182,7 @@ void RunPulse(std::stop_token stop, const ReplicationGroup& group, const MemberR
                 }
                 if (const auto request = peer ? election.Pulse(destination.identity) : std::nullopt) {
                     const auto fields = QueryPeer(*peer, ReplicationRpcStatement(election.instance, *request), until, stop);
-                    election.ObservePulse(destination.identity, *request, ParseReceipt(fields, false));
+                    election.ObservePulse(destination.identity, *request, ParseReceipt(fields, *request));
                 } else if (peer && peer->Query("PING", until, stop) != "PONG") {
                     throw std::runtime_error("invalid peer heartbeat");
                 }
@@ -225,7 +227,7 @@ void RunPeer(std::stop_token stop, const ReplicationGroup& group, const MemberRe
                     // The peer answers entries after its own log sync.
                     const auto until = start + AppendTime(*request);
                     const auto fields = QueryPeer(peer, ReplicationRpcStatement(election.instance, *request), until, stop);
-                    const auto receipt = ParseReceipt(fields, request->vote);
+                    const auto receipt = ParseReceipt(fields, *request);
                     election.Observe(destination.identity, *request, receipt);
                     // Stream a retained suffix without a heartbeat delay per
                     // entry. A peer that took less has to apply some first.

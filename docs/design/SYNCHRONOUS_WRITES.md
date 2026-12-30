@@ -28,7 +28,7 @@ A waiting statement keeps its table lease. `WATCH` closes lease admission and wa
 
 ## Lock order
 
-A writer takes its request ID, table leases, claims and chunk mutexes, then the order mutex, the coordinator mutex and the election mutex. It releases everything but claims and leases before it waits. The applier takes table leases, the index staging lock and chunk mutexes, and never waits for a claim or the order mutex. It can wait for a checkpoint of a chunk at its backlog bound, so nothing that waits for a commit may run on the shared maintenance workers: expiry sweeps have one worker of their own here. A statement that waits for its turn and the cut of a directory copy exclude each other, because each would hold what the other needs from the applier. They take one gate in the order of arrival. A copy or a backup first waits outside this gate until no other one links files, which can take long. A statement leaves the queue on `CANCEL`, at its timeout or at the quorum timeout, before it has decided anything.
+A writer takes its request ID, table leases, claims and chunk mutexes, then the order mutex, the coordinator mutex and the election mutex. It releases everything but claims and leases before it waits. The applier takes table leases, the index staging lock and chunk mutexes, and never waits for a claim or the order mutex. It can wait for a checkpoint of a chunk at its backlog bound, so nothing that waits for a commit may run on the shared maintenance workers: expiry sweeps have one worker of their own here. A statement that waits for its turn and the cut of a directory copy exclude each other, because each would hold what the other needs from the applier. They take one gate in the order of arrival. A copy or a backup first waits outside this gate until no other one links files, which can take long. A statement leaves the queue on `CANCEL`, at its timeout or at the quorum timeout, before it has decided anything. A handover takes the same gate, so no change of a table and no cut runs beside it, and only one handover runs at a time.
 
 The applying thread holds its own gate for each entry, and it can wait there for a change of a table that runs beside it. That change waits until no copy has the table pinned. A copy therefore never waits for the apply gate with its pins while such a change runs. A change that begins ends the wait. The copy then gives up its pins and catalog gates, waits for the end of the change and starts again. A member that fails to apply an entry fences itself before it leaves the gate, so no copy can hold a part of that entry.
 
@@ -93,6 +93,8 @@ Step 3 is what makes reads safe without contacting a peer: a crash in the middle
 
 A leader that sees a higher term or loses quorum contact completes every waiter as unknown, discards the claims and drops uncommitted entries it never wrote. A quorum of peers can commit an entry before the leader's own sync. The former leader keeps such an entry and writes it before it confirms anything to the new leader. Writes that were still planning get a definite refusal. It then applies what the new leader commits like any follower, including entries it staged itself. Its watches stay open: they carried committed events only, and events continue in the same order.
 
+A planned change of the leader has none of these unknown outcomes. The leader takes the gate for changes of tables, lets no new request into the claims, and waits until every request with claims has staged its entry or given up and every entry is applied. Then it asks another member to lead. A request that waited for the claims goes on if this leader stays, and gets a definite refusal otherwise. [Handover](FAILOVER.md#handover)
+
 A configuration change can overlap writes. A proposal needs no earlier configuration change in flight instead of an empty log. A learner counts as caught up once it has confirmed a position in this term within 1,024 entries of the commit index. [When the leader gives votes by itself](FAILOVER.md#membership-changes)
 
 ## Statements and replies
@@ -141,7 +143,7 @@ Entries find their tables by epoch. The name in an entry is the one that the tab
 
 | Leadership ends | `CREATE INDEX` |
 |---|---|
-| During the builds | `not_leader`. All members drop their builds. |
+| During the builds, also by a handover, which does not wait for them | `not_leader`. All members drop their builds. |
 | After the entry was staged | `OUTCOME_UNKNOWN reason=leader_changed`. The next leader keeps or replaces the entry, and the members keep their builds until they know. |
 | After the commit, in the statement's turn | The statement finishes. |
 
@@ -163,7 +165,7 @@ An applied position is in memory. A member writes its slot files when it makes i
 
 **Before other changes.** `ALTER TABLE`, a rename, a swap, an index, a feature, a compaction and a change of another slot make the applied positions durable together with the writes of their tables, before the [marker](#the-change-marker). A reopened table reads its slots from their file, and a restart passes over entries from before a finished change.
 
-**A new leader.** A slot watch belongs to one term. When the term ends, the leader ends the watch with `not_leader` and drops acknowledgements that are in no entry. An entry in flight is kept or replaced by the next leader, as every entry. The next leader takes slot watches after it has applied everything that its log inherited, so it knows every committed position and has every committed change. The consumer continues after the last committed position. Claims, groups of members and takeovers are in the memory of the leader and start anew.
+**A new leader.** A slot watch belongs to one term. When the term ends, the leader ends the watch with `not_leader` and drops acknowledgements that are in no entry. An entry in flight is kept or replaced by the next leader, as every entry. The next leader takes slot watches after it has applied everything that its log inherited, so it knows every committed position and has every committed change. The consumer continues after the last committed position. Claims, groups of members and takeovers are in the memory of the leader and start anew. Before a [handover](FAILOVER.md#handover) the leader stages the acknowledgements that it has as last entries, so a planned change repeats only what was acknowledged after them.
 
 | Failure | What the consumer gets |
 |---|---|
