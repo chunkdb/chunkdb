@@ -575,7 +575,8 @@ void ChunkStore::PlanTxnStage(TxnStage& plan, std::vector<TxnChunkWrite>& writes
             auto& state = writes[target.write].state;
             const auto& chunk = *target.chunk;
             geometry_.layout().StampCommitTime(chunk.payload, chunk.presence_bitmap, state.presence_bitmap,
-                VarChangedBlocks(chunk.vars, state.vars, geometry_.layout().block_count()), commit_time_ms, &state.payload);
+                VarChangedBlocks(chunk.vars, state.vars, geometry_.layout().block_count()), commit_time_ms, &state.payload,
+                state.unset_times);
         }
     }
 
@@ -600,9 +601,10 @@ void ChunkStore::PlanTxnStage(TxnStage& plan, std::vector<TxnChunkWrite>& writes
                 for (std::size_t i = 0U; i < row.after.cells.size(); ++i) {
                     auto& cell = row.after.cells[i];
                     if (!layout.schema().columns[i].default_commit_time) continue;
-                    if (before.present ? (cell != before.cells[i]) :
-                        std::any_of(cell.bytes.begin(), cell.bytes.end(), [](std::uint8_t byte) { return byte != 0U; }))
+                    if (!cell.unset && (before.present ? (cell != before.cells[i]) :
+                        std::any_of(cell.bytes.begin(), cell.bytes.end(), [](std::uint8_t byte) { return byte != 0U; })))
                         continue;
+                    cell.unset = false;
                     for (std::size_t byte = 0U; byte < cell.bytes.size(); ++byte)
                         cell.bytes[byte] = static_cast<std::uint8_t>(commit_time_ms >> (8U * byte));
                 }

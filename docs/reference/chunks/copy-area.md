@@ -29,7 +29,7 @@ The selection works as in [area writes](area-writes.md): AREA and AREA AROUND ta
 
 AT always takes block coordinates. It names the block of the target that receives the lowest corner of the selection's box. For AREA that corner is the lowest block of the first chunk. For AREA AROUND it is the lowest block of the chunk at the center minus the radius on every axis. The offset does not have to match chunk borders, and the two tables can have different chunk sizes. Both tables need the number of dimensions that the statement uses.
 
-A selected or target block outside the 64-bit coordinates gives OUT_OF_RANGE.
+A selected or target block outside the 64-bit coordinates gives OUT_OF_RANGE. So does AREA AROUND if its center plus or minus the radius is outside them on any axis.
 
 ## Which blocks change
 

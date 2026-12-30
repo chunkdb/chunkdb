@@ -421,6 +421,135 @@ void TransactionsCopyTheirOwnView() {
     }
 }
 
+// A transaction that deletes a block and creates it again gives its commit time
+// no value, whichever statements it uses. An explicit zero is a value.
+void ABlockCreatedAgainIsStamped() {
+    Fixture f;
+    const std::string columns = "(n u8, updated u64 DEFAULT COMMIT_TIME CHECK (updated > 0)) CHUNK 4 x 4";
+    f.Ok("CREATE TABLE plan " + columns);
+    f.Ok("CREATE TABLE t " + columns);
+    f.Ok("CREATE TABLE free (n u8, updated u64 DEFAULT COMMIT_TIME) CHUNK 4 x 4");
+    f.Ok("SET BLOCK 0 0 IN plan n = 2, updated = 5");
+    // A first write of this chunk would be a change of its own.
+    f.Ok("SET BLOCK 9 0 IN t n = 1");
+    f.Ok("DELETE BLOCK 9 0 FROM t");
+    const auto updated = [&](const std::string& table, std::int64_t x) {
+        const auto row = f.catalog->Require(table)->Acquire()->store().GetBlock(x, 0);
+        return std::get<std::uint64_t>(row.value().back());
+    };
+    using Statements = std::vector<std::string>;
+    for (const auto& body : std::vector<Statements>{
+             {"DELETE BLOCKS 0 0 TO 0 0 FROM t", "COPY BLOCKS 0 0 TO 0 0 FROM plan INTO t AT 0 0"},
+             {"DELETE BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = 2"},
+             {"DELETE BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = 2", "GET CHUNK 0 0 FROM t"},
+             {"DELETE BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = 3", "SET BLOCK 0 0 IN t n = 2"},
+             {"DELETE BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = 1", "SET AREA 0 0 TO 0 0 IN t n = n + 1"},
+             {"DELETE BLOCKS 0 0 TO 0 0 FROM t", "SET BLOCK 0 0 IN t n = 2"},
+             {"DELETE BLOCKS 0 0 TO 0 0 FROM t", "SET BLOCKS 0 0 TO 0 0 IN t n = 2 WHERE NOT EXISTS"},
+             {"SET CHUNK 0 0 IN t BLOCKS (DELETE 0 0)", "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n = 2)"},
+             {"MOVE BLOCKS 0 0 TO 0 0 IN t AT 9 0", "SET BLOCKS 9 0 TO 9 0 IN t n = 2", "MOVE BLOCKS 9 0 TO 9 0 IN t AT 0 0"}}) {
+        f.Ok("SET BLOCK 0 0 IN t n = 1, updated = 7");
+        assert(updated("t", 0) == 7U);
+        f.Ok("BEGIN");
+        for (const auto& statement : body) f.Ok(statement);
+        Expect(f.Run("GET BLOCK 0 0 FROM t"), "*2\r\n:2\r\n:0\r\n");
+        f.Ok("COMMIT");
+        if (updated("t", 0) <= 7U) std::fprintf(stderr, "no commit time after %s\n", body.back().c_str());
+        assert(updated("t", 0) > 7U);
+        f.Ok("DELETE BLOCK 0 0 FROM t");
+    }
+    // The same block again is no change, so it keeps its time and version.
+    for (const auto& body : std::vector<Statements>{
+             {"DELETE BLOCK 0 0 FROM t", "SET BLOCK 0 0 IN t n = 1"},
+             {"DELETE BLOCKS 0 0 TO 0 0 FROM t", "SET BLOCKS 0 0 TO 0 0 IN t n = 1 WHERE NOT EXISTS"},
+             {"MOVE BLOCKS 0 0 TO 0 0 IN t AT 9 0", "MOVE BLOCKS 9 0 TO 9 0 IN t AT 0 0"}}) {
+        f.Ok("SET BLOCK 0 0 IN t n = 1, updated = 7");
+        f.Ok("BEGIN");
+        for (const auto& statement : body) f.Ok(statement);
+        Expect(f.Run("COMMIT"), "_\r\n");
+        assert(updated("t", 0) == 7U);
+        f.Ok("DELETE BLOCK 0 0 FROM t");
+    }
+    // The projected form of a block without a time, from another table.
+    const auto form = [&] {
+        const auto reply = f.Run("GET CHUNK 0 0 FROM plan COLUMNS n");
+        const auto start = reply.find("\r\n") + 2U;
+        return reply.substr(start, reply.size() - start - 2U);
+    }();
+    f.Ok("SET BLOCK 0 0 IN free n = 1, updated = 7");
+    f.Ok("BEGIN");
+    f.Ok("DELETE BLOCK 0 0 FROM free");
+    f.Ok("SET CHUNK 0 0 IN free COLUMNS n $1", {form});
+    f.Ok("COMMIT");
+    assert(updated("free", 0) > 7U);
+    // A given zero stays zero, also in a second statement that changes only it.
+    for (const auto& body : std::vector<Statements>{
+             {"DELETE BLOCK 0 0 FROM free", "SET BLOCK 0 0 IN free n = 2, updated = 0"},
+             {"DELETE BLOCK 0 0 FROM free", "SET BLOCK 0 0 IN free n = 2", "SET BLOCK 0 0 IN free updated = 0"},
+             {"DELETE BLOCKS 0 0 TO 0 0 FROM free", "SET BLOCKS 0 0 TO 0 0 IN free n = 2, updated = 0 WHERE NOT EXISTS"},
+             {"DELETE BLOCKS 0 0 TO 0 0 FROM free", "SET BLOCKS 0 0 TO 0 0 IN free n = 2 WHERE NOT EXISTS",
+                 "SET AREA 0 0 TO 0 0 IN free updated = 0"},
+             {"COPY BLOCKS 0 0 TO 0 0 FROM plan INTO free AT 0 0", "SET BLOCK 0 0 IN free updated = 0"}}) {
+        f.Ok("SET BLOCK 0 0 IN free n = 1, updated = 7");
+        f.Ok("BEGIN");
+        for (const auto& statement : body) f.Ok(statement);
+        f.Ok("COMMIT");
+        assert(updated("free", 0) == 0U);
+        f.Ok("DELETE BLOCK 0 0 FROM free");
+    }
+}
+
+void ATableSwapDuringTheStartConflicts() {
+    Fixture f;
+    f.Ok("CREATE TABLE plan (n u8) CHUNK 2 x 2");
+    f.Ok("CREATE TABLE world (n u8) CHUNK 2 x 2");
+    f.Ok("SET BLOCK 0 0 IN plan n = 1");
+    struct Swap final : CommandEngineTestHook {
+        Fixture& fixture;
+        bool armed = true;
+        explicit Swap(Fixture& owner) : fixture(owner) {}
+        void Run(Point point, std::string_view table) override {
+            // The source is resolved by now, and the target is not.
+            if (point != Point::kAfterTableRightCheck || table != "world" || !std::exchange(armed, false)) return;
+            std::thread([&] { Expect(fixture.RunOther("SWAP TABLES plan, world"), "+OK\r\n"); }).join();
+        }
+    } hook(f);
+    f.engine->SetHookForTests(&hook);
+    ExpectError(f.Run("COPY AREA 0 0 TO 0 0 FROM plan INTO world AT 2 0"), "CONFLICT", "reason=table_changed");
+    f.engine->SetHookForTests(nullptr);
+    assert(!hook.armed);
+    Expect(f.Run("GET BLOCK 2 0 FROM world"), "_\r\n");
+    Expect(f.Run("GET BLOCK 0 0 FROM world"), Row(1U));
+    // The names stand for two tables again.
+    ExpectCounts(f.Run("COPY AREA 0 0 TO 0 0 FROM world INTO plan AT 2 0"), 1U, 1U);
+}
+
+void ABallPastTheCoordinatesIsRefused() {
+    Fixture f;
+    // A chunk of one block, so that every chunk coordinate is a block one.
+    f.Ok("CREATE TABLE flat (n u8) CHUNK 1 x 1");
+    f.Ok("CREATE TABLE deep (n u8) CHUNK 1 x 1 x 1");
+    const std::string lowest = "-9223372036854775808", highest = "9223372036854775807";
+    for (const auto& edge : {lowest, highest}) {
+        for (std::size_t axis = 0U; axis < 3U; ++axis) {
+            std::array<std::string, 3> center{"0", "0", "0"};
+            center[axis] = edge;
+            const auto point = center[0] + " " + center[1] + " " + center[2];
+            f.Ok("SET BLOCK " + point + " IN deep n = 1");
+            ExpectError(f.Run("COPY AREA AROUND " + point + " RADIUS 1 FROM deep INTO deep AT 0 0 0"), "OUT_OF_RANGE", "64-bit");
+            ExpectError(f.Run("MOVE AREA AROUND " + point + " RADIUS 1 IN deep AT 0 0 0"), "OUT_OF_RANGE", "64-bit");
+            ExpectCounts(f.Run("COPY AREA AROUND " + point + " RADIUS 0 FROM deep INTO deep AT 5 5 5"), axis == 0U && edge == lowest, axis == 0U && edge == lowest);
+            if (axis == 2U) continue;
+            const auto flat = center[0] + " " + center[1];
+            f.Ok("SET BLOCK " + flat + " IN flat n = 1");
+            ExpectError(f.Run("COPY AREA AROUND " + flat + " RADIUS 1 FROM flat INTO flat AT 0 0"), "OUT_OF_RANGE", "64-bit");
+        }
+    }
+    // The last ball that fits: its lowest corner is the lowest chunk.
+    ExpectCounts(f.Run("COPY AREA AROUND -9223372036854775807 0 RADIUS 1 FROM flat INTO flat AT 10 10"), 1U, 1U);
+    Expect(f.Run("GET BLOCK 10 11 FROM flat"), Row(1U));
+}
+
 // Outside a transaction a copy never conflicts: writers wait for it, and all
 // its values are of one moment.
 void CopiesSeeOneMomentUnderWriters() {
@@ -542,6 +671,9 @@ int main() {
     ColumnsPairByName();
     RefusalsChangeNothing();
     TransactionsCopyTheirOwnView();
+    ABlockCreatedAgainIsStamped();
+    ATableSwapDuringTheStartConflicts();
+    ABallPastTheCoordinatesIsRefused();
     CopiesSeeOneMomentUnderWriters();
     CopiesSurviveARestart();
     FeedsShowOneChange();

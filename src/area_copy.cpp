@@ -51,6 +51,19 @@ struct AxisRange {
         static_cast<std::uint64_t>(block) - static_cast<std::uint64_t>(chunk) * static_cast<std::uint64_t>(width));
 }
 
+// AREA AROUND would lose the part of its box outside int64, and with it the
+// corner that AT places.
+void RequireWholeBall(const ChunkAreaSelector& area) {
+    if (!area.around) return;
+    const auto radius = static_cast<std::uint64_t>(area.radius);
+    constexpr auto lowest = std::numeric_limits<std::int64_t>::min();
+    constexpr auto highest = std::numeric_limits<std::int64_t>::max();
+    const std::array<std::int64_t, 3> center{area.first.x, area.first.y, area.first.z};
+    for (std::size_t axis = 0U; axis < area.dims; ++axis)
+        if (radius > detail::AreaDistance(lowest, center[axis]) || radius > detail::AreaDistance(center[axis], highest))
+            OutsideCoordinates();
+}
+
 // The lowest corner of the selection's box in block coordinates.
 [[nodiscard]] ChunkCoord LowestBlock(const Geometry& geometry, const AreaSelection& selection) {
     if (selection.blocks) return selection.blocks->first;
@@ -132,6 +145,7 @@ AreaCopy::AreaCopy(const Geometry& source, const Geometry& target, const AreaSel
     : source_(source), target_(target), options_(options), filter_(filter), box_(selection.blocks) {
     PairColumns();
     const detail::AreaCursor cells(selection.chunks);
+    RequireWholeBall(selection.chunks);
     const auto origin = Axes(LowestBlock(source, selection));
     const auto at = Axes(options.at);
     const auto widths = Sides(source);
@@ -158,6 +172,7 @@ AreaCopy::AreaCopy(const Geometry& source, const Geometry& target, const AreaSel
 void AreaCopy::PairColumns() {
     const auto& from = source_.layout();
     const auto& to = target_.layout();
+    times_ = to.commit_time_columns().size();
     for (const auto& column : from.schema().columns) {
         const auto index = to.FindColumn(column.name);
         if (index == std::string_view::npos) Incompatible(column.name, "is missing in the target table");
@@ -330,6 +345,7 @@ void AreaCopy::Place(const Source& source, const CopiedChunk& current, std::size
             if (column.fixed->validity != ChunkLayout::kNoValidity)
                 out[column.fixed->validity + block / 8U] |= static_cast<std::uint8_t>(1U << (block % 8U));
         }
+        for (std::size_t place = 0U; place < times_; ++place) SetTimeUnset(target_.layout(), &next, place, block, true);
         SetBlockPresent(&next.presence_bitmap, block, true);
     }
 }

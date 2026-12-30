@@ -1520,7 +1520,8 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 }
 
 [[nodiscard]] std::size_t NonVariableStateBytes(const ChunkState& state) {
-    return state.payload.size() + state.presence_bitmap.size() + (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
+    return state.payload.size() + state.presence_bitmap.size() + state.unset_times.size() +
+        (state.chunk_columns ? state.chunk_columns->bytes.size() : 0U);
 }
 
 [[nodiscard]] std::size_t StateBytes(const ChunkState& state) {
@@ -5529,7 +5530,13 @@ std::optional<ChunkState> CommandEngine::TxnBlockOverlay(SessionTxnTable& table,
     const auto& defaults = geometry.default_chunk_columns();
     const auto metadata = write->second.written && before.chunk_metadata_bytes == 0U && defaults
         ? defaults->bytes.size() : before.chunk_metadata_bytes;
-    charge.Reserve(table.blocks->memory, geometry.ChunkPayloadBytes() + ChunkPresenceBitmapBytes(geometry) + metadata);
+    // OverlayTxnBlockRow makes the bitmaps for the first unset time.
+    bool unset = false;
+    for (auto it = first; !unset && it != rows.end() && it->first.chunk == coord; ++it)
+        unset = std::any_of(it->second.after.cells.begin(), it->second.after.cells.end(),
+            [](const TxnBlockCell& cell) { return cell.unset; });
+    charge.Reserve(table.blocks->memory, geometry.ChunkPayloadBytes() + ChunkPresenceBitmapBytes(geometry) + metadata +
+        (unset ? geometry.layout().UnsetTimeBytes() : 0U));
     charge.SetPolicy(detail::ChunkStoragePolicy::Create(MakeTxnBlockStorageAccount(table.blocks->memory)));
     auto state = store.ReadChunkStateAt(*table.snapshot, coord, charge.policy());
     for (auto it = first; it != rows.end() && it->first.chunk == coord; ++it) {
@@ -6379,6 +6386,10 @@ std::pair<std::vector<CatalogTxnLease>, std::size_t> CommandEngine::LeaseCopyTab
     };
     const std::array<CatalogTxnParticipant, 2U> participants{
         participant(copy.source, Right::kRead), participant(copy.target, Right::kWrite)};
+    // A swap or rename between the two lookups gives one table for both names.
+    if (participants.front().table->store_id() == participants.back().table->store_id())
+        throw TransactionConflictError(TxnConflictReason::kTableChanged,
+            "table '" + copy.source + "' or '" + copy.target + "' was renamed while the statement started; send it again");
     // A change of both tables can drain them in either order, so this waits for
     // one of them without a lease on the other.
     auto leases = catalog_->AcquireTxnTables(participants, txn ? TxnRemaining(*txn) : config_.txn_max_duration,
@@ -6598,6 +6609,8 @@ std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteAre
             state = ChunkState{.version = chunk.version, .payload = chunk.payload, .presence_bitmap = chunk.presence_bitmap,
                 .vars = chunk.vars, .written = chunk.written, .commit_time_ms = chunk.commit_time_ms,
                 .chunk_columns = chunk.chunk_columns};
+            // A private view of a transaction can hold blocks it created.
+            if constexpr (std::is_same_v<std::decay_t<decltype(chunk)>, ChunkState>) state.unset_times = chunk.unset_times;
             editing = true;
             return state;
         };
@@ -6769,10 +6782,11 @@ std::string CommandEngine::GroupWrite(SessionState& session, const cql::WriteAre
             if (changes) {
                 count_changed(*view, target);
                 changed_chunks.push_back(coord);
-            } else if (!batch) {
+            } else if (!batch && state.unset_times == view->unset_times) {
                 continue;
             }
-            // An equal form is still a write: COMMIT leaves the chunk so.
+            // An equal form is still a write: COMMIT leaves the chunk so. A
+            // given time that equals the default is one too.
             staged_bytes += CompactTxnState(state);
             if (!entry.writes.contains(coord) && (!entry.blocks || !entry.blocks->writes.contains(coord))) ++created;
             staged.emplace(coord, std::move(state));

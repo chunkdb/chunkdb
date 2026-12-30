@@ -602,6 +602,10 @@ struct ChunkState {
     bool written = false;
     std::uint64_t commit_time_ms = 0U;
     std::shared_ptr<const ChunkColumnState> chunk_columns{};
+    // Of a state that a commit will stamp: the DEFAULT COMMIT_TIME values that
+    // no write gave since the block was created. One bitmap of the blocks for
+    // each of ChunkLayout::commit_time_columns(), or empty for none.
+    std::vector<std::uint8_t> unset_times{};
 };
 
 struct ChunkIdentityScanEntry {

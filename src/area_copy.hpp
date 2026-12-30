@@ -125,6 +125,8 @@ class AreaCopy {
     std::vector<FixedPair> fixed_{};
     std::vector<VarPair> vars_{};
     std::vector<Default> defaults_{};
+    // Of ChunkLayout::commit_time_columns() in the target. No copy gives them.
+    std::size_t times_ = 0U;
     std::vector<std::uint32_t> target_vars_{};
     std::vector<ChunkCoord> sources_{};
     std::map<ChunkCoord, Target> targets_{};
