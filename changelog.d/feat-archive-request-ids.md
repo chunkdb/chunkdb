@@ -1,0 +1,2 @@
+- Writes and transactions with a request ID now work while WAL archiving is on, and the error reason `archive_enabled` is gone. `chunkdb_restore --archive` keeps the results of the commits that it restores, so their repeats still return the first result. It also continues transaction IDs after the last one in the archive. (#488)
+- SHOW STATUS reports `archive.last_txn`, the last transaction that every table of the last seal holds. (#488)

@@ -43,6 +43,9 @@ struct WalArchiveStatus {
     // Capture time, in Unix milliseconds, of the last published seal record;
     // zero before the first.
     std::uint64_t last_seal_ms = 0;
+    // The last transaction when that seal captured the catalog; zero before the
+    // first. Each table sealed there has every commit through it.
+    std::uint64_t last_txn = 0;
     // Why the last pass failed; std::nullopt after a pass that succeeded.
     std::optional<std::string> error{};
     std::vector<WalArchiveTableStatus> tables{};

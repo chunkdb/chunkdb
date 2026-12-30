@@ -258,10 +258,12 @@ std::shared_ptr<chunkdb::TableCatalog> OpenArchivedCatalog(const std::filesystem
     return std::make_shared<chunkdb::TableCatalog>(config);
 }
 
+// The ID of the commit is its value.
 std::string CommitBoth(chunkdb::CommandEngine& engine, chunkdb::SessionState& session, int value) {
     const auto run = [&](const std::string& line) { return engine.Execute(session, line + "\r\n"); };
-    chunkdb::txn_test::BeginWithWrites(run, {"SET BLOCK 0 0 IN a n = " + std::to_string(value),
-        "SET BLOCK 0 0 -1 IN b n = " + std::to_string(value)});
+    const std::vector<std::optional<std::string>> id{std::to_string(value)};
+    chunkdb::txn_test::BeginWithWrites([&] { return engine.Execute(session, "BEGIN ID $1\r\n", id); }, run,
+        {"SET BLOCK 0 0 IN a n = " + std::to_string(value), "SET BLOCK 0 0 -1 IN b n = " + std::to_string(value)});
     return run("COMMIT");
 }
 
@@ -276,8 +278,8 @@ int RunArchivedGroupChild(const std::filesystem::path& root, DurabilityMode mode
     return 3;
 }
 
-// The archive gets a commit only after its decision: a restore from the next
-// seal has what the restarted server has.
+// The archive gets a commit and its ID only after the decision: a restore from
+// the next seal has what the restarted server has.
 void TestArchivedGroupCrash(const std::string& executable) {
     struct Case {
         const char* failpoint;
@@ -292,6 +294,7 @@ void TestArchivedGroupCrash(const std::string& executable) {
         {"CHUNKDB_FAILPOINT_CRASH_TXN_AFTER_COMMIT_PUBLISH_ONCE", "1", true},
         {"CHUNKDB_FAILPOINT_CRASH_TXN_GROUP_AFTER_INSTALL_ONCE", "1", true},
         {"CHUNKDB_FAILPOINT_CRASH_TXN_BEFORE_INTENT_UNLINK_ONCE", "1", true},
+        {"CHUNKDB_FAILPOINT_CRASH_TXN_REQUEST_AFTER_APPEND_ONCE", "1", true},
     };
     const auto child_binary = std::filesystem::absolute(executable).string();
     for (const auto mode : kModes) {
@@ -322,6 +325,11 @@ void TestArchivedGroupCrash(const std::string& executable) {
                 assert(engine.Execute(session, "HELLO 3\r\n").starts_with("%"));
                 assert(engine.Execute(session, "GET BLOCK 0 0 FROM a\r\n") == expected);
                 assert(engine.Execute(session, "GET BLOCK 0 0 -1 FROM b\r\n") == expected);
+                for (const int value : {1, 2, 3}) {
+                    const std::vector<std::optional<std::string>> id{std::to_string(value)};
+                    const auto known = engine.Execute(session, "SHOW COMMIT $1\r\n", id) != "_\r\n";
+                    assert(known == (value < 3 || item.committed));
+                }
             };
             std::uint64_t seal = 0U;
             {

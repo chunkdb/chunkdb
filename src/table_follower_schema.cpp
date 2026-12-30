@@ -67,7 +67,26 @@ bool TableCatalog::ApplyReplicatedSchema(const std::shared_ptr<Table>& table, co
     return true;
 }
 
-void TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry) {
+bool TableCatalog::PublishReplicatedIndex(const std::shared_ptr<Table>& table, const StoreManifest& image,
+    std::stop_token stop) {
+    const auto info = table->Info();
+    if (info.schema.version != image.schema.version || image.indexes.size() != info.indexes.size() + 1U ||
+            !std::equal(info.indexes.begin(), info.indexes.end(), image.indexes.begin()))
+        return false;
+    const auto index = TakeIndex(table, image.indexes.back(), stop);
+    if (!index) return false;
+    try {
+        PublishIndex(index);
+    } catch (const TableArgumentError& error) {
+        // A checkpoint of earlier writes can still end the capture before the
+        // cut. Nothing is decided by then.
+        if (error.reason() != "index_build_cancelled") throw;
+        return false;
+    }
+    return true;
+}
+
+bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop) {
     using Action = ChangeTable::Action;
     RequireApplicable(entry);
     if (entry.version_floor != 0U) {
@@ -78,36 +97,48 @@ void TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry) {
     }
     const auto& change = entry.tables.front();
     if (change.action == Action::kCreate) {
-        if (FindByEpoch(change.epoch)) return;
+        if (FindByEpoch(change.epoch)) return true;
         const auto image = std::make_shared<const StoreManifest>(ParseStoreManifest(change.manifest));
         if (image->store_id != change.epoch) throw std::runtime_error("a replicated table has another epoch");
         (void)Create(change.name, [&] {
             return TableDefinition{.geometry = image->geometry, .options = DecodeTableOptions(image->options),
                 .schema = image->schema, .chunk_schema = image->chunk_schema, .replicated = image};
         });
-        return;
+        return true;
     }
     if (change.action == Action::kDrop) {
         ThrowIfFenced(change.name);
         const auto table = Find(change.name);
         if (table && table->store_id() == change.epoch) Drop(change.name);
-        return;
+        return true;
     }
 
     const auto table = Require(change.name);
     if (table->store_id() != change.epoch)
         throw std::runtime_error("a replicated change names another table '" + change.name + "'");
     const auto image = ParseStoreManifest(change.manifest);
-    const auto options = DecodeTableOptions(image.options);
+    const bool indexes = change.aspects == kChangeIndexes;
+    const auto changed = [&] {
+        LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated table definition changed",
+            {{"table", table->name_}, {"schema_version", std::to_string(image.schema.version)}});
+        return true;
+    };
+    if (indexes) {
+        if (PublishReplicatedIndex(table, image, stop)) return changed();
+        // The build at a reopen would hold up whoever stopped this one.
+        if (stop.stop_requested()) return false;
+    }
     auto metadata = LockFeatureMetadataShared();
     const std::lock_guard ddl(table->ddl_mutex_);
     const auto info = table->Info();
+    const auto options = indexes ? info.options : DecodeTableOptions(image.options);
     // Changes run one after another, so the table is right before this one or
     // right after it.
     if (image.schema.version != change.schema_after || !image.chunk_schema ||
             (info.schema.version != change.schema_before && info.schema.version != change.schema_after))
         throw std::runtime_error("a replicated change does not continue the columns of table '" + change.name + "'");
-    if (info.schema.version == change.schema_after && EncodeTableOptions(info.options) == EncodeTableOptions(options)) {
+    if (info.schema.version == change.schema_after && (indexes ? info.indexes == image.indexes
+            : EncodeTableOptions(info.options) == EncodeTableOptions(options))) {
         // A restart can find a replacement that nothing synced, and a change
         // can leave everything as it was. It is decided like any other, so
         // that the table is durable before the next change, and it has its
@@ -119,7 +150,17 @@ void TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry) {
         lease->store().WalBarrier();
         (void)ReplicationWrites::DecideDefinition({}, entry);
         (void)lease->store().ApplyReplicatedProgress(change.revision);
-        return;
+        return true;
+    }
+    if (indexes) {
+        // The reopen removes the runs of a dropped index and builds a new one.
+        bool uncertain = false;
+        RewriteManifest(*table, options, [&](StoreManifest* manifest) {
+            manifest->indexes = image.indexes;
+            if (image.indexes.empty()) manifest->features.incompat &= ~kFeatureSecondaryIndexes;
+            else manifest->features.incompat |= kFeatureSecondaryIndexes;
+        }, nullptr, std::nullopt, &uncertain);
+        return changed();
     }
     RewriteManifest(
         *table, options,
@@ -131,8 +172,7 @@ void TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry) {
         },
         "CHUNKDB_FAILPOINT_ALTER_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE");
     WakeDiskSampler();
-    LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated table definition changed",
-        {{"table", table->name_}, {"schema_version", std::to_string(image.schema.version)}});
+    return changed();
 }
 
 }  // namespace chunkdb

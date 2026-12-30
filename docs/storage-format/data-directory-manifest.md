@@ -19,7 +19,7 @@ An exhausted directory floor can still be persisted as an ordinary table's clock
 Missing floor is zero; new clocks start at least at 1, and duplicate floor entries or a wrong length are invalid.
 Type 2 is the 40-byte commit-owner scope and is present exactly when `commit_groups` is set.
 It contains nonzero directory and owner identities (16 bytes each), role `u8` and seven zero bytes; catalog role is 2 and its directory identity equals `data_dir_id`.
-Type 3 stores the published group and local member, genesis digest and bootstrap identities when `quorum_failover` is set and membership has been published. Versions 2 through 5 require the checked directory log. Versions 3 through 5 also carry the local term and vote. Version 4 records election admission, and version 5 also synchronous writes. [Replication membership](replication-membership.md)
+Type 3 stores the group, the genesis digest, the identity of this member, its term and its vote when `quorum_failover` is set and membership has been published. The directory then has a checked replication log, which names the members of the group. [Replication membership](replication-membership.md)
 Type 4 is the replication origin: the group and log position that the data was copied from. It is a record only. It does not make the directory a member, and it needs no feature bit. Rewrites of the manifest, backups of a standalone directory and restores keep it.
 
 | Offset | Replication origin field |

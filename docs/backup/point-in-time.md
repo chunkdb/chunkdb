@@ -80,6 +80,12 @@ Restore keeps each transaction that changed several tables in all of its restore
 
 A restore that leaves out a table of a transaction is refused and names the transactions. This happens with `--table`, with `--until-revision`, and with `--seal-ms` when the seal omits a table. Restore the whole catalog with `--until-time` instead, or add `--allow-split` to restore the part anyway. Restore then prints the transactions that it split. A transaction that a checkpoint has absorbed into the chunk images of the backup is not found. A table that was dropped before the restore point does not count.
 
+## Request IDs
+
+The restored server answers a repeat of a [request ID](../protocol/request-ids.md) whose commit it holds. A commit after the restore point is not there, so its repeat is applied as a new request. Restore prints the number of kept results.
+
+The server applies `--request-id-window-ms` when it starts, 10 minutes by default, so most results have expired by then. If clients still repeat requests from before the restore, raise the flag for the first start above the time that has passed since the restore point.
+
 ## If restore stops
 
 A broken chain, a missing archive file or a mismatched chunk base stops the restore, and the server refuses the incomplete destination. Correct the error and run the same command again. If the generation was already installed, the retry can finish publication even after retention pruned the seals. Keep the original backup for that retry.

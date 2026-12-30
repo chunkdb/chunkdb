@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -10,8 +9,10 @@
 
 #include "checkpoint.hpp"
 #include "chunkdb/crc32.hpp"
+#include "migrations_records.hpp"
 #include "replication_directory_log.hpp"
 #include "replication_genesis.hpp"
+#include "replication_members.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_write_entry.hpp"
 #include "shared_file_input.hpp"
@@ -40,7 +41,7 @@ constexpr std::size_t kGuardBytes = 76U;
 }
 
 struct Change {
-    std::optional<ElectionCatalogEntry> election{};
+    std::optional<MembersEntry> election{};
     std::optional<ManagedTableChange> tables{};
     Digest before_users{};
     std::optional<Digest> before_catalog{};
@@ -51,12 +52,14 @@ struct Change {
 };
 
 Change Decode(const DirectoryLogEntry& entry, const ReplicationMembership& membership) {
-    if (IsElectionEntry(entry)) {
-        const auto control = DecodeElectionEntry(entry, membership);
-        return {.election = control, .before_users = control.users, .before_catalog = control.catalog,
-            .after_users = control.users, .after_catalog = control.catalog};
-    }
     Change change;
+    if (IsElectionEntry(entry)) {
+        auto record = DecodeMembersEntry(entry);
+        change.before_users = change.after_users = record.users;
+        change.before_catalog = change.after_catalog = record.catalog;
+        change.election = std::move(record);
+        return change;
+    }
     std::span<const std::uint8_t> input;
     change.tables = DecodeManagedTables(entry, input);
     if (input.size() <= kUsersOffset || !std::ranges::equal(kEntryMagic, input.first(4U)) ||
@@ -83,8 +86,8 @@ Change Decode(const DirectoryLogEntry& entry, const ReplicationMembership& membe
     change.users = input.subspan(kUsersOffset);
     if (change.users.size() > kMaxUsersFileBytes) BadReplay("users image is too large");
     const auto users = DecodeUsers(Bytes(change.users.begin(), change.users.end()));
-    for (const auto& voter : membership.voters) {
-        if (!users.users.contains(voter.user)) BadReplay("users image removes a peer identity");
+    for (const auto& founder : membership.founders) {
+        if (!users.users.contains(founder.user)) BadReplay("users image removes a peer identity");
     }
     if (std::ranges::none_of(users.users, [](const auto& user) { return user.second.manages_users; }))
         BadReplay("users image removes the last user manager");
@@ -121,7 +124,7 @@ ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manife
     if (!manifest.replication_membership || (manifest.features.incompat & kFeatureCatalogRevision) == 0U)
         BadReplay("catalog replay requires membership and catalog_revision");
     std::optional<Change> compacted;
-    auto configuration = BootstrapConfiguration(*manifest.replication_membership);
+    auto members = FoundingMembers(*manifest.replication_membership);
     auto previous = DirectoryLogPosition{};
     bool participating = false;
     const auto check_transition = [&](const Change& change, DirectoryLogPosition position, bool retained_base) {
@@ -129,11 +132,11 @@ ReplayPlan Plan(const std::filesystem::path& root, const DataDirManifest& manife
             if (!manifest.replication_term_vote || !manifest.replication_term_vote->participating)
                 BadReplay("election entry requires durable election admission");
             if (!retained_base || position.index == 1U) {
-                if (!participating && change.election->kind != ElectionRecord::kTermStart)
+                if (!participating && change.election->kind != MembersEntry::Kind::kTermStart)
                     BadReplay("election history must begin with a term start");
-                CheckElectionTransition(*change.election, position, configuration, previous);
+                CheckMembersTransition(*change.election, position, members, previous);
             }
-            configuration = change.election->configuration;
+            members = change.election->members;
             participating = true;
         } else if (participating) {
             BadReplay("legacy catalog entry after election admission");
@@ -299,70 +302,39 @@ std::optional<std::uint64_t> ReadChangeMarker(const std::filesystem::path& root,
     return position.index;
 }
 
-bool VoterConfiguration::Quorum(std::uint64_t receipts) const {
-    const auto majority = [receipts](std::uint64_t set) {
-        return std::popcount(receipts & set) > std::popcount(set) / 2;
-    };
-    return majority(voters) && (!incoming || majority(incoming));
-}
-
-VoterConfiguration VoterConfiguration::Final() const {
-    if (!incoming) BadReplay("no joint configuration to finalize");
-    return {.voters = incoming, .retired = retired | (voters & ~incoming)};
-}
-
-VoterConfiguration BootstrapConfiguration(const ReplicationMembership& membership) {
-    if (membership.voters.empty() || membership.voters.size() > 64U) BadReplay("invalid bootstrap roster size");
-    const auto all = ~std::uint64_t{0} >> (64U - membership.voters.size());
-    return {.voters = all & ~membership.initial_learners};
-}
-
-Bytes EncodeElectionEntry(const ElectionCatalogEntry& entry) {
-    Bytes bytes(kElectionMagic.begin(), kElectionMagic.end());
-    WriteLe16(bytes, 1U);
-    WriteLe16(bytes, static_cast<std::uint16_t>(entry.kind));
-    WriteLe64(bytes, entry.configuration.voters);
-    WriteLe64(bytes, entry.configuration.incoming);
-    WriteLe64(bytes, entry.configuration.retired);
-    bytes.insert(bytes.end(), entry.users.begin(), entry.users.end());
-    bytes.insert(bytes.end(), entry.catalog.begin(), entry.catalog.end());
-    return bytes;
-}
-
 bool IsElectionEntry(const DirectoryLogEntry& entry) {
     return entry.payload.size() >= 4U && std::ranges::equal(kElectionMagic, std::span(entry.payload).first(4U));
 }
 
-ElectionCatalogEntry DecodeElectionEntry(const DirectoryLogEntry& entry, const ReplicationMembership& membership) {
-    const auto& bytes = entry.payload;
-    if (bytes.size() != 96U || !IsElectionEntry(entry) || ReadLe16(bytes, 4U) != 1U)
-        BadReplay("invalid election catalog payload");
-    ElectionCatalogEntry result{
-        .kind = static_cast<ElectionRecord>(ReadLe16(bytes, 6U)),
-        .configuration = {ReadLe64(bytes, 8U), ReadLe64(bytes, 16U), ReadLe64(bytes, 24U)}};
-    const auto [voters, incoming, retired] = result.configuration;
-    const auto initial = BootstrapConfiguration(membership).voters;
-    if (!voters || ((voters | incoming | retired) & ~(initial | membership.initial_learners)) ||
-            (retired & (voters | incoming)) || (initial & ~(voters | retired)) ||
-            (incoming && !std::has_single_bit(voters ^ incoming)) ||
-            (result.kind != ElectionRecord::kTermStart && result.kind !=
-                (incoming ? ElectionRecord::kJoint : ElectionRecord::kFinal)))
-        BadReplay("invalid election voter configuration");
-    std::ranges::copy(std::span(bytes).subspan(32U, 32U), result.users.begin());
-    std::ranges::copy(std::span(bytes).subspan(64U), result.catalog.begin());
-    return result;
-}
-
-void CheckElectionTransition(const ElectionCatalogEntry& entry, DirectoryLogPosition position,
-    VoterConfiguration previous, DirectoryLogPosition preceding) {
-    const auto& next = entry.configuration;
-    if (entry.kind == ElectionRecord::kTermStart) {
-        if (position.term <= preceding.term || next != previous)
-            BadReplay("term start changes membership or repeats a term");
-    } else if (position.term != preceding.term || (entry.kind == ElectionRecord::kJoint
-            ? previous.incoming || next.voters != previous.voters || next.retired != previous.retired
-            : next != previous.Final())) {
-        BadReplay("invalid joint membership transition");
+void CheckReplicatedHistory(const ReplicationMembership& membership, const ReplicationDirectoryLog& log) {
+    const auto& base = log.snapshot().entry;
+    DirectoryLogPosition preceding{};
+    auto members = FoundingMembers(membership);
+    crypto::Sha256Digest users{};
+    crypto::Sha256Digest catalog{};
+    bool known = false;
+    // The log of a new group can begin with the entries of a time without
+    // elections, which its replay has checked. They change no member.
+    const auto read = [&](const DirectoryLogEntry& entry, bool follows) {
+        if (!IsElectionEntry(entry)) {
+            if (IsTableEntry(entry)) CheckTableEntry(entry);
+            else if (known) BadReplay("legacy catalog entry after election admission");
+            return;
+        }
+        auto record = DecodeMembersEntry(entry);
+        if (follows) CheckMembersTransition(record, entry.position, members, preceding);
+        if (known && (record.users != users || record.catalog != catalog))
+            BadReplay("election records differ in the settled catalog");
+        users = record.users;
+        catalog = record.catalog;
+        known = true;
+        members = std::move(record.members);
+    };
+    if (base.position.index != 0U) read(base, base.position.index == 1U && !log.base_covers_writes());
+    preceding = base.position;
+    for (const auto& entry : log.entries()) {
+        read(entry, true);
+        preceding = entry.position;
     }
 }
 
@@ -383,6 +355,25 @@ Bytes EncodeManagedCatalogEntry(const ManagedCatalogEntry& entry) {
 
 namespace {
 
+// Features and the migration ledger of the leader's directory.
+void CheckDirectoryRecords(const std::filesystem::path& root, const DataDirManifest& manifest,
+    const RetainedCommits& commits) {
+    // Nothing enables a feature in a running group, so only another binary or
+    // another seed can have one that this directory lacks.
+    if (const auto missing = commits.features & ~manifest.features.incompat; missing != 0U) {
+        const auto known = std::ranges::find_if(kFeatureRegistry,
+            [&](const FeatureDefinition& feature) { return (missing & feature.incompat) != 0U; });
+        throw std::runtime_error("managed catalog replay: the leader's directory has the feature " +
+            (known == kFeatureRegistry.end() ? "bits " + std::to_string(missing) : "'" + std::string(known->name) + "'") +
+            ", which this member lacks");
+    }
+    const auto held = ReadMigrationRecords(root);
+    const auto next = commits.ledger.empty() ? std::vector<MigrationRecord>{}
+        : DecodeMigrationRecords(commits.ledger, manifest.data_dir_id);
+    if (held.size() > next.size() || !std::equal(held.begin(), held.end(), next.begin()))
+        BadReplay("snapshot migration ledger would lose an applied migration");
+}
+
 // Checks the metadata files of a snapshot against its election record and the
 // local cut.
 void CheckSnapshot(const std::filesystem::path& root, const DataDirManifest& manifest,
@@ -390,10 +381,10 @@ void CheckSnapshot(const std::filesystem::path& root, const DataDirManifest& man
     if (!manifest.replication_membership || !(manifest.features.incompat & kFeatureCatalogRevision))
         BadReplay("snapshot requires membership and catalog_revision");
     if (!IsElectionEntry(snapshot.boundary.entry)) BadReplay("election snapshot requires an election record");
-    const auto record = DecodeElectionEntry(snapshot.boundary.entry, *manifest.replication_membership);
+    const auto record = DecodeMembersEntry(snapshot.boundary.entry);
     const auto users = DecodeUsers(snapshot.users);
-    for (const auto& voter : manifest.replication_membership->voters)
-        if (!users.users.contains(voter.user)) BadReplay("users image removes a peer identity");
+    for (const auto& founder : manifest.replication_membership->founders)
+        if (!users.users.contains(founder.user)) BadReplay("users image removes a peer identity");
     if (crypto::Sha256Of(snapshot.users) != record.users || crypto::Sha256Of(snapshot.catalog) != record.catalog)
         BadReplay("snapshot metadata differs from its election record");
     const auto prior = ReadCatalogRevision(root);
@@ -403,6 +394,7 @@ void CheckSnapshot(const std::filesystem::path& root, const DataDirManifest& man
     if (after.in_progress ||
         (prior && prior != after && (prior->epoch != after.epoch || prior->revision >= after.revision)))
         BadReplay("snapshot catalog epoch or revision would regress or change lineage");
+    if (snapshot.commits) CheckDirectoryRecords(root, manifest, *snapshot.commits);
 }
 
 DirectoryLogCatalogGenesis SnapshotGenesis(const std::filesystem::path& root, const ReplicationDirectoryLog& log,
@@ -470,7 +462,7 @@ void InstallElectionBase(const std::filesystem::path& root, const DataDirManifes
     if (plan.pending || log.applied() != log.committed() || position.index <= log.committed() ||
             position.term < log.applied_position().term)
         BadReplay("election base requires a newer cut");
-    const auto record = DecodeElectionEntry(base.entry, manifest.replication_membership.value());
+    const auto record = DecodeMembersEntry(base.entry);
     const auto users = ReadUsersFileImage(root);
     const auto catalog = ReadOptionalRegularFile(root / kCatalogRevisionFileName, kCatalogRevisionFileSize,
         "catalog baseline");

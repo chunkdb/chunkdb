@@ -44,6 +44,7 @@
 #include "catalog_feed.hpp"
 #include "file_permissions.hpp"
 #include "maintenance_pool.hpp"
+#include "migrations_records.hpp"
 #include "process_lock.hpp"
 #include "replication_catalog_replay.hpp"
 #include "replication_cluster.hpp"
@@ -290,11 +291,11 @@ void WritersShareOneRound() {
     Session later(group.catalogs[0]);
     auto second = std::async(std::launch::async, [&] { return later.Run("SET BLOCK 1 0 IN t n = 77"); });
     assert(group[0].SyncLog() && !group[0].SyncLog());
-    const auto request = group[0].Request("b").value();
+    const auto request = group[0].Request(Id("b")).value();
     assert(request.entries.size() == kWriters);
-    const auto receipt = group[1].Receive("a", group[0].instance, request);
+    const auto receipt = group[1].Receive(Id("a"), group[0].instance, request);
     assert(receipt.accepted);
-    group[0].Observe("b", request, receipt);
+    group[0].Observe(Id("b"), request, receipt);
     assert(group.Writes(0U).Step());
     std::uint64_t before = 0U;
     for (auto& reply : replies) {
@@ -874,12 +875,12 @@ void AFailedMemberMakesNoCopy() {
     held.Wait();
     auto reply = std::async(std::launch::async, [&] { return s.Run("SET BLOCK 0 0 IN t n = 80"); });
     group.AwaitPending(0U, 1U);
-    auto request = group[0].Request("b").value();
+    auto request = group[0].Request(Id("b")).value();
     auto write = DecodeWriteEntry(request.entries.at(0).payload);
     write.tables[0].chunks[0].before_revision -= 1U;
     request.entries[0].payload = EncodeWriteEntry(write);
     request.commit = request.entries[0].position.index;
-    assert(group[1].Receive("a", group[0].instance, request).accepted);
+    assert(group[1].Receive(Id("a"), group[0].instance, request).accepted);
     assert(group.Writes(1U).Step() && group.Writes(1U).Failed());
     held.Release();
     assert(copying.get());
@@ -1146,29 +1147,29 @@ void AHeartbeatPassesALargeAppend() {
     Cluster group;
     group.Elect(0U, 1U);
     group.CatchUp(0U, 1U);
-    assert(!group[0].Pulse("b"));
+    assert(!group[0].Pulse(Id("b")));
     Session s(group.catalogs[0]);
     auto reply = std::async(std::launch::async, [&] { return s.Run("SET BLOCK 0 0 IN t n = 5"); });
     group.AwaitPending(0U, 1U);
-    const auto append = group[0].Request("b").value();
-    assert(append.entries.size() == 1U && !group[0].Pulse("b"));
+    const auto append = group[0].Request(Id("b")).value();
+    assert(append.entries.size() == 1U && !group[0].Pulse(Id("b")));
     // Longer than any election timeout.
     const auto start = group.now;
     while (group.now < start + 12 * kReplicationHeartbeat) {
         group.now += kReplicationHeartbeat;
-        const auto pulse = group[0].Pulse("b").value();
+        const auto pulse = group[0].Pulse(Id("b")).value();
         assert(pulse.entries.empty() && !pulse.snapshot);
-        const auto answer = group[1].Receive("a", group[0].instance, pulse);
+        const auto answer = group[1].Receive(Id("a"), group[0].instance, pulse);
         assert(answer.accepted);
-        group[0].ObservePulse("b", pulse, answer);
+        group[0].ObservePulse(Id("b"), pulse, answer);
         group[0].Tick();
         group[1].Tick();
     }
     // The majority heard the leader, and the append is still the current one.
     assert(group[0].Status().role == "leader" && group[1].Status().leader == "a");
-    const auto receipt = group[1].Receive("a", group[0].instance, append);
-    group[0].Observe("b", append, receipt);
-    assert(receipt.accepted && !group[0].Pulse("b"));
+    const auto receipt = group[1].Receive(Id("a"), group[0].instance, append);
+    group[0].Observe(Id("b"), append, receipt);
+    assert(receipt.accepted && !group[0].Pulse(Id("b")));
     group.Commit(0U, 1U);
     (void)Revision(reply.get());
 }
@@ -1356,8 +1357,8 @@ void TheNextLeaderKeepsASharedEntry() {
     group.AwaitPending(0U, 1U);
     assert(group[0].SyncLog());
     // B stores the entry, and its receipt is lost with the leader.
-    const auto request = group[0].Request("b").value();
-    assert(group[1].Receive("a", group[0].instance, request).accepted);
+    const auto request = group[0].Request(Id("b")).value();
+    assert(group[1].Receive(Id("a"), group[0].instance, request).accepted);
     Session reader(group.catalogs[1]);
     Expect(reader.Run("GET BLOCK 0 0 FROM t"), Row(1U));
     group.Elect(1U, 2U);
@@ -1575,12 +1576,12 @@ void AFollowerCannotApplyADivergedChunk() {
     Session s(group.catalogs[0]);
     auto reply = std::async(std::launch::async, [&] { return s.Run("SET BLOCK 0 0 IN t n = 80"); });
     group.AwaitPending(0U, 1U);
-    auto request = group[0].Request("b").value();
+    auto request = group[0].Request(Id("b")).value();
     auto write = DecodeWriteEntry(request.entries.at(0).payload);
     write.tables[0].chunks[0].before_revision -= 1U;
     request.entries[0].payload = EncodeWriteEntry(write);
     request.commit = request.entries[0].position.index;
-    assert(group[1].Receive("a", group[0].instance, request).accepted);
+    assert(group[1].Receive(Id("a"), group[0].instance, request).accepted);
     assert(group.Writes(1U).Step() && group.Writes(1U).Failed());
     assert(!group[1].Status().enabled);
     Session follower(group.catalogs[1]);
@@ -1637,7 +1638,7 @@ void MembershipChangesUnderWrites() {
     }
     (void)Revision(reply.get());
     assert(group[0].Result(change, false).empty());
-    assert(group[0].Status().configuration.voters == 3U && group[0].Status().configuration.incoming == 0U);
+    assert(Voters(*group[0].Status().members) == 3U && Incoming(*group[0].Status().members) == 0U);
 }
 
 // A member that waits for a long statement before it installs a directory
@@ -1651,9 +1652,9 @@ void HeartbeatsPassAWaitingInstall() {
     std::shared_lock statement(gate);
     auto install = std::async(std::launch::async, [&] { const std::unique_lock exclusive(gate); });
     while (gate.SharedAdmissionOpen()) std::this_thread::yield();
-    const auto beat = group[0].Request("c").value();
+    const auto beat = group[0].Request(Id("c")).value();
     assert(beat.entries.empty());
-    for (const auto& line : {ReplicationRpcStatement(group[0].instance, beat), std::string("PING")}) {
+    for (const auto& line : {ReplicationRpcStatement(group[0].instance, beat).line, std::string("PING")}) {
         auto reply = std::async(std::launch::async, [&] { return leader.engine.Execute(leader.session, line + "\r\n"); });
         const bool answered = reply.wait_for(30s) == std::future_status::ready;
         // Lets a waiting statement end before the test reports it.
@@ -1684,7 +1685,7 @@ void AMemberBehindTheLogTakesTheDirectory() {
     const auto offer = [&] {
         group.Writes(0U).MakeAppliedDurable();
         for (unsigned int i = 0U; i < 3U && !group[2].WantedDirectory(); ++i) (void)group.Deliver(0U, 2U);
-        assert(group[2].WantedDirectory()->leader == "a" && group[0].Status().peers.at(1U).needs_snapshot);
+        assert(group[2].WantedDirectory()->leader == Id("a") && group[0].Status().peers.at(1U).needs_snapshot);
     };
     offer();
     // The copy keeps its cut although the tables go on. The log keeps what
@@ -1820,9 +1821,9 @@ void ALearnerFollowsBeforeItVotes() {
     assert(group.Writes(0U).ServingTerm() == term);
     assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
     group.CatchUp(0U, 1U);
-    group[0].SetPeerInstance("b", {});
+    group[0].SetPeerInstance(Id("b"), {});
     assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
-    group[0].SetPeerInstance("b", group[1].instance, true);
+    group[0].SetPeerInstance(Id("b"), group[1].instance, true);
     assert(group[0].Propose(term, true, "b").refusal == "learner_behind");
     group.CatchUp(0U, 1U);
     (void)group.Deliver(0U, 1U);
@@ -1997,6 +1998,11 @@ void InstallCrashBoundaries(const std::string& executable) {
     const auto held = group[2].Status().committed.index;
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 40"));
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 4 0 IN other n = 41 ID $1", {"installed"}));
+    // No statement changes the ledger of a group yet, so the file stands in
+    // for one that C missed.
+    const std::vector<MigrationRecord> ledger{{"first", 7U, "admin", "ALTER TABLE t ADD COLUMN m u8"}};
+    AtomicWrite(group.Path(0U) / kMigrationsFileName,
+        EncodeMigrationRecords(ReadDataDirManifest(group.Path(0U)).value().data_dir_id, ledger), true, true);
     (void)group.Writes(0U).RequestCopy(group[0].Status().state.term, 1U);
     group.Writes(0U).MakeCopy();
     const auto copied = group.Writes(0U).CurrentCopy();
@@ -2046,11 +2052,13 @@ void InstallCrashBoundaries(const std::string& executable) {
         const auto member = std::make_shared<TableCatalog>(SingleConfig(root));
         const auto status = member->replication_group()->election->Status();
         assert(before ? status.committed.index == held : status.committed == cut);
-        assert(status.last == status.committed && status.configuration.voters == 7U);
+        assert(status.last == status.committed && Voters(*status.members) == 7U);
         Session session(member);
         Expect(session.Run("GET BLOCK 0 0 FROM t"), before ? Row(1U) : Row(40U));
         Expect(session.Run("GET BLOCK 4 0 FROM other"), before ? "_\r\n" : Row(41U));
         assert(session.Run("SHOW COMMIT $1", {"installed"}).starts_with('%') == !before);
+        // A migration that C forgot could be applied there a second time.
+        assert(ReadMigrationRecords(root) == (before ? std::vector<MigrationRecord>{} : ledger));
     }
 }
 

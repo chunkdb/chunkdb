@@ -38,7 +38,7 @@ struct DirectoryLogSnapshot {
     crypto::Sha256Digest preceding_prefix{};
     DirectoryLogCatalogGenesis genesis{};
     // Set for a cut through writes: the prefix digest at the position. The
-    // payload is then an election record that states the voter configuration
+    // payload is then an election record that states the members
     // there, not the entry itself, and there is no preceding prefix.
     std::optional<crypto::Sha256Digest> covered{};
 };
@@ -101,7 +101,7 @@ class ReplicationDirectoryLog {
     // The prefix digest at snapshot().entry.position.
     [[nodiscard]] crypto::Sha256Digest base_prefix() const;
     // Whether the base covers writes. Its entry is then an election record
-    // with the voter configuration there, not the entry of that position.
+    // with the members there, not the entry of that position.
     [[nodiscard]] bool base_covers_writes() const noexcept { return covers_writes_; }
 
     // The leader stages entries in memory and writes them in batches. One
@@ -123,7 +123,7 @@ class ReplicationDirectoryLog {
     // The tables are durable through this committed entry.
     void RecordApplied(DirectoryLogPosition position, const crypto::Sha256Digest& prefix);
     // Drops entries through a position at or below the applied record.
-    // `record` is an election record with the voter configuration there.
+    // `record` is an election record with the members there.
     void MoveBase(DirectoryLogPosition position, const crypto::Sha256Digest& prefix, std::vector<std::uint8_t> record);
 
   private:
@@ -140,7 +140,7 @@ class ReplicationDirectoryLog {
 
     std::filesystem::path path_;
     StoreId directory_{};
-    crypto::Sha256Digest membership_digest_{};
+    crypto::Sha256Digest member_digest_{};
     crypto::Sha256Digest inventory_digest_{};
     DirectoryLogSnapshot snapshot_{};
     std::vector<DirectoryLogEntry> entries_{};

@@ -2,11 +2,11 @@
 
 With `--archive-dir` or `--archive-command`, `data_dir/.chunkdb.archive/` holds the files waiting to be shipped, the chain file, the time floor and the last published catalog snapshot. See the [design](../design/WAL_ARCHIVE.md).
 Each pass hard-links every sealed segment of `.chunkdb.feed/`, its `.base` descriptor and its pinned `.chk` image if the descriptor requires one into `table.<epoch hex32>/`. It checks the required files and syncs the links before slot retention may remove the `.chunkdb.feed/` names.
-The writer stages `table.<schema version>.<SHA-256>.manifest` there when the manifest changes or a pending segment needs it for validation. It stages a changed users file and migrations ledger in `directory.<data-directory id hex32>/` as `users.<SHA-256>` and `migrations.<SHA-256>`, with each digest encoded as 64 lowercase hex digits.
+The writer stages `table.<schema version>.<SHA-256>.manifest` there when the manifest changes or a pending segment needs it for validation. It stages a changed users file and migrations ledger in `directory.<data-directory id hex32>/` as `users.<SHA-256>` and `migrations.<SHA-256>`, with each digest encoded as 64 lowercase hex digits. After it has sealed the tables, it stages the [request ID results](request-ids.md#wal-archive) that no published seal has as `requests.<SHA-256>` in the same directory.
 Archive files keep the same relative names and are written once: `--archive-dir` copies to `.<name>.copy`, syncs it, renames it without replacing and syncs the directory.
 An existing file counts as shipped after a byte-for-byte comparison and a sync of the file and its directory.
 
-After shipping a pass's files, the pass writes its seal record `directory.<id>/seal.<capture Unix ms, 20 digits>` to staging with file and directory sync, ships it, atomically replaces `chain`, and then removes the staged record and the staged files it lists.
+After shipping a pass's files except the ID file, the pass writes its seal record `directory.<id>/seal.<capture Unix ms, 20 digits>` to staging with file and directory sync, ships the ID file and then the record, atomically replaces `chain`, and then removes the staged record and the staged files it lists.
 A writer start with archiving first ships a staged record again, points `chain` at it and removes it; a writer start without archiving removes `.chunkdb.archive/` before tables open.
 Offline quarantine durably removes `.chunkdb.archive/` before removing live chunk files.
 A start also removes staged entries it does not recognize and names starting with `.` or containing `.tmp.`.
@@ -31,7 +31,7 @@ Section 1, `commits`, is required and appears exactly once with flag `0x1`:
 | `request_window_ms` `u64`, `request_max_bytes` `u64` | The limits for request ID results in force on the server. |
 | ID files | File count `u32`, then file entries as in 4. Each name is `requests.<SHA-256>` of the file in `directory.<id>/`. A list needs a nonzero `request_txn`. |
 
-Neither transaction falls within a chain. The writer does not take commits with a request ID while archiving is on, so it writes a zero `request_txn` and no ID files.
+Neither transaction falls within a chain. `request_txn` rises only in a record that lists an ID file, and it is the last transaction in that file. It can be above `last_txn`, because the pass reads the results after it captured the catalog.
 
 A table name and a known epoch each appear at most once; after a failed rename, a second fenced name for the same epoch carries no epoch, position or file list.
 A record is at most 1 GiB and names at most 1,048,576 tables and 16,777,216 files per table. Metadata names use their exact writer spelling and bind to the file bytes by SHA-256. A table inventory accepts canonical WAL segment names, base descriptor names, pinned image names (`C_<coordinates>.<first>.chk`) and content-named table manifests. For every segment, restore requires its pinned image if the descriptor specifies an image base. The image must match the descriptor's identity, length and SHA-256.
@@ -42,7 +42,7 @@ Flag `0x1` of the record gives a positive time bound B in a sealed entry its cer
 `chain` starts with `CKAC`, format `u16`, zero `u16`, data-directory id, and the last published record's nonzero capture time `u64`. Format 1 ends with CRC32 over the first 32 bytes. Format 2 is 44 bytes and inserts the nonzero published time floor `u64` before the CRC32. The checksum covers every preceding byte. The writer uses format 2 when publishing a seal with certified time bounds.
 `session` binds the chain ID (16 bytes) to the ASCII `destination.<SHA-256>` name of the canonical destination path or exact shell command with its mode, followed by the number of destination parent directory syncs as `u32`, the four bytes `CKA6`, and a CRC32 over the preceding bytes. A session with `CKA4` or without a tag belongs to an older seal format. The writer then removes `.chunkdb.archive/`, the session last, and starts a new chain, which needs a new backup.
 A pass publishes the first seal of a chain only if the destination directory holds no seal of another format, because restore reads every seal there. With `--archive-command` the writer cannot check this.
-`retention` is a local CKBP version 1 record. Its paths name seals, segments, descriptors and pinned images awaiting removal in the bound destination. It records no tables and stores zero lengths and checksums.
+`retention` is a local CKBP version 1 record. Its paths name seals, segments, descriptors, pinned images and ID files awaiting removal in the bound destination. It records no tables and stores zero lengths and checksums.
 `time-floor` is local to the chain. Its 16 bytes are `CKVR`, a nonzero Unix millisecond floor `u64`, and a CRC32 `u32` over the first 12 bytes. The writer syncs the floor before staging any seal that relies on it. A continuing time archive refuses startup if the file is missing or damaged, or if the floor is below the published chain floor or a staged seal's bound.
 Starting with archiving enables directory incompatibility bit `0x800` (`wal_archive`). `ENABLE FEATURE 'wal_archive_time'` sets directory bit `0x4000`. A subsequent start with archiving uses time certificates. Both bits remain set when the current chain ends.
 `last` is a local seal record with the file lists, the ID files, the deletion floors and the detached entries omitted. Time restore requires certified time bounds from the backup anchor on. Revision and time selection also check the subsequent seal records of that chain.
@@ -50,4 +50,5 @@ Starting with archiving enables directory incompatibility bit `0x800` (`wal_arch
 Retention takes k, the newest record in the current chain captured before the new seal's capture time minus `--archive-retention-ms`, and considers earlier records oldest first.
 If an older segment still needs protection for an unavailable table or an epoch present only in the newest catalog, the new record re-lists its segment, descriptor and pinned image when listed before the older record can be pruned.
 For a table sealed both at k and now, an older record containing a segment above k's seal point still holds the pruning boundary.
-Retention durably removes pruned records before removing segments, descriptors and pinned images listed by no kept record. Manifests, users and ledger files stay.
+Retention durably removes pruned records before removing segments, descriptors, pinned images and ID files listed by no kept record. Manifests, users and ledger files stay.
+No record re-lists an older ID file. A backup holds the results that were live at its own cut, and it can be restored only while the seal that it names is kept.

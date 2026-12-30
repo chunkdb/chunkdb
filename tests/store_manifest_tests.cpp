@@ -938,17 +938,27 @@ void TestStandaloneManifest() {
 
     auto member = manifest;
     member.features.incompat |= chunkdb::kFeatureQuorumFailover;
-    member.replication_membership = chunkdb::ReplicationMembership{
-        .group = chunkdb::NewStoreId(),
-        .genesis = TestOrigin().genesis,
-        .local_member = "a",
-        .voters = {{"a", "chunks://a.test:4242/", "peer_a"}, {"b", "chunks://b.test:4242/", "peer_b"}},
-    };
-    member.replication_log_required = true;
-    member.replication_term_vote = chunkdb::ReplicationTermVote{.term = 7U, .voted_for = "b", .participating = true, .synchronous = true};
-    member = chunkdb::ParseDataDirManifest(chunkdb::SerializeDataDirManifest(member));
-    assert(member.replication_membership && member.replication_term_vote);
+    chunkdb::ReplicationMembership membership;
+    membership.group = chunkdb::NewStoreId();
+    membership.genesis = TestOrigin().genesis;
+    membership.identity = chunkdb::NewStoreId();
+    membership.local_member = "a";
+    membership.endpoint = "chunks://a.test:4242/";
+    member.replication_membership = membership;
+    // Both or neither.
+    (void)ExpectRefused([&] { (void)chunkdb::SerializeDataDirManifest(member); });
+    chunkdb::ReplicationTermVote state;
+    state.term = 7U;
+    state.voted_for = chunkdb::NewStoreId();
+    state.participating = state.synchronous = true;
+    member.replication_term_vote = state;
+    const auto stored = chunkdb::SerializeDataDirManifest(member);
+    member = chunkdb::ParseDataDirManifest(stored);
+    assert(member.replication_membership == membership && member.replication_term_vote == state);
     assert(chunkdb::SerializeDataDirManifest(chunkdb::StandaloneManifest(member)) == standalone);
+    // A new vote changes no length, so it always fits.
+    member.replication_term_vote = chunkdb::ReplicationTermVote{8U, {}, true, true};
+    assert(chunkdb::SerializeDataDirManifest(member).size() == stored.size());
 }
 
 // A directory with an origin is an ordinary one. Manifest rewrites, a backup

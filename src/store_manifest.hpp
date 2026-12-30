@@ -180,18 +180,13 @@ inline constexpr std::uint16_t kDataDirManifestVersion = 2;
 inline constexpr std::size_t kDataDirManifestMinSize = 44;
 inline constexpr std::size_t kDataDirManifestMaxSize = 64U * 1024U;
 
-class DataDirManifestOptionsTooLarge : public std::invalid_argument {
-  public:
-    DataDirManifestOptionsTooLarge() : std::invalid_argument("data directory manifest options are too large") {}
-};
-
 struct DataDirManifest {
     FeatureFlags features{.incompat = kFeatureChunkModel};
     StoreId data_dir_id{};
     std::vector<std::uint8_t> options;
     std::optional<CommitOwnerScope> commit_owner{};
+    // Both or neither. A directory with them has a replication log.
     std::optional<ReplicationMembership> replication_membership{};
-    bool replication_log_required = false;
     std::optional<ReplicationTermVote> replication_term_vote{};
 };
 
@@ -224,8 +219,8 @@ inline constexpr std::uint16_t kDataDirOptionReplicationOrigin = 4;
 // Replaces an earlier origin.
 void SetDataDirReplicationOrigin(DataDirManifest* manifest, const ReplicationOrigin& origin);
 
-// `manifest` without its group: no quorum_failover, membership, log, term or
-// vote. The genesis digest covers this form.
+// `manifest` without its group: no quorum_failover, membership, term or vote.
+// The genesis digest covers this form.
 [[nodiscard]] DataDirManifest StandaloneManifest(DataDirManifest manifest);
 
 [[nodiscard]] std::filesystem::path DataDirManifestPath(const std::filesystem::path& data_dir);

@@ -113,8 +113,7 @@ crypto::Sha256Digest TakeDigest(std::span<const std::uint8_t> bytes, std::size_t
 
 ReplicationDirectoryLog::ReplicationDirectoryLog(std::filesystem::path path, const StoreId& directory,
     const ReplicationMembership& membership)
-    : path_(std::move(path)), directory_(directory),
-      membership_digest_(crypto::Sha256Of(EncodeReplicationMembership(membership))) {}
+    : path_(std::move(path)), directory_(directory), member_digest_(ReplicationMemberDigest(membership)) {}
 
 ReplicationDirectoryLog ReplicationDirectoryLog::Initialize(const std::filesystem::path& root, const StoreId& directory,
     const ReplicationMembership& membership, const crypto::Sha256Digest& inventory) {
@@ -134,7 +133,7 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
     if (!input) {
         if (std::filesystem::symlink_status(root / kReplicationAppliedName).type() != std::filesystem::file_type::not_found)
             InvalidLog("applied position requires a committed directory log");
-        if (manifest.replication_log_required) InvalidLog("required file is missing");
+        if (manifest.replication_membership) InvalidLog("required file is missing");
         return std::nullopt;
     }
     const auto& membership = manifest.replication_membership ? manifest.replication_membership : pending;
@@ -148,7 +147,7 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
     if (version == 4U) {
         if (!manifest.replication_term_vote || !manifest.replication_term_vote->synchronous || pending)
             InvalidLog("a segmented log requires synchronous writes");
-        log.can_append_ = HasDistinctReplicationEndpoints(*membership);
+        log.can_append_ = true;
         log.ReadSegmented(bytes);
         return log;
     }
@@ -158,7 +157,7 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
     if (end < header_bytes) InvalidLog("truncated snapshot header");
     if (ReadLe32(bytes, end) != Crc32(bytes.data(), end)) InvalidLog("checksum mismatch");
     if (!std::ranges::equal(log.directory_, std::span(bytes).subspan(8U, 16U)) ||
-        !std::ranges::equal(log.membership_digest_, std::span(bytes).subspan(24U, 32U)))
+        !std::ranges::equal(log.member_digest_, std::span(bytes).subspan(24U, 32U)))
         InvalidLog("file belongs to another directory or membership");
     std::ranges::copy(std::span(bytes).subspan(56U, 32U), log.inventory_digest_.begin());
     log.committed_ = ReadLe64(bytes, 88U);
@@ -169,9 +168,9 @@ std::optional<ReplicationDirectoryLog> ReplicationDirectoryLog::Read(const std::
         log.committed_ < base_index || log.committed_ - base_index > count ||
         (base_index == 0U) != (version == 2U))
         InvalidLog("invalid log boundaries");
-    if ((!manifest.replication_log_required || pending) && (count != 0U || base_index != 0U))
+    log.can_append_ = manifest.replication_membership && !pending;
+    if (!log.can_append_ && (count != 0U || base_index != 0U))
         InvalidLog("nonempty log before bootstrap publication completed");
-    log.can_append_ = manifest.replication_log_required && !pending && HasDistinctReplicationEndpoints(*membership);
 
     std::size_t offset = header_bytes;
     if (base_index != 0U) {
@@ -254,7 +253,7 @@ void ReplicationDirectoryLog::StageCut(const std::filesystem::path& stage, const
     RequireUsable();
     ReplicationDirectoryLog staged(stage / kReplicationDirectoryLogName, directory_, membership);
     const bool covers = received != nullptr && received->covered.has_value();
-    if (segmented() != covers || !confirmed_ || !can_append_ || staged.membership_digest_ != membership_digest_)
+    if (segmented() != covers || !confirmed_ || !can_append_ || staged.member_digest_ != member_digest_)
         InvalidLog("installation requires a confirmed local membership");
     staged.inventory_digest_ = inventory;
     if (segments_) {
@@ -267,7 +266,7 @@ void ReplicationDirectoryLog::StageCut(const std::filesystem::path& stage, const
         staged.base_prefix_ = *received->covered;
         staged.covers_writes_ = true;
         const auto number = segments_->next();
-        ReplicationLogSegments(stage, directory_, membership_digest_).Create(cut.index, {}, number);
+        ReplicationLogSegments(stage, directory_, member_digest_).Create(cut.index, {}, number);
         staged.PublishHeader(number);
         AtomicWrite(stage / kReplicationAppliedName, staged.EncodeApplied(cut, staged.base_prefix_), true, true);
         return;
@@ -374,7 +373,7 @@ std::vector<std::uint8_t> ReplicationDirectoryLog::EncodeApplied(DirectoryLogPos
     WriteLe16(bytes, 1U);
     WriteLe16(bytes, 0U);
     bytes.insert(bytes.end(), directory_.begin(), directory_.end());
-    bytes.insert(bytes.end(), membership_digest_.begin(), membership_digest_.end());
+    bytes.insert(bytes.end(), member_digest_.begin(), member_digest_.end());
     bytes.insert(bytes.end(), inventory_digest_.begin(), inventory_digest_.end());
     WriteLe64(bytes, position.term);
     WriteLe64(bytes, position.index);
@@ -419,7 +418,7 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
         InvalidLog("pending snapshot installation requires recovery before append");
     if (!can_append_ || std::filesystem::symlink_status(path_.parent_path() / kReplicationGenesisFileName).type() !=
             std::filesystem::file_type::not_found)
-        InvalidLog("append requires completed bootstrap and distinct peer endpoints");
+        InvalidLog("append requires completed bootstrap");
     const auto base = snapshot_.entry.position;
     if (previous.index < base.index || previous.index - base.index > entries_.size())
         return std::nullopt;
@@ -493,9 +492,8 @@ std::optional<DirectoryLogPosition> ReplicationDirectoryLog::Append(DirectoryLog
                 InvalidLog(compacted_limit);
             const auto root = path_.parent_path();
             const auto manifest = ReadDataDirManifest(root);
-            if (!manifest || manifest->data_dir_id != directory_ || !manifest->replication_log_required ||
-                    !manifest->replication_membership ||
-                    crypto::Sha256Of(EncodeReplicationMembership(*manifest->replication_membership)) != membership_digest_)
+            if (!manifest || manifest->data_dir_id != directory_ || !manifest->replication_membership ||
+                    ReplicationMemberDigest(*manifest->replication_membership) != member_digest_)
                 InvalidLog("compaction requires the current local membership");
             const auto genesis = VerifyManagedCatalogCompaction(root, *manifest, *this);
             Confirm();
@@ -526,7 +524,7 @@ void ReplicationDirectoryLog::Publish(const DirectoryLogSnapshot& snapshot, std:
     WriteLe16(bytes, compacted ? 3U : 2U);
     WriteLe16(bytes, 0U);
     bytes.insert(bytes.end(), directory_.begin(), directory_.end());
-    bytes.insert(bytes.end(), membership_digest_.begin(), membership_digest_.end());
+    bytes.insert(bytes.end(), member_digest_.begin(), member_digest_.end());
     bytes.insert(bytes.end(), inventory_digest_.begin(), inventory_digest_.end());
     WriteLe64(bytes, committed);
     WriteLe64(bytes, snapshot.entry.position.index);
@@ -579,7 +577,7 @@ void ReplicationDirectoryLog::ReadSegmented(const std::vector<std::uint8_t>& byt
     const auto end = bytes.size() - kCrcBytes;
     if (ReadLe32(bytes, end) != Crc32(bytes.data(), end)) InvalidLog("checksum mismatch");
     if (!std::ranges::equal(directory_, std::span(bytes).subspan(8U, 16U)) ||
-        !std::ranges::equal(membership_digest_, std::span(bytes).subspan(24U, 32U)))
+        !std::ranges::equal(member_digest_, std::span(bytes).subspan(24U, 32U)))
         InvalidLog("file belongs to another directory or membership");
     std::ranges::copy(std::span(bytes).subspan(56U, 32U), inventory_digest_.begin());
     snapshot_.entry.position = {ReadLe64(bytes, kHeaderBytes), ReadLe64(bytes, 96U)};
@@ -602,9 +600,9 @@ void ReplicationDirectoryLog::ReadSegmented(const std::vector<std::uint8_t>& byt
     covers_writes_ = covers == 1U;
     const auto payload = std::span(bytes).subspan(kSegmentedHeaderBytes, size);
     snapshot_.entry.payload.assign(payload.begin(), payload.end());
-    if (covers_writes_ && !IsElectionEntry(snapshot_.entry)) InvalidLog("the base has no voter configuration");
+    if (covers_writes_ && !IsElectionEntry(snapshot_.entry)) InvalidLog("the base does not name the members");
     if (base_prefix() != base_prefix_) InvalidLog("the base differs from its prefix digest");
-    segments_ = std::make_unique<ReplicationLogSegments>(path_.parent_path(), directory_, membership_digest_);
+    segments_ = std::make_unique<ReplicationLogSegments>(path_.parent_path(), directory_, member_digest_);
     auto contents = segments_->Load(first_segment, base.index);
     if (!contents.entries.empty() && contents.entries.front().position.term < base.term)
         InvalidLog("entry terms go backwards after the base");
@@ -621,7 +619,7 @@ void ReplicationDirectoryLog::PublishHeader(std::uint64_t first_segment) {
     WriteLe16(bytes, 4U);
     WriteLe16(bytes, 0U);
     bytes.insert(bytes.end(), directory_.begin(), directory_.end());
-    bytes.insert(bytes.end(), membership_digest_.begin(), membership_digest_.end());
+    bytes.insert(bytes.end(), member_digest_.begin(), member_digest_.end());
     bytes.insert(bytes.end(), inventory_digest_.begin(), inventory_digest_.end());
     WriteLe64(bytes, snapshot_.entry.position.index);
     WriteLe64(bytes, snapshot_.entry.position.index);
@@ -648,7 +646,7 @@ void ReplicationDirectoryLog::ConvertToSegments() {
     if (segments_) return;
     if (!confirmed_ || !can_append_ || applied_ != committed_)
         InvalidLog("conversion requires a confirmed, applied log");
-    auto segments = std::make_unique<ReplicationLogSegments>(path_.parent_path(), directory_, membership_digest_);
+    auto segments = std::make_unique<ReplicationLogSegments>(path_.parent_path(), directory_, member_digest_);
     // Until the header names them, the segments have no owner and version 3
     // stays in force.
     segments->Create(snapshot_.entry.position.index, entries_);

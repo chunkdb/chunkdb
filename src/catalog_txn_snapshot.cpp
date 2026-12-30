@@ -50,12 +50,13 @@ void Table::ResumeAdmission() noexcept {
         // A concurrent feed or directory failure remains authoritative.
         const auto next = feed_cleanup_failed_.load(std::memory_order_acquire) ||
             migration_health_->failed.load(std::memory_order_acquire) ? State::kFailed : State::kOpen;
+        application_paused_ = false;
         state_.store(next, std::memory_order_seq_cst);
     }
     cv_.notify_all();
 }
 
-Table::AdmissionPause Table::PauseAdmission(std::stop_token cancelled) {
+Table::AdmissionPause Table::PauseAdmission(std::stop_token cancelled, bool application) {
     auto self = shared_from_this();
     migration_health_->Check();
     const auto wait = [&](std::unique_lock<std::mutex>& lock, const auto& ready) {
@@ -85,6 +86,7 @@ Table::AdmissionPause Table::PauseAdmission(std::stop_token cancelled) {
         migration_health_->Check();
         if (feed_cleanup_failed_.load(std::memory_order_acquire)) throw FeedRecoveryRequiredError();
         store_->ThrowIfDurabilityPoisoned();
+        application_paused_ = application;
     }
     return pause;
 }

@@ -16,6 +16,8 @@ Use a `BACKUP TO` directory taken after the archive chain's first seal, the loca
 
 With `--seal-ms`, and with `--until-time` for the whole catalog, a table can end before the selected point, so that each transaction over several tables is in all of its restored tables or in none. The tool prints a line for each moved cut. See [Transactions over several tables](../../backup/point-in-time.md#transactions-over-several-tables).
 
+Restore keeps the results of [request IDs](../../protocol/request-ids.md) whose commits the restored tables hold and that were known at the restore point, and prints their number. With `--table` and `--until-revision` it keeps only the results of commits that changed no other table. If the backup is older than the `commit_groups` feature and the restore would have to keep a result, it stops and asks for a new backup.
+
 If the replay requires a newer schema than the catalog cut of `--until-time`, the archive must contain a seal with that exact schema at or before the certifying seal. Otherwise restore refuses the cut.
 
 Archive restore refuses `--as` and `--area`, and `--seal-ms` refuses `--table`. The exit status is 0 on success, 1 on failure, 2 for invalid arguments and 3 when publication may have happened.

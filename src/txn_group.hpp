@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -106,14 +107,15 @@ void AppendTxnVersions(std::string& reply, const CommitGroupDecision& decision);
 // The reply of a commit that names its transaction: {txn, versions}.
 [[nodiscard]] std::string TxnGroupReply(const CommitGroupDecision& decision);
 
-// The settled transaction files of a backup that keeps retained IDs.
+// The settled transaction files of a backup or a restore. Without retained IDs
+// `requests` is empty, and there is no such file.
 struct TxnGroupFiles {
     std::vector<std::uint8_t> slot{};
     std::vector<std::uint8_t> owner{};
     std::vector<std::uint8_t> requests{};
 };
 // `records` are retained-ID records of `scope` in transaction order, the last
-// of them `last_request`, which is at most `last_txn`.
+// of them `last_request`, which is at most `last_txn` and zero without any.
 [[nodiscard]] TxnGroupFiles BuildTxnGroupFiles(const CommitOwnerScope& scope, std::uint64_t last_txn,
     std::uint64_t last_request, const std::vector<std::vector<std::uint8_t>>& records);
 // A replication group settles its transactions in the log, so these files are
@@ -131,9 +133,10 @@ void SettleManagedTxnFiles(const std::filesystem::path& root, const CommitOwnerS
 [[nodiscard]] bool IsTxnGroupFile(std::string_view name) noexcept;
 // Checks the settled files of a backup or restored copy; false when it has none.
 [[nodiscard]] bool CheckTxnGroupFiles(const std::filesystem::path& root, const std::optional<CommitOwnerScope>& scope);
-// Gives the files of a private copy its new directory identity.
+// Gives the files of a private copy its new directory identity, and its results
+// the new epochs of the restored tables. `epochs` maps the old ones to them.
 void RebindTxnGroupFiles(const std::filesystem::path& root, const CommitOwnerScope& source,
-    const CommitOwnerScope& target);
+    const CommitOwnerScope& target, const std::map<CommitGroupId, CommitGroupId>& epochs);
 
 void BindTxnGroupMember(CommitGroupMember& member, const std::filesystem::path& table,
     const Geometry& geometry, FeatureFlags features, const ChunkIndexRecord* retained,

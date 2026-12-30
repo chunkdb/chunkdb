@@ -1436,14 +1436,16 @@ void TestGroupCommitWhileArchiving() {
     assert(!catalog->ArchiveStatus()->error);
     ExpectReply(run("GET BLOCK 0 0 FROM b"), Value(2));
 
-    // The archive has no results of request IDs yet.
+    // The archive holds the results of request IDs too.
     const Parameters id{"first"};
     ExpectReply(engine.Execute(session, "BEGIN ID $1\r\n", id), "+OK\r\n");
     ExpectReply(run("SET BLOCK 0 0 IN a n = 3"), "_\r\n");
     ExpectReply(run("SET BLOCK 0 0 IN b n = 4"), "_\r\n");
-    ExpectError(run("COMMIT"), "INVALID_ARGUMENT reason=archive_enabled");
-    ExpectReply(run("GET BLOCK 0 0 FROM a"), Value(1));
-    ExpectReply(run("GET BLOCK 0 0 FROM b"), Value(2));
+    assert(run("COMMIT").starts_with("%2\r\n$3\r\ntxn\r\n:2\r\n"));
+    ExpectReply(run("GET BLOCK 0 0 FROM a"), Value(3));
+    ExpectReply(run("GET BLOCK 0 0 FROM b"), Value(4));
+    catalog->RunArchivePass();
+    assert(!catalog->ArchiveStatus()->error && catalog->ArchiveStatus()->last_txn == 2U);
 }
 
 void TestCrossTableBlockDependencies() {

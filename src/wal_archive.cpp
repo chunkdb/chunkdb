@@ -725,9 +725,8 @@ WalArchiveRecord ReadWalArchiveRecord(const std::filesystem::path& path) {
     return ParseWalArchiveRecord(ReadArchiveBytes(*input, path, kMaxSealBytes));
 }
 
-std::unique_ptr<SharedFileInput> OpenWalArchiveInventoryFile(const std::filesystem::path& directory,
-    const WalArchiveFile& expected) {
-    RequireInventoryName(expected.name);
+namespace {
+std::unique_ptr<SharedFileInput> OpenListedFile(const std::filesystem::path& directory, const WalArchiveFile& expected) {
     const auto path = directory / expected.name;
     auto input = OpenBackupSourceFile(path);
     auto remaining = ArchiveInputSize(*input, path);
@@ -760,6 +759,24 @@ std::unique_ptr<SharedFileInput> OpenWalArchiveInventoryFile(const std::filesyst
     input->seekg(0, std::ios::beg);
     if (!*input) throw std::runtime_error("cannot rewind WAL archive file: " + path.string());
     return input;
+}
+}  // namespace
+
+std::unique_ptr<SharedFileInput> OpenWalArchiveInventoryFile(const std::filesystem::path& directory,
+    const WalArchiveFile& expected) {
+    RequireInventoryName(expected.name);
+    return OpenListedFile(directory, expected);
+}
+
+std::uint64_t ReadWalArchiveRequests(const std::filesystem::path& directory, const WalArchiveFile& expected,
+    const StoreId& data_dir, const TxnRequestVisitor& visit) {
+    RequireMetadataName(expected.name, kRequestsPrefix, "");
+    const auto input = OpenListedFile(directory, expected);
+    const auto extent = ReadTxnRequests(*input, data_dir, visit);
+    // Unlike the live inventory, a published file has no interrupted append.
+    if (extent.bytes != extent.file_bytes || extent.last_txn == 0U)
+        throw std::runtime_error("WAL archive ID file is damaged: " + (directory / expected.name).string());
+    return extent.last_txn;
 }
 
 std::vector<std::uint8_t> ReadWalArchiveMetadata(const std::filesystem::path& directory,
@@ -1022,7 +1039,10 @@ void WalArchiver::Start() {
             throw std::runtime_error("WAL archive catalog snapshot does not belong to this chain");
         for (const auto& table : record.tables)
             if (!table.manifest.empty()) last_captured_.try_emplace(table.epoch, table);
+        request_txn_ = record.commits.request_txn;
     }
+    // The server does not serve yet, so no result can leave its file before.
+    catalog_.Requests().SetArchiveFloor(request_txn_);
     SyncDirectoryPath(staging_);
     worker_ = std::jthread([this](std::stop_token stop) { Run(std::move(stop)); });
 }
@@ -1133,6 +1153,8 @@ void WalArchiver::Pass(std::stop_token cancel) {
     }
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_STAGE_ONCE");
     if (pending_failure) std::rethrow_exception(pending_failure);
+    StageRequests(capture.commits);
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_REQUESTS_STAGE_ONCE");
     catalog_.migration_health_->Check();
     const auto captured = std::max({capture.captured_ms, predecessor_ms_ + 1U, last_attempt_ms_ + 1U});
     last_attempt_ms_ = captured;
@@ -1167,6 +1189,7 @@ void WalArchiver::Pass(std::stop_token cancel) {
     {
         std::lock_guard lock(status_mutex_);
         status_.last_seal_ms = captured;
+        status_.last_txn = record.commits.last_txn;
         status_.tables.clear();
         for (const auto& table : record.tables)
             if (table.state == WalArchiveTableState::kSealed)
@@ -1198,9 +1221,10 @@ void WalArchiver::FinishStagedRecords() {
             if (std::filesystem::exists(local)) (void)Ship(local, relative, filename, expected);
             else if (!destination_.empty()) (void)OpenBackupSourceFile(destination_ / relative / filename);
             // Only cleanup of an already published seal can retire a staged
-            // segment when the command destination cannot be read back.
-            else if (expected && filename.ends_with(".wal") && record.captured_ms != predecessor_ms_)
-                throw std::runtime_error("missing staged WAL segment: " + local.string());
+            // segment or ID file when the command destination cannot be read back.
+            else if (expected && (filename.ends_with(".wal") || IsMetadataName(filename, kRequestsPrefix, "")) &&
+                record.captured_ms != predecessor_ms_)
+                throw std::runtime_error("missing staged WAL archive file: " + local.string());
         };
         if (!record.users.empty()) {
             dependency(directory_name, record.users);
@@ -1211,6 +1235,10 @@ void WalArchiver::FinishStagedRecords() {
             dependency(directory_name, record.ledger);
             if (!destination_.empty())
                 (void)ReadWalArchiveMetadata(destination_ / directory_name, record.ledger, "migrations", "", kMaxMigrationRecordsBytes);
+        }
+        for (const auto& file : record.commits.request_files) {
+            dependency(directory_name, file.name, &file);
+            if (!destination_.empty()) (void)ReadWalArchiveRequests(destination_ / directory_name, file, directory_id_);
         }
         for (const auto& table : record.tables) {
             if (table.manifest.empty() && table.files.empty()) continue;
@@ -1420,6 +1448,30 @@ void WalArchiver::StageTable(CatalogCapture::TableCapture& capture) {
     }
 }
 
+void WalArchiver::StageRequests(WalArchiveCommits& commits) {
+    commits.request_txn = request_txn_;
+    const auto suffix = catalog_.Requests().ArchiveSuffix();
+    if (!suffix) return;
+    WalArchiveFile file;
+    crypto::Sha256 digest;
+    suffix->Write([&](std::span<const std::uint8_t> bytes) {
+        file.size += bytes.size();
+        file.crc32 = Crc32Extend(file.crc32, bytes.data(), bytes.size());
+        digest.Update(bytes);
+    });
+    file.digest = digest.Finish();
+    file.name = ContentName(kRequestsPrefix, file.digest);
+    const auto directory = staging_ / WalArchiveDirectoryDirName(directory_id_);
+    if (!EnsureDirectoryPathExists(directory, true)) SyncParentDirectory(directory);
+    AtomicWriteStream(directory / file.name, [&](const AtomicFileSink& sink) { suffix->Write(sink); }, true, true);
+    // The bytes are a raw copy. Damage has to stop the pass here, while the
+    // results are still in the data directory.
+    if (ReadWalArchiveRequests(directory, file, directory_id_) != suffix->last_txn)
+        throw std::runtime_error("staged request ID results end at another transaction: " + (directory / file.name).string());
+    commits.request_txn = suffix->last_txn;
+    commits.request_files.push_back(std::move(file));
+}
+
 namespace {
 StoreManifest StagedWalManifest(const std::filesystem::path& directory, const StoreId& epoch,
     const std::vector<std::filesystem::path>& files, const std::string& sealed_name) {
@@ -1538,6 +1590,12 @@ void WalArchiver::ShipStaged(std::map<StoreId, WalArchiveTableEntry>& entries, c
         const auto file_name = file.filename().string();
         if (ParseWalArchiveRecordName(file_name) || file_name.front() == '.' || file_name.find(".tmp.") != std::string::npos)
             continue;
+        const auto& requests = capture.commits.request_files;
+        const auto listed = std::find_if(requests.begin(), requests.end(),
+            [&](const WalArchiveFile& entry) { return entry.name == file_name; });
+        // PublishRecord ships it. The name depends on its results, so a pass that
+        // failed before its record would leave a file that no seal ever lists.
+        if (listed != requests.end()) continue;
         if (file_name == capture.users || file_name == capture.ledger) (void)Ship(file, root_name, file_name);
         else std::filesystem::remove(file);  // superseded before it shipped
     }
@@ -1617,6 +1675,10 @@ void WalArchiver::PublishRecord(const WalArchiveRecord& record) {
     AtomicWrite(local, SerializeWalArchiveRecord(record), true, true);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_RECORD_STAGE_ONCE");
     try {
+        // Only now, when each retry ships the same ID files again.
+        for (const auto& file : record.commits.request_files)
+            (void)Ship(local.parent_path() / file.name, directory_name, file.name, &file);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_ARCHIVE_AFTER_REQUESTS_SHIP_ONCE");
         (void)Ship(local, directory_name, name);
     } catch (const ArchiveConflictError&) {
         std::filesystem::remove(local);
@@ -1653,6 +1715,8 @@ void WalArchiver::RememberRecord(const WalArchiveRecord& record) {
     }
     shipped_users_ = snapshot.users;
     shipped_ledger_ = snapshot.ledger;
+    request_txn_ = snapshot.commits.request_txn;
+    catalog_.Requests().SetArchiveFloor(request_txn_);
 }
 
 void WalArchiver::RemoveShipped(const WalArchiveRecord& record) {
@@ -1673,6 +1737,7 @@ void WalArchiver::RemoveShipped(const WalArchiveRecord& record) {
     const auto root = staging_ / WalArchiveDirectoryDirName(directory_id_);
     if (!record.users.empty()) std::filesystem::remove(root / record.users);
     if (!record.ledger.empty()) std::filesystem::remove(root / record.ledger);
+    for (const auto& file : record.commits.request_files) std::filesystem::remove(root / file.name);
     // Keep the retry record until both the dependency unlinks and removal
     // of any empty epoch directories are durable, including on retry.
     SyncDirectoryPath(root);
@@ -1682,13 +1747,16 @@ void WalArchiver::RemoveShipped(const WalArchiveRecord& record) {
 }
 
 std::uint64_t WalArchiver::StagedBytes() const {
-    std::uint64_t bytes = 0U;
+    // The results of request IDs wait in chunkdb.requests until a seal has
+    // them. A staged ID file is a second copy.
+    std::uint64_t bytes = catalog_.Requests().UnarchivedBytes();
     std::error_code ec;
     for (std::filesystem::recursive_directory_iterator it(staging_, ec), end; !ec && it != end; it.increment(ec)) {
         // The chain and last catalog snapshot live at the root and never ship.
         if (it.depth() == 0) continue;
         const auto name = it->path().filename().string();
-        if (name.starts_with('.') || name.find(".tmp.") != std::string::npos) continue;
+        if (name.starts_with('.') || name.find(".tmp.") != std::string::npos ||
+            IsMetadataName(name, kRequestsPrefix, "")) continue;
         std::error_code entry_ec;
         if (!it->is_regular_file(entry_ec) || entry_ec) continue;
         const auto size = it->file_size(entry_ec);
@@ -1756,6 +1824,9 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
         }
         if (!removable) break;
         plan.records.push_back(records[first_kept].second);
+        // A usable backup has the live results at its own cut, and its anchor is
+        // a kept seal. So no kept seal has to list an older ID file again.
+        for (const auto& file : old.commits.request_files) plan.files.insert(records_dir / file.name);
         for (const auto& table : old.tables) {
             const bool preserve = must_carry(table.epoch);
             const auto directory = archive / WalArchiveTableDirName(table.epoch);
@@ -1773,6 +1844,7 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
     }
 
     const auto keep_files = [&](const WalArchiveRecord& seal) {
+        for (const auto& file : seal.commits.request_files) plan.files.erase(records_dir / file.name);
         for (const auto& table : seal.tables) {
             const auto directory = archive / WalArchiveTableDirName(table.epoch);
             for (const auto& file : table.files) {
@@ -1794,7 +1866,9 @@ WalArchiver::RetentionPlan WalArchiver::PlanRetention(WalArchiveRecord& record) 
         // Other chains keep their own references, but cannot replace a
         // reference this chain needs to carry into its next seal.
         if (plan.files.empty()) break;
-        for (const auto& table : ReadWalArchiveRecord(other).tables)
+        const auto seal = ReadWalArchiveRecord(other);
+        for (const auto& file : seal.commits.request_files) plan.files.erase(records_dir / file.name);
+        for (const auto& table : seal.tables)
             for (const auto& file : table.files)
                 plan.files.erase(archive / WalArchiveTableDirName(table.epoch) / file.name);
     }
@@ -1844,6 +1918,8 @@ void WalArchiver::ResumeRetention() {
         const auto name = relative.filename().string();
         if (parent == WalArchiveDirectoryDirName(directory_id_) && ParseWalArchiveRecordName(name))
             records.push_back(destination_ / relative);
+        else if (parent == WalArchiveDirectoryDirName(directory_id_) && IsMetadataName(name, kRequestsPrefix, ""))
+            files[destination_ / relative.parent_path()].push_back(relative.filename());
         else if (ParseWalArchiveTableDirName(parent) && !name.ends_with(".manifest")) {
             // The planner expires every table inventory artifact except manifests.
             RequireInventoryName(name);

@@ -134,8 +134,8 @@ std::vector<std::uint64_t> SegmentNumbers(const std::filesystem::path& directory
 }  // namespace
 
 ReplicationLogSegments::ReplicationLogSegments(std::filesystem::path root, const StoreId& directory,
-    const crypto::Sha256Digest& membership)
-    : directory_path_(std::move(root) / kReplicationSegmentsName), directory_(directory), membership_(membership),
+    const crypto::Sha256Digest& member)
+    : directory_path_(std::move(root) / kReplicationSegmentsName), directory_(directory), member_(member),
       output_(std::make_unique<WalAppendStream>()) {}
 
 ReplicationLogSegments::~ReplicationLogSegments() = default;
@@ -152,7 +152,7 @@ std::vector<std::uint8_t> ReplicationLogSegments::Header(std::uint64_t number, s
     WriteLe16(bytes, 1U);
     WriteLe16(bytes, 0U);
     bytes.insert(bytes.end(), directory_.begin(), directory_.end());
-    bytes.insert(bytes.end(), membership_.begin(), membership_.end());
+    bytes.insert(bytes.end(), member_.begin(), member_.end());
     WriteLe64(bytes, number);
     WriteLe64(bytes, previous);
     WriteLe32(bytes, Crc32(bytes));
@@ -204,7 +204,7 @@ ReplicationLogSegments::Contents ReplicationLogSegments::Load(std::uint64_t firs
         const auto previous = ReadLe64(*bytes, kSegmentHeaderBytes - 12U);
         const auto header = Header(number, previous);
         if (!std::ranges::equal(header, std::span(*bytes).first(kSegmentHeaderBytes)))
-            Damaged(path, "invalid header, or a file of another directory or membership");
+            Damaged(path, "invalid header, or a file of another directory or member");
         if (file == 0U) {
             if (previous > base) Damaged(path, "entries after the base are missing");
             end = previous;

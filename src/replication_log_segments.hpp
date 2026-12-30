@@ -24,7 +24,7 @@ inline constexpr std::uint64_t kReplicationSegmentBytes = 16U * 1024U * 1024U;
 // batch. A batch that starts below the current end replaces the suffix.
 class ReplicationLogSegments {
   public:
-    ReplicationLogSegments(std::filesystem::path root, const StoreId& directory, const crypto::Sha256Digest& membership);
+    ReplicationLogSegments(std::filesystem::path root, const StoreId& directory, const crypto::Sha256Digest& member);
     ~ReplicationLogSegments();
     ReplicationLogSegments(const ReplicationLogSegments&) = delete;
     ReplicationLogSegments& operator=(const ReplicationLogSegments&) = delete;
@@ -80,7 +80,7 @@ class ReplicationLogSegments {
 
     const std::filesystem::path directory_path_;
     const StoreId directory_;
-    const crypto::Sha256Digest membership_;
+    const crypto::Sha256Digest member_;
     std::vector<File> files_{};
     std::unique_ptr<WalAppendStream> output_;
     std::uint64_t output_bytes_ = 0U;

@@ -50,6 +50,7 @@ std::optional<std::uint64_t> TableCatalog::CompactTableTombstones(const std::sha
     auto metadata = LockFeatureMetadataShared();
     std::unique_lock ddl(table->ddl_mutex_);
     if (!replicated && !decide) table->RequireLocalDdl("COMPACT TOMBSTONES");
+    StopIndexBuild(*table);
     const auto options = table->Info().options;
     auto fence = PrepareFence(table, table->name_, kFenceTombstoneReopen);
     auto store = table->BeginExclusive();

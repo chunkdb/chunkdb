@@ -181,10 +181,10 @@ bool ThrowsAs(F&& f) {
 // Opens a transaction and runs its writes, which all answer null. A pass of the
 // archiver can keep the tables from a common snapshot. The transaction then
 // starts again, as a client does.
-template <class Run>
-void BeginWithWrites(Run&& run, const std::vector<std::string>& writes) {
+template <class Begin, class Run>
+void BeginWithWrites(Begin&& begin, Run&& run, const std::vector<std::string>& writes) {
     for (int attempt = 0;; ++attempt) {
-        const auto begun = run(std::string("BEGIN"));
+        const auto begun = begin();
         test::RequireReply(begun == "+OK\r\n", begun, "+OK\r\n");
         bool busy = false;
         for (const auto& write : writes) {

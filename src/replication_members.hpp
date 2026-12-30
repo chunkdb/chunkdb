@@ -79,6 +79,9 @@ struct GroupMembers {
     friend bool operator==(const GroupMembers&, const GroupMembers&) = default;
 };
 
+// Throws std::invalid_argument unless the members can form a group.
+void CheckGroupMembers(const GroupMembers& group);
+
 struct MembersEntry {
     enum class Kind : std::uint16_t { kTermStart = 1U, kJoint = 2U, kFinal = 3U, kLearners = 4U };
     Kind kind = Kind::kTermStart;
