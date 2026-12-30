@@ -20,7 +20,7 @@ SHOW COMMIT $1
 ## Returns
 
 - BEGIN and ROLLBACK: `OK`.
-- Writes before COMMIT return null unless they use RETURNING. Area writes and SET CHUNKS return their [map](../../protocol/area-writes.md) with null `versions`. The CLI prints the null as `(applies at COMMIT)`.
+- Writes before COMMIT return null unless they use RETURNING. Area writes, COPY, MOVE and SET CHUNKS return their [map](../../protocol/area-writes.md) with null `versions`. The CLI prints the null as `(applies at COMMIT)`.
 - COMMIT with writes in one table returns one revision shared by every changed chunk.
 - COMMIT with writes in several tables, or with writes after BEGIN ID, returns a [map](../../protocol/transactions.md) with a directory transaction ID (`txn`) and the revision of each written table (`versions`), null for an unchanged table.
 - COMMIT that publishes no change returns null, printed as `(nothing written)` in the CLI shell. So does COMMIT of a READ ONLY transaction.
@@ -28,8 +28,8 @@ SHOW COMMIT $1
 
 ## Notes
 
-A transaction runs GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, [SET and DELETE over an area](../chunks/area-writes.md), DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION. Reads need READ on the table and writes need WRITE.
-A READ ONLY transaction refuses every SET and DELETE and also runs SCAN CHUNKS without SINCE. Its pages list the chunks populated at the snapshot and report the snapshot's revision as `position`.
+A transaction runs GET BLOCK, GET CHUNK, GET AREA, GET BLOCKS, AGGREGATE, SET BLOCK, DELETE BLOCK, SET CHUNK, SET CHUNKS, [SET and DELETE over an area](../chunks/area-writes.md), [COPY and MOVE](../chunks/copy-area.md), DESCRIBE, PING, SHOW CONNECTIONS, CANCEL and KILL CONNECTION. Reads need READ on the table and writes need WRITE.
+A READ ONLY transaction refuses every SET, DELETE, COPY and MOVE and also runs SCAN CHUNKS without SINCE. Its pages list the chunks populated at the snapshot and report the snapshot's revision as `position`.
 
 The first statement after BEGIN captures a snapshot of the tables the session can read. PING and DESCRIBE count, SHOW CONNECTIONS, CANCEL and KILL CONNECTION do not. Each table has its own revision in the snapshot, and DESCRIBE reports it.
 A table that was unavailable at that moment returns its error when a statement uses it.
@@ -38,7 +38,7 @@ DROP TABLE, SWAP TABLES and ALTER TABLE … RENAME TO wait for a running COMMIT 
 A COMMIT with writes checks what the transaction depends on:
 
 - GET BLOCK, SET BLOCK and DELETE BLOCK depend on the block's presence and exact stored values, including floating-point bit patterns. Edits of different blocks in one chunk can both commit, and a block restored to its original state passes.
-- GET CHUNK, SET CHUNK, SET CHUNKS, GET AREA, GET BLOCKS, AGGREGATE, area writes and expressions that read chunk columns depend on the revision of every chunk they cover.
+- GET CHUNK, SET CHUNK, SET CHUNKS, GET AREA, GET BLOCKS, AGGREGATE, area writes, COPY, MOVE and expressions that read chunk columns depend on the revision of every chunk they cover.
 - A failed IF condition still depends on what it read.
 
 An IF condition, a value computed from the block, RETURNING and [GET BLOCKS by value](../blocks/block-value-lookups.md) see the transaction's pending changes. CONDITION_FAILED leaves the transaction open. [Expressions](../expressions/expressions.md#in-writes)

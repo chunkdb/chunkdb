@@ -214,6 +214,27 @@ struct WriteArea {
     std::shared_ptr<const Returning> returning;
     Parameter tag{};
 };
+// COPY or MOVE of a selection (docs/reference/chunks/copy-area.md).
+struct CopyArea {
+    // MOVE: the selected blocks leave their place, and both tables are one.
+    bool move = false;
+    bool around = false;
+    bool blocks = false;
+    std::uint8_t dims = 2;
+    std::int64_t x0 = 0, y0 = 0, z0 = 0;
+    std::int64_t x1 = 0, y1 = 0, z1 = 0;
+    std::int64_t radius = 0;
+    std::string source;
+    std::string target;
+    // The block that takes the lowest corner of the selection's box.
+    ChunkCoord at{};
+    // CLEAR ABSENT: absent blocks of the selection delete blocks of the target.
+    bool clear_absent = false;
+    // WHERE (expr.hpp): only the present source blocks for which it is TRUE.
+    std::shared_ptr<const expr::Expression> where;
+    std::shared_ptr<const Returning> returning;
+    Parameter tag{};
+};
 // A chunk range or ball, or with `blocks` a range of block coordinates
 // (BLOCKS); dims selects whether z0 and z1 participate.
 struct GetArea {
@@ -634,6 +655,7 @@ using Statement = std::variant<
     SetChunk,
     SetChunks,
     WriteArea,
+    CopyArea,
     GetArea,
     Aggregate,
     CreateTable,

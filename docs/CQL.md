@@ -9,6 +9,7 @@ Within a [MIGRATE unit](reference/migrations/migrate.md), separate its steps wit
 - <a name="names-values-and-options"></a>[Names, values, and options](cql/names-values-and-options.md)
 - [Versions and positions](cql/versions-and-positions.md) · [AFTER before a statement](protocol/read-positions.md#require-a-position)
 - [Area writes and SET CHUNKS](reference/chunks/area-writes.md)
+- [Copy and move areas](reference/chunks/copy-area.md)
 - [Slot member statements](cql/slot-members.md)
 - <a name="conditions"></a>[Conditions](cql/conditions.md)
 - [APPLY](reference/feed/apply.md) · [APPLY GROUP](reference/feed/apply.md#apply-group) · [APPLY CATALOG and SHOW APPLIED CATALOG](reference/feed/apply.md#apply-catalog)

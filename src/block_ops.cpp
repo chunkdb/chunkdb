@@ -959,7 +959,8 @@ void ChunkStore::SetBlockInStateAtIndex(ChunkState& state, std::size_t block_ind
     const std::vector<Assignment>& values, const std::optional<ChunkCoord>& coord,
     std::vector<VarChange>* deferred) const {
     auto& write = PrepareSetBlockWrite(values, block_index);
-    if (!BlockPresent(state.presence_bitmap, block_index)) {
+    const bool created = !BlockPresent(state.presence_bitmap, block_index);
+    if (created) {
         AddNewBlockColumns(write, block_index);
     }
     if (coord.has_value()) {
@@ -998,6 +999,12 @@ void ChunkStore::SetBlockInStateAtIndex(ChunkState& state, std::size_t block_ind
         restore();
     }
     ApplyBlockWriteToState(state, block_index, write, true, deferred);
+    // The commit can compare the block with one that it deleted before.
+    const auto& layout = geometry_.layout();
+    for (std::size_t place = 0U; place < layout.commit_time_columns().size(); ++place) {
+        const bool given = write.given[layout.fixed_columns()[layout.commit_time_columns()[place]].column] != 0U;
+        if (created || given) SetTimeUnset(layout, &state, place, block_index, !given);
+    }
 }
 
 void ChunkStore::SetTxnBlockInState(ChunkState& state, const ChunkCoord& coord, std::size_t block_index,

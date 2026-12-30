@@ -1606,6 +1606,7 @@ std::string CommandEngine::HelloReply(SessionState& session, std::string_view se
     // unnumbered names follow the frozen prefix in alphabetical order.
     // Before shipping them, freeze their positions in that emitted order.
     static constexpr auto kFeatures = in_wire_order(std::to_array<Feature>({
+        {"area_copy"},
         {"area_paging", 10},
         {"area_scale", 11},
         {"area_writes"},

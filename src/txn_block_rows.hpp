@@ -24,7 +24,8 @@ void ValidateTxnBlockRow(const ChunkLayout& layout, const TxnBlockRow& row);
 [[nodiscard]] std::size_t TxnBlockVariableBytes(const ChunkLayout& layout, const TxnBlockRow& row) noexcept;
 void RequireTxnBlockPendingFits(const ChunkLayout& layout, const TxnBlockRow& row);
 void OverlayTxnBlockRow(const ChunkLayout& layout, ChunkState& state, std::size_t index, const TxnBlockRow& row);
-// Compares the current stored row without materializing another row.
+// Compares the current stored row without materializing another row. An unset
+// time matches every stored one.
 [[nodiscard]] bool MatchesTxnBlockRow(const ChunkLayout& layout,
     std::span<const std::uint8_t> payload, std::span<const std::uint8_t> presence,
     const ChunkVars& vars, std::size_t block_index, const TxnBlockRow& expected);

@@ -64,6 +64,7 @@ endif()
 
 add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/aggregate.cpp
+    src/area_copy.cpp
     src/atomic_write.cpp
     src/barrier.cpp
     src/backup_create.cpp
@@ -534,6 +535,7 @@ if(CHUNKDB_BUILD_TESTS)
 
     foreach(format IN ITEMS
         archive_base_format
+        area_copy
         area_cursor
         atomic_stream
         block_coordinates
@@ -590,6 +592,8 @@ if(CHUNKDB_BUILD_TESTS)
         add_test(NAME ${format} COMMAND chunkdb_${format}_test)
         set_tests_properties(${format} PROPERTIES TIMEOUT 60 LABELS "smoke")
     endforeach()
+    # Many commits, each with its syncs.
+    set_tests_properties(area_copy PROPERTIES TIMEOUT 180)
     # Several archives and restores beside the format checks.
     set_tests_properties(txn_requests PROPERTIES TIMEOUT 180)
 
@@ -1667,6 +1671,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_alter_column_test
         chunkdb_archive_base_format_test
         chunkdb_archive_txn_cuts_test
+        chunkdb_area_copy_test
         chunkdb_area_cursor_test
         chunkdb_area_paging_test
         chunkdb_area_scale_test
@@ -1954,6 +1959,7 @@ if(CHUNKDB_BUILD_TESTS)
         rollback_preflight
         table_tombstones
         cql_chunk_model
+        area_copy
         feed_chunk_model
         feed_chunk_protocol
         chunk_model_persistence_3d

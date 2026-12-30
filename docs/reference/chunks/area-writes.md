@@ -54,4 +54,6 @@ HELLO reports the effective limits. Area selectors must fit `limits.max_area_chu
 
 The complete reply must fit `limits.max_area_response_bytes`, and RETURNING can emit at most `limits.max_returning_rows` rows, which is 65536. Writes have no LIMIT or AFTER.
 
+To place existing blocks somewhere else, use [COPY and MOVE](copy-area.md).
+
 [Chunk and area reference index](../CHUNKS.md)

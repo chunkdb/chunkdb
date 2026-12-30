@@ -10,6 +10,9 @@ namespace chunkdb {
 struct TxnBlockCell {
     std::uint32_t column_id = 0U;
     bool null = false;
+    // The default of a DEFAULT COMMIT_TIME column in a new block: no write gave
+    // a value, so COMMIT stamps the column.
+    bool unset = false;
     std::pmr::vector<std::uint8_t> bytes;
 
     explicit TxnBlockCell(std::pmr::memory_resource* resource);
