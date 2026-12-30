@@ -106,6 +106,15 @@ void SetBlockPresent(
     }
 }
 
+void SetTimeUnset(const ChunkLayout& layout, ChunkState* state, std::size_t place, std::size_t block_index, bool unset) {
+    auto& times = state->unset_times;
+    if (times.empty()) {
+        if (!unset) return;
+        times.assign(layout.UnsetTimeBytes(), 0U);
+    }
+    SetBlockPresent(&times, layout.UnsetTimeBit(place, block_index), unset);
+}
+
 [[nodiscard]] bool ChunkPresent(const std::vector<std::uint8_t>& presence_bitmap) noexcept {
     return std::any_of(
         presence_bitmap.begin(),

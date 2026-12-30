@@ -602,6 +602,10 @@ struct ChunkState {
     bool written = false;
     std::uint64_t commit_time_ms = 0U;
     std::shared_ptr<const ChunkColumnState> chunk_columns{};
+    // Of a state that a commit will stamp: the DEFAULT COMMIT_TIME values that
+    // no write gave since the block was created. One bitmap of the blocks for
+    // each of ChunkLayout::commit_time_columns(), or empty for none.
+    std::vector<std::uint8_t> unset_times{};
 };
 
 struct ChunkIdentityScanEntry {
@@ -848,6 +852,7 @@ class ChunkStore;
 // Read dependencies on another leased store at the same directory cut.
 struct TxnTableReads {
     ChunkStore* store = nullptr;
+    // Null only for a standalone statement, which reads under its locks.
     TxnSnapshot* snapshot = nullptr;
     std::vector<ChunkCoord> coords{};
     const TxnBlockDeltas* deltas = nullptr;
@@ -2441,15 +2446,22 @@ class ChunkStore {
         std::vector<TxnTableReads> other_reads = {}, const TxnBlockDeltas* deltas = nullptr,
         TxnBlockMemoryResource* block_memory = nullptr);
     // A standalone statement reads the current states under the entire
-    // write lock set. All three callbacks run before the durable decision.
+    // lock set. Every callback runs before the durable decision.
     struct StatementGroup {
+        // Each locked chunk, before the first `prepare`. Its state stays as it
+        // is until the commit. Null for a statement that reads only the chunk
+        // it prepares.
+        std::function<void(const ChunkStore&, const ChunkCoord&, const RegularChunk&)> locked;
         // False leaves the locked chunk untouched.
         std::function<bool(const RegularChunk&, std::uint64_t, TxnChunkWrite&)> prepare;
         // Only changed chunks, after stamping and checks.
         std::function<void(const RegularChunk&, const TxnChunkWrite&)> changed;
         std::function<void(std::uint64_t, std::span<const ChunkCoord>)> reply;
     };
-    void CommitStatementGroup(std::vector<TxnChunkWrite> writes, const StatementGroup& group);
+    // `reads` of this table and `other_reads`, without a snapshot, are locked
+    // shared with the written chunks.
+    void CommitStatementGroup(std::vector<TxnChunkWrite> writes, const StatementGroup& group,
+        const std::vector<ChunkCoord>& reads = {}, std::vector<TxnTableReads> other_reads = {});
     // Makes the new state of one locked chunk; false leaves the chunk alone.
     [[nodiscard]] bool PrepareStatementWrite(const StatementGroup& group, const RegularChunk& chunk,
         std::uint64_t commit_time_ms, TxnChunkWrite& write) const;

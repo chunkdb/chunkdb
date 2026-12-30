@@ -36,7 +36,8 @@ struct TxnGroupEdit {
 // Borrowed under a complete, epoch-ordered catalog lease cohort.
 struct TxnGroupTable {
     ChunkStore* store;
-    // Null only with `edit` or `statement`.
+    // Null only with `edit` or `statement`, or for a table that such a
+    // statement only reads.
     TxnSnapshot* snapshot;
     std::string name;
     std::vector<ChunkCoord> reads;
