@@ -170,4 +170,4 @@ A client can act on [the exact replies](../protocol/replication-group.md#synchro
 
 ## Statements for a standalone server
 
-`APPLY`, `PROMOTE TABLE`, `RECOVER TABLE` and `RESTORE TABLE` have no place in a group with synchronous writes and get `replication_fenced`. A group has no follower tables, a member recovers a table by a restart or a copy of the directory, and the data of a restored table does not fit into the log. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).
+`APPLY`, `PROMOTE TABLE`, `RECOVER TABLE` and `RESTORE TABLE` have no place in a group with synchronous writes and get `replication_fenced`, and so does `CREATE TABLE ... WITH follower`. A group has no follower tables, a member recovers a table by a restart or a copy of the directory, and the data of a restored table does not fit into the log. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).

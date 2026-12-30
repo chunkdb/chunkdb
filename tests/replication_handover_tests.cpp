@@ -26,6 +26,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "chunkdb/logging.hpp"
+#include "chunkdb/migration_health.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feature_flags.hpp"
 #include "feed_slots.hpp"
@@ -769,6 +770,43 @@ void TwoTransfersAtOnce(const std::filesystem::path& saved, std::uint64_t writte
     ExpectSettled(group, {"a", "b", "c"});
 }
 
+// Sees whether a statement closes or scans table t.
+class TableTouched final : public MigrationTestHook {
+  public:
+    explicit TableTouched(TableCatalog& catalog) : catalog_(catalog) { catalog_.SetMigrationTestHook(this); }
+    ~TableTouched() override { catalog_.SetMigrationTestHook(nullptr); }
+    void Run(Point point, std::string_view table) override {
+        if (table == "t" && (point == Point::kBeforeTableExclusive || point == Point::kBeforeNarrowingScan)) touched_.store(true);
+    }
+    [[nodiscard]] bool touched() const { return touched_.load(); }
+
+  private:
+    TableCatalog& catalog_;
+    std::atomic<bool> touched_{false};
+};
+
+// A change of a table that waited behind the handover does no work for a leader that
+// is none any more.
+void AChangeBehindAHandoverIsRefused(const std::filesystem::path& saved, std::uint64_t written) {
+    for (const std::string statement : {"MIGRATE 'small' ALTER TABLE t ADD CHECK small (n < 60000)",
+             "ALTER TABLE t ADD CHECK small (n < 60000)", "COMPACT TOMBSTONES t BEFORE 18446744073709551615"}) {
+        JoinedGroup group(saved, {"a", "b", "c"}, written);
+        {
+            const TableTouched table(*group["a"].catalog);
+            auto first = Begin(group, "a", "b");
+            const auto question = Question(group, "a", "b");
+            auto waiting = std::async(std::launch::async, [&] { return group["a"].Run(statement); });
+            ReplicationWritesTestAccess::AwaitExclusive(group["a"].Writes(), 2U);
+            Answer(group, "a", "b", question, Ask(group, "a", "b", question));
+            assert(Finish(group, first.result).leader == "b");
+            ExpectPart(Finish(group, waiting), kNextIsB);
+            assert(!table.touched());
+        }
+        AwaitLeader(group, "b");
+        ExpectSettled(group, {"a", "b", "c"});
+    }
+}
+
 // B stops too, so it does not take over. A named member gets no substitute.
 void AMemberThatStopsIsPassedOver(const std::filesystem::path& saved, std::uint64_t written) {
     JoinedGroup group(saved, {"a", "b", "c"}, written);
@@ -1009,6 +1047,7 @@ int main(int argc, char** argv) {
         ASuccessorThatIsGoneIsLeft(three.path(), written);
         ALeaderWithoutANameIsUnknown(three.path(), written);
         TwoTransfersAtOnce(three.path(), written);
+        AChangeBehindAHandoverIsRefused(three.path(), written);
         AMemberThatStopsIsPassedOver(three.path(), written);
         APlannedStopHandsOver(three.path(), written);
         AStopWithoutASuccessorIsQuick(three.path(), written);

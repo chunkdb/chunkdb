@@ -555,6 +555,8 @@ void OnlyAStandaloneServerTakesThese() {
         for (const char* const line : {"RECOVER TABLE t", "PROMOTE TABLE t", "RESTORE TABLE t FROM 'snapshot' AS restored"})
             ExpectPart(session->Run(line), "reason=replication_fenced");
         ExpectPart(session->Run("APPLY $1", {std::string("x")}), "reason=replication_fenced");
+        ExpectPart(session->Run("CREATE TABLE f (n u16) CHUNK 4 x 4 WITH follower = '0123456789abcdef0123456789abcdef'"),
+            "reason=replication_fenced");
     }
     assert(group[0].Status().last == last && group.Writes(0U).Pending() == 0U);
 }

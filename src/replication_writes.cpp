@@ -462,11 +462,12 @@ void ReplicationWrites::Claim(ClaimHold& hold, std::uint64_t session_term, Clock
     }
     const auto stop = StatementStopToken();
 #ifdef CHUNKDB_FAILPOINTS
-    if (paused_) WaitTestHook::Notify(WaitTestHook::Point::kWritePause);
+    if (paused_ || ChangingLocked(*claims, {})) WaitTestHook::Notify(WaitTestHook::Point::kWritePause);
 #endif
+    // The caller has its tables, so no change of one begins after this.
     if (!room_.wait_until(lock, stop, deadline, [&] {
-            return serving_term_ != session_term ||
-                (!paused_ && pending_.size() < kMaxPendingEntries && pending_bytes_ < kMaxPendingBytes);
+            return serving_term_ != session_term || (!paused_ && !ChangingLocked(*claims, {}) &&
+                pending_.size() < kMaxPendingEntries && pending_bytes_ < kMaxPendingBytes);
         }) || serving_term_ != session_term) {
         const bool lost = serving_term_ != session_term;
         lock.unlock();
@@ -483,6 +484,13 @@ void ReplicationWrites::Claim(ClaimHold& hold, std::uint64_t session_term, Clock
     lock.unlock();
     CheckStatementCancellation();
     Refuse(lost ? "not_leader" : "no_quorum");
+}
+
+bool ReplicationWrites::ChangingLocked(const WriteClaims::Request& claims, const std::set<StoreId>& tables) const {
+    if (!change_) return false;
+    const auto& scope = change_->scope;
+    return std::ranges::any_of(claims.chunks, [&](const auto& claim) { return scope.Contains(claim.first.first); }) ||
+        std::ranges::any_of(tables, [&](const StoreId& epoch) { return scope.Contains(epoch); });
 }
 
 void ReplicationWrites::ThrowUnknown(bool waiting, std::string_view reason) {
@@ -546,6 +554,9 @@ std::shared_ptr<PendingWrite> ReplicationWrites::StagePayload(std::vector<std::u
     std::unique_lock lock(mutex_);
     std::string_view reason = "not_leader";
     if (serving_term_ == session_term) {
+        // Such an entry could stop every member, so the last step looks again.
+        if (!exclusive && ChangingLocked(*pending->claims, pending->tables))
+            throw std::logic_error("a write was planned during a change of its table; it was not applied");
         // Allocated first, so that a staged entry always has its waiter.
         const auto slot = pending_.try_emplace(std::numeric_limits<std::uint64_t>::max(), pending).first;
         if (pending->request) pending_requests_.insert(*pending->request);
@@ -1020,6 +1031,14 @@ bool ReplicationWrites::StageSlots(bool check_limits, std::optional<Clock::time_
             later = true;
             continue;
         }
+        {
+            // Its change has not ended for the log yet.
+            std::lock_guard lock(mutex_);
+            if (ChangingLocked({}, {tables[i]->store_id()})) {
+                later = true;
+                continue;
+            }
+        }
         auto& store = lease->store();
         // A table that stopped after a failed sync has its own report.
         if (!store.feed_slots_active_.load(std::memory_order_acquire) ||
@@ -1201,6 +1220,8 @@ ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* cons
 void ReplicationWrites::MarkChange(const TableCatalog& catalog, DirectoryLogPosition position,
     const crypto::Sha256Digest& payload) {
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_CHANGE_BEFORE_MARKER_ONCE");
+    if (ConsumeFailpointEnv("CHUNKDB_FAILPOINT_REPLICATION_CHANGE_MARKER_FAIL_ONCE"))
+        throw std::runtime_error("injected failure writing the marker of a change");
     AtomicWrite(catalog.data_dir() / kReplicationApplyName,
         EncodeApplyDecision(catalog.commit_owner_context_->scope().directory_id, position, payload), true, true, nullptr,
         nullptr, false);
@@ -1227,6 +1248,14 @@ void ReplicationWrites::NotifyDefinitions(const ChangedDefinitions& changed, boo
 
 ReplicationWrites::Turn::~Turn() {
     if (counted_) owner_.turns_.fetch_sub(1U);
+}
+
+void ReplicationWrites::Turn::RequireTerm() const {
+    if (!owner_.Serves(session_term_)) owner_.Refuse("not_leader");
+}
+
+void ReplicationWrites::RequireDecidingLeader() {
+    if (DefinitionScope::current) DefinitionScope::current->RequireTerm();
 }
 
 void ReplicationWrites::Turn::Take(const ChangeScope& scope, const std::function<std::vector<std::uint8_t>()>& encode) {
@@ -1273,8 +1302,15 @@ void ReplicationWrites::Turn::Take(const ChangeScope& scope, const std::function
     // again.
     counted_ = false;
     owner_.turns_.fetch_sub(1U);
-    if (owner_.change_hook_) owner_.change_hook_(change.name);
-    owner_.MarkOwnChange();
+    try {
+        if (owner_.change_hook_) owner_.change_hook_(change.name);
+        owner_.MarkOwnChange();
+    } catch (const std::exception& error) {
+        // The group has the change. This member leads no more before its tables open
+        // again without it, or it would stage writes that fit no other member.
+        owner_.Fail(error);
+        throw;
+    }
 }
 
 void ReplicationWrites::Turn::Finish(std::exception_ptr failure) noexcept {
@@ -1362,6 +1398,8 @@ void ReplicationWrites::ChangeDefinition(std::uint64_t session_term, const std::
         throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
     }
     Turn turn(*this, session_term);
+    // A handover or another election can have come first.
+    turn.RequireTerm();
     {
         const DefinitionScope scope(turn);
         try {
@@ -1426,6 +1464,8 @@ void ReplicationWrites::DropStoppedChangeLocked() noexcept {
 void ReplicationWrites::SetTableChangeHookForTests(std::function<void(const std::string& table)> hook) {
     change_hook_ = std::move(hook);
 }
+
+void ReplicationWrites::SetTableChangeEndHookForTests(std::function<void()> hook) { change_end_hook_ = std::move(hook); }
 
 void ReplicationWrites::SetEntryHookForTests(std::function<void(DirectoryLogPosition)> hook) {
     entry_hook_ = std::move(hook);
@@ -1492,6 +1532,7 @@ void ReplicationWrites::BeginTableChange(const DirectoryLogEntry& entry, ChangeS
 }
 
 void ReplicationWrites::EndTableChange(std::exception_ptr failure) noexcept {
+    if (change_end_hook_) change_end_hook_();
     try {
         if (failure) std::rethrow_exception(failure);
         std::vector<StoreId> tables(change_->scope.tables.begin(), change_->scope.tables.end());
@@ -1514,6 +1555,7 @@ void ReplicationWrites::EndTableChange(std::exception_ptr failure) noexcept {
         }
         change_.reset();
         change_done_.notify_all();
+        room_.notify_all();
     }
     election_->NoteApplied(passed, passed);
     dirty_changed_.notify_all();
@@ -1879,6 +1921,7 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
     (void)SweepTable(table, session_term);
     auto exclusive = EnterExclusive();
     Turn turn(*this, session_term);
+    turn.RequireTerm();
     const auto decide = [&](ChunkStore& store, std::uint64_t completed) {
         MaintenanceEntry entry{.epoch = store.store_id(), .name = table->name(),
             .before = std::min(before - 1U, completed) + 1U};

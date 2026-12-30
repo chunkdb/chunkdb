@@ -149,7 +149,7 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 | `INVALID_ARGUMENT reason=index_build_in_progress` | Not applied. The leader builds an index of the table, or of any table for a feature that tables have too. Wait for `CREATE INDEX`, or end it with `DROP INDEX`. |
 | `INVALID_ARGUMENT reason=index_build_failed` with `member` | Not applied. This member could not build the index, so no member has it. The server logs have the cause. |
 | `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit, the records of the users that one statement changes, or the definitions that a migration changes exceed 20 MiB. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement is one of `APPLY`, `PROMOTE TABLE`, `RECOVER TABLE` and `RESTORE TABLE`, which only a standalone server takes, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement is one of `APPLY`, `PROMOTE TABLE`, `RECOVER TABLE`, `RESTORE TABLE` and `CREATE TABLE ... WITH follower`, which only a standalone server takes, or this member failed and needs a restart. |
 | `INVALID_ARGUMENT reason=member_feature` with `feature` | Not applied. The text of `ENABLE FEATURE` names the voters that have not said in this term that they know the feature, and the learners that do not know it. Start or upgrade them and repeat the statement. |
 | `INVALID_ARGUMENT reason=feature_unavailable` with `feature` | Not applied. A group cannot use this feature. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
