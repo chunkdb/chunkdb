@@ -40,8 +40,8 @@ struct CatalogRevisionRecord {
 [[nodiscard]] std::optional<CatalogRevisionRecord> ReadCatalogRevision(const std::filesystem::path& data_dir);
 
 // Marks an existing record in progress, for a catalog change made without
-// the server (chunkdb_admin reset-password): the next start moves past the
-// revision a consumer may hold. A missing or unreadable record needs nothing,
+// the server (chunkdb_admin reset-password or set-administrator): the next start
+// moves past the revision a consumer may hold. A missing or unreadable record needs nothing,
 // since the start then begins a new epoch.
 void MarkCatalogRevision(const std::filesystem::path& data_dir);
 

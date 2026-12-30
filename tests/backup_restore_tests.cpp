@@ -7,6 +7,7 @@
 #include "backup_restore_test_utils.hpp"
 
 #include <cstdlib>
+#include <set>
 #include "slot_watch.hpp"
 #include "txn_test_utils.hpp"
 #include "directory_alias_test_utils.hpp"
@@ -17,6 +18,15 @@
 namespace {
 using namespace chunkdb;
 using namespace chunkdb::backup_test;
+Bytes StreamOf(const Fixture& fixture) {
+    const auto stream = OpenBackupStream(fixture.backup, fixture.record, {}, {});
+    Bytes bytes;
+    for (;;) {
+        const auto fragment = stream->Next();
+        bytes.insert(bytes.end(), fragment.bytes.begin(), fragment.bytes.end());
+        if (fragment.last) return bytes;
+    }
+}
 void Records() {
     Fixture fixture;
     const auto bytes = SerializeBackupRecord(fixture.record);
@@ -184,6 +194,7 @@ void LineageContinuation() {
     Save(StoreManifestPath(fixture.Table()), SerializeStoreManifest(fixture.manifest)); fixture.Remark();
     const auto refused = fixture.root / "lineage-disabled";
     Throws<FeatureAdmissionError>([&] { RestoreBackup(fixture.backup, refused); });
+    Throws<FeatureAdmissionError>([&] { (void)CheckBackup(fixture.backup); });
     assert(!std::filesystem::exists(refused));
 }
 void StrictInventory() {
@@ -205,6 +216,7 @@ void StrictInventory() {
         assert(Verify(fixture.backup).errors > 0U);
         Throws([&] { RestoreBackup(fixture.backup, fixture.root / "refused"); });
         assert(!std::filesystem::exists(fixture.root / "refused"));
+        Throws([&] { (void)CheckBackup(fixture.backup); });
     };
     check([](auto& f) { f.record.tables[0].revision = 2U; });
     check([](auto& f) { Save(f.Table() / "chunkdb.version", SerializeVersionClockRecord(3U)); });
@@ -266,15 +278,8 @@ void TargetsAndCopies() {
     writer.published = false;
     Throws([&] { RestoreBackup(fixture.backup, writer.target, &writer); });
     assert(writer.published && std::filesystem::is_empty(writer.target));
-    const auto stream = OpenBackupStream(fixture.backup, fixture.record, {}, {});
-    Bytes bytes;
-    for (;;) {
-        const auto fragment = stream->Next();
-        bytes.insert(bytes.end(), fragment.bytes.begin(), fragment.bytes.end());
-        if (fragment.last) break;
-    }
     const auto container = fixture.root / "snapshot.ckstream";
-    Save(container, bytes);
+    Save(container, StreamOf(fixture));
     writer.target = fixture.root / "stream-target";
     writer.directory = false;
     writer.published = false;
@@ -827,6 +832,86 @@ void ConfiguredBackupDirectoryRoots() {
     assert(!std::filesystem::exists(long_top));
 #endif
 }
+// Names another temporary directory while it lives.
+class TemporaryDirectory {
+  public:
+    explicit TemporaryDirectory(const std::filesystem::path& path)
+        : before_(std::filesystem::temp_directory_path().string()) {
+        Set(path.string());
+    }
+    ~TemporaryDirectory() { Set(before_); }
+    TemporaryDirectory(const TemporaryDirectory&) = delete;
+    TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+
+  private:
+    static void Set(const std::string& path) {
+#ifdef _WIN32
+        _putenv_s("TMP", path.c_str());
+#else
+        setenv("TMPDIR", path.c_str(), 1);
+#endif
+    }
+    const std::string before_;
+};
+// A check reads both forms completely, says what they hold, and leaves nothing
+// behind, also when it refuses.
+void ChecksWithoutRestore() {
+    Fixture fixture;
+    const ReplicationOrigin origin{.group = NewStoreId(), .genesis = crypto::Sha256Of(Bytes{1U}),
+        .position = {.term = 4U, .index = 18U}, .prefix = crypto::Sha256Of(Bytes{2U})};
+    auto directory = ParseDataDirManifest(LoadFile(DataDirManifestPath(fixture.backup)));
+    const auto container = fixture.root / "snapshot.ckstream";
+    const auto scratch = fixture.root / "scratch";
+    assert(std::filesystem::create_directory(scratch));
+    const TemporaryDirectory temporary(scratch);
+    const auto paths = [&] {
+        std::set<std::string> result;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(fixture.root))
+            result.insert(entry.path().generic_string());
+        return result;
+    };
+    for (const bool copied : {false, true}) {
+        if (copied) {
+            SetDataDirReplicationOrigin(&directory, origin);
+            Save(DataDirManifestPath(fixture.backup), SerializeDataDirManifest(directory));
+            fixture.Remark();
+        }
+        Save(container, StreamOf(fixture));
+        const auto before = paths();
+        for (const auto& backup : {fixture.backup, container}) {
+            std::optional<ReplicationOrigin> found;
+            const auto record = CheckBackup(backup, &found);
+            assert(record.created_at_ms == 123U && record.tables.size() == 1U);
+            assert(record.tables[0].name == "default" && record.tables[0].revision == 3U);
+            assert(record.files.size() == fixture.record.files.size());
+            assert(found.has_value() == copied && (!copied || *found == origin));
+        }
+        assert(paths() == before);
+    }
+    const auto bytes = LoadFile(container);
+    const auto damaged = fixture.root / "damaged.ckstream";
+    const auto refuses = [&](const Bytes& stream) {
+        Save(damaged, stream);
+        Throws([&] { (void)CheckBackup(damaged); });
+        assert(std::filesystem::is_empty(scratch));
+    };
+    for (std::size_t at = 0U; at < bytes.size(); at += bytes.size() / 10U + 1U) {
+        auto changed = bytes;
+        changed[at] ^= 1U;
+        refuses(changed);
+        refuses(Bytes(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(at)));
+    }
+    refuses(Bytes(bytes.begin(), bytes.end() - 1));
+    auto longer = bytes;
+    longer.push_back(0U);
+    refuses(longer);
+    // Sound files that this version can only read are no backup to restore here.
+    directory.features.ro_compat |= 1U << 3U;
+    Save(DataDirManifestPath(fixture.backup), SerializeDataDirManifest(directory));
+    fixture.Remark();
+    Throws([&] { (void)CheckBackup(fixture.backup); });
+    Throws([&] { (void)CheckBackup(fixture.root / "missing"); });
+}
 // The offline password reset refuses a backup before it locks or writes
 // anything, so the backup still restores.
 void ResetPasswordRefusesBackup() {
@@ -894,6 +979,7 @@ int main(int argc, char** argv) {
     };
     run("filtered slots", FilteredSlots); run("records", Records); run("identity", EpochAndHistory);
     run("lineage", LineageContinuation); run("inventory", StrictInventory); run("targets and copies", TargetsAndCopies);
+    run("check", ChecksWithoutRestore);
     run("cleanup refusal", RestoreCleanupRefusalPreservesFailure); run("cleanup parent replacement", RestoreCleanupRefusesReplacedParent);
     run("completion failures", CompletionFailures); run("temporary cleanup", RestoreTemporaryCleanup);
     run("cold WAL", CrashConsistentWal); run("root aliases", SymlinkedRootsAndStaging);
