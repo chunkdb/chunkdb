@@ -16,8 +16,8 @@
 namespace chunkdb {
 
 struct MigrationRequest {
-    // kDropIndex only outside a migration.
-    enum class Kind { kCreate, kAlter, kDrop, kGrant, kCreateSlot, kDropSlot, kDropIndex };
+    // kCreateIndex and kDropIndex only outside a migration.
+    enum class Kind { kCreate, kAlter, kDrop, kGrant, kCreateSlot, kDropSlot, kCreateIndex, kDropIndex };
     MigrationRecord record;
     // False for a statement on a sharded table, which changes all of its parts as
     // one unit and leaves no record in the ledger.
@@ -50,6 +50,9 @@ struct MigrationRequest {
     // More than 1 only outside a migration.
     std::uint32_t slot_partitions = 1U;
     std::string index{};
+    // Of a kCreateIndex.
+    std::string index_column{};
+    std::uint32_t index_prefix = 0U;
     std::function<TableDefinition()> definition;
     // Of a sharded table (TableCatalog::ChangeSharded). The map of a kCreate.
     std::optional<std::string> map{};

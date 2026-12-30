@@ -86,9 +86,9 @@ void EveryStatementIsDecided() {
     check("COMPACT TOMBSTONES world RANGE 7 BEFORE 5", Kind::kRange, false, 7U);
     check("WATCH world RANGE 7 SLOT 's'", Kind::kRange, false, 7U);
     for (const std::string parts : {"ALTER TABLE world DROP COLUMN n", "DROP TABLE IF EXISTS world", "DROP INDEX i ON world",
-             "CREATE SLOT 's' ON world", "DROP SLOT 's' ON world", "MIGRATE 'm' ALTER TABLE world DROP COLUMN n"})
+             "CREATE INDEX i ON world (n)", "CREATE SLOT 's' ON world", "DROP SLOT 's' ON world", "MIGRATE 'm' ALTER TABLE world DROP COLUMN n"})
         check(parts, Kind::kParts);
-    for (const std::string refused : {"ALTER TABLE world RENAME TO other", "CREATE INDEX i ON world (n)", "WATCH world REPLICATION",
+    for (const std::string refused : {"ALTER TABLE world RENAME TO other", "WATCH world REPLICATION",
              "RECOVER TABLE world", "PROMOTE TABLE world", "SWAP TABLES world, other", "RESTORE TABLE world FROM 'b'"})
         check(refused, Kind::kRefused);
     for (const std::string none : {"SHOW TABLES", "PING", "BEGIN", "COMMIT", "CREATE TABLE world (n u16)", "WATCH CATALOG",
@@ -623,7 +623,7 @@ void WhatNeedsAnotherStatement() {
     f.Refused({"SCAN CHUNKS FROM world", "SCAN CHUNKS FROM world AFTER 0 0", "GET BLOCKS FROM world WHERE n = 1 ALLOW SCAN",
         "SHOW TABLE STATS world", "CHECK TABLE world", "WATCH world", "WATCH world SLOT 's'", "COMPACT TOMBSTONES world BEFORE 9"},
         "INVALID_ARGUMENT", "range_required");
-    f.Refused({"ALTER TABLE world RENAME TO earth", "CREATE INDEX i ON world (n)", "SWAP TABLES t, world", "WATCH world REPLICATION"},
+    f.Refused({"ALTER TABLE world RENAME TO earth", "SWAP TABLES t, world", "WATCH world REPLICATION"},
         "INVALID_ARGUMENT", "sharded_table");
     f.Refused({"SCAN CHUNKS FROM t RANGE 1", "DESCRIBE t RANGE 1", "SHOW TABLE STATS t RANGE 1", "WATCH t RANGE 1",
         "CHECK TABLE t RANGE 1", "GET BLOCKS FROM t RANGE 1 WHERE n = 1 ALLOW SCAN"}, "INVALID_ARGUMENT", "not_sharded");

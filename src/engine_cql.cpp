@@ -4794,9 +4794,22 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CreateIndex& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    if (create.at_definition)
-                        throw TableArgumentError("not_sharded", "table '" + create.table + "' is not sharded, so it has no numbered "
-                            "definition; leave out AT DEFINITION");
+                    if (session.route.sharded || create.at_definition) {
+                        MigrationRequest change;
+                        change.recorded = false;
+                        change.kind = MigrationRequest::Kind::kCreateIndex;
+                        change.cancelled = StatementStopToken();
+                        change.table = create.table;
+                        change.statement = StatementDigest(StatementOf(line));
+                        change.at_definition = create.at_definition;
+                        change.index = create.name;
+                        change.index_column = create.column;
+                        change.index_prefix = create.prefix;
+                        change.if_not_exists = create.if_not_exists;
+                        change_catalog(create.table, [&] { RequireRight(session, create.table, Right::kAdmin); },
+                            [&] { catalog_->CreateShardedIndex(change, session.replication_term); });
+                        return Protocol::SimpleString("OK");
+                    }
                     // In a group only the publication takes its turn among the
                     // changes of the log, so the catalog enters it by itself.
                     change_catalog(create.table, [&] { RequireRight(session, create.table, Right::kAdmin); }, [&] {

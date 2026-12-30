@@ -64,6 +64,8 @@ struct TableCatalog::PreparedUnit {
     // directory, so a refused unit ends before its staging is removed.
     std::shared_ptr<const CommitOwnerContext> creation_admission;
     std::optional<UserChange> user_change;
+    // The builds of a new index of a sharded table, whose parts are among the members.
+    std::vector<PreparedIndex> builds{};
 };
 
 }  // namespace chunkdb

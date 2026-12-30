@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <exception>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <stop_token>
 #include <system_error>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "chunk_store_internal.hpp"
 #include "chunkdb/logging.hpp"
@@ -15,6 +20,7 @@
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
 #include "table_indexes.hpp"
+#include "table_part.hpp"
 
 namespace chunkdb {
 namespace {
@@ -56,6 +62,21 @@ bool Over(const TableIndexBuild& build) {
     const std::lock_guard lock(build.mutex);
     return build.finished;
 }
+
+bool Failed(const TableIndexBuild& build) { return !Over(build) && build.state() == BuildState::kFailed; }
+
+// Calls back when one of the builds is stopped.
+class StopNotices {
+  public:
+    explicit StopNotices(std::function<void()> notify) : notify_(std::move(notify)) {}
+    void Add(const TableIndexBuild& build) {
+        callbacks_.push_back(std::make_unique<std::stop_callback<std::function<void()>>>(build.stop.get_token(), notify_));
+    }
+
+  private:
+    const std::function<void()> notify_;
+    std::vector<std::unique_ptr<std::stop_callback<std::function<void()>>>> callbacks_{};
+};
 
 }  // namespace
 
@@ -123,29 +144,52 @@ IndexBuildFailedError::IndexBuildFailedError(std::string member)
           "the cause"),
       member_(std::move(member)) {}
 
-// One index that a leader offered to this member. Its thread owns the build.
-struct ReplicationIndexes::Preparation {
-    explicit Preparation(IndexOffer offered) : offer(std::move(offered)) {
-        const auto entry = DecodeChangeEntry(offer.payload);
-        RequireApplicable(entry);
-        if (entry.tables.size() != 1U || entry.tables.front().action != ChangeTable::Action::kAlter ||
-                entry.tables.front().aspects != kChangeIndexes)
-            throw std::runtime_error("the offered change is no index");
-        const auto& table = entry.tables.front();
-        const auto manifest = ParseStoreManifest(table.manifest);
-        if (manifest.store_id != table.epoch || manifest.schema.version != table.schema_after || manifest.indexes.empty())
-            throw std::runtime_error("the manifest of the offered index is another one");
-        epoch = table.epoch;
-        revision = table.revision;
-        schema = table.schema_after;
-        definition = manifest.indexes.back();
-    }
-
-    const IndexOffer offer;
+// One table of an offer, a part or a table of its own.
+struct ReplicationIndexes::Target {
     StoreId epoch{};
     std::uint64_t revision = 0U;
     std::uint64_t schema = 0U;
     TableIndexDefinition definition{};
+    // Only for the thread of the preparation.
+    PreparedIndex index{};
+    bool published = false;
+
+    // Whether its build is of no use any more.
+    [[nodiscard]] bool Ended() const { return index && (Over(*index.build) || index.build->state() == BuildState::kFailed); }
+};
+
+// An index that a leader offered to this member. Its thread owns the builds.
+struct ReplicationIndexes::Preparation {
+    explicit Preparation(IndexOffer offered) : offer(std::move(offered)) {
+        const auto entry = DecodeChangeEntry(offer.payload);
+        RequireApplicable(entry);
+        if (entry.tables.empty() || !entry.slots.empty() || entry.migration)
+            throw std::runtime_error("the offered change is no index");
+        for (const auto& table : entry.tables) {
+            if (table.action != ChangeTable::Action::kAlter || table.aspects != kChangeIndexes)
+                throw std::runtime_error("the offered change is no index");
+            StoreManifest manifest;
+            if (entry.ranges) {
+                const auto record = TableAfter(*entry.ranges, ParsePartName(table.name).value().first);
+                if (!record) throw std::runtime_error("the offered change is no index");
+                manifest = record->definition.manifest();
+            } else {
+                manifest = ParseStoreManifest(table.manifest);
+                if (manifest.store_id != table.epoch) throw std::runtime_error("the manifest of the offered index is another one");
+            }
+            if (manifest.schema.version != table.schema_after || manifest.indexes.empty())
+                throw std::runtime_error("the manifest of the offered index is another one");
+            targets.push_back({.epoch = table.epoch, .revision = table.revision, .schema = table.schema_after,
+                .definition = manifest.indexes.back()});
+        }
+        name = targets.front().definition.name;
+        builds.resize(targets.size());
+    }
+
+    const IndexOffer offer;
+    std::string name{};
+    // The list stays as it is.
+    std::vector<Target> targets{};
     std::uint64_t number = 0U;
     // Ends every wait of the thread for a table, and its scan.
     StatementControl control{Clock::now(), 0U};
@@ -154,13 +198,22 @@ struct ReplicationIndexes::Preparation {
     Clock::time_point asked = Clock::now();
     IndexReport::State state = ReportState::kBuilding;
     std::string reason{};
-    std::shared_ptr<TableIndexBuild> build{};
+    // Those of the targets, in the same places.
+    std::vector<std::shared_ptr<TableIndexBuild>> builds{};
     bool unwanted = false;
-    // Nobody asked for the idle time. The build goes once this member has
+    // Nobody asked for the idle time. The builds go once this member has
     // applied the log through here.
     std::optional<std::uint64_t> awaits{};
     // The thread is over and touches nothing any more.
     bool ended = false;
+
+    [[nodiscard]] bool Building() const {
+        return std::ranges::any_of(builds, [](const auto& build) { return build != nullptr; });
+    }
+    [[nodiscard]] bool Concerns(const StoreId& epoch) const {
+        return std::ranges::find(targets, epoch, &Target::epoch) != targets.end();
+    }
+    [[nodiscard]] std::size_t PlaceOf(const Target& target) const { return static_cast<std::size_t>(&target - targets.data()); }
 
     // Destroyed first, which waits for it.
     std::jthread thread{};
@@ -190,29 +243,33 @@ ReplicationIndexes::Statement::~Statement() {
     owner_.led_.reset();
 }
 
-void ReplicationIndexes::Statement::Offer(const PreparedIndex& index, const ChangeTable& change) {
-    ChangeEntry entry;
-    entry.tables.push_back(change);
+void ReplicationIndexes::Statement::Offer(ChangeEntry entry) {
     const auto offer = std::make_shared<IndexOffer>();
+    const std::lock_guard lock(owner_.mutex_);
+    auto& led = owner_.led_.value();
+    // Makes the bytes unique, so that a member never takes an old build,
+    // or its failure, for this one.
+    entry.created_ms = owner_.last_offer_ms_ = std::max(UnixMillisNow(), owner_.last_offer_ms_ + 1U);
+    offer->term = led.term;
+    offer->payload = EncodeChangeEntry(entry);
+    led.offer = offer;
+}
+
+void ReplicationIndexes::Statement::Add(const PreparedIndex& index) {
     bool lost = false;
     {
         const std::lock_guard lock(owner_.mutex_);
         auto& led = owner_.led_.value();
-        // Makes the bytes unique, so that a member never takes an old build,
-        // or its failure, for this one.
-        entry.created_ms = owner_.last_offer_ms_ = std::max(UnixMillisNow(), owner_.last_offer_ms_ + 1U);
-        offer->term = led.term;
-        offer->payload = EncodeChangeEntry(entry);
-        led.offer = offer;
-        led.build = index.build;
+        led.builds.push_back(index.build);
         lost = led.lost;
     }
     if (lost) index.build->stop.request_stop();
 }
 
-ReplicationIndexes::Statement::Outcome ReplicationIndexes::Statement::Await(const PreparedIndex& index) {
+ReplicationIndexes::Statement::Outcome ReplicationIndexes::Statement::Await(std::span<const PreparedIndex> indexes) {
     auto& owner = owner_;
-    const std::stop_callback ended(index.build->stop.get_token(), [&owner] { owner.Notify(); });
+    StopNotices ended([&owner] { owner.Notify(); });
+    for (const auto& index : indexes) ended.Add(*index.build);
     std::optional<Outcome> outcome;
     std::string failed;
     std::string reason;
@@ -223,7 +280,7 @@ ReplicationIndexes::Statement::Outcome ReplicationIndexes::Statement::Await(cons
             outcome = Outcome::kLost;
             return true;
         }
-        if (index.build->state() != BuildState::kReady) {
+        if (!std::ranges::all_of(indexes, [](const auto& index) { return index.build->state() == BuildState::kReady; })) {
             outcome = Outcome::kEnded;
             return true;
         }
@@ -255,7 +312,7 @@ ReplicationIndexes::Statement::Outcome ReplicationIndexes::Statement::Await(cons
     }
     if (!failed.empty()) {
         LogMessage(LogLevel::kWarn, LogComponent::kStore, "a member could not build an index of the replication group",
-            {{"member", failed}, {"index", index.build->definition.name}, {"error", reason}});
+            {{"member", failed}, {"index", indexes.front().build->definition.name}, {"error", reason}});
         throw IndexBuildFailedError(failed);
     }
     if (outcome) return *outcome;
@@ -288,20 +345,20 @@ void ReplicationIndexes::Forget(const MemberIdentity& member) {
 
 bool ReplicationIndexes::Leads(const TableIndexBuild& build) const {
     const std::lock_guard lock(mutex_);
-    return led_ && led_->build.get() == &build;
+    return led_ && std::ranges::any_of(led_->builds, [&](const auto& own) { return own.get() == &build; });
 }
 
 void ReplicationIndexes::LoseLeadership() noexcept {
-    std::shared_ptr<TableIndexBuild> build;
+    std::vector<std::shared_ptr<TableIndexBuild>> builds;
     {
         const std::lock_guard lock(mutex_);
         if (!led_) return;
         led_->lost = true;
-        build = led_->build;
+        builds.swap(led_->builds);
     }
     changed_.notify_all();
-    // Its scan can take long, and an installed directory waits for the statement.
-    if (build) build->stop.request_stop();
+    // A scan can take long, and an installed directory waits for the statement.
+    for (const auto& build : builds) build->stop.request_stop();
 }
 
 ReplicationIndexes::PreparationList ReplicationIndexes::Abandon(const std::function<bool(const Preparation&)>& unwanted) {
@@ -344,11 +401,12 @@ IndexReport ReplicationIndexes::Answer(const IndexOffer& offer) {
             IndexReport report;
             report.state = own.state;
             report.reason = own.reason;
-            if (own.build) {
-                report.chunks_done = own.build->chunks_done.load(std::memory_order_relaxed);
-                report.chunks_total = own.build->chunks_total.load(std::memory_order_relaxed);
+            for (const auto& build : own.builds) {
+                if (!build) continue;
+                report.chunks_done += build->chunks_done.load(std::memory_order_relaxed);
+                report.chunks_total += build->chunks_total.load(std::memory_order_relaxed);
                 // Its thread finds out what that means.
-                if (own.build->state() == BuildState::kFailed) report.state = ReportState::kBuilding;
+                if (build->state() == BuildState::kFailed) report.state = ReportState::kBuilding;
             }
             return report;
         }
@@ -371,7 +429,7 @@ IndexReport ReplicationIndexes::Answer(const IndexOffer& offer) {
         // An earlier build stays until this one can begin. Its index can be in
         // the log already and wait for this member to apply that.
         abandoned = Abandon([&](const Preparation& earlier) {
-            return !earlier.build || earlier.number + kMaxPreparations <= next->number;
+            return !earlier.Building() || earlier.number + kMaxPreparations <= next->number;
         });
         preparations_.push_back(next);
         try {
@@ -465,7 +523,7 @@ void ReplicationIndexes::Conclude(Preparation& own, IndexReport::State state, st
     // stop them.
     if (state == ReportState::kFailed)
         DeferLogMessage(LogLevel::kWarn, LogComponent::kStore, "an index for the replication group could not be built here",
-            {{"index", own.definition.name}, {"error", reason}});
+            {{"index", own.name}, {"error", reason}});
     own.state = state;
     own.reason = std::move(reason);
 }
@@ -475,14 +533,24 @@ void ReplicationIndexes::Run(Preparation& own) noexcept {
         while (Prepare(own)) {}
     } catch (const std::exception& error) {
         Conclude(own, ReportState::kFailed, error.what());
+        // The builds of the other tables go with it.
+        for (const auto& target : own.targets) {
+            if (!target.index) continue;
+            try {
+                catalog_.DiscardIndex(target.index);
+            } catch (const std::exception& remaining) {
+                DeferLogMessage(LogLevel::kError, LogComponent::kStore, "an index build could not be ended",
+                    {{"index", own.name}, {"error", remaining.what()}});
+            }
+        }
     }
     const std::lock_guard lock(mutex_);
-    own.build.reset();
+    own.builds.clear();
     own.ended = true;
     changed_.notify_all();
 }
 
-ReplicationIndexes::Place ReplicationIndexes::AwaitTable(Preparation& own) {
+ReplicationIndexes::Place ReplicationIndexes::AwaitTable(Preparation& own, const Target& target) {
     const ScopedStatementControl waits(&own.control);
     for (;;) {
         std::uint64_t seen = 0U;
@@ -491,19 +559,19 @@ ReplicationIndexes::Place ReplicationIndexes::AwaitTable(Preparation& own) {
             if (own.unwanted) return {};
             seen = applied_;
         }
-        if (const auto table = catalog_.FindByEpoch(own.epoch)) {
+        if (const auto table = catalog_.FindByEpoch(target.epoch)) {
             const auto lease = table->Acquire();
             // Every change of the columns and the indexes has a revision. The
             // leader read its own when it had applied all before it, so from the
             // same one on this member has them too, and no later one comes before
             // the index. A new name or feature has none, and it can still
             // interrupt the build.
-            if (lease && lease->store().CompletedRevision().value_or(0U) + 1U >= own.revision) {
+            if (lease && lease->store().CompletedRevision().value_or(0U) + 1U >= target.revision) {
                 const auto info = table->Info();
                 Place place;
                 place.table = table;
-                place.published = std::ranges::find(info.indexes, own.definition) != info.indexes.end();
-                if (!place.published && info.schema.version != own.schema)
+                place.published = std::ranges::find(info.indexes, target.definition) != info.indexes.end();
+                if (!place.published && info.schema.version != target.schema)
                     throw std::runtime_error("the columns of the table are not those of the leader");
                 // The leader has the feature, so its entry is on the way here.
                 const auto directory = ReadDataDirManifest(catalog_.data_dir());
@@ -516,12 +584,12 @@ ReplicationIndexes::Place ReplicationIndexes::AwaitTable(Preparation& own) {
     }
 }
 
-void ReplicationIndexes::EndEarlier(Preparation& own) {
+void ReplicationIndexes::EndEarlier(Preparation& own, const StoreId& epoch) {
     PreparationList earlier;
     {
         const std::lock_guard lock(mutex_);
         earlier = Abandon([&](const Preparation& other) {
-            return other.number < own.number && other.epoch == own.epoch;
+            return other.number < own.number && other.Concerns(epoch);
         });
     }
     if (earlier.empty()) return;
@@ -532,67 +600,104 @@ void ReplicationIndexes::EndEarlier(Preparation& own) {
     });
 }
 
-std::optional<std::string> ReplicationIndexes::Keep(Preparation& own, const PreparedIndex& index) {
-    const auto& build = *index.build;
-    const std::stop_callback ended(build.stop.get_token(), [this] { Notify(); });
-    {
-        std::unique_lock lock(mutex_);
-        if (build.state() == BuildState::kReady) own.state = ReportState::kReady;
-        // The end of a change from the log comes through Applied.
-        changed_.wait(lock, [&] { return own.unwanted || Over(build) || build.state() == BuildState::kFailed; });
-        own.state = ReportState::kBuilding;
-        if (own.unwanted || Over(build)) return std::nullopt;
-    }
-    return FailureOf(build);
+void ReplicationIndexes::Keep(Preparation& own) {
+    StopNotices stopped([this] { Notify(); });
+    for (const auto& target : own.targets)
+        if (target.index) stopped.Add(*target.index.build);
+    std::unique_lock lock(mutex_);
+    if (std::ranges::none_of(own.targets, &Target::Ended)) own.state = ReportState::kReady;
+    // The end of a change from the log comes through Applied.
+    changed_.wait(lock, [&] { return own.unwanted || std::ranges::any_of(own.targets, &Target::Ended); });
+    own.state = ReportState::kBuilding;
 }
 
-bool ReplicationIndexes::Prepare(Preparation& own) {
-    const auto place = AwaitTable(own);
+bool ReplicationIndexes::Release(Preparation& own, Target& target) {
+    const auto index = std::exchange(target.index, {});
+    std::optional<std::string> failure;
+    if (Failed(*index.build)) failure = FailureOf(*index.build);
+    // This waits for the change that stopped the build.
+    catalog_.DiscardIndex(index);
+    {
+        const std::lock_guard lock(mutex_);
+        own.builds[own.PlaceOf(target)].reset();
+        if (own.unwanted) return true;
+    }
+    // After the publication the table has the index. The store of the build is gone a
+    // moment before that. An installed directory has another table of this epoch.
+    if (!failure || index.build->interrupted.load() || catalog_.FindByEpoch(target.epoch) != index.table) return true;
+    const auto info = index.table->Info();
+    if (std::ranges::find(info.indexes, target.definition) != info.indexes.end()) return true;
+    Conclude(own, ReportState::kFailed, std::move(*failure));
+    return false;
+}
+
+bool ReplicationIndexes::Build(Preparation& own, Target& target) {
+    const auto place = AwaitTable(own, target);
     if (!place.table) return false;
     if (place.published) {
-        Conclude(own, ReportState::kReady, {});
-        return false;
+        target.published = true;
+        return true;
     }
-    EndEarlier(own);
-    std::optional<std::string> failure;
-    bool interrupted = false;
-    PreparedIndex index;
+    EndEarlier(own, target.epoch);
+    std::string failure;
     try {
         const ScopedStatementControl scan(&own.control);
-        index = catalog_.PrepareIndex(place.table, own.definition, [&](const PreparedIndex& captured, const ChangeTable&) {
+        target.index = catalog_.PrepareIndex(place.table, target.definition, [&](const PreparedIndex& captured, const ChangeTable&) {
             const std::lock_guard lock(mutex_);
-            own.build = captured.build;
+            own.builds[own.PlaceOf(target)] = captured.build;
         });
+        return true;
     } catch (const TableArgumentError& error) {
-        if (error.reason() != "index_build_in_progress") {
-            failure = error.what();
-        } else if (const auto other = TableCatalog::CurrentIndexBuild(place.table)) {
-            // The statement of this member as an earlier leader, which is about
-            // to end, or a change from the log.
-            std::unique_lock lock(other.build->mutex);
-            (void)other.build->completed.wait(lock, own.control.StopToken(), [&] { return other.build->finished; });
-            return true;
-        } else {
+        if (error.reason() == "index_build_in_progress") {
+            if (const auto other = TableCatalog::CurrentIndexBuild(place.table)) {
+                // The statement of this member as an earlier leader, which is about
+                // to end, or a change from the log.
+                std::unique_lock lock(other.build->mutex);
+                (void)other.build->completed.wait(lock, own.control.StopToken(), [&] { return other.build->finished; });
+            }
             return true;
         }
+        failure = error.what();
     } catch (const std::exception& error) {
         failure = error.what();
     }
-    if (index) {
-        failure = Keep(own, index);
-        // This waits for the change that stopped the build.
-        catalog_.DiscardIndex(index);
-        interrupted = index.build->interrupted.load();
-    }
     {
         const std::lock_guard lock(mutex_);
-        own.build.reset();
+        own.builds[own.PlaceOf(target)].reset();
         if (own.unwanted) return false;
     }
-    // After the publication the table has the index. An installed directory has
-    // another table of this epoch.
-    if (!failure || interrupted || catalog_.FindByEpoch(own.epoch) != place.table) return true;
-    Conclude(own, ReportState::kFailed, std::move(*failure));
+    // An installed directory has another table of this epoch.
+    if (catalog_.FindByEpoch(target.epoch) != place.table) return true;
+    Conclude(own, ReportState::kFailed, std::move(failure));
+    return false;
+}
+
+bool ReplicationIndexes::Prepare(Preparation& own) {
+    bool wanted = true;
+    for (auto& target : own.targets) {
+        // One that ended while another table was scanned begins again.
+        if (target.Ended()) wanted = Release(own, target);
+        while (wanted && !target.index && !target.published) wanted = Build(own, target);
+        if (!wanted) break;
+    }
+    if (wanted && std::ranges::all_of(own.targets, &Target::published)) {
+        Conclude(own, ReportState::kReady, {});
+        return false;
+    }
+    if (wanted) {
+        Keep(own);
+        const std::lock_guard lock(mutex_);
+        wanted = !own.unwanted;
+    }
+    for (auto& target : own.targets) {
+        // All of them go if one failed or nobody asks any more.
+        if (!target.index || (wanted && !target.Ended())) continue;
+        const bool again = Release(own, target);
+        wanted = wanted && again;
+    }
+    if (wanted) return true;
+    for (auto& target : own.targets)
+        if (target.index) (void)Release(own, target);
     return false;
 }
 

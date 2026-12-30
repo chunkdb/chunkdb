@@ -46,6 +46,7 @@
 #include "replication_writes.hpp"
 #include "statement_control.hpp"
 #include "store_manifest.hpp"
+#include "table_indexes.hpp"
 #include "table_part.hpp"
 #include "user_registry.hpp"
 #include "users.hpp"
@@ -288,6 +289,23 @@ void TableCatalog::PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, 
         member.store->PersistManagedPosition();
         stores.push_back(member.store.get());
     }
+    for (const auto& index : unit.builds) {
+        const auto member = std::ranges::find_if(unit.members, [&](const auto& item) { return item.second.table == index.table; });
+        // The leader refuses the statement. Elsewhere the index is decided, and the table
+        // builds it as it opens.
+        const auto unusable = [&](const std::exception& error) {
+            if (!ReplicationWrites::ApplyingDefinition()) throw;
+            LogMessage(LogLevel::kWarn, LogComponent::kStore, "a prepared index could not be used, so its table builds it again",
+                {{"table", member->first}, {"index", index.build->definition.name}, {"error", error.what()}});
+        };
+        try {
+            FinishIndexFiles(*member->second.store, *index.build);
+        } catch (const TableArgumentError& error) {
+            unusable(error);
+        } catch (const std::runtime_error& error) {
+            unusable(error);
+        }
+    }
     PublishUnit(unit, [&](const std::function<void()>& after_decision) {
         entry = step ? ReplicationWrites::DecideSharedDefinition(stores, std::move(entry), step)
                      : ReplicationWrites::DecideDefinition(stores, std::move(entry));
@@ -303,6 +321,7 @@ void TableCatalog::PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, 
     });
     // Statements find the new chunk sizes, columns and versions with the parts open.
     if (entry.ranges) ranges_->Publish();
+    for (const auto& index : unit.builds) EndPublishedBuild(*index.table, index.build);
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_AFTER_OPEN_ONCE");
     const auto tables = std::to_string(entry.tables.size());
     const auto slots = std::to_string(entry.slots.size());
@@ -366,17 +385,37 @@ void TableCatalog::MakeReplicatedParts(const PreparedUnit& unit, const ChangeEnt
     parts.Next();
 }
 
-void TableCatalog::ApplyReplicatedUnit(const ChangeEntry& entry) {
+bool TableCatalog::ApplyReplicatedUnit(const ChangeEntry& entry, const std::stop_token& stop) {
     using Action = ChangeTable::Action;
+    // The definitions of the parts in the entry. A restart can find them recorded.
+    std::optional<FollowedRanges> ranges;
+    if (entry.ranges) ranges = RangesAfter(*entry.ranges);
+    // For a new index the builds that this member prepared, or a scan beside the reads,
+    // before any part closes.
+    std::vector<PreparedIndex> builds;
+    const auto release = [&] {
+        for (const auto& index : builds) {
+            index.build->taken.store(false);
+            DiscardIndex(index);
+        }
+    };
+    for (const auto& change : entry.tables) {
+        const auto table = ranges && change.aspects == kChangeIndexes ? FindByEpoch(change.epoch) : nullptr;
+        if (!table) continue;
+        const auto held = table->Info().indexes;
+        const auto& wanted = ranges->records->tables.at(ParsePartName(change.name).value().first).definition.manifest().indexes;
+        if (wanted.size() != held.size() + 1U || !std::equal(held.begin(), held.end(), wanted.begin())) continue;
+        if (auto index = TakeIndex(table, wanted.back(), stop)) builds.push_back(std::move(index));
+        if (!stop.stop_requested()) continue;
+        release();
+        return false;
+    }
     const auto topology = LockTopologyShared(StatementStopToken());
     const auto feature_metadata = LockFeatureMetadataShared();
     // As a statement: a backup copies all tables before the migration or after it.
     if (!backup_metadata_gate_.lock_shared(StatementStopToken())) CheckStatementCancellation();
     const std::shared_lock backup_metadata(backup_metadata_gate_, std::adopt_lock);
 
-    // The definitions of the parts in the entry. A restart can find them recorded.
-    std::optional<FollowedRanges> ranges;
-    if (entry.ranges) ranges = RangesAfter(*entry.ranges);
     std::map<std::string, MigrationMember> members;
     const auto join = [&](const StoreId& epoch, const std::string& what) -> MigrationMember& {
         auto table = FindByEpoch(epoch);
@@ -423,7 +462,8 @@ void TableCatalog::ApplyReplicatedUnit(const ChangeEntry& entry) {
     std::filesystem::path staging;
     try {
         migration_health_->Check();
-        PreparedUnit unit{.members = members, .images = {}, .creation_admission = nullptr, .user_change = std::nullopt};
+        PreparedUnit unit{.members = members, .images = {}, .creation_admission = nullptr, .user_change = std::nullopt,
+            .builds = builds};
         if (const auto& migration = entry.migration) {
             unit.images.ledger.assign(1U, RecordOf(*migration));
             // Another ledger stops this member before its first effect.
@@ -474,6 +514,7 @@ void TableCatalog::ApplyReplicatedUnit(const ChangeEntry& entry) {
             users->Plan(UsersPatchOf(*entry.users));
         }
         PublishReplicatedUnit(unit, entry, users ? &*users : nullptr, decided);
+        return true;
     } catch (const std::exception&) {
         // This member stops with the change. Statements that wait for its tables
         // still get an answer.

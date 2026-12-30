@@ -3505,17 +3505,22 @@ void RemoveUnpublishedIndex(const std::string& table, const std::filesystem::pat
 
 void TableCatalog::CreateIndex(std::string_view table_name, std::string name, std::string_view column, bool if_not_exists,
     const std::function<void(bool)>& refresh, std::uint32_t prefix, std::uint64_t leader_term) {
-    const auto prepare = [&](const IndexCaptured& captured) {
-        return PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix, captured);
-    };
     if (managed_writes_ && leader_term != 0U) {
-        // Before every member scans the part.
-        if (const auto table = Find(table_name); table && table->part() != nullptr)
-            replication_group_->writes->RequireServingRange(*table->part());
-        replication_group_->writes->CreateIndex(leader_term, prepare, refresh);
+        replication_group_->writes->CreateIndex(leader_term, [&](const auto& offering, auto& builds) {
+            const auto index = PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix,
+                [&](const PreparedIndex& captured, const ChangeTable& change) {
+                    offering.add(captured);
+                    ChangeEntry entry;
+                    entry.tables.push_back(change);
+                    offering.offer(std::move(entry));
+                });
+            if (!index) return false;
+            builds.push_back(index);
+            return true;
+        }, [&](std::span<const PreparedIndex> builds) { PublishIndex(builds.front(), refresh); });
         return;
     }
-    if (const auto index = prepare({})) PublishIndex(index, refresh);
+    if (const auto index = PrepareIndex(table_name, std::move(name), column, if_not_exists, refresh, prefix)) PublishIndex(index, refresh);
 }
 
 PreparedIndex TableCatalog::PrepareIndex(std::string_view table_name, std::string name, std::string_view column,
@@ -3705,6 +3710,44 @@ void TableCatalog::PublishIndex(const PreparedIndex& index, const std::function<
     EndIndexBuild(index, /*publish=*/true, refresh);
 }
 
+void TableCatalog::RequireReadyBuild(const PreparedIndex& index) const {
+    if (index.build->state() == TableIndexBuild::State::kReady) return;
+    CheckStatementCancellation();
+    std::exception_ptr failure;
+    {
+        const std::lock_guard lock(index.build->mutex);
+        failure = index.build->failure;
+    }
+    if (index.build->stop.stop_requested()) throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
+    if (failure) std::rethrow_exception(failure);
+    throw TableArgumentError("index_build_cancelled", "table changed during its index build");
+}
+
+void TableCatalog::FinishIndexFiles(ChunkStore& store, TableIndexBuild& build) {
+    if (build.store_owner.lock().get() != &store || build.state() != TableIndexBuild::State::kReady)
+        throw TableArgumentError("index_build_cancelled", "table changed during its index build");
+    // Later passes of an eviction for another table see that maintenance is stopped.
+    { const std::unique_lock eviction(store.resources_->stores_mutex_); }
+    const std::lock_guard layers(store.secondary_indexes_->mutex);
+    const auto staged = std::ranges::find(store.secondary_indexes_->indexes, build.definition.id, &TableSecondaryIndexes::Index::id);
+    staged->layers->PublishBuildBase(build.base);
+    // What was captured beside the scan. Each chunk names its revision, so the open reads
+    // only those again that miss here.
+    staged->layers->Flush();
+}
+
+void TableCatalog::EndPublishedBuild(Table& table, const std::shared_ptr<TableIndexBuild>& build) {
+    {
+        const std::lock_guard lock(table.mutex_);
+        if (table.index_build_ == build) table.index_build_.reset();
+    }
+    {
+        const std::lock_guard lock(build->mutex);
+        build->finished = true;
+    }
+    build->completed.notify_all();
+}
+
 void TableCatalog::DiscardIndex(const PreparedIndex& index) {
     EndIndexBuild(index, /*publish=*/false, {});
 }
@@ -3717,11 +3760,12 @@ PreparedIndex TableCatalog::CurrentIndexBuild(const std::shared_ptr<Table>& tabl
 
 void TableCatalog::StopIndexBuild(Table& table) const {
     const auto& build = table.index_build_;
-    if (!managed_writes_ || !build) return;
+    // The change that closes the table publishes the build itself.
+    if (!managed_writes_ || !build || build->taken.load()) return;
     if (ReplicationWrites::DecidingChange() && !build->stop.stop_requested() &&
             replication_group_->writes->Indexes().Leads(*build))
         throw TableArgumentError("index_build_in_progress", "index '" + build->definition.name + "' of table '" +
-            table.name_ + "' is being built; wait for it, or end it with DROP INDEX");
+            table.table_name_ + "' is being built; wait for it, or end it with DROP INDEX");
     // The log goes on without a scan that this member was asked for. It can begin
     // again once the change is made.
     if (!ReplicationWrites::DecidingChange()) build->interrupted.store(true);

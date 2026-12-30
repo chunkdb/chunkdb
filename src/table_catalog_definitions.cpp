@@ -35,6 +35,7 @@
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "statement_control.hpp"
+#include "table_indexes.hpp"
 #include "store_manifest.hpp"
 #include "table_part.hpp"
 #include "user_registry.hpp"
@@ -109,6 +110,23 @@ bool AlterDefinition(const MigrationRequest& step, bool first, StoreManifest& ma
     (void)Geometry(manifest.geometry, manifest.schema, *manifest.chunk_schema);
     RequireValidTableOptions(DecodeTableOptions(manifest.options));
     return true;
+}
+
+// Every group picks the same ID, because it belongs to the definition.
+void CreateIndexOf(const MigrationRequest& step, const FeatureFlags& features, StoreManifest& manifest) {
+    if (!IsValidIndexName(step.index)) throw std::invalid_argument("invalid secondary index name");
+    RequireFeature(features, *FindFeature("secondary_indexes"));
+    if (std::ranges::find(manifest.indexes, step.index, &TableIndexDefinition::name) != manifest.indexes.end()) {
+        if (step.if_not_exists) return;
+        throw TableArgumentError("index_exists", "index '" + step.index + "' already exists on table '" + step.table + "'");
+    }
+    if (manifest.indexes.size() == kMaxTableIndexes) throw std::invalid_argument("table has too many indexes");
+    const auto column = std::ranges::find(manifest.schema.columns, step.index_column, &Column::name);
+    if (column == manifest.schema.columns.end()) throw std::invalid_argument("unknown block column '" + step.index_column + "'");
+    TableIndexDefinition definition{.name = step.index, .id = 1U, .column_id = column->id, .prefix = step.index_prefix};
+    (void)RequireIndexColumn(manifest.schema, definition);
+    while (std::ranges::find(manifest.indexes, definition.id, &TableIndexDefinition::id) != manifest.indexes.end()) ++definition.id;
+    manifest.indexes.push_back(std::move(definition));
 }
 
 void DropIndexOf(const MigrationRequest& step, StoreManifest& manifest) {
@@ -276,6 +294,39 @@ bool TableCatalog::CreateSharded(const MigrationRequest& request) {
     return ChangeParts(step, {}, request.recorded ? &request : nullptr);
 }
 
+bool TableCatalog::EndShardedBuilds(const RangeRecords& records, const std::string& table, const std::string* index) const {
+    const auto found = records.tables.find(table);
+    if (found == records.tables.end()) return false;
+    const auto active = [&] {
+        std::vector<PreparedIndex> builds;
+        for (const auto& [id, range] : records.ranges) {
+            if (range.map != found->second.map || range.state == RangeState::kRetired) continue;
+            const auto part = Find(PartName(table, id));
+            if (!part) continue;
+            auto build = CurrentIndexBuild(part);
+            if (build && (index == nullptr || build.build->definition.name == *index)) builds.push_back(std::move(build));
+        }
+        return builds;
+    };
+    auto ending = active();
+    if (ending.empty()) return false;
+    // As DROP INDEX of any other table, this no longer stops once a build does.
+    if (index != nullptr) EnterStatementDecision();
+    for (const auto& build : ending) build.build->stop.request_stop();
+    // The next part can have begun meanwhile. One that begins after this finds a build
+    // before it stopped, and does not scan.
+    for (auto& build : active()) {
+        build.build->stop.request_stop();
+        ending.push_back(std::move(build));
+    }
+    // Their statement gives them up without its turn among the changes.
+    for (const auto& build : ending) {
+        std::unique_lock lock(build.build->mutex);
+        build.build->completed.wait(lock, [&] { return build.build->finished; });
+    }
+    return true;
+}
+
 bool TableCatalog::DropSharded(const MigrationRequest& request) {
     return ChangeParts([&](const RangeRecords& records) -> std::optional<RangeRecords> {
         RequireOwnRanges(records);
@@ -299,11 +350,81 @@ bool TableCatalog::DropSharded(const MigrationRequest& request) {
             return std::nullopt;
         }
         RequireQuietMap(records, found->second.map);
+        (void)EndShardedBuilds(records, request.table, nullptr);
         return RemoveShardedTable(records, request.table);
     }, {}, request.recorded ? &request : nullptr);
 }
 
-bool TableCatalog::ChangeDefinitions(const MigrationRequest& request, UserRegistry* users) {
+void TableCatalog::CreateShardedIndex(const MigrationRequest& change, std::uint64_t leader_term) {
+    RequireWritable("CREATE INDEX");
+    if (!managed_writes_)
+        throw std::invalid_argument("a sharded table needs a replication group with the feature 'range_parts'");
+    auto& writes = *replication_group_->writes;
+    writes.CreateIndex(leader_term, [&](const ReplicationWrites::IndexOffering& offering, std::vector<PreparedIndex>& builds) {
+        const auto staged = writes.StagedRanges();
+        const auto& records = *staged.records;
+        const auto found = records.tables.find(change.table);
+        // The change itself gives the reason, and it makes the definition without a part.
+        if (found == records.tables.end()) return true;
+        const auto& record = found->second;
+        RequireOwnRanges(records);
+        if (!Follows(change, change.statement, records, record)) return false;
+        const auto root = ReadDataDirManifest(config_.data_dir);
+        if (!root) throw std::runtime_error("data directory manifest disappeared");
+        auto manifest = record.definition.manifest();
+        CreateIndexOf(change, root->features, manifest);
+        if (manifest.indexes == record.definition.manifest().indexes) return false;
+        const auto index = manifest.indexes.back();
+
+        // The offer names the revision that each part has not given yet. A member that
+        // has everything before it has the same columns and indexes.
+        ChangeEntry offer;
+        std::vector<std::shared_ptr<Table>> parts;
+        for (const auto& [id, range] : records.ranges) {
+            if (range.map != record.map || range.state == RangeState::kRetired) continue;
+            const auto name = PartName(change.table, id);
+            ThrowIfFenced(name);
+            parts.push_back(Find(name));
+            // Its CREATE TABLE is still under way.
+            if (!parts.back()) throw TableNotFoundError("table '" + change.table + "' does not exist");
+            const auto lease = parts.back()->Acquire();
+            if (!lease) throw TableNotFoundError("table '" + change.table + "' does not exist");
+            const auto version = manifest.schema.version;
+            offer.tables.push_back({.action = ChangeTable::Action::kAlter, .aspects = kChangeIndexes,
+                .epoch = parts.back()->store_id(), .name = name, .revision = lease->store().CompletedRevision().value_or(0U) + 1U,
+                .schema_before = version, .schema_after = version});
+        }
+        if (parts.empty()) return true;
+        // Before every member scans its parts.
+        RequireQuietMap(records, record.map);
+        std::ranges::sort(offer.tables, {}, &ChangeTable::epoch);
+        auto next = records;
+        auto& made = next.tables.at(change.table);
+        made.previous = DefinitionKey(record);
+        ++made.version;
+        made.definition = SharedDefinition(record.id, manifest, record.definition.slots());
+        offer.ranges = MakeRangeEntry(records, next, &staged.digest);
+        offering.offer(std::move(offer));
+        for (const auto& part : parts) {
+            builds.push_back(PrepareIndex(part, index, [&](const PreparedIndex& captured, const ChangeTable&) {
+                offering.add(captured);
+                // A DROP that waits for the end of an earlier one does not wait for this scan.
+                for (const auto& earlier : builds) RequireReadyBuild(earlier);
+                // From here another statement on the table is refused or ends the build.
+                const auto held = writes.StagedRanges().records;
+                const auto now = held->tables.find(change.table);
+                if (now == held->tables.end() || now->second != record)
+                    throw TableArgumentError("index_build_cancelled", "another statement changed the table during its index build");
+            }));
+            // One that ended takes the others with it.
+            if (builds.back().build->state() != TableIndexBuild::State::kReady) break;
+        }
+        return true;
+    }, [&](std::span<const PreparedIndex> builds) { (void)ChangeDefinitions(change, nullptr, builds); });
+}
+
+bool TableCatalog::ChangeDefinitions(const MigrationRequest& request, UserRegistry* users,
+    std::span<const PreparedIndex> builds) {
     std::vector<const MigrationRequest*> steps{&request};
     for (const auto& step : request.then) steps.push_back(&step);
     RequireMigrationUnit(steps);
@@ -352,7 +473,13 @@ bool TableCatalog::ChangeDefinitions(const MigrationRequest& request, UserRegist
             case Kind::kAlter:
                 if (AlterDefinition(step, i == 0U, work.manifest) && i == 0U) checked = WithStoredValueCheck(step, schema);
                 break;
-            case Kind::kDropIndex: DropIndexOf(step, work.manifest); break;
+            case Kind::kCreateIndex: CreateIndexOf(step, root->features, work.manifest); break;
+            case Kind::kDropIndex:
+                if (std::ranges::find(work.manifest.indexes, step.index, &TableIndexDefinition::name) == work.manifest.indexes.end() &&
+                    EndShardedBuilds(*records, step.table, &step.index))
+                    break;
+                DropIndexOf(step, work.manifest);
+                break;
             case Kind::kCreateSlot: CreateSlotOf(step, root->features, work); break;
             case Kind::kDropSlot: DropSlotOf(step, work); break;
             case Kind::kCreate:
@@ -436,6 +563,24 @@ bool TableCatalog::ChangeDefinitions(const MigrationRequest& request, UserRegist
         }
     }
     entry.ranges.reset();
+    if (request.kind == Kind::kCreateIndex) {
+        const auto& made = tables.begin()->second.manifest.indexes.back();
+        const bool complete = members.size() == builds.size() && std::ranges::all_of(builds, [&](const PreparedIndex& index) {
+            return members.contains(index.table->name()) && index.build->definition == made;
+        });
+        if (!complete)
+            throw TableArgumentError("index_build_cancelled", "the ranges of the table changed during its index build");
+    }
+    // Only this change ends the builds from here, unless it is refused.
+    struct Taken {
+        std::span<const PreparedIndex> builds;
+        ~Taken() { Set(false); }
+        void Set(bool taken) const noexcept {
+            for (const auto& index : builds) index.build->taken.store(taken);
+        }
+    };
+    const Taken taken{builds};
+    taken.Set(true);
 
     const auto topology = LockTopologyShared(request.cancelled);
     const auto feature_metadata = LockFeatureMetadataShared();
@@ -463,7 +608,9 @@ bool TableCatalog::ChangeDefinitions(const MigrationRequest& request, UserRegist
     bool decided = false;
     try {
         migration_health_->Check();
-        PreparedUnit unit{.members = members, .images = {}, .creation_admission = nullptr, .user_change = std::nullopt};
+        PreparedUnit unit{.members = members, .images = {}, .creation_admission = nullptr, .user_change = std::nullopt,
+            .builds = {builds.begin(), builds.end()}};
+        for (const auto& index : builds) RequireReadyBuild(index);
         if (entry.migration) unit.images.ledger.assign(1U, RecordOf(*entry.migration));
         for (auto& [name, member] : members) {
             auto& store = *member.store;

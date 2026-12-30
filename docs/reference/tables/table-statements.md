@@ -36,7 +36,7 @@ PROMOTE TABLE name
 ## Arguments
 
 - CQL table names match `[a-z][a-z0-9_]*` and are at most 64 bytes. See the reserved names below.
-- `IN MAP map` makes a [sharded table](range-statements.md#statements-on-a-whole-table). For such a table ALTER TABLE, DROP INDEX, CREATE SLOT and DROP SLOT take `AT DEFINITION 'key'` after its name.
+- `IN MAP map` makes a [sharded table](range-statements.md#statements-on-a-whole-table). For such a table ALTER TABLE, CREATE INDEX, DROP INDEX, CREATE SLOT and DROP SLOT take `AT DEFINITION 'key'` after its name.
 - For index key types and prefix lengths, see [Secondary indexes](secondary-indexes.md).
 - `column`: `[a-z_][a-z0-9_]*`, at most 63 bytes.
 - `NULL`: the column accepts a missing value, distinct from an absent block.

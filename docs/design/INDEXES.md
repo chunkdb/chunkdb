@@ -113,6 +113,10 @@ If one build fails, for example on a full disk or at the capture limit, the stat
 
 A member without a build for a definition in its log scans at that entry. Reads go on, and later entries wait after the first one of this table. A voter in this state waits 6 seconds longer before it campaigns, because as the leader it could take no write before the end of its scan.
 
+An index of a sharded table is one build for each part. The leader offers all of them at once, before it captures the first part, and every member scans its parts one after another. The leader waits until all builds of a member are ready. If one of them ends, the others go with it. A part that a change closes meanwhile is built again, and the other builds stay. The index ID comes from the definition of the table, so it is the same in every part and in every group.
+
+The publication is a change of the [definition](SYNCHRONOUS_WRITES.md#ranges), one entry for all parts. Each member closes its parts, writes the captured changes of each build and its base as finished index files, replaces the manifests and opens the parts again. The open compares the revision of each chunk with the one in the index and reads only chunks that differ. A restart before the manifest has the index removes these files, and the redo scans.
+
 On the leader, other changes of the table are refused with `index_build_in_progress` while its index is being built. DROP INDEX of that name and DROP TABLE end the build. A member that applies an entry which closes the table ends its own build first, and so does the installation of a directory. The build begins again after the change or on the new table, so an earlier rename or `ENABLE FEATURE` that the member still had to apply is no failure.
 
 ## Query reads

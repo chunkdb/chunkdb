@@ -626,12 +626,6 @@ void ReplicationWrites::RefuseRange(const RangeRecords& records, const TablePart
     throw RangeRoutes::Refusal(records, catalog_.replication_group()->membership.group, part.range, /*writes=*/true);
 }
 
-void ReplicationWrites::RequireServingRange(const TablePart& part) const {
-    const auto records = catalog_.ranges_->Records();
-    RequireQuietMap(*records, part.map);
-    if (!TakesWrites(*records, part)) RefuseRange(*records, part);
-}
-
 void ReplicationWrites::RequireQuietParts(std::span<const ChunkStore* const> stores) const {
     std::string checked;
     for (const auto* const store : stores) {
@@ -1586,44 +1580,55 @@ WriteGate::Hold ReplicationWrites::EnterExclusive(std::stop_token cancelled) {
 bool ReplicationWrites::DecidingChange() noexcept { return DefinitionScope::current != nullptr; }
 
 void ReplicationWrites::CreateIndex(std::uint64_t session_term,
-    const std::function<PreparedIndex(const std::function<void(const PreparedIndex&, const ChangeTable&)>&)>& prepare,
-    const std::function<void(bool)>& refresh) {
+    const std::function<bool(const IndexOffering&, std::vector<PreparedIndex>&)>& prepare,
+    const std::function<void(std::span<const PreparedIndex>)>& publish) {
     using Outcome = ReplicationIndexes::Statement::Outcome;
     RequireLeader(session_term);
     ReplicationIndexes::Statement statement(*indexes_, session_term);
     // LoseLeadership clears the term first and looks for this statement second.
     if (ServingTerm() != session_term) Refuse("not_leader");
     indexes_->EndPreparations();
-    const auto index = prepare([&](const PreparedIndex& captured, const ChangeTable& change) {
-        statement.Offer(captured, change);
-    });
-    if (!index) {
-        ConfirmLeadership(session_term);
-        return;
-    }
-    // Does nothing once the log has the index or its publication failed.
-    struct Discard {
+    // Does nothing for a build that the log has or whose publication failed.
+    struct Builds {
         TableCatalog& catalog;
-        const PreparedIndex& index;
-        ~Discard() {
-            try {
-                catalog.DiscardIndex(index);
-            } catch (const std::exception& error) {
-                LogMessage(LogLevel::kError, LogComponent::kStore, "an index build could not be ended",
-                    {{"index", index.build->definition.name}, {"error", error.what()}});
+        std::vector<PreparedIndex> list{};
+        ~Builds() {
+            for (const auto& index : list) {
+                try {
+                    if (index) catalog.DiscardIndex(index);
+                } catch (const std::exception& error) {
+                    LogMessage(LogLevel::kError, LogComponent::kStore, "an index build could not be ended",
+                        {{"index", index.build->definition.name}, {"error", error.what()}});
+                }
             }
         }
     };
-    const Discard discard{catalog_, index};
-    const auto outcome = statement.Await(index);
+    Builds builds{catalog_};
+    const IndexOffering offering{.offer = [&](ChangeEntry entry) { statement.Offer(std::move(entry)); },
+        .add = [&](const PreparedIndex& index) { statement.Add(index); }};
+    if (!prepare(offering, builds.list)) {
+        ConfirmLeadership(session_term);
+        return;
+    }
+    if (builds.list.empty()) {
+        // This group has no part of the table.
+        ChangeDefinition(session_term, [&] { publish({}); });
+        return;
+    }
+    const auto outcome = statement.Await(builds.list);
     if (outcome == Outcome::kLost) Refuse("not_leader");
     if (outcome == Outcome::kEnded) {
-        // Throws the reason before it decides anything.
-        catalog_.PublishIndex(index, refresh);
-        throw std::logic_error("an index build that ended was published");
+        for (const auto& index : builds.list) catalog_.RequireReadyBuild(index);
+        // Another change took one of them away since.
+        throw TableArgumentError("index_build_cancelled", kIndexBuildStopped);
     }
     // A DROP that holds the gate waits until this statement has given up.
-    ChangeDefinition(session_term, [&] { catalog_.PublishIndex(index, refresh); }, index.build->stop.get_token());
+    std::stop_source ended;
+    std::vector<std::unique_ptr<std::stop_callback<std::function<void()>>>> notices;
+    for (const auto& index : builds.list)
+        notices.push_back(std::make_unique<std::stop_callback<std::function<void()>>>(
+            index.build->stop.get_token(), [&ended] { (void)ended.request_stop(); }));
+    ChangeDefinition(session_term, [&] { publish(builds.list); }, ended.get_token());
 }
 
 std::optional<Clock::time_point> ReplicationWrites::ExpireIndexBuilds() {

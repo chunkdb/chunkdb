@@ -966,6 +966,15 @@ std::vector<std::string> RemovedTables(const RangeEntry& entry) {
     return names;
 }
 
+std::optional<TableRecord> TableAfter(const RangeEntry& entry, const std::string& table) {
+    for (const auto& image : entry.records) {
+        if (image.type != static_cast<std::uint16_t>(Record::kTable) || !image.body || !std::ranges::equal(image.key, table)) continue;
+        Reader body(*image.body);
+        return TakeTable(body);
+    }
+    return std::nullopt;
+}
+
 std::vector<std::uint8_t> EncodeRangeImportEntry(const RangeImportEntry& entry) {
     CheckImport(entry);
     auto out = Header(kImportMagic);

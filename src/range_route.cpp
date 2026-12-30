@@ -186,8 +186,10 @@ TableUse TableUseOf(const cql::Statement& statement) {
             // The parts have the name in the names of their directories.
             return std::holds_alternative<cql::RenameTable>(alter.change) ? refused(alter.table) : parts(alter.table);
         },
-        [&](const OneOf<cql::DropTable, cql::CreateSlot, cql::DropSlot, cql::DropIndex> auto& change) { return parts(change.table); },
-        [&](const OneOf<cql::RecoverTable, cql::CreateIndex, cql::PromoteTable> auto& change) { return refused(change.table); },
+        [&](const OneOf<cql::DropTable, cql::CreateSlot, cql::DropSlot, cql::CreateIndex, cql::DropIndex> auto& change) {
+            return parts(change.table);
+        },
+        [&](const OneOf<cql::RecoverTable, cql::PromoteTable> auto& change) { return refused(change.table); },
         [&](const cql::RestoreTable& restore) { return refused(restore.name); },
         [&](const cql::SwapTables& swap) {
             auto use = refused(swap.first);

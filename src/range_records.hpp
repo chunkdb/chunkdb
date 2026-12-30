@@ -243,6 +243,8 @@ struct RangeEntry {
 [[nodiscard]] std::vector<std::string> ChangedTables(const RangeEntry& entry);
 [[nodiscard]] bool ChangesTables(const RangeEntry& entry) noexcept;
 [[nodiscard]] std::vector<std::string> RemovedTables(const RangeEntry& entry);
+// The new record of a table that the entry adds or changes, or nothing.
+[[nodiscard]] std::optional<TableRecord> TableAfter(const RangeEntry& entry, const std::string& table);
 
 struct ImportChunk {
     ChunkCoord coord{};

@@ -1183,8 +1183,9 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 }
                 case Kind::kDrop:
                     throw std::logic_error("RequireMigrationUnit admits no DROP TABLE step");
+                case Kind::kCreateIndex:
                 case Kind::kDropIndex:
-                    throw std::logic_error("only a statement on a sharded table drops an index as a unit");
+                    throw std::logic_error("only a statement on a sharded table changes an index as a unit");
             }
             if (!created || i >= staged_steps) CrashAfterUnitStep(number);
         }

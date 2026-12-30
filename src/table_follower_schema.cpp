@@ -147,13 +147,13 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
     if (entry.ranges) {
         // Parts that stay get a new definition, or parts come and go. Without a part here
         // only the records change.
-        if (!entry.slots.empty() || (!entry.tables.empty() && entry.tables.front().action == Action::kAlter)) ApplyReplicatedUnit(entry);
-        else MakePartsChange(entry);
+        if (!entry.slots.empty() || (!entry.tables.empty() && entry.tables.front().action == Action::kAlter))
+            return ApplyReplicatedUnit(entry, stop);
+        MakePartsChange(entry);
         return true;
     }
     if (entry.migration && (entry.tables.empty() || entry.tables.front().action != Action::kDrop)) {
-        ApplyReplicatedUnit(entry);
-        return true;
+        return ApplyReplicatedUnit(entry);
     }
     if (!entry.names.empty()) {
         ApplyReplicatedNames(entry);

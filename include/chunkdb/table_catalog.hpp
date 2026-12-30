@@ -825,8 +825,15 @@ class TableCatalog {
     void ApplyReplicatedRecords(const ChangeEntry& entry);
     void ApplyReplicatedNames(const ChangeEntry& entry);
     // Every migration but a DROP TABLE, and a change of all parts of a sharded table
-    // (table_catalog_group_migrations.cpp).
-    void ApplyReplicatedUnit(const ChangeEntry& entry);
+    // (table_catalog_group_migrations.cpp). False if `stop` ended the scan for a new index,
+    // and then everything is as before.
+    [[nodiscard]] bool ApplyReplicatedUnit(const ChangeEntry& entry, const std::stop_token& stop = {});
+    // Makes a ready build a finished index of the closed store, in its files. The table
+    // has no definition for it yet, so a restart or DiscardIndex removes it. A table that
+    // opens with the definition finds it.
+    static void FinishIndexFiles(ChunkStore& store, TableIndexBuild& build);
+    // The table opened with the index of its build. Under its DDL mutex.
+    static void EndPublishedBuild(Table& table, const std::shared_ptr<TableIndexBuild>& build);
     // The change of one slot on every member (table_catalog_slots.cpp). The
     // caller holds the DDL mutex. `admit` is the last check of the leader, on the
     // closed table.
@@ -967,8 +974,8 @@ class TableCatalog {
     [[nodiscard]] std::shared_ptr<const RangeRoutes> Routes() const;
     // Changes the records together with the parts that come and go with them, as
     // one entry of the log. Runs inside ChangeDirectory on the leader. `step`
-    // returns the next records, or nothing if there is nothing to do, and must
-    // not wait. A new part gets the definition of its table in these records. `source`
+    // returns the next records, or nothing if there is nothing to do. It holds no
+    // lock. A new part gets the definition of its table in these records. `source`
     // gives the epoch of the part that a new part of an imported range is a copy of.
     // The rights on a table that goes go with it. False without a change. Throws
     // TableArgumentError with range_busy if the records changed meanwhile, and what
@@ -986,6 +993,9 @@ class TableCatalog {
     // nothing changed. Throws RangeRefusedError or TableArgumentError with the reasons of
     // docs/reference/tables/range-statements.md.
     bool ChangeSharded(const MigrationRequest& change, UserRegistry* users = nullptr);
+    // CREATE INDEX on a sharded table. It enters the changes of the log by itself, after
+    // every member has built the index in each of its parts.
+    void CreateShardedIndex(const MigrationRequest& change, std::uint64_t leader_term);
     // CREATE SLOT and DROP SLOT on this very table, also when it has another name
     // by then (table_catalog_slots.cpp). In a group they run inside
     // ChangeDirectory. The arguments are those of Table::CreateFeedSlot.
@@ -1076,6 +1086,8 @@ class TableCatalog {
     // Closes the table for the cut and adds the definition. In a replication
     // group this is a change of the log. After an exception the build is gone.
     void PublishIndex(const PreparedIndex& index, const std::function<void(bool)>& refresh = {});
+    // Throws the reason why a build is not ready to be published, if it is not.
+    void RequireReadyBuild(const PreparedIndex& index) const;
     // Ends a build without an index, also while another thread still scans for
     // it. Nothing happens if it is over, or if a replicated change took it.
     void DiscardIndex(const PreparedIndex& index);
@@ -1295,7 +1307,11 @@ class TableCatalog {
     [[nodiscard]] bool ChangesSharded(const MigrationRequest& request) const;
     bool CreateSharded(const MigrationRequest& request);
     bool DropSharded(const MigrationRequest& request);
-    bool ChangeDefinitions(const MigrationRequest& request, UserRegistry* users);
+    // `builds` are the ready ones of a new index, one for each part.
+    bool ChangeDefinitions(const MigrationRequest& request, UserRegistry* users, std::span<const PreparedIndex> builds = {});
+    // Ends the builds of an index of the table, of this name or of any, and waits for
+    // the end of their statement. Whether there was one.
+    bool EndShardedBuilds(const RangeRecords& records, const std::string& table, const std::string* index) const;
     // Throws RangeRefusedError for a group that owns no ranges, such as a restored one.
     void RequireOwnRanges(const RangeRecords& records) const;
     // The records after the definition entry that this thread makes, or later ones that

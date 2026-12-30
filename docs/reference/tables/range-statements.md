@@ -39,6 +39,7 @@ A sharded table has one definition in the whole cluster: its chunk size, columns
 CREATE TABLE [IF NOT EXISTS] table (...) [CHUNK ...] [WITH ...] IN MAP map [ID 'id']
 DROP TABLE [IF EXISTS] table [ID 'id']
 ALTER TABLE table [AT DEFINITION 'key'] ...
+CREATE INDEX [IF NOT EXISTS] name ON table [AT DEFINITION 'key'] (column [PREFIX n])
 DROP INDEX [IF EXISTS] name ON table [AT DEFINITION 'key']
 CREATE SLOT [IF NOT EXISTS] 'name' ON table [AT DEFINITION 'key'] ...
 DROP SLOT [IF EXISTS] 'name' ON table [AT DEFINITION 'key']
@@ -47,6 +48,8 @@ DROP SLOT [IF EXISTS] 'name' ON table [AT DEFINITION 'key']
 A statement changes the definition in one group and, in the same step, all parts that this group has, or it changes nothing. A check of stored values, such as ADD CHECK, reads all of these parts first. CREATE SLOT makes a slot with this name in each range, and each has its own positions, partitions and consumers.
 
 CREATE TABLE makes an empty part in each range of the map that the group has. The name has at most 47 bytes. A map has at most 64 tables, and their chunk sizes can differ. The columns with their history, the options and the indexes of a sharded table take at most 1 MiB less 1 KiB. A table with three axes can use a map with two, which then does not divide the third axis. Options that the statement does not name have the built-in defaults, not those of the server flags.
+
+CREATE INDEX reads all parts of the group one after another while the table takes reads and writes, and then publishes the index in all of them together. If one build fails, no part gets the index. DROP INDEX of its name and DROP TABLE end it, and every other change of the table is refused with `reason=index_build_in_progress` until it is done. The [capture limit](secondary-indexes.md) applies to each part.
 
 ### Several groups
 
@@ -75,7 +78,7 @@ MIGRATE takes these statements as steps. The first step on each table names its 
 
 ## Statements that do not work
 
-CREATE INDEX, ALTER TABLE ... RENAME TO, SWAP TABLES, RECOVER TABLE, WATCH ... REPLICATION, and CREATE SLOT or DROP SLOT with IF EPOCH are refused for a sharded table with `reason=sharded_table`. So is APPLY CATALOG from a source that has one. A copy between a sharded table and one that is not sharded, or of another map, gets `reason=cross_range`.
+ALTER TABLE ... RENAME TO, SWAP TABLES, RECOVER TABLE, WATCH ... REPLICATION, and CREATE SLOT or DROP SLOT with IF EPOCH are refused for a sharded table with `reason=sharded_table`. So is APPLY CATALOG from a source that has one. A copy between a sharded table and one that is not sharded, or of another map, gets `reason=cross_range`.
 
 ## Refusals
 
@@ -87,7 +90,7 @@ Each of these replies means that nothing was read or written.
 | INVALID_ARGUMENT `reason=cross_range` | The chunks lie in several ranges, outside the range of the statement, or outside that of the transaction. | Send one statement for each range. If your map has them in one range, it is old. |
 | INVALID_ARGUMENT `reason=range_moved` | The range was divided or went to another group. | Put the ranges in `next` in its place and send the statement to them. |
 | INVALID_ARGUMENT `reason=range_not_here` | The group does not have the range, or does not serve it yet, or the table was dropped and created again while the statement began. | Read the map again and retry after a pause. |
-| INVALID_ARGUMENT `reason=range_busy` | A statement on the whole table, COMPACT TOMBSTONES or the first owner of a slot meets a split or a move in the map. | Repeat it after the end of that change. |
+| INVALID_ARGUMENT `reason=range_busy` | A statement on the whole table, COMPACT TOMBSTONES or the first owner of a slot meets a split or a move in the map. CREATE INDEX can find one after its scans, too. | Repeat it after the end of that change. |
 | INVALID_ARGUMENT `reason=definition_required` | The cluster has several groups, and the statement has no AT DEFINITION. `definition` and `key` are the present ones. | Name the definition and send the statement to every group. |
 | INVALID_ARGUMENT `reason=other_definition` | The table has another definition here than the statement names. `definition` and `key` are the present ones. | See [Groups that differ](#groups-that-differ). |
 | INVALID_ARGUMENT `reason=owner_required` | CREATE SLOT has AT DEFINITION and no OWNER. | Name the owner. |

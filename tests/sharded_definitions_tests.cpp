@@ -402,7 +402,7 @@ struct Member : Fixture {
 // A group without a range of the table keeps its definition, and a part that comes
 // later has it.
 void AGroupWithoutAPartKeepsTheDefinition() {
-    Member f;
+    Member f({"ENABLE FEATURE 'secondary_indexes'"});
     f.Makes(1U, kCreate + Id(1U));
     MoveAway(f.leader);
     f.Makes(1U, "ALTER TABLE world" + f.Now() + "ADD COLUMN x u8 DEFAULT 7");
@@ -412,9 +412,10 @@ void AGroupWithoutAPartKeepsTheDefinition() {
         "+applied\r\n");
     // Stored values are a matter of the group that has them.
     f.Makes(1U, "ALTER TABLE world" + f.Now() + "ADD CHECK small (n < 100)");
+    f.Makes(1U, "CREATE INDEX by_n ON world" + f.Now() + "(n)");
     const auto key = StoreIdHex(DefinitionKey(f.Table()));
     const auto described = f.Run("DESCRIBE world");
-    for (const auto& part : {std::string("$10\r\ndefinition\r\n:5\r\n"), "$14\r\ndefinition_key\r\n$32\r\n" + key + "\r\n",
+    for (const auto& part : {std::string("$10\r\ndefinition\r\n:6\r\n"), "$14\r\ndefinition_key\r\n$32\r\n" + key + "\r\n",
              std::string("$1\r\nx\r\n"), std::string("$1\r\ny\r\n"), std::string("$5\r\nsmall\r\n")})
         ExpectPart(described, part);
     // The chunk size is known here, so the client learns where the chunk went.
@@ -423,7 +424,7 @@ void AGroupWithoutAPartKeepsTheDefinition() {
     f.group.Crash(1U);
     f.group.CatchUp(0U, 1U);
     assert(*f.group.catalogs[1]->Ranges() == *f.group.catalogs[0]->Ranges());
-    assert(f.Table().version == 5U && f.Table().definition.slots().slots.size() == 1U);
+    assert(f.Table().version == 6U && f.Table().definition.slots().slots.size() == 1U);
 
     // The range comes back under another ID.
     bool changed = f.leader.Records([](const RangeRecords& held) {
@@ -443,6 +444,7 @@ void AGroupWithoutAPartKeepsTheDefinition() {
     assert(changed);
     const auto part = f.Part(0U, 3U);
     assert(part.schema.columns.size() == 4U && part.schema.checks.size() == 1U && part.options.checkpoint_update_interval == 9U);
+    assert(part.indexes.size() == 1U && part.indexes.front().name == "by_n");
     f.Refused("ALTER TABLE world" + f.Now() + "ADD COLUMN z u8 NULL", "INVALID_ARGUMENT reason=range_busy ");
 }
 
@@ -738,7 +740,7 @@ void AnEntryHasTheDefinitionOnce() {
     const auto records = f.group.catalogs[0]->Ranges();
     auto manifest = Record(*records).definition.manifest();
     manifest.schema = AddColumn(manifest.schema, Column{.id = manifest.schema.next_column_id, .name = "x",
-        .type = {.kind = ColumnKind::kUnsigned, .size = 8U}, .nullable = true}, true);
+        .type = {.kind = ColumnKind::kUnsigned, .size = 8U}, .nullable = true, .default_value = {}}, true);
     manifest.geometry.block_bits = FixedBitsPerBlock(manifest.schema);
     auto after = *records;
     auto& table = after.tables.at("world");

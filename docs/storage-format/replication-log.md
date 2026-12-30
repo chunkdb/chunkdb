@@ -88,7 +88,7 @@ MIGRATE writes the header and the migration section, and beside it what its step
 
 A change of ranges with their [parts](ranges.md#parts) writes the header, the ranges section, one table section for each part that comes or goes, the users section if a sharded table goes and a user has a grant on it, and the migration section for a MIGRATE that makes or drops the table.
 
-A change of the [definition](ranges.md#definition) of sharded tables writes the header and the ranges section with their new records. If the columns, the options or the indexes change, it has one ALTER section for each part of the tables in a range that has not ended, and if slots come or go, one slot section for each of them in each of these parts. A migration adds its section and the users section. Before a member stores the entry, it compares these ALTER sections with the records.
+A change of the [definition](ranges.md#definition) of sharded tables writes the header and the ranges section with their new records. If the columns, the options or the indexes change, it has one ALTER section for each part of the tables in a range that has not ended, and if slots come or go, one slot section for each of them in each of these parts. CREATE INDEX and DROP INDEX have the index aspect. A migration adds its section and the users section. Before a member stores the entry, it compares these ALTER sections with the records.
 
 The table section of a part has no manifest, because the records after the entry have the definition. In its place a new part has the epoch of the part that it is a copy of, or nothing. An entry without the ranges section changes no part, except the owner of a slot.
 

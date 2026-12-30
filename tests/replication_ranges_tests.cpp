@@ -606,16 +606,14 @@ void ARangeThatDoesNotServeStaysAsItIs() {
         unchanged();
     };
     Session session(group.catalogs[0]);
-    for (const std::string line : {"ALTER TABLE jobs SET checkpoint_updates = 77", "CREATE SLOT 's' ON jobs"}) {
+    for (const std::string line : {"ALTER TABLE jobs SET checkpoint_updates = 77", "CREATE SLOT 's' ON jobs",
+             "CREATE INDEX by_n ON jobs (n)"}) {
         ExpectPart(group.Write(0U, 1U, session, line), "-ERR INVALID_ARGUMENT reason=range_busy ");
         unchanged();
     }
     // These take the gate of a change by themselves.
     refused([&] {
         (void)group.catalogs[0]->CompactTombstones(name, 2U, writes.ServingTerm());
-    });
-    refused([&] {
-        group.catalogs[0]->CreateIndex(name, "by_n", "n", false, {}, 0U, writes.ServingTerm());
     });
 
     const bool thawed = leader.Records([](const RangeRecords& records) { return CancelChange(records, kFirst, kSplit); });
@@ -962,7 +960,8 @@ struct ShardedStatement {
     const char* statement;
     const char* reply;
 };
-constexpr std::array<ShardedStatement, 4U> kStatements{{
+constexpr std::array<ShardedStatement, 5U> kStatements{{
+    {"build", "CREATE INDEX second ON world (n)", "+OK\r\n"},
     {"alter", "ALTER TABLE world ADD COLUMN x u8 DEFAULT 7", "+OK\r\n"},
     {"index", "DROP INDEX by_n ON world", "+OK\r\n"},
     {"slot", "CREATE SLOT 's' ON world", "+OK\r\n"},
@@ -1057,7 +1056,7 @@ void ExpectState(const TableCatalog& catalog, std::string_view change, bool made
             const auto part = catalog.Require(PartName("world", range));
             const auto info = part->Info();
             assert(info.schema.columns.size() == (made && (change == "alter" || change == "migrate") ? 2U : 1U));
-            assert(info.indexes.empty() == (made && change == "index"));
+            assert(info.indexes.size() == (made && change == "index" ? 0U : made && change == "build" ? 2U : 1U));
             assert(part->ListFeedSlots(true).size() == (made && change == "slot" ? 1U : 0U));
             const auto manifest = ReadStoreManifest(root / "tables" / PartName("world", range)).value();
             assert(manifest.schema == info.schema && manifest.indexes == info.indexes);
@@ -1136,12 +1135,20 @@ void ExpectCrash(const std::string& executable, const std::vector<std::string>& 
 
 constexpr std::array<const char*, 8U> kChanges{"add", "create", "remove", "freeze", "alter", "index", "slot", "migrate"};
 
+// A new index waits for the other members, so that one is only for a single member.
+// Those of a follower are in replication_indexes_tests.cpp.
+const std::vector<const char*> kLeaderChanges = [] {
+    std::vector<const char*> changes(kChanges.begin(), kChanges.end());
+    changes.push_back("build");
+    return changes;
+}();
+
 void LeaderCrashBoundaries(const std::string& executable) {
     Cluster group(1U, 0U, kIndexed);
     group.catalogs[0].reset();
     const auto prepared = group.temp.path() / "prepared";
     const auto root = group.temp.path() / "crashed";
-    for (const char* const change : kChanges) {
+    for (const char* const change : kLeaderChanges) {
         std::filesystem::remove_all(prepared);
         CopyDirectory(group.Path(0U), prepared);
         Prepare(Serve(std::make_shared<TableCatalog>(SingleConfig(prepared))), change);

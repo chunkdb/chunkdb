@@ -321,14 +321,20 @@ class ReplicationWrites {
         std::stop_token cancelled = {});
     // Whether this thread runs such a statement.
     [[nodiscard]] static bool DecidingChange() noexcept;
-    // CREATE INDEX on the leader. `prepare` checks the statement, captures the
-    // writes and scans the table, with the function that it hands to
-    // TableCatalog::PrepareIndex. The other members do the same meanwhile. The
-    // log takes the index once this member, a quorum and every member that
-    // follows are ready, and no change before that waits for a scan.
+    // CREATE INDEX on the leader. `prepare` checks the statement and offers the change
+    // to the other members, who capture the writes and scan meanwhile as it does here,
+    // for one table or for each part of a sharded one. It tells of each own build once
+    // its table captures writes, and appends it. False if there is nothing to publish.
+    // The log takes the index once this member, a quorum and every member that follows
+    // are ready, and no change before that waits for a scan. Then `publish` decides it
+    // among the other changes. Builds that are left at the end are discarded.
+    struct IndexOffering {
+        std::function<void(ChangeEntry)> offer{};
+        std::function<void(const PreparedIndex&)> add{};
+    };
     void CreateIndex(std::uint64_t session_term,
-        const std::function<PreparedIndex(const std::function<void(const PreparedIndex&, const ChangeTable&)>&)>& prepare,
-        const std::function<void(bool)>& refresh);
+        const std::function<bool(const IndexOffering& offering, std::vector<PreparedIndex>& builds)>& prepare,
+        const std::function<void(std::span<const PreparedIndex> builds)>& publish);
     [[nodiscard]] ReplicationIndexes& Indexes() const noexcept { return *indexes_; }
     // An index that the leader offers to this member. See
     // ReplicationIndexes::Answer.
@@ -371,9 +377,6 @@ class ReplicationWrites {
     // Whether this member leads and gives the table new revisions. A part gets
     // them only while this group serves its range.
     [[nodiscard]] bool GivesRevisions(const ChunkStore& store) const;
-    // Throws the refusal of a part whose range takes no writes here. For work that
-    // would find that out only at its end.
-    void RequireServingRange(const TablePart& part) const;
     // Under the order mutex, for a change of these stores that is no write. While a
     // range of a map is split or moved, its tables and slots stay as they are.
     // Throws TableArgumentError with range_busy.
