@@ -99,7 +99,7 @@ A configuration change can overlap writes. A proposal needs no earlier configura
 
 `SET BLOCK`, `DELETE BLOCK`, `SET CHUNK` and `COMMIT` of a write run on the leader with all their forms. `SET` and `DELETE` over an area or a block range and `SET CHUNKS` claim every chunk they select, evaluate all of them under the chunk locks and put the changed ones in one entry with one revision. A failed condition of one chunk refuses the statement. A conditional write is an ordinary entry, since the condition is decided under the claim. Expiry runs on the leader and commits each chunk like a write. Reads, transactions that only read, `WATCH`, `SHOW COMMIT`, `CHECK TABLE` and `FLUSH WAL` run on every member. [Replies](../protocol/replication-group.md#synchronous-writes)
 
-[Table definitions](#table-definitions), [index definitions](#index-definitions), [slots](#slots), [users](#users-and-grants), [names](#renames-and-swaps) and [features](#features) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
+[Table definitions](#table-definitions), [index definitions](#index-definitions), [slots](#slots), [users](#users-and-grants), [names](#renames-and-swaps), [features](#features) and [migrations](#migrations) change through the log as well. `APPLY`, `PROMOTE TABLE`, `RECOVER TABLE` and `RESTORE TABLE` are for a [standalone server](FAILOVER.md#statements-for-a-standalone-server) and get `replication_fenced`.
 
 A statement can find nothing to do: a repeated `GRANT`, an `IF EXISTS` or `IF NOT EXISTS` that applies, a value that is there already, or a condition that fails. It stages no entry, so no quorum has seen it. An old leader that does not know of the next one would answer from an old state. The leader therefore begins a round of contact after it has looked, and answers once a quorum has answered requests from after that. A member answers only while it has voted for no later leader, so the round needs no clock. Without it the statement gets `stale_term`, `not_leader` or `no_quorum`.
 
@@ -129,7 +129,7 @@ A standalone server replaces an empty chunk with a tombstone at its next checkpo
 2. It stages the entry and waits until the entry commits or the leadership ends. The quorum timeout does not apply here, because an entry that commits later would find the table closed. No write can come between, because writers wait for the table too.
 3. When the applying thread reaches the entry, the statement takes its turn as for a compaction, publishes the change and opens the table again. The other members do the same beside their applying thread and trust the leader's checks, since their data is equal at this entry.
 
-An `ALTER` has its own revision, so the feeds of all members carry the new columns at the same position. Catalog watches run on every member and keep the catalog epoch of their server.
+An `ALTER` has its own revision for each schema version that it adds, so the feeds of all members carry the new columns at the same position. Catalog watches run on every member and keep the catalog epoch of their server.
 
 Entries find their tables by epoch. The name in an entry is the one that the table had when the entry was staged.
 
@@ -228,9 +228,29 @@ A program that does not know a feature refuses the entry before it stores it. A 
 
 A group always has `chunk_model`, `commit_groups`, `catalog_revision`, `feature_activation` and `quorum_failover`. It refuses `shared_durability_log`, `wal_archive` and `wal_archive_time`: members write native WAL, and no member archives.
 
+## Migrations
+
+`MIGRATE` is one entry with the effect of all its steps and the record for the [ledger](../storage-format/named-migrations.md): new and altered tables, slots, the records of changed users, the name, the statement and the time. Every member has the ledger. The entry is the journal, so `chunkdb.migration.pending` of a standalone server never exists in a member.
+
+1. The statement waits for its place behind other changes. If the ledger has the name with the same text, it [asks a quorum](#statements-and-replies) and answers `skipped`. A name with another text is a mismatch.
+2. A first step that checks stored values reads its table while that table takes no statement. All other tables go on meanwhile, also those that later steps change. An entry of a write that stopped waiting can still reach the table, and then the check runs once more at the end.
+3. The statement closes all tables of its steps together, as a [feature](#features) does. It applies the steps to private copies of the definitions. A step that fails refuses all of them. A table that ends as it was opens again here.
+4. It makes the writes and slot positions of the changed tables durable, checks the rights for every step again, stages the entry in the same step and waits as a table definition does. An entry above 20 MiB is refused with `entry_too_large` before it is staged.
+5. In its turn it writes the marker and then the parts in a fixed order: the directory of a new table, the manifests, the slot files, the users and the ledger last. Then it opens all tables and only after the last one admits statements. The other members do the same beside their applying thread.
+
+The manifests come before the slots, because a table that opens between the two would lose a slot of a column that it does not know. A slot that is dropped and created again is one replacement. The new slot starts at a revision above every position of the old one, so a restart can tell them apart.
+
+`DROP TABLE` is a migration of its own. Its entry has the dropped table, the grants that go with it and the record.
+
+When every condition of the steps holds already, the entry has only the record, and no table stays closed for it.
+
+A restart that finds the marker makes every part again that is missing, syncs the rest and keeps slot positions and writes that followed the migration. The entry names the number of records before its own. A member with another ledger stops before its first change.
+
+After an unknown outcome repeat the statement on the current leader. It answers `skipped` if the migration was applied and applies it otherwise.
+
 ## The change marker
 
-A compaction, a change of a definition, a rename, a swap, a change of a slot, of users or of features is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then, and their writes and slot positions are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
+A compaction, a change of a definition, a rename, a swap, a migration, a change of a slot, of users or of features is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then, and their writes and slot positions are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.
 
 The marker stays until the next change. It says that its entry is committed, that every change before it is finished, and that the earlier writes and slot positions of its tables are durable. A member that failed therefore begins no other change before its restart. A marker at or below the applied position says nothing more. A restart follows four rules:
 

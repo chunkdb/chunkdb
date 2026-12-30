@@ -1541,8 +1541,7 @@ void ForEachExpressionParameter(const BlockWritePlan& plan, Use&& use) {
 }
 
 // The other statements that belong to the log of a group with synchronous
-// writes, so that only its leader takes them. TableCatalog::ChangeDirectory
-// refuses those without a replicated form.
+// writes, so that only its leader takes them.
 [[nodiscard]] bool ChangesDirectory(const cql::Statement& statement) {
     // A group has no follower tables.
     if (const auto* create = std::get_if<cql::CreateTable>(&statement))

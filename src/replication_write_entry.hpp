@@ -19,6 +19,7 @@
 namespace chunkdb {
 
 struct DirectoryLogEntry;
+struct MigrationRecord;
 struct UsersPatch;
 
 // The complete effect of one committed write in the replication directory
@@ -120,7 +121,8 @@ struct ChangeTable {
     std::uint16_t aspects = 0U;
     StoreId epoch{};
     std::string name{};
-    // Of an ALTER in the table's feed, 0 for the others.
+    // Of an ALTER in the table's feed, 0 for the others. An ALTER takes one revision
+    // for each schema version that it adds, and this is the last one.
     std::uint64_t revision = 0U;
     // The schema versions around an ALTER, 0 for the others. They are equal
     // when only options or indexes change.
@@ -209,6 +211,10 @@ inline constexpr std::uint32_t kReplicatedFeatures = kFeatureFeedSlots | kFeatur
 // The part of an entry for a change of users (users.hpp), and back.
 [[nodiscard]] ChangeUsers MakeChangeUsers(UsersPatch patch);
 [[nodiscard]] UsersPatch UsersPatchOf(const ChangeUsers& change);
+// The part for the record of a migration (migrations_records.hpp) that follows
+// `ledger_count` others, and back.
+[[nodiscard]] ChangeMigration MakeChangeMigration(std::size_t ledger_count, const MigrationRecord& record);
+[[nodiscard]] MigrationRecord RecordOf(const ChangeMigration& change);
 
 // The `record` of a ChangeSlot. Its positions are 0, because the slot starts at
 // the position of the change. A change of the owner has only the name and that.

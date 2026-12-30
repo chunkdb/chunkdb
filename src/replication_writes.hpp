@@ -295,9 +295,9 @@ class ReplicationWrites {
     // and waits until every member may apply it and this one has applied
     // everything before it. On an applying thread the entry is decided already.
     // Then the directory durably names the entry, so that a restart finishes
-    // exactly this change. The decided entry, in which every altered table has
-    // the next revision of its store in `stores`. After an exception nothing
-    // may change here.
+    // exactly this change. The decided entry, in which every altered table and
+    // every new slot has the next revisions of its store in `stores`. After an
+    // exception nothing may change here.
     [[nodiscard]] static ChangeEntry DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry);
     // This thread applies a definition that the leader checked.
     [[nodiscard]] static bool ApplyingDefinition() noexcept;

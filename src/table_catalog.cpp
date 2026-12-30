@@ -1400,7 +1400,7 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
 }
 
 std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<const std::shared_ptr<Table>> tables,
-    std::stop_token cancelled) {
+    std::stop_token cancelled, const ContentCheck* check) {
     const bool statement_wait = !cancelled.stop_possible();
     if (statement_wait) {
         cancelled = StatementStopToken();
@@ -1426,6 +1426,9 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
     // the thread that applies a log.
     std::size_t busy = 0U;
     std::size_t held = 0U;
+    // The table of `check` once it is busy, and its next revision before the check.
+    Table* checked = nullptr;
+    std::uint64_t checked_clock = 0U;
     const auto admit_application = [&] {
         for (; held != 0U; --held) {
             auto& table = *tables[held - 1U];
@@ -1436,23 +1439,61 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
             table.cv_.notify_all();
         }
     };
+    const auto open = [](Table& table) {
+        {
+            const std::lock_guard lock(table.mutex_);
+            table.state_.store(table.feed_cleanup_failed_.load(std::memory_order_acquire) ? State::kFailed : State::kOpen,
+                std::memory_order_seq_cst);
+        }
+        table.cv_.notify_all();
+    };
     const auto reopen = [&] {
         admit_application();
-        for (; busy != 0U; --busy) {
-            auto& table = *tables[busy - 1U];
-            {
-                const std::lock_guard lock(table.mutex_);
-                table.state_.store(table.feed_cleanup_failed_.load(std::memory_order_acquire) ? State::kFailed : State::kOpen,
-                    std::memory_order_seq_cst);
-            }
-            table.cv_.notify_all();
-        }
+        for (; busy != 0U; --busy)
+            if (tables[busy - 1U].get() != checked) open(*tables[busy - 1U]);
     };
-    ScopeExit undo(reopen);
+    ScopeExit undo([&] {
+        reopen();
+        if (checked != nullptr) open(*checked);
+    });
+    // The caller holds the lock of the table.
+    const auto close = [](Table& table) {
+        if (table.feed_cleanup_failed_.load(std::memory_order_acquire)) throw FeedRecoveryRequiredError();
+        if (table.state_.load(std::memory_order_seq_cst) == State::kGone)
+            throw TableNotFoundError("table '" + table.name_ + "' does not exist");
+        table.state_.store(State::kBusy, std::memory_order_seq_cst);
+    };
+    if (check != nullptr) {
+        auto& table = *tables[check->table];
+        {
+            std::unique_lock lock(table.mutex_);
+#ifdef CHUNKDB_FAILPOINTS
+            if (!unpinned(table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
+#endif
+            if (!wait(table, lock, [&] { return unpinned(table); })) return {};
+            table.migration_health_->Check();
+            close(table);
+            checked = &table;
+        }
+        table.cv_.notify_all();
+        {
+            std::unique_lock lock(table.mutex_);
+            const auto drained = [&] { return table.active_leases_.load(std::memory_order_seq_cst) == 0U; };
+#ifdef CHUNKDB_FAILPOINTS
+            if (!drained()) WaitTestHook::Notify(WaitTestHook::Point::kLeases);
+#endif
+            if (!wait(table, lock, drained)) return {};
+            // Under this lock no entry is half applied.
+            checked_clock = table.store_->version_clock_.load(std::memory_order_seq_cst);
+        }
+        check->run(*table.store_);
+    }
     while (busy != tables.size()) {
         // One wait at a time, with every table open. An earlier one can change
-        // meanwhile, so each is looked at again as it closes.
+        // meanwhile, so each is looked at again as it closes. Nothing pins the
+        // checked one, because it is busy.
         for (const auto& table : tables) {
+            if (table.get() == checked) continue;
             std::unique_lock lock(table->mutex_);
 #ifdef CHUNKDB_FAILPOINTS
             if (!unpinned(*table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
@@ -1464,14 +1505,15 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
             return {};
         }
         for (const auto& table : tables) {
+            if (table.get() == checked) {
+                ++busy;
+                continue;
+            }
             {
                 const std::lock_guard lock(table->mutex_);
                 table->migration_health_->Check();
                 if (!unpinned(*table)) break;
-                if (table->feed_cleanup_failed_.load(std::memory_order_acquire)) throw FeedRecoveryRequiredError();
-                if (table->state_.load(std::memory_order_seq_cst) == State::kGone)
-                    throw TableNotFoundError("table '" + table->name_ + "' does not exist");
-                table->state_.store(State::kBusy, std::memory_order_seq_cst);
+                close(*table);
                 ++busy;
             }
             table->cv_.notify_all();
@@ -1497,6 +1539,9 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
         table.application_paused_ = true;
         ++held;
     }
+    // Only an entry whose statement stopped waiting can have come after the check.
+    if (checked != nullptr && checked->store_->version_clock_.load(std::memory_order_seq_cst) != checked_clock)
+        check->run(*checked->store_);
     std::vector<std::shared_ptr<ChunkStore>> stores;
     stores.reserve(tables.size());
     undo.Dismiss();
@@ -2060,10 +2105,6 @@ void TableCatalog::ChangeDirectory(CatalogChange kind, std::uint64_t session_ter
     }
     auto& writes = *replication_group_->writes;
     writes.RequireLeader(session_term);
-    // Every kind that no log entry carries yet is refused here and nowhere
-    // else.
-    if (kind == CatalogChange::kMigration)
-        throw TableArgumentError("replication_fenced", "this statement has no replicated form yet");
     // A build for an earlier leader has a name that no definition has.
     if (kind == CatalogChange::kIndex) writes.Indexes().EndPreparations();
     writes.ChangeDefinition(session_term, change);
@@ -3252,8 +3293,9 @@ void TableCatalog::Drop(std::string_view name, UserRegistry* users, bool if_exis
 }
 
 void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch,
-    const ChangeEntry* replicated) {
+    const ChangeEntry* replicated, const ChangeMigration* migration) {
     RequireWritable("DROP TABLE");
+    if (replicated && replicated->migration) migration = &*replicated->migration;
     auto metadata = LockFeatureMetadataShared();
     // As RENAME TO: backup metadata capture and pinning exclude a drop, so a
     // backup holds the table with its grants, or neither.
@@ -3351,6 +3393,11 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
         }
         decision.version_floor = std::max<std::uint64_t>(version_floor, 1U);
         decision.tables.push_back({.action = ChangeTable::Action::kDrop, .epoch = table->store_id_, .name = table->name_});
+        if (migration) {
+            // Another ledger stops this member before its first effect.
+            (void)HasReplicatedMigration(ReadMigrationRecords(config_.data_dir), migration->ledger_count, RecordOf(*migration));
+            decision.migration = *migration;
+        }
         (void)ReplicationWrites::DecideDefinition({}, std::move(decision));
     }
     // The grant removal is part of the drop: journaled before the move that
@@ -3417,9 +3464,10 @@ void TableCatalog::DropAdmitted(std::string_view name, UserRegistry* users, bool
     }
     retire.Dismiss();
     RetireTable(*table, options, FeedEndCause::kDropped);
-    // The entry has both. A restart between them finds the table gone and
-    // changes the users.
+    // The entry has all of it. A restart after the table went finds it gone and
+    // makes the rest.
     if (decided_users) decided_users->Publish();
+    if (migration) RecordReplicatedMigration(config_.data_dir, migration->ledger_count, RecordOf(*migration));
     if (grants) {
         CompleteGrantJournal(*grants);
         RemoveDroppedTree(DroppedDir() / operation);
@@ -3973,6 +4021,14 @@ std::optional<std::string> TableCatalog::ScanNarrowing(Table& table) {
     return lease->store().FindValueNotFitting(pending->column_id, pending->type, pending->not_null);
 }
 
+std::optional<std::string> TableCatalog::FindUnfitValue(ChunkStore& store, const TableSchema& checked) {
+    const auto& check = checked.pending.value();
+    if (!check.check) return store.FindValueNotFitting(check.column_id, check.type, check.not_null);
+    const auto& geometry = store.geometry();
+    const Geometry with_check(geometry.config(), checked, geometry.chunk_schema());
+    return store.FindCheckFailure(&with_check);
+}
+
 void TableCatalog::EndNarrowing(Table& table, const TableOptions& options, const std::function<void(StoreManifest*)>& change) {
     try {
         RewriteManifest(
@@ -4031,17 +4087,11 @@ void TableCatalog::CheckColumnValues(std::string_view name, const std::function<
             },
             "CHUNKDB_FAILPOINT_ALTER_AFTER_RENAME_BEFORE_DIR_SYNC_ONCE", std::nullopt, nullptr,
             [&](ChunkStore& store) {
-                const auto& geometry = store.geometry();
-                const auto schema = start(geometry.layout().schema());
-                const auto& narrowing = schema.pending.value();
-                if (narrowing.check.has_value()) {
-                    const Geometry checked(geometry.config(), schema, geometry.chunk_schema());
-                    if (const auto failure = store.FindCheckFailure(&checked))
-                        throw CheckFailedError(narrowing.check->name, refusal(*failure));
-                } else if (const auto value =
-                               store.FindValueNotFitting(narrowing.column_id, narrowing.type, narrowing.not_null)) {
-                    throw std::invalid_argument(refusal(*value));
-                }
+                const auto schema = start(store.geometry().layout().schema());
+                const auto misfit = FindUnfitValue(store, schema);
+                if (!misfit) return;
+                if (const auto& added = schema.pending->check) throw CheckFailedError(added->name, refusal(*misfit));
+                throw std::invalid_argument(refusal(*misfit));
             });
         return;
     }

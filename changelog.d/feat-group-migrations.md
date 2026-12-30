@@ -1,0 +1,3 @@
+- `MIGRATE` works in a replication group with synchronous writes. The leader takes it, and every member applies all steps from one log entry or none. Every member has the migration ledger, so a repeat on the next leader answers `skipped`. (#483)
+- In a replication group a check of stored values by `MIGRATE` holds up only the checked table, and tables that a migration leaves as they were do not wait for the other members. (#483)
+- A replication group with synchronous writes takes every statement that changes definitions. Only `APPLY`, `PROMOTE TABLE`, `RECOVER TABLE` and `RESTORE TABLE` stay with standalone servers. (#483)

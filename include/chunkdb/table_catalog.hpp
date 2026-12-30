@@ -55,7 +55,9 @@ struct BackupStreamRequest;
 class BackupStreamSource;
 struct MigrationRequest;
 struct MigrationRecord;
+struct ChangeMigration;
 class UserRegistry;
+class DecidedUsersChange;
 struct Users;
 
 class ProcessLock;
@@ -532,8 +534,18 @@ class Table : public std::enable_shared_from_this<Table> {
     // have the others. The stores in the order of the tables, or none after
     // `cancelled`. Without that token the stop of the statement throws. Throws
     // TableNotFoundError if a table is gone. All tables are open again then.
+    //
+    // `check` reads the content of one of them, which can take long. It runs while
+    // that table takes no statement and the others still serve. An entry of the log
+    // can change the table meanwhile, and then it runs once more on the closed
+    // tables. Its exception opens all of them.
+    struct ContentCheck {
+        std::size_t table = 0U;
+        std::function<void(ChunkStore& store)> run{};
+    };
     [[nodiscard]] static std::vector<std::shared_ptr<ChunkStore>> BeginExclusiveAll(
-        std::span<const std::shared_ptr<Table>> tables, std::stop_token cancelled = {});
+        std::span<const std::shared_ptr<Table>> tables, std::stop_token cancelled = {},
+        const ContentCheck* check = nullptr);
     // The last step of both, under mutex_ with the table busy and no lease.
     [[nodiscard]] std::shared_ptr<ChunkStore> TakeStoreLocked(bool admitted);
     // Ends BeginExclusive: serving again with `store`, or gone when null.
@@ -781,13 +793,16 @@ class TableCatalog {
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
     // A change of a table, of table names, of a slot, of users or of features,
-    // with the grants that go or move with a table, from the log of a replication
-    // group.
+    // with the grants that go or move with a table, or a migration, from the log
+    // of a replication group.
     // Changes nothing where a restart finds the change done. False if `stop` ended
     // a scan or the wait for one. The table is then as before.
     [[nodiscard]] bool ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop = {});
-    void ApplyReplicatedUsers(const ChangeEntry& entry);
+    // The users and the migration of an entry that has no table to change any more.
+    void ApplyReplicatedRecords(const ChangeEntry& entry);
     void ApplyReplicatedNames(const ChangeEntry& entry);
+    // Every migration but a DROP TABLE (table_catalog_group_migrations.cpp).
+    void ApplyReplicatedMigration(const ChangeEntry& entry);
     // The change of one slot on every member (table_catalog_slots.cpp). The
     // caller holds the DDL mutex. `admit` is the last check of the leader, on the
     // closed table.
@@ -1185,22 +1200,46 @@ class TableCatalog {
     // exclusive admission, before feature, backup, table and catalog locks.
     std::shared_ptr<Table> CreateAdmitted(std::string_view name, const std::function<TableDefinition()>& definition,
         bool if_not_exists);
-    // `replicated` is the entry of a group that this member applies.
+    // `replicated` is the entry of a group that this member applies. On its
+    // leader `migration` is the record that a DROP by MIGRATE leaves.
     void DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch,
-        const ChangeEntry* replicated = nullptr);
+        const ChangeEntry* replicated = nullptr, const ChangeMigration* migration = nullptr);
     void RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled,
         std::optional<StoreId> follower_epoch, const ChangeEntry* replicated = nullptr);
     void SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
         std::optional<std::pair<StoreId, StoreId>> follower_epochs, const ChangeEntry* replicated = nullptr);
     void SyncCatalogNamespace() const;
     // Migrate for a request with steps after it: every step of one table is
-    // applied under one migration decision, or none is.
+    // applied under one migration decision, or none is. In a replication group
+    // also for one step, except DROP TABLE.
     [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
+    struct MigrationMember;
     struct PreparedUnit;
     // Publishes a prepared unit and returns its tables to service together.
     // `decide` makes the unit durable, runs its argument once after that and
     // only then replaces the files of the unit. Needs operations_mutex_.
     void PublishUnit(PreparedUnit& unit, const std::function<void(const std::function<void()>&)>& decide);
+    // Serves the closed tables again as they were, or retires them once the
+    // catalog is fenced.
+    void ReleaseUnit(std::map<std::string, MigrationMember>& members);
+    // The parts of MIGRATE in a replication group with synchronous writes
+    // (table_catalog_group_migrations.cpp). The entry of the log is the journal.
+    //
+    // MIGRATE with DROP TABLE alone. The caller holds shared topology admission.
+    [[nodiscard]] bool MigrateReplicatedDrop(const MigrationRequest& request);
+    // Closes the tables of a unit together, under their DDL mutexes. `check` first
+    // reads the content of `checked`, as in Table::BeginExclusiveAll. False after
+    // `cancelled`.
+    [[nodiscard]] bool CloseReplicatedUnit(std::map<std::string, MigrationMember>& members, std::stop_token cancelled = {},
+        const std::string& checked = {}, const std::function<void(ChunkStore&)>& check = {});
+    // Adds what the steps changed to the entry. A table that stays as it was
+    // serves again, because the wait for the group does not concern it.
+    void AddMemberChanges(PreparedUnit& unit, ChangeEntry* entry);
+    // Decides the entry, or takes it as decided, makes its parts in the files and
+    // opens the tables. `decided` tells whether a failure came after the decision.
+    // Needs operations_mutex_.
+    void PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, DecidedUsersChange* users, bool& decided);
+    void MakeReplicatedParts(const PreparedUnit& unit, const ChangeEntry& entry, DecidedUsersChange* users);
     // Waits for the table's commands, writes its batched writes to their WALs,
     // replaces its manifest with `change` applied (atomically, synced) and
     // reopens it with `options`. Before the manifest is replaced a failure
@@ -1237,6 +1276,8 @@ class TableCatalog {
     // writes from adding values that do not fit meanwhile. Returns the first
     // value that does not fit the narrower type.
     [[nodiscard]] std::optional<std::string> ScanNarrowing(Table& table);
+    // The same with the pending check of `checked`, which the store does not have.
+    [[nodiscard]] static std::optional<std::string> FindUnfitValue(ChunkStore& store, const TableSchema& checked);
     // Records the check `start` makes, scans with ScanNarrowing and ends it
     // with `finish`, or drops it and throws std::invalid_argument with
     // `refusal` of the first value that fails (NarrowColumn, DropColumnNull).

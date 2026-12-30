@@ -12,6 +12,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/feed_slots.hpp"
 #include "feed_slot_partitions.hpp"
+#include "migrations_records.hpp"
 #include "replication_directory_log.hpp"
 #include "users.hpp"
 
@@ -368,7 +369,8 @@ void Check(const ChangeTable& table) {
         Refuse("unknown aspect of an ALTER");
     if (table.revision == 0U || table.revision == kLastRevision) Refuse("definition revision is out of range");
     if (table.schema_before == 0U || table.schema_after < table.schema_before ||
-            (table.schema_after != table.schema_before && (table.aspects & kChangeColumns) == 0))
+            (table.schema_after != table.schema_before && (table.aspects & kChangeColumns) == 0) ||
+            table.schema_after - table.schema_before > table.revision)
         Refuse("schema versions are out of range");
 }
 
@@ -639,6 +641,25 @@ UsersPatch UsersPatchOf(const ChangeUsers& change) {
     return patch;
 }
 
+ChangeMigration MakeChangeMigration(std::size_t ledger_count, const MigrationRecord& record) {
+    ChangeMigration change;
+    change.ledger_count = static_cast<std::uint32_t>(ledger_count);
+    change.applied_ms = record.applied_ms;
+    change.name = record.name;
+    change.user = record.user;
+    change.statement = record.statement;
+    return change;
+}
+
+MigrationRecord RecordOf(const ChangeMigration& change) {
+    MigrationRecord record;
+    record.name = change.name;
+    record.applied_ms = change.applied_ms;
+    record.user = change.user;
+    record.statement = change.statement;
+    return record;
+}
+
 std::optional<UsersDigests> UsersDigestsOf(const DirectoryLogEntry& entry) {
     if (!IsDefinitionEntry(entry)) return std::nullopt;
     const auto change = DecodeChangeEntry(entry.payload);
@@ -682,13 +703,43 @@ std::optional<FeedSlotRecord> DecodeSlotRecord(const ChangeSlot& slot) {
     }
 }
 
-void RequireApplicable(const ChangeEntry& entry) {
-    if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) + entry.slots.size() > 1U || entry.migration)
-        Damaged("this version applies only the change of one table, of names, of one slot, of users and of features");
-    if (!entry.slots.empty()) {
-        if (entry.users) Damaged("this version changes a slot only alone");
-        (void)DecodeSlotRecord(entry.slots.front());
+namespace {
+// The parts that a migration can have together: a new table, columns, checks and
+// options of others, slots of tables that it does not create, and grants. Its
+// DROP stands alone, apart from the grants on that table.
+void RequireApplicableMigration(const ChangeEntry& entry) {
+    using Action = ChangeTable::Action;
+    if (!entry.names.empty() || entry.features != 0U)
+        Damaged("this version applies no names and no features with a migration");
+    std::size_t created = 0U;
+    for (const auto& table : entry.tables) {
+        if (table.action == Action::kDrop && (entry.tables.size() != 1U || !entry.slots.empty()))
+            Damaged("this version applies the DROP of a migration only alone");
+        if (table.aspects != 0U && table.aspects != kChangeColumns)
+            Damaged("this version applies no change of indexes with a migration");
+        if (table.action == Action::kCreate) ++created;
     }
+    if (created > 1U) Damaged("this version applies one new table with a migration");
+    for (const auto& slot : entry.slots) {
+        if (slot.action == ChangeSlot::Action::kOwner) Damaged("this version applies no owner of a slot with a migration");
+        if (std::ranges::any_of(entry.tables, [&](const ChangeTable& table) {
+                return table.epoch == slot.epoch && table.action != Action::kAlter;
+            }))
+            Damaged("this version applies no slot of a table that the same migration creates");
+    }
+    // The ledger takes less than an entry can hold.
+    try {
+        CheckMigrationRecord(RecordOf(entry.migration.value()));
+    } catch (const std::invalid_argument& error) {
+        Damaged(error.what());
+    }
+}
+
+// Without a migration one statement changes one of these.
+void RequireApplicableStatement(const ChangeEntry& entry) {
+    if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) + entry.slots.size() > 1U)
+        Damaged("this version changes several tables and slots only with a migration");
+    if (!entry.slots.empty() && entry.users) Damaged("this version changes a slot only alone");
     if (entry.features != 0U) {
         if (!entry.tables.empty() || !entry.names.empty() || !entry.slots.empty() || entry.users)
             Damaged("this version enables features only alone");
@@ -697,26 +748,33 @@ void RequireApplicable(const ChangeEntry& entry) {
             Damaged("this version cannot enable the features " + DescribeFeatures({.incompat = unknown}) +
                 " in a group; upgrade this member");
     }
-    if (entry.users) {
-        // A DROP takes the grants on its table away, and a rename moves them.
-        // A swap leaves them with the names.
-        if ((!entry.tables.empty() && entry.tables.front().action != ChangeTable::Action::kDrop) || entry.names.size() > 1U)
-            Damaged("this version changes users only alone, with a DROP or with a rename");
-        // A later version can give a user more than this one knows. A member
-        // that stored such a record could not apply it.
-        try {
-            for (const auto& user : entry.users->users)
-                if (user.record) (void)DecodeUserRecord(user.name, *user.record);
-        } catch (const std::invalid_argument& error) {
-            Damaged(error.what());
-        }
-    }
+    // A DROP takes the grants on its table away, and a rename moves them. A swap
+    // leaves them with the names.
+    if (entry.users && ((!entry.tables.empty() && entry.tables.front().action != ChangeTable::Action::kDrop) ||
+            entry.names.size() > 1U))
+        Damaged("this version changes users only alone, with a DROP, with a rename or with a migration");
     if (entry.tables.empty()) return;
     const auto& table = entry.tables.front();
     if (table.aspects == (kChangeColumns | kChangeIndexes))
         Damaged("this version applies no change of columns and indexes at once");
     if (table.schema_after > table.schema_before && table.schema_after - table.schema_before > 1U)
-        Damaged("this version applies one schema version at a time");
+        Damaged("this version applies several schema versions only with a migration");
+}
+}  // namespace
+
+void RequireApplicable(const ChangeEntry& entry) {
+    if (entry.migration) RequireApplicableMigration(entry);
+    else RequireApplicableStatement(entry);
+    for (const auto& slot : entry.slots) (void)DecodeSlotRecord(slot);
+    if (!entry.users) return;
+    // A later version can give a user more than this one knows. A member that
+    // stored such a record could not apply it.
+    try {
+        for (const auto& user : entry.users->users)
+            if (user.record) (void)DecodeUserRecord(user.name, *user.record);
+    } catch (const std::invalid_argument& error) {
+        Damaged(error.what());
+    }
 }
 
 bool IsDefinitionEntry(const DirectoryLogEntry& entry) noexcept {

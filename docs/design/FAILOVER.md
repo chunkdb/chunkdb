@@ -8,9 +8,8 @@ The server replicates tables asynchronously, promotes a follower table by hand, 
 | `PROMOTE TABLE` | Works on standalone servers |
 | [Managed groups](../reference/server/replication-group.md): creation, joining, bootstrap, directory log, directory transfer, elections, membership | Works |
 | [Application writes with a quorum](#synchronous-writes) | Works in a group from `--replication-create`, and with `--replication-sync-writes on` in a bootstrapped one. Without either every member refuses them. |
-| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, renames, swaps, `CREATE INDEX`, `DROP INDEX`, users, grants and features in such a group | Works |
+| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, renames, swaps, `CREATE INDEX`, `DROP INDEX`, `MIGRATE`, users, grants and features in such a group | Works |
 | [Slots](SYNCHRONOUS_WRITES.md#slots) in a group | Work. The leader delivers them. |
-| Migrations in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
 
 ## Manual promotion
 
@@ -134,12 +133,13 @@ If the lost member returns before the exchange, it is a voter again and still le
 - `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` replicate their decided effect, with the epoch and schema version that the leader chose.
 - A [rename or a swap](SYNCHRONOUS_WRITES.md#renames-and-swaps) moves tables by their epochs, and a rename moves the grants in the same entry.
 - `ENABLE FEATURE` needs a program that knows the feature on every voter, not only on a majority. See [Features](SYNCHRONOUS_WRITES.md#features).
+- The next leader has all steps of a [migration](SYNCHRONOUS_WRITES.md#migrations) or none. A repeat of the statement there answers `skipped` or applies it.
 - Followers do not run expiry or collection on their own.
 - The [positions of slots](SYNCHRONOUS_WRITES.md#slots) go through the log, and every member keeps the history that they need. The next leader continues each slot after its last committed position.
 - Table epochs and feed positions do not change with a leader. A consumer continues on any member that has reached its position.
 
 A client can act on [the exact replies](../protocol/replication-group.md#synchronous-writes) of a follower, of a leader without a quorum and of a write that timed out.
 
-## Changes that a group refuses
+## Statements for a standalone server
 
-A group with synchronous writes answers migration statements and `RESTORE TABLE` with `replication_fenced`. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).
+`APPLY`, `PROMOTE TABLE`, `RECOVER TABLE` and `RESTORE TABLE` have no place in a group with synchronous writes and get `replication_fenced`. A group has no follower tables, a member recovers a table by a restart or a copy of the directory, and the data of a restored table does not fit into the log. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).

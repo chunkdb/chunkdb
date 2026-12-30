@@ -542,20 +542,20 @@ void ARestartRefusesOtherUsers() {
     }
 }
 
-// The statements without a replicated form are refused in one place, after the
-// check of the leadership. They leave nothing in the log.
-void OtherStatementsAreRefused() {
+// A group has no follower tables, a member recovers by a restart or a copy, and
+// the data of a restored table does not go through the log.
+void OnlyAStandaloneServerTakesThese() {
     Cluster group;
     group.Elect(0U, 1U);
     group.CatchUp(0U, 1U);
     Session leader(group.catalogs[0]);
     Session follower(group.catalogs[1]);
     const auto last = group[0].Status().last;
-    const char* const migration = "MIGRATE 'm' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4";
-    ExpectPart(leader.Run(migration), "INVALID_ARGUMENT reason=replication_fenced");
-    ExpectPart(follower.Run(migration), "INVALID_ARGUMENT reason=not_leader leader_id=a");
-    for (const char* const line : {"RECOVER TABLE t", "PROMOTE TABLE t"})
-        for (auto* const session : {&leader, &follower}) ExpectPart(session->Run(line), "reason=replication_fenced");
+    for (auto* const session : {&leader, &follower}) {
+        for (const char* const line : {"RECOVER TABLE t", "PROMOTE TABLE t", "RESTORE TABLE t FROM 'snapshot' AS restored"})
+            ExpectPart(session->Run(line), "reason=replication_fenced");
+        ExpectPart(session->Run("APPLY $1", {std::string("x")}), "reason=replication_fenced");
+    }
     assert(group[0].Status().last == last && group.Writes(0U).Pending() == 0U);
 }
 
@@ -1048,7 +1048,7 @@ int main(int argc, char** argv) {
     ARecordBehindAChangeInOneAppend();
     ARestartFindsItsPlaceInTheLog();
     ARestartRefusesOtherUsers();
-    OtherStatementsAreRefused();
+    OnlyAStandaloneServerTakesThese();
     AnOldLeaderFindsNothingToDo();
     NothingToDoNeedsAQuorum();
     AWaitingWriteLosesItsRight();

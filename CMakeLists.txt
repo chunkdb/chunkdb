@@ -177,6 +177,7 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/table_chunk_columns.cpp
     src/table_follower_schema.cpp
     src/table_tombstones.cpp
+    src/table_catalog_group_migrations.cpp
     src/table_catalog_migrations.cpp
     src/table_catalog_restore.cpp
     src/table_catalog_features.cpp
@@ -1077,6 +1078,16 @@ if(CHUNKDB_BUILD_TESTS)
     set_tests_properties(replication_indexes PROPERTIES TIMEOUT 300)
     set_tests_properties(replication_indexes_crash PROPERTIES TIMEOUT 600)
 
+    add_executable(chunkdb_replication_migrations_test tests/replication_migrations_tests.cpp)
+    target_link_libraries(chunkdb_replication_migrations_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_migrations_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_migrations COMMAND chunkdb_replication_migrations_test)
+    chunkdb_add_crash_test(replication_migrations_crash chunkdb_replication_migrations_test --crash)
+    chunkdb_add_crash_test(replication_migrations_follower_crash chunkdb_replication_migrations_test --follower-crash)
+    set_tests_properties(replication_migrations PROPERTIES TIMEOUT 300)
+    # About 30 children on the leader. On the follower about 50, 26 of them with a group of three.
+    set_tests_properties(replication_migrations_crash replication_migrations_follower_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
     chunkdb_add_crash_test(migrations_crash chunkdb_migrations_crash_test)
@@ -1886,6 +1897,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_renames_test
         chunkdb_replication_slots_test
         chunkdb_replication_indexes_test
+        chunkdb_replication_migrations_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -2065,6 +2077,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_renames
         replication_slots
         replication_indexes
+        replication_migrations
         migrations_engine
         feed_slot_records
         feed_archive_reader

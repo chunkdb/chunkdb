@@ -873,13 +873,6 @@ ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* cons
     entry.created_ms = UnixMillisNow();
     entry.user = std::string(CurrentWriteUser());
     turn.Take(ScopeOf(entry), [&] {
-        for (auto& table : entry.tables) {
-            if (table.action != ChangeTable::Action::kAlter) continue;
-            const auto store = std::ranges::find_if(stores,
-                [&](const ChunkStore* candidate) { return candidate->store_id() == table.epoch; });
-            if (store == stores.end()) throw std::logic_error("an altered table takes its revision from its store");
-            table.revision = turn.owner().NextRevision(**store);
-        }
         for (auto& slot : entry.slots) {
             if (slot.action != ChangeSlot::Action::kCreate) continue;
             const auto store = std::ranges::find_if(stores,
@@ -887,6 +880,17 @@ ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* cons
             if (store == stores.end()) throw std::logic_error("a new slot takes its position from its store");
             // Above every acknowledgement that an earlier slot of the name got.
             slot.position = turn.owner().NextRevision(**store);
+        }
+        // After the slots of the table, because its feed carries the new columns at
+        // the last revision that the table then has.
+        for (auto& table : entry.tables) {
+            if (table.action != ChangeTable::Action::kAlter) continue;
+            const auto store = std::ranges::find_if(stores,
+                [&](const ChunkStore* candidate) { return candidate->store_id() == table.epoch; });
+            if (store == stores.end()) throw std::logic_error("an altered table takes its revision from its store");
+            // A replication watch sends each schema version at a revision of its own.
+            const auto count = std::max<std::uint64_t>(table.schema_after - table.schema_before, 1U);
+            table.revision = turn.owner().NextRevision(**store, count) + count - 1U;
         }
         try {
             return EncodeChangeEntry(entry);
