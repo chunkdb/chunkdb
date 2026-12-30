@@ -10,6 +10,7 @@
 | INTERNAL reason=watch_feed_failed | `watched table is fenced; watch it again after RECOVER TABLE` or `watched table was recovered; watch it again to resume`. | Watch it again after [RECOVER TABLE](../tables/recovery.md), from your saved position. |
 | INVALID_ARGUMENT | A slot already exists without IF NOT EXISTS, or is absent for WATCH SLOT or DROP SLOT without IF EXISTS. | Check SHOW SLOTS. |
 | INVALID_ARGUMENT | ACK decreases the accepted position or exceeds the last eligible position fully sent, or ACK or UNWATCH is sent outside a watch. | Acknowledge only processed events on a slot watch. |
+| INVALID_ARGUMENT | CREATE SLOT, alone or in MIGRATE, gives a new slot a name that begins with `chunkdb_`. | Choose another name. |
 | INVALID_ARGUMENT | CREATE SLOT or DROP SLOT names a table with a different epoch from IF EPOCH. | Verify the intended table and its epoch before trying again. |
 | INVALID_ARGUMENT | WATCH AREA without an open watch, on a slot watch (`reason=slot_filters`), on a catalog or replication watch, or with axes other than the table's. An open watch keeps its areas. | Use an ordinary table watch without SLOT and give the table's axes. |
 | INVALID_ARGUMENT | WATCH names a partition the slot does not have, or MIGRATE gives PARTITIONS. | Name partitions below the slot's count; create a partitioned slot outside MIGRATE. |

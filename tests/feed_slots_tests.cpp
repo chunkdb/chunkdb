@@ -7,6 +7,7 @@
 #include <fstream>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <future>
 #include <thread>
 
@@ -86,6 +87,43 @@ void ConditionalSlotChanges() {
     table->DropFeedSlot("consumer", true);
     table->DropFeedSlot("consumer", true);
     assert(table->ListFeedSlots(true).empty());
+}
+
+// A user cannot create a slot with a name of the server. One that exists from
+// before the rule stays usable.
+void ReservedSlotNames() {
+    ScopedTempDir dir("chunkdb-feed-slots-reserved");
+    const auto config = SlotsConfig(dir.path());
+    const auto root = dir.path() / "tables" / "default";
+    StoreId epoch{};
+    {
+        TableCatalog catalog(config);
+        (void)feed_test::CreateDefault(catalog);
+        const auto table = catalog.Find("default");
+        for (const bool if_not_exists : {false, true}) {
+            try {
+                (void)table->CreateFeedSlot("chunkdb_mine", if_not_exists);
+                assert(false);
+            } catch (const std::invalid_argument& error) {
+                assert(std::string_view(error.what()).find("reserved for the server") != std::string_view::npos);
+            }
+        }
+        assert(table->ListFeedSlots(true).empty());
+        epoch = table->CreateFeedSlot("chunkdb").position.epoch;
+        (void)table->CreateFeedSlot("my_chunkdb_slot");
+    }
+    auto records = *ReadFeedSlotRecords(root, epoch);
+    assert(records.slots.front().name == "chunkdb");
+    records.slots.front().name = "chunkdb_old";
+    WriteFeedSlotRecords(root, records);
+
+    TableCatalog catalog(config);
+    const auto table = catalog.Find("default");
+    const auto slot = table->CreateFeedSlot("chunkdb_old", true);
+    assert(slot.name == "chunkdb_old" && slot.position.epoch == epoch && !slot.lost);
+    table->DropFeedSlot("chunkdb_old");
+    assert(table->ListFeedSlots(true).size() == 1U);
+    assert(txn_test::Throws([&] { (void)table->CreateFeedSlot("chunkdb_old", true); }));
 }
 
 void IndexedSlotStatus() {
@@ -1573,6 +1611,7 @@ int main() {
     UnownedSlotBindsAtFirstAttach();
     PersistentFilters();
     ConditionalSlotChanges();
+    ReservedSlotNames();
     IndexedSlotStatus();
     ConcurrentConditionalSlots();
     ConditionalLostSlot();

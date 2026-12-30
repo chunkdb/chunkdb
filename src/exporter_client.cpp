@@ -1,6 +1,7 @@
 #include "exporter_client.hpp"
 
 #include <algorithm>
+#include <array>
 #include <utility>
 
 #include "chunkdb/logging.hpp"
@@ -25,10 +26,55 @@ constexpr std::string_view kUpHeader =
     "# HELP chunkdb_up Whether chunkdb_exporter read the server's metrics in this scrape.\n"
     "# TYPE chunkdb_up gauge\n";
 
+// The roles of a member that follows the log of its group and serves its
+// tables. One that this program does not know is not ready.
+constexpr std::array<std::string_view, 4U> kServingRoles{"follower", "candidate", "leader", "learner"};
+
+const std::string& GreetingField(const ChunkReplyMap& greeting, std::string_view name, char type) {
+    const auto field = greeting.find(name);
+    if (field == greeting.end() || field->second.type != type)
+        throw std::runtime_error("the greeting of the server has no valid " + std::string(name));
+    return field->second.text;
+}
+
 }  // namespace
 
 std::string DownBody() {
     return std::string(kUpHeader) + "chunkdb_up 0\n";
+}
+
+Readiness ReadinessOf(const ChunkReplyMap& greeting) {
+    const bool read_only = GreetingField(greeting, "replication.read_only", '#') != "f";
+    if (!greeting.contains("replication.group.state"))
+        return {.reads = true, .writes = !read_only, .state = read_only ? "read-only server" : "standalone server"};
+    const auto& state = GreetingField(greeting, "replication.group.state", '$');
+    // A member without a role does not follow the group, so its tables stay as
+    // they are.
+    if (!greeting.contains("replication.group.role"))
+        return {.reads = false, .writes = false, .state = "group member without a role, state " + state};
+    const auto& role = GreetingField(greeting, "replication.group.role", '$');
+    const bool serves = state == "bootstrapped" && std::ranges::find(kServingRoles, role) != kServingRoles.end();
+    return {.reads = serves,
+        .writes = serves && role == "leader" && !read_only &&
+            GreetingField(greeting, "replication.group.writes_fenced", '#') == "f",
+        .state = "group member, state " + state + ", role " + role};
+}
+
+bool CheckReadiness(const ExporterOptions& options, ReadinessCheck check, std::string& message) {
+    try {
+        ChunkConnectionOptions connection = options;
+        // The time limit covers the lookup of the host too.
+        connection.bound_resolution = true;
+        const ChunkConnection server(connection, Clock::now() + options.timeout, {});
+        const auto readiness = ReadinessOf(server.Greeting());
+        const bool ready = check == ReadinessCheck::kRead ? readiness.reads : readiness.writes;
+        message = std::string(ready ? "ready" : "not ready") + " for " +
+            (check == ReadinessCheck::kRead ? "reads" : "writes") + ": " + readiness.state;
+        return ready;
+    } catch (const std::exception& error) {
+        message = std::string("not ready: ") + error.what();
+        return false;
+    }
 }
 
 server_detail::MetricsScrape Exporter::Scrape(std::stop_token stop) {
