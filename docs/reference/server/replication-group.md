@@ -1,10 +1,10 @@
 # Replication group membership
 
-The members of a replication group have the same tables, users and definitions. They elect a leader, which takes the writes and confirms each one after a majority has it. Every member serves reads and watches. A member that has fallen behind catches up by itself. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
+The members of a replication group have the same tables, users and definitions. They elect a leader, which takes the writes and confirms each one after a majority has it. Every member serves reads and watches. A member that has fallen behind catches up by itself. [Run a replication group](../../REPLICATION_GROUP.md) has the shortest way to a group of three, and what to do when a server fails. This page explains each step. To replicate single tables of a standalone server, [operate a follower table](../../REPLICATION.md).
 
 ## Create a group
 
-One command turns a data directory into a group with this server as its only member. The directory can be new, in use on a standalone server, or restored from a [backup](../../backup/replication-group.md). Stop a standalone server and its read-only servers first, and take a backup, because there is no way back except a backup and its restore.
+One command turns a data directory into a group with this server as its only member. The directory can be new, in use on a standalone server, or restored from a [backup](../../backup/replication-group.md). For a standalone server stop the writes of its clients, take a [backup](../../BACKUP.md), and then stop it and its read-only servers. There is no way back except a restore of that backup.
 
 ```sh
 (umask 077 && openssl rand -base64 32 > ./peer-secret)
@@ -141,7 +141,7 @@ A leader that is to be replaced by another member hands over by itself before it
 
 ## Restart the members one by one
 
-Use this for an upgrade, new flags or work on a machine. A group of three takes writes all the time.
+Use this for an upgrade, new flags or work on a machine. A group of three takes writes all the time. For an upgrade replace the program between the stop and the start of each member. [Enable a feature](../tables/feature-activation.md#in-a-replication-group) of the new version only when every member runs it.
 
 1. Find the leader and check that `failures_tolerated` is at least 1 with `SHOW REPLICATION GROUP`.
 2. Stop a follower with SIGTERM, start it again, and wait until `failures_tolerated` on the leader is back at its old value. Do the same with every other follower.

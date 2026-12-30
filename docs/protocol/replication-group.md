@@ -189,7 +189,7 @@ These are the complete replies of a member that is not the leader, of a leader w
 -ERR INVALID_ARGUMENT reason=not_leader leader_id=a leader_endpoint=chunks://a.example:4242/ the write was not applied: this member is not the leader
 -ERR INVALID_ARGUMENT reason=no_quorum the write was not applied: the group has no quorum for it now
 -ERR INVALID_ARGUMENT reason=stale_term the write was not applied: the leadership changed since this session logged in
--ERR OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout write outcome unknown: no quorum confirmed it in time; read the data or repeat the write with its ID
+-ERR OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout write outcome unknown: no quorum confirmed it in time; read the data, or repeat a write that has an ID
 ```
 
 Every `INVALID_ARGUMENT` below is final: the write is not applied and never will be, so it is safe to send again. The connection stays open after each of these replies, except when `not_leader` [ends an open slot watch](ending-a-watch.md). Read the code and the fields. The text is for people and can change.
@@ -214,11 +214,13 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 | `INVALID_ARGUMENT reason=feature_unavailable` with `feature` | Not applied. A group cannot use this feature. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=leader_changed` | The next leader decides. |
-| `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` | The local log failed after the entry was staged. This member stops. |
+| `OUTCOME_UNKNOWN stage=replication_quorum reason=storage` | The local log failed after the entry was staged, or this member could not make a change of a definition that the group has. This member stops. |
 
 A write with an [ID](request-ids.md) can be repeated on the serving leader after any of these. The leader answers the retained result, or performs the write if its entry was replaced. A repeat on the same leader waits for the pending entry.
 
 `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` run on the leader and get the same errors. After an unknown outcome look at `SHOW USERS` on the current leader, or repeat the statement there. A repeated `GRANT`, `REVOKE`, `ALTER USER`, `CREATE USER IF NOT EXISTS` or `DROP USER IF EXISTS` is harmless.
+
+`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `COMPACT TOMBSTONES` and `ENABLE FEATURE` answer when the leader has applied them. The leader can also fail to make a change that the group has, for example with a full disk. The outcome is unknown then too, and the next leader has the change. You can repeat `CREATE TABLE IF NOT EXISTS`, `DROP TABLE IF EXISTS`, `COMPACT TOMBSTONES` and `ENABLE FEATURE`. Look at `DESCRIBE` on the current leader before you repeat an `ALTER TABLE` or a rename. A second `SWAP TABLES` exchanges the tables back, so compare the `epoch` of a table in `DESCRIBE` with the one before the swap.
 
 `CREATE INDEX` answers when the log has the index. If the leadership ends during the builds, also by a transfer or a planned stop, the reply is `not_leader`. After an unknown outcome look at `DESCRIBE` on the current leader, or repeat the statement there with `IF NOT EXISTS`. For `DROP INDEX` use `IF EXISTS`.
 

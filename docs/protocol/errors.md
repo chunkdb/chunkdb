@@ -73,7 +73,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 ## Unknown outcomes
 
 `stage` is one of `barrier_sync`, `feature_activation`, `index_manifest`, `migration_completion`, `publication_guard_reinstatement`, `replication_membership`, `replication_quorum`, `replication_transfer`, `slot_records`, `table_promotion`, `transaction_commit_sync`, `users_record`, `wal_append_repair` and `write_publication`.
-The stage `replication_quorum` needs no recovery: [the group settles the write](replication-group.md#synchronous-writes). It adds `reason`, and its text asks you to read the data or repeat the write with its ID.
+The stage `replication_quorum` needs no recovery: [the group settles the write](replication-group.md#synchronous-writes). It adds `reason`, and its text asks you to read the data, or to repeat a write that has an ID.
 The stage `replication_transfer` changes no data: [find the present leader](replication-group.md#leadership-transfer), and repeat the statement there if it is still needed.
 For the other stages recover the table or restart the writer before you check the result. The reply's text says when RECOVER TABLE is not enough. Only a writer restart settles `feature_activation`, `migration_completion`, and a `transaction_commit_sync` of several tables or with an ID. See [Durability](../DURABILITY_CONTRACT.md) and [WAL barrier and repair errors](barrier-errors.md).
 

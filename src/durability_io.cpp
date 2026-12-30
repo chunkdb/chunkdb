@@ -87,6 +87,8 @@ void WriteAtomicTempFile(const std::filesystem::path& path, const std::vector<st
 namespace {
 #ifdef CHUNKDB_FAILPOINTS
 thread_local std::function<void(const std::filesystem::path&)> before_directory_sync;
+thread_local std::function<bool(const std::filesystem::path&)> sync_failure;
+bool SyncFailsForTests(NativeFilePath path) { return sync_failure && sync_failure(path.path()); }
 #endif
 std::atomic<bool> g_directory_sync_observed{false};
 std::mutex g_directory_sync_observer_mutex;
@@ -124,6 +126,9 @@ void NoteFileSynced(NativeFilePath path) {
 #ifdef CHUNKDB_FAILPOINTS
 void SetBeforeDirectorySyncHookForTests(std::function<void(const std::filesystem::path&)> hook) {
     before_directory_sync = std::move(hook);
+}
+void SetSyncFailureHookForTests(std::function<bool(const std::filesystem::path&)> hook) {
+    sync_failure = std::move(hook);
 }
 #endif
 
@@ -293,6 +298,9 @@ void CloseHandleChecked(HANDLE& handle, NativeFilePath path, const char* action)
 void FlushHandleChecked(HANDLE handle, NativeFilePath path, const char* action,
     bool live = false, bool inject_failure = false) {
     const RequestStorageTimer sync(RequestStoragePhase::kSync);
+#ifdef CHUNKDB_FAILPOINTS
+    inject_failure = inject_failure || SyncFailsForTests(path);
+#endif
     if (!inject_failure && FlushFileBuffers(handle) != 0) return;
     const DWORD error = inject_failure ? ERROR_IO_DEVICE : GetLastError();
     if (live) ScopedDurabilitySync::Fail();
@@ -546,6 +554,9 @@ std::error_code ExchangeDirectories(const std::filesystem::path&, const std::fil
 namespace {
 void SyncDirectoryHandle(HANDLE handle, const std::filesystem::path& path, bool live, bool inject_failure = false) {
     const RequestStorageTimer sync(RequestStoragePhase::kSync);
+#ifdef CHUNKDB_FAILPOINTS
+    inject_failure = inject_failure || SyncFailsForTests(path);
+#endif
     DWORD error;
     if (inject_failure) {
         error = ERROR_IO_DEVICE;
@@ -673,6 +684,7 @@ void SyncFdDurably(int fd, NativeFilePath path, bool directory,
 #else
     inject_failure = inject_failure || (live && ConsumeFailpointEnv(failpoint));
 #endif
+    inject_failure = inject_failure || SyncFailsForTests(path);
 #endif
 #if defined(__APPLE__)
     (void)sync_metadata;

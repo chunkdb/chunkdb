@@ -441,6 +441,9 @@ class ReplicationWrites {
     // Runs in that thread after its last step or its failure, before anyone else
     // hears of the end.
     void SetTableChangeEndHookForTests(std::function<void()> hook);
+    // Runs in the applying thread once it has applied an entry of a table or handed such
+    // a change on, before it passes the entry.
+    void SetTableChangeBegunHookForTests(std::function<void()> hook);
     // Runs in the applying thread between taking an entry and applying it.
     void SetEntryHookForTests(std::function<void(DirectoryLogPosition)> hook);
     // COMPACT TOMBSTONES on the leader: collects the empty chunks of the
@@ -802,6 +805,7 @@ class ReplicationWrites {
     std::vector<DirectoryLogPosition> terms_{};
     std::function<void(const std::string&)> change_hook_{};
     std::function<void()> change_end_hook_{};
+    std::function<void()> change_begun_hook_{};
     std::function<void(DirectoryLogPosition)> entry_hook_{};
     // The work of an entry that no statement here waits for.
     std::jthread change_thread_{};

@@ -2,14 +2,10 @@
 
 The server replicates tables asynchronously, promotes a follower table by hand, and runs replication groups. A group elects a leader, which takes the writes and confirms each one after a majority has it.
 
-| Part | State |
+| Server | What replicates |
 | --- | --- |
-| Table replication with [WATCH REPLICATION](REPLICATION_FEED.md) and [APPLY](REPLICATION_APPLY.md) | Works on standalone servers |
-| `PROMOTE TABLE` | Works on standalone servers |
-| [Replication groups](../reference/server/replication-group.md): creation, joining, directory log, directory transfer, elections, membership | Works |
-| [Application writes with a quorum](#synchronous-writes) in a group | Works |
-| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, renames, swaps, `CREATE INDEX`, `DROP INDEX`, `MIGRATE`, users, grants and features in a group | Works |
-| [Slots](SYNCHRONOUS_WRITES.md#slots) in a group | Work. The leader delivers them. |
+| Standalone | Single tables, with [WATCH REPLICATION](REPLICATION_FEED.md) on the primary and [APPLY](REPLICATION_APPLY.md) on the follower. An operator promotes a follower with `PROMOTE TABLE`. |
+| Member of a [replication group](#replication-groups) | The whole directory through one log: [writes](#synchronous-writes) and [all definitions](REPLICATED_DEFINITIONS.md) |
 
 ## Manual promotion
 
@@ -151,10 +147,7 @@ A server that is told to stop starts no election any more and takes no leadershi
 - Success needs a durable copy on a majority of the voters. Neither a slot's ACK nor the reply to APPLY proves such a copy.
 - Reads and watches see only the committed and applied prefix.
 - Cancellation and a statement timeout can stop a write only before its entry can survive. After that point the reply is the real outcome or `OUTCOME_UNKNOWN`.
-- `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` replicate their decided effect, with the epoch and schema version that the leader chose.
-- A [rename or a swap](SYNCHRONOUS_WRITES.md#renames-and-swaps) moves tables by their epochs, and a rename moves the grants in the same entry.
-- `ENABLE FEATURE` needs a program that knows the feature on every voter, not only on a majority. See [Features](SYNCHRONOUS_WRITES.md#features).
-- The next leader has all steps of a [migration](SYNCHRONOUS_WRITES.md#migrations) or none. A repeat of the statement there answers `skipped` or applies it.
+- A [change of a definition](REPLICATED_DEFINITIONS.md) replicates its complete decided effect in one entry, so the next leader has all of it or nothing.
 - Followers do not run expiry or collection on their own.
 - The [positions of slots](SYNCHRONOUS_WRITES.md#slots) go through the log, and every member keeps the history that they need. The next leader continues each slot after its last committed position.
 - Table epochs and feed positions do not change with a leader. A consumer continues on any member that has reached its position.

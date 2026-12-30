@@ -1431,7 +1431,7 @@ void ATimedOutWriteIsDecidedLater() {
     const auto unknown = s.Run("SET BLOCK 0 0 IN t n = 60 ID $1", {"late"});
     ExpectPart(unknown, "stage=replication_quorum reason=quorum_timeout");
     // The group settles it, so no recovery is asked for.
-    ExpectPart(unknown, "read the data or repeat the write with its ID");
+    ExpectPart(unknown, "read the data, or repeat a write that has an ID");
     assert(unknown.find("RECOVER") == std::string::npos && unknown.find("restart") == std::string::npos);
     // It keeps its chunk and its ID, and blocks nothing else.
     assert(group.Writes(0U).Pending() == 1U);

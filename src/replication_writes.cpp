@@ -596,9 +596,9 @@ bool ReplicationWrites::ChangingLocked(const WriteClaims::Request& claims, const
 void ReplicationWrites::ThrowUnknown(bool waiting, std::string_view reason) {
     throw ReplicationOutcomeUnknownError("write outcome unknown: " + std::string(
         waiting ? "no quorum confirmed it in time"
-        : reason == "storage" ? "this member's replication log failed"
+        : reason == "storage" ? "this member could not store or apply it and needs a restart"
         : "the group's leadership changed before it was confirmed") +
-        "; read the data or repeat the write with its ID", waiting ? std::string_view("quorum_timeout") : reason);
+        "; read the data, or repeat a write that has an ID", waiting ? std::string_view("quorum_timeout") : reason);
 }
 
 void ReplicationWrites::Await(PendingWrite& pending) {
@@ -1725,6 +1725,8 @@ void ReplicationWrites::SetTableChangeHookForTests(std::function<void(const std:
 
 void ReplicationWrites::SetTableChangeEndHookForTests(std::function<void()> hook) { change_end_hook_ = std::move(hook); }
 
+void ReplicationWrites::SetTableChangeBegunHookForTests(std::function<void()> hook) { change_begun_hook_ = std::move(hook); }
+
 void ReplicationWrites::SetEntryHookForTests(std::function<void(DirectoryLogPosition)> hook) {
     entry_hook_ = std::move(hook);
 }
@@ -1933,6 +1935,7 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
         // whoever reads the position first and this set second syncs them.
         NoteDirty(tables, entry.payload.size());
     }
+    if (change_begun_hook_ && changes) change_begun_hook_();
     cursor_ = entry.position;
     bool awaited = false;
     {
@@ -1944,8 +1947,9 @@ bool ReplicationWrites::Apply(const DirectoryLogEntry& entry) {
             terms_.push_back(entry.position);
         }
         // A change that still runs holds the position at its own entry, also
-        // when it is this one.
-        if (!change_) applied_.store(entry.position.index, std::memory_order_release);
+        // when it is this one. One that failed can be over already, and the tables
+        // never get its entry.
+        if (!change_ && !Failed()) applied_.store(entry.position.index, std::memory_order_release);
         if (!change_ || change_->position != entry.position) CompleteLocked(entry.position);
         awaited = reads_->any();
     }
@@ -2243,6 +2247,8 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
         floor = catalog_.CompactTableTombstones(table, before, std::nullopt, decide).value();
     } catch (const std::exception&) {
         turn.Finish(std::current_exception());
+        // As in ChangeDefinition.
+        if (turn.taken()) ThrowUnknown(false, "storage");
         throw;
     }
     turn.Finish(nullptr);
