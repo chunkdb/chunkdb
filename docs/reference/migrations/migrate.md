@@ -69,6 +69,16 @@ A migration waits for running statements on every table named by a table or slot
 
 Block and chunk writes and unknown commands receive `SYNTAX` with the step number during parsing. These refusals leave the data, metadata, and migration listing unchanged.
 
+## In a replication group
+
+In a [replication group](../server/replication-group.md#take-writes-with-a-quorum) the leader takes MIGRATE. Every member applies all steps or none, and SHOW MIGRATIONS works on all of them.
+
+- After `OUTCOME_UNKNOWN stage=replication_quorum` repeat the same statement on the current leader. It returns `skipped` if the group has the migration, and applies it otherwise.
+- During a check of stored values the checked table takes no statements. Other tables go on, also those that later steps change.
+- Tables that a migration leaves as they were do not wait for the other members.
+- The definitions, slots and users that one migration changes have at most 20 MiB together. A larger migration receives `INVALID_ARGUMENT reason=entry_too_large` and changes nothing. Split it.
+- If a member cannot finish a migration that the group has, that member stops serving. Its restart finishes the migration.
+
 ## Limits
 
 The migration ledger holds at most 16384 records and 16777216 bytes. A recorded statement is at most 65536 bytes, subject to the request-line limit.

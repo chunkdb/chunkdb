@@ -82,8 +82,6 @@ struct ReadOnlyChunkDiskSnapshot {
     bool operator==(const ReadOnlyChunkDiskSnapshot&) const = default;
 };
 
-class ReplicationGenesis;
-
 [[nodiscard]] ReadOnlyChunkDiskSnapshot LoadStableReadOnlyChunkDiskSnapshot(
     const std::filesystem::path& data_path,
     const std::filesystem::path& wal_path,
@@ -97,7 +95,6 @@ class ReplicationGenesis;
     const std::function<void(
         std::size_t,
         ReadOnlySnapshotArtifact)>& observation,
-    const std::function<void()>& index_reader = {},
-    const ReplicationGenesis* genesis = nullptr);
+    const std::function<void()>& index_reader = {});
 
 }  // namespace chunkdb

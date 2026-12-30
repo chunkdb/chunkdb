@@ -172,16 +172,14 @@ void ReplicationLogSegments::Start(std::uint64_t number, std::uint64_t previous)
     output_bytes_ = header.size();
 }
 
-void ReplicationLogSegments::Create(std::uint64_t base, std::span<const DirectoryLogEntry> entries,
-    std::uint64_t number) {
-    // Without a header that names them, segments are the remains of an
-    // interrupted conversion.
+void ReplicationLogSegments::Create(std::uint64_t base, std::uint64_t number) {
+    // No header names these segments, so they are the remains of an interrupted
+    // call.
     std::filesystem::remove_all(directory_path_);
     SyncParentDirectory(directory_path_);
     (void)EnsureDirectoryPathExists(directory_path_, /*durable_sync=*/true);
     files_.clear();
     Start(number, base);
-    if (!entries.empty()) Append(base, EncodeBatch(base, base, entries));
 }
 
 ReplicationLogSegments::Contents ReplicationLogSegments::Load(std::uint64_t first, std::uint64_t base) {

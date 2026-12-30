@@ -22,6 +22,7 @@
 #include "shared_file_input.hpp"
 #include "change_feed.hpp"
 #include "chunk_coordinate_index.hpp"
+#include "feed_slots.hpp"
 #include "chunkdb/bit_codec.hpp"
 #include "chunkdb/chunk_store.hpp"
 #include "chunkdb/crc32.hpp"
@@ -794,7 +795,7 @@ void ChunkStore::RaiseVersionClockAbove(std::uint64_t revision) {
     if (ceiling - next <= ReservationBatch(ceiling, durability_mode_) / 2U) StartVersionClockExtensionLocked(ceiling);
 }
 
-void ChunkStore::StartFollowerClock() {
+void ChunkStore::StartFollowerClock(std::uint64_t slot_frontier) {
     if (!RevisionsFromLog() || access_mode_ == AccessMode::kReadOnly) return;
     // The persisted ceiling is above every token this table ever reported.
     managed_clock_floor_ = std::max(version_clock_.load(std::memory_order_relaxed),
@@ -816,8 +817,12 @@ void ChunkStore::StartFollowerClock() {
         } catch (const std::runtime_error& error) {
             throw std::runtime_error("table position " + path.string() + ": " + error.what());
         }
-        managed_position_.store(position, std::memory_order_relaxed);
         persisted_position_ = position;
+        // A server of its own can have acknowledged a slot up to a revision that
+        // no chunk holds. A leader that gave it again would hide that write from
+        // the slot.
+        position = std::max(position, slot_frontier);
+        managed_position_.store(position, std::memory_order_relaxed);
     }
     // The chunks of a managed table that took a name report the name floor. The
     // ceiling goes above it, because the next move and a DROP take their floor
@@ -833,6 +838,11 @@ void ChunkStore::PersistManagedPosition() {
     const ScopedDurabilitySync sync(durability_sync_state_.get());
     AtomicWrite(data_dir_ / kTablePositionFileName, SerializeTablePosition(position), true, true, nullptr, nullptr, false);
     persisted_position_ = position;
+}
+
+void ChunkStore::MakeAppliedDurable() {
+    if (managed_) feed_slots_->MakeProgressDurable();
+    else WalBarrier();
 }
 
 std::uint64_t ChunkStore::ChunkCommitTimeForTests(std::int64_t chunk_x, std::int64_t chunk_y) {

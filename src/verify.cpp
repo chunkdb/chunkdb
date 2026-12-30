@@ -1299,11 +1299,10 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
         if (Present(data_dir / chunkdb::kTxnGroupFile) || Present(data_dir / chunkdb::kTxnGroupOwner) ||
                 Present(data_dir / chunkdb::kTxnRequestsFile)) {
             ++counters->checked;
-            // A member with synchronous writes settles commits in its log.
-            const bool synchronous = owner_scope && manifest->replication_term_vote &&
-                manifest->replication_term_vote->synchronous;
+            // A member of a replication group settles commits in its log.
+            const bool member = owner_scope && manifest->replication_membership;
             try {
-                if (synchronous) {
+                if (member) {
                     if (!chunkdb::CheckManagedTxnFiles(data_dir, *owner_scope))
                         Report(counters, false, "transaction_requests_pending", data_dir / chunkdb::kTxnGroupFile,
                             "the next start finishes the publication of the retained request IDs");
@@ -1374,16 +1373,16 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
     if (Present(replication_pending_path)) {
         ++counters->checked;
         try {
-            if (!manifest) throw std::runtime_error("bootstrap decision has no valid data-directory manifest");
+            if (!manifest) throw std::runtime_error("group decision has no valid data-directory manifest");
             replication_pending = chunkdb::ReadReplicationDecision(data_dir, *manifest);
             if (!replication_pending)
-                throw std::runtime_error("bootstrap decision disappeared during verification");
-            // A joined directory is no cut of the founders.
+                throw std::runtime_error("group decision disappeared during verification");
+            // A joined directory is no cut of the founder.
             if (!joining) {
                 if (chunkdb::ReplicationGenesis::Digest(data_dir, *manifest, false) != replication_pending->genesis)
-                    throw std::runtime_error("bootstrap cut differs from the decided genesis");
+                    throw std::runtime_error("directory differs from the decided genesis");
                 Report(counters, false, "replication_recovery_pending", replication_pending_path,
-                    "genesis decision requires a managed server start to finish bootstrap");
+                    "the next start of the server finishes the creation of its replication group");
             }
         } catch (const std::exception& error) {
             Report(counters, true, "replication_pending_invalid", replication_pending_path, error.what());
@@ -1404,7 +1403,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             if (!manifest) throw std::runtime_error("snapshot install has no valid data-directory manifest");
             chunkdb::VerifyReplicationInstall(data_dir, *manifest);
             Report(counters, false, "replication_install_pending", install,
-                "managed server startup must finish the guarded snapshot installation");
+                "the next start of the server finishes the installation of its leader's directory");
         } catch (const std::exception& error) {
             Report(counters, true, "replication_install_invalid", install, error.what());
         }
@@ -1419,14 +1418,17 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
             if (!log && Present(replication_apply_path))
                 throw std::runtime_error("apply decision requires a committed directory log");
             if (!log && !manifest->replication_membership && !replication_pending)
-                throw std::runtime_error("genesis inventory has no bootstrap or membership owner");
-            // After the first synchronous write the tables no longer equal the
-            // genesis. Reading the log checked every batch of it.
-            const bool written = manifest->replication_term_vote && manifest->replication_term_vote->synchronous;
+                throw std::runtime_error("genesis inventory has no membership owner");
             if (!log) {
                 Report(counters, false, "replication_inventory_pending", replication_inventory_path,
-                    "genesis inventory requires a managed server start to finish publication");
-            } else if (written) {
+                    "the next start of the server finishes the publication of its replication log");
+            } else {
+                // The next start reads it too, also to finish a creation.
+                (void)chunkdb::ReplicationGenesis::ReadTables(replication_inventory_path, log->inventory_digest());
+            }
+            if (log && manifest->replication_membership) {
+                // The tables change with every write, so nothing compares them with
+                // the genesis. Reading the log checked every batch of it.
                 const auto users = chunkdb::CheckReplicatedHistory(*manifest->replication_membership, *log);
                 const auto stored = chunkdb::ReadUsersFileImage(data_dir);
                 if (users && (!stored || chunkdb::crypto::Sha256Of(*stored) != *users))
@@ -1449,11 +1451,6 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                 else if (log->committed() != log->applied())
                     Report(counters, false, "replication_apply_pending", replication_log_path,
                         "the next start applies the replicated writes that the tables miss");
-            } else {
-                chunkdb::VerifyManagedCatalog(data_dir, *manifest, *log);
-                if (log->committed() != log->applied() || Present(replication_apply_path))
-                    Report(counters, false, "replication_apply_pending", replication_log_path,
-                        "managed server startup must finish committed catalog replay");
             }
         } catch (const std::exception& error) {
             Report(counters, true, "replication_log_invalid", replication_log_path, error.what());
@@ -1637,7 +1634,7 @@ void VerifyDataDirectoryImpl(const std::filesystem::path& data_dir, VerifyCounte
                     // directory ahead of its tables, and the entry or the next copy
                     // brings them. Then no table has such a bit, unless the entry is
                     // under way. Nothing brings a bit whose entry is finished.
-                    const bool member = root->replication_term_vote && root->replication_term_vote->synchronous;
+                    const bool member = root->replication_membership.has_value();
                     const auto pending = member ? missing & ~enabled_features & (~held_features | coming_features) : 0U;
                     const auto report = [&](bool is_error, const char* code, std::uint32_t bits) {
                         if (bits != 0U) Report(counters, is_error, code, chunkdb::StoreManifestPath(table),

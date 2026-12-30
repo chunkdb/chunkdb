@@ -50,4 +50,6 @@ Lost records remain visible with their loss flag; advancing/watching a lost slot
 The first slot activation quiesces writers/maintenance/eviction and checkpoints preceding WALs before selecting a durable frontier.
 Each later advance writes the durable watermark through the same atomic slot file replacement. Watches can use the new watermark after file and directory sync complete. See [the frontier pass interval](../durability/slot-handoffs.md#durable-slot-frontier).
 
+A member of a replication group does not replace the file for its frontier or for each position. The [log](replication-log.md#slot-progress-entries) has both. The member writes the positions that it has applied when it makes the table durable, after the WALs of the table and before each change of the table. The watermark of the file is then the applied revision at some earlier time. A member that opens the table starts its revisions above the watermark.
+
 See [Feed archives](feed-archives.md) for archived checkpoint images and WALs.

@@ -13,7 +13,7 @@ namespace chunkdb {
 
 using ReplicationQuery = std::function<ChunkReplyMap(std::string_view)>;
 
-// The leader with synchronous writes is still copying its directory.
+// The leader is still copying its directory.
 class ReplicationCopyPending final : public std::runtime_error {
   public:
     ReplicationCopyPending() : std::runtime_error("the leader is still copying its directory") {}

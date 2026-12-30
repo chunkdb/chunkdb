@@ -101,21 +101,12 @@ void AppendPeers(MetricsText& text, const ElectionStatus& status) {
 ReplicationGroupView ViewReplicationGroup(const ReplicationGroup& group) {
     ReplicationGroupView view;
     // Before the election's position, which can only be ahead of it then.
-    if (group.writes) view.applied = group.writes->Applied();
+    view.applied = group.writes->Applied();
     // A new leader first applies what its log inherited. Zero until then.
-    const auto serving_term = group.writes ? group.writes->ServingTerm() : 0U;
-    if (group.election) {
-        view.status = group.election->Status();
-        view.term = view.status->state.term;
-        view.committed = view.status->committed;
-        view.members = *view.status->members;
-        view.writable = view.status->writable && (!group.writes || serving_term == view.status->state.term);
-    } else {
-        view.term = group.term;
-        view.committed = group.committed;
-        if (group.membership) view.members = FoundingMembers(*group.membership);
-    }
-    if (!group.writes && view.committed) view.applied = view.committed->index;
+    const auto serving_term = group.writes->ServingTerm();
+    view.status = group.election->Status();
+    view.members = *view.status.members;
+    view.writable = view.status.serving && serving_term == view.status.state.term;
     return view;
 }
 
@@ -123,48 +114,37 @@ std::string RenderReplicationMetrics(const ReplicationGroup& group) {
     const auto view = ViewReplicationGroup(group);
     const auto& status = view.status;
     MetricsText text;
-    if (const auto& membership = group.membership) {
-        text.Family("chunkdb_group_info", "The replication group and this member. Always 1.");
-        text.Sample(1U, Label("group_id", StoreIdHex(membership->group)) + ',' +
-            MemberLabels(membership->local_member, membership->identity));
-    }
+    text.Family("chunkdb_group_info", "The replication group and this member. Always 1.");
+    text.Sample(1U, Label("group_id", StoreIdHex(group.membership.group)) + ',' +
+        MemberLabels(group.membership.local_member, group.membership.identity));
     text.Gauge("chunkdb_group_writes_fenced", "Whether this member refuses writes. 0 only on a leader with a quorum.",
         view.writable ? 0U : 1U);
-    text.Gauge("chunkdb_group_elections_fenced", "Whether this member takes no part in elections, by its flags or after a failure.",
-        !status || !status->enabled ? 1U : 0U);
-    if (view.term) text.Gauge("chunkdb_group_term", "Persisted term of this member.", *view.term);
-    if (group.membership) AppendMembers(text, view.members);
-    if (view.committed) {
-        text.Gauge("chunkdb_group_commit_index", "Last log entry that this member knows as committed.", view.committed->index);
-        text.Gauge("chunkdb_group_applied_index", "Last log entry that the tables of this member have.", view.applied);
-    }
-    if (!status) return text.Take();
-
+    text.Gauge("chunkdb_group_term", "Persisted term of this member.", status.state.term);
+    AppendMembers(text, view.members);
+    text.Gauge("chunkdb_group_commit_index", "Last log entry that this member knows as committed.", status.committed.index);
+    text.Gauge("chunkdb_group_applied_index", "Last log entry that the tables of this member have.", view.applied);
     text.Family("chunkdb_group_role", "1 for the role of this member and 0 for the others.");
-    for (const auto role : kElectionRoles) text.Sample(role == status->role ? 1U : 0U, Label("role", role));
+    for (const auto role : kElectionRoles) text.Sample(role == status.role ? 1U : 0U, Label("role", role));
     text.Family("chunkdb_group_leader_changes_total", "Leaders in a new term that this member followed or became after its first one.",
         "counter");
-    text.Sample(status->leader_changes);
-    text.Gauge("chunkdb_group_last_index", "End of the log of this member, with entries that are not committed.", status->last.index);
+    text.Sample(status.leader_changes);
+    text.Gauge("chunkdb_group_last_index", "End of the log of this member, with entries that are not committed.", status.last.index);
     text.Gauge("chunkdb_group_snapshot_needed", "Whether this member needs a copy of the leader's directory.",
-        status->wants_directory ? 1U : 0U);
+        status.wants_directory ? 1U : 0U);
     text.Family("chunkdb_group_snapshot_transfers_total", "Copies of a leader's directory for this member, by outcome.", "counter");
     text.Sample(group.snapshots_installed.load(std::memory_order_relaxed), "outcome=\"installed\"");
     text.Sample(group.snapshots_failed.load(std::memory_order_relaxed), "outcome=\"failed\"");
-    if (!status->synchronous) return text.Take();
-
     // A failed log write leaves the end of the file unknown until a restart.
-    if (status->enabled) {
-        text.Gauge("chunkdb_group_durable_index", "Last log entry that this member has synced.", status->durable);
+    if (status.enabled) {
+        text.Gauge("chunkdb_group_durable_index", "Last log entry that this member has synced.", status.durable);
         text.Gauge("chunkdb_group_applied_durable_index", "Last log entry that the tables of this member hold durably.",
-            status->applied_durable);
+            status.applied_durable);
     }
-    if (group.writes)
-        text.Gauge("chunkdb_group_undecided_writes", "Writes of this leader that no quorum has decided yet.",
-            static_cast<std::uint64_t>(group.writes->Undecided(status->committed.index)));
-    if (status->failures_tolerated)
-        text.Gauge("chunkdb_group_failures_tolerated", "Voters that can fail now before writes stop.", *status->failures_tolerated);
-    AppendPeers(text, *status);
+    text.Gauge("chunkdb_group_undecided_writes", "Writes of this leader that no quorum has decided yet.",
+        static_cast<std::uint64_t>(group.writes->Undecided(status.committed.index)));
+    if (status.failures_tolerated)
+        text.Gauge("chunkdb_group_failures_tolerated", "Voters that can fail now before writes stop.", *status.failures_tolerated);
+    AppendPeers(text, status);
     return text.Take();
 }
 

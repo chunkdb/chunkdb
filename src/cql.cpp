@@ -1697,10 +1697,16 @@ class Parser {
                     return Take().text;
                 };
                 AlterReplicationGroup alter;
+                if (Accept("transfer")) {
+                    Expect("leadership");
+                    alter.change = Change::kTransfer;
+                    if (Accept("to")) alter.successor = member();
+                    return alter;
+                }
                 if (Accept("add")) alter.change = Change::kAdd;
                 else if (Accept("remove")) alter.change = Change::kRemove;
                 else if (Accept("replace")) alter.change = Change::kReplace;
-                else Fail(Peek().column, "expected ADD, REMOVE or REPLACE, got " + Quote(Peek()));
+                else Fail(Peek().column, "expected ADD, REMOVE, REPLACE or TRANSFER, got " + Quote(Peek()));
                 Expect("member");
                 alter.member = member();
                 if (alter.change == Change::kReplace && Accept("with")) alter.successor = member();
@@ -1912,23 +1918,20 @@ class Parser {
                 return prepare;
             }
             const bool vote = Accept("vote");
-            if (vote || Accept("append")) {
+            const bool transfer = !vote && Accept("transfer");
+            if (vote || transfer || Accept("append")) {
                 ReplicationRpc rpc;
                 rpc.vote = vote;
+                rpc.transfer = transfer;
                 rpc.instance = text();
                 rpc.term = Unsigned("an election term", limit);
                 rpc.previous_term = Unsigned("a log term", limit);
                 rpc.previous_index = Unsigned("a log index", limit);
                 rpc.prefix = text();
-                if (!vote) {
+                if (!vote && !transfer) {
                     rpc.commit = Unsigned("a committed index", limit);
                     if (Accept("snapshot")) {
                         rpc.snapshot = true;
-                        if (Peek().kind == TokenKind::kText) {
-                            const auto column = Peek().column;
-                            rpc.preceding = text();
-                            if (rpc.preceding.size() != 64U) Fail(column, "expected a 32-byte digest in hex");
-                        }
                         rpc.payload = IdParameter("SNAPSHOT");
                     } else if (Accept("entries")) {
                         rpc.payload = IdParameter("ENTRIES");

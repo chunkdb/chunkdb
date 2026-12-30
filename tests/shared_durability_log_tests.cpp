@@ -46,6 +46,7 @@
 #include "../src/feed_slots.hpp"
 #include "../src/maintenance_pool.hpp"
 #include "../src/process_lock.hpp"
+#include "../src/replication_genesis.hpp"
 #include "../src/replication_group.hpp"
 #include "../src/shared_durability_log.hpp"
 #include "../src/store_manifest.hpp"
@@ -107,6 +108,17 @@ CatalogConfig SharedCatalogConfig(const StoreConfig& config) {
 
 std::filesystem::path Segment(const StoreConfig& config, std::string_view name = kSharedDurabilitySegment) {
     return config.data_dir / kSharedDurabilityDirectory / name;
+}
+
+// What the creation of a replication group does with the tables of its directory.
+void ConvertToNativeWal(const std::filesystem::path& root) {
+    const ProcessLock writer(root);
+    const ProcessLock serving(root, ProcessLock::Mode::kServingManaged);
+    ReplicationGenesis::ConvertSharedLogs(root, writer);
+}
+
+std::string Genesis(const std::filesystem::path& root) {
+    return ReplicationDigestHex(ReplicationGenesis::Digest(root, ReadDataDirManifest(root).value(), false));
 }
 
 std::filesystem::path Settled(const StoreConfig& config) {
@@ -743,7 +755,7 @@ void TestConversionEndsArchiveChain() {
     }
     assert(std::filesystem::exists(chain));
     // No archive gets the segments that the conversion seals.
-    (void)PrintReplicationGenesis(config.data_dir, true);
+    ConvertToNativeWal(config.data_dir);
     assert(!std::filesystem::exists(chain.parent_path()));
     const auto catalog = OpenArchivedCatalog(config);
     assert(!Marked(*catalog));
@@ -779,7 +791,7 @@ void TestConversionOfRetainedSegmentsNeedsNewArchive() {
         marked = segments();
         assert(marked.size() == 2U);
     }
-    (void)PrintReplicationGenesis(config.data_dir, true);
+    ConvertToNativeWal(config.data_dir);
     const auto native = segments();
     assert(native.size() == marked.size());
     for (const auto& [name, bytes] : marked) assert(native.contains(name) && native.at(name) != bytes);
@@ -1355,7 +1367,7 @@ int CrashChild(const std::filesystem::path& table, std::string_view scenario) {
         SmallSegments small(kPaddedSegmentTarget);
         const std::string point(scenario);
         txn_test::ScopedEnv armed(point.c_str(), "1");
-        (void)PrintReplicationGenesis(table, true);
+        ConvertToNativeWal(table);
         return 3;
     }
     if (scenario == kCrashDuringInitialPadding || scenario == kBeforeActivationDecision) {
@@ -2331,18 +2343,19 @@ void TestNativeConversionCrash(const std::string& executable, std::string_view p
         assert(through.revision >= revisions.back());
         check_history(*table);
     }
-    Refuses([&] { (void)PrintReplicationGenesis(dir.path()); }, "requires native WAL tables");
+    Refuses([&] { (void)Genesis(dir.path()); }, "requires native WAL tables");
     assert(RunCrashChild(executable, dir.path(), point) == 86);
     assert(std::filesystem::exists(pending) == decided);
     assert(((ReadStoreManifest(path)->features.incompat & kFeatureSharedDurabilityLog) == 0U) == native);
     assert(std::filesystem::is_directory(path / kSharedDurabilityDirectory));
     if (decided) {
-        Refuses([&] { (void)PrintReplicationGenesis(dir.path()); }, "--convert-shared-durability-log");
+        Refuses([&] { (void)Genesis(dir.path()); }, "native WAL conversion is pending");
         Refuses([&] { const TableCatalog refused(config); }, "native WAL conversion is pending");
     }
-    const auto genesis = PrintReplicationGenesis(dir.path(), true);
-    assert(genesis.size() == 64U && PrintReplicationGenesis(dir.path()) == genesis);
-    assert(PrintReplicationGenesis(dir.path(), true) == genesis);
+    ConvertToNativeWal(dir.path());
+    const auto genesis = Genesis(dir.path());
+    ConvertToNativeWal(dir.path());
+    assert(Genesis(dir.path()) == genesis);
     assert(!std::filesystem::exists(pending) && !std::filesystem::exists(path / kSharedDurabilityDirectory));
     assert(!std::filesystem::exists(Wal(Config(path), 0)) && !std::filesystem::exists(Wal(Config(path), 4)));
     TableCatalog reopened(config);

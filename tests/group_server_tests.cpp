@@ -23,6 +23,8 @@
 #include <thread>
 
 #include "audit_log.hpp"
+#include "feed_slots.hpp"
+#include "replication_writes.hpp"
 #include "server_slots_test_utils.hpp"
 
 #include "replication_cluster.hpp"
@@ -349,6 +351,46 @@ void AStopEndsTheWait() {
     assert(stopped);
 }
 
+// A takeover waits for the last position of the old watch, and here the group has
+// no quorum for it.
+void AStopEndsATakeover() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    std::uint64_t written = 0U;
+    {
+        replication_test::Session s(group.catalogs[0]);
+        replication_test::Expect(group.Write(0U, 1U, s, "CREATE SLOT 's' ON t OWNER admin"), "+OK\r\n");
+        written = replication_test::Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 2"));
+    }
+    Server server(group);
+    Client old(server.port(), true);
+    Client next(server.port(), true);
+    (void)LogIn(old);
+    (void)LogIn(next);
+    assert(old.Command("WATCH t SLOT 's'").type == '%');
+    while (old.Read(30s).items.at(0U).value != "change") {}
+    old.Line("ACK " + std::to_string(written));
+    const auto table = group.catalogs[0]->Require("t");
+    const auto acknowledged = [&] {
+        const auto lease = table->Acquire();
+        return !FeedSlotTestAccess::Slots(lease->store()).DecideProgress(group.Writes(0U).ServingTerm(), false).empty();
+    };
+    while (!acknowledged()) std::this_thread::sleep_for(1ms);
+    next.Line("WATCH t SLOT 's' TAKEOVER");
+    // The old watch ends without the group.
+    try {
+        for (;;) (void)old.Read(30s);
+    } catch (const std::runtime_error& error) {
+        if (!std::string_view(error.what()).starts_with("socket closed")) throw;
+    }
+    auto stopping = std::async(std::launch::async, [&] { server.Stop(); });
+    const bool stopped = stopping.wait_for(30s) == std::future_status::ready;
+    // Gives the takeover its position before the test reports it.
+    if (!stopped) (void)group.Pump(0U, 1U, [&] { return group.Writes(0U).StageSlotProgress(false); });
+    stopping.get();
+    assert(stopped);
+}
+
 void AMemberThatNeedsARestartIsNotLive() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -373,6 +415,7 @@ int main() {
         AHeldRequestIsRefusedInTheEnd();
         AHeldLoginCanFinish();
         AStopEndsTheWait();
+        AStopEndsATakeover();
         AMemberThatNeedsARestartIsNotLive();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL group server: %s\n", error.what());

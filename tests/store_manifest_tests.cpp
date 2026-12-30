@@ -950,14 +950,13 @@ void TestStandaloneManifest() {
     chunkdb::ReplicationTermVote state;
     state.term = 7U;
     state.voted_for = chunkdb::NewStoreId();
-    state.participating = state.synchronous = true;
     member.replication_term_vote = state;
     const auto stored = chunkdb::SerializeDataDirManifest(member);
     member = chunkdb::ParseDataDirManifest(stored);
     assert(member.replication_membership == membership && member.replication_term_vote == state);
     assert(chunkdb::SerializeDataDirManifest(chunkdb::StandaloneManifest(member)) == standalone);
     // A new vote changes no length, so it always fits.
-    member.replication_term_vote = chunkdb::ReplicationTermVote{8U, {}, true, true};
+    member.replication_term_vote = chunkdb::ReplicationTermVote{8U, {}};
     assert(chunkdb::SerializeDataDirManifest(member).size() == stored.size());
 }
 

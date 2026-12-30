@@ -26,7 +26,9 @@ The thread that brings an answer lets the waiting statements go on, because the 
 
 A statement of the leader that found nothing to do waits for its round in the same way, only without the last step: [it has read the tables already](SYNCHRONOUS_WRITES.md#statements-and-replies). Its reply has the position of what it found.
 
-A wait belongs to one term. If the leadership ends, it is refused, even if the same member leads again.
+A wait for the latest state belongs to one term. If the leadership ends, it is refused, even if the same member leads again.
+
+A [handover](FAILOVER.md#handover) changes nothing in this rule. The successor campaigns without a timeout, but it needs a majority too, and a member that votes for it answers no more requests of the old term. So an answer to the old leader still proves that the next one had committed nothing before the round began, also after the old leader has asked. Only new writes wait during a handover. Reads go on, and heartbeats carry their rounds.
 
 ## Waiting
 
@@ -44,8 +46,8 @@ If the member can be behind the position, the table definitions here can be olde
 
 The applied position stays before a change of a whole table until the change ends, although entries of other tables go on. A statement that needs a later position therefore waits for every table. The entries of tables outside the change are there, but the server knows which tables a statement reads only when it runs, and `BEGIN`, listings and changes of names read more than one. So the wait takes the safe side.
 
-A change without a revision of a table, such as a rename or a new index, has a position like every other entry. A member normally builds an index [before the log has it](SYNCHRONOUS_WRITES.md#index-definitions), so its applied position moves on at once. A member without that build scans the table first, and until then a statement with a later position waits or times out.
+A change without a revision of a table, such as a rename, a migration, a new index or an entry with acknowledged slot positions, has a position like every other entry. A member normally builds an index [before the log has it](SYNCHRONOUS_WRITES.md#index-definitions), so its applied position moves on at once. A member without that build scans the table first, and until then a statement with a later position waits or times out.
 
 A member that joined and has no copy of the directory yet refuses `AFTER` at once. It has no tables, and the copy can take far longer than a wait. The same holds for a server that still looks for its group. After the copy the position of the member is that of the copy.
 
-A member that fails, stops or leaves the group ends every wait. The registry of waits has a mutex of its own, which no thread holds while it takes another one. So the I/O thread can drop a wait without meeting a disk sync.
+A member that fails, stops or leaves the group ends every wait. The registry of waits has a mutex of its own, which no thread holds while it takes another one. So the I/O thread can drop a wait without meeting a disk sync. A waiting statement holds no lease of a table either, so a change that closes the table never waits for it. A leader that cannot begin a change of its own fails, and refuses the waits at once.

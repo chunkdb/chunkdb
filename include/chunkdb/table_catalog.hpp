@@ -41,12 +41,10 @@ struct ChangeEntry;
 struct ChangeTable;
 struct FeatureDefinition;
 class ReplicationGroup;
-struct ReplicationElectionOptions;
-struct ReplicationWriteOptions;
+struct ReplicationOptions;
 struct ReplicationTree;
 struct ElectionDirectory;
 struct ReceivedSnapshot;
-class ReplicationGenesis;
 struct DirectoryLogEntry;
 struct BackupOptions;
 struct BackupResult;
@@ -55,7 +53,9 @@ struct BackupStreamRequest;
 class BackupStreamSource;
 struct MigrationRequest;
 struct MigrationRecord;
+struct ChangeMigration;
 class UserRegistry;
+class DecidedUsersChange;
 struct Users;
 
 class ProcessLock;
@@ -71,6 +71,8 @@ struct FeedSlotStatus;
 class FeedSlotGroup;
 struct FeedExcessPool;
 struct FeedSlotAckState;
+struct FeedSlotRecord;
+struct SlotLeadership;
 
 // Conventional table name for callers that explicitly create it.
 inline constexpr std::string_view kDefaultTableName = "default";
@@ -178,16 +180,11 @@ struct CatalogConfig {
     std::chrono::milliseconds disk_check_interval{1000};
     // Continuous WAL archiving; a writer only.
     WalArchiveConfig wal_archive{};
-    std::filesystem::path replication_bootstrap{};
-    std::string replication_member{};
     // Server startup uses this under the directory lock, before activation
     // recovery or publication can change managed state.
     std::function<void()> replication_transport_check{};
-    // The election owns the directory log.
-    std::shared_ptr<const ReplicationElectionOptions> replication_elections{};
-    // Switches a managed directory to synchronous writes for good, and holds
-    // their limits afterwards. Requires elections.
-    std::shared_ptr<const ReplicationWriteOptions> replication_sync_writes{};
+    // For a directory that is a member of a replication group, and only for one.
+    std::shared_ptr<const ReplicationOptions> replication{};
     // Ends the start between two tables, between two entries of the log and
     // during the scan of a table for an index from the log.
     std::stop_token startup_stop{};
@@ -411,7 +408,8 @@ class Table : public std::enable_shared_from_this<Table> {
     // `owner` is recorded with a new slot. With `owner_given`, an existing
     // slot that IF NOT EXISTS keeps must have that owner too. `partitions`
     // is 1 for a slot without partitions, or 2 to 256; an existing slot that
-    // IF NOT EXISTS keeps must have as many.
+    // IF NOT EXISTS keeps must have as many. The log of a replication group
+    // changes the slots of its tables, so there TableCatalog has both statements.
     [[nodiscard]] FeedSlot CreateFeedSlot(std::string_view name, bool if_not_exists = false, const FeedSlotFilters& filters = {},
         std::optional<std::string> owner = std::nullopt, bool owner_given = false, std::uint32_t partitions = 1U);
     void DropFeedSlot(std::string_view name, bool if_exists = false);
@@ -473,8 +471,20 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] std::unique_ptr<FeedSubscription> SubscribeFeed(const FeedOptions& options, bool slot);
     void ReleaseFeed(const std::shared_ptr<ChangeFeed>& feed);
     void SetReplicationCapture(ChunkStore& store, bool enabled);
+    // `leadership` is that of the leader of a replication group, or null. Claims
+    // of an earlier term end here.
     [[nodiscard]] std::pair<FeedSlot, std::shared_ptr<FeedSlotClaim>> ClaimFeedSlot(std::string_view name, const FeedOptions& options,
-        bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {});
+        bool takeover, std::string user, const std::function<void(std::string_view)>& authorize_owner, std::string peer = {},
+        const SlotLeadership* leadership = nullptr);
+    // The parts of CREATE SLOT that change nothing. The slot that a statement
+    // asks for, without a position.
+    [[nodiscard]] static FeedSlotRecord NewFeedSlot(std::string_view name, const FeedSlotFilters& filters,
+        std::optional<std::string> owner, std::uint32_t partitions);
+    // The slot that has the name, or nothing. Throws if it is another one than
+    // the statement asks for.
+    [[nodiscard]] std::optional<FeedSlot> KeepsFeedSlot(const FeedSlotRecord& wanted, bool owner_given);
+    // Throws if the open or closed store cannot take the slot.
+    void RequireNewFeedSlot(const ChunkStore& store, const FeedSlotRecord& wanted) const;
     [[nodiscard]] FeedSlotStatus ReadClaimedFeedSlotStatus(const std::shared_ptr<FeedSlotClaim>& claim,
         SlotWatch* ready_slot = nullptr);
     [[nodiscard]] FeedSlot ReadClaimedMemberSlot(const std::shared_ptr<FeedSlotClaim>& claim);
@@ -484,6 +494,9 @@ class Table : public std::enable_shared_from_this<Table> {
         const std::function<void(std::size_t)>& reserve = {});
     // Binds an unowned slot or authorizes the claim against its recorded owner.
     [[nodiscard]] std::string BindClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
+        const std::function<void(std::string_view)>& authorize_owner);
+    // The recorded owner, authorized, or nothing for a slot without one.
+    [[nodiscard]] std::optional<std::string> ClaimedFeedSlotOwner(const std::shared_ptr<FeedSlotClaim>& claim,
         const std::function<void(std::string_view)>& authorize_owner);
     void StageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
     bool TryStageClaimedFeedSlotAck(const std::shared_ptr<FeedSlotClaim>& claim, FeedPosition position);
@@ -514,8 +527,18 @@ class Table : public std::enable_shared_from_this<Table> {
     // have the others. The stores in the order of the tables, or none after
     // `cancelled`. Without that token the stop of the statement throws. Throws
     // TableNotFoundError if a table is gone. All tables are open again then.
+    //
+    // `check` reads the content of one of them, which can take long. It runs while
+    // that table takes no statement and the others still serve. An entry of the log
+    // can change the table meanwhile, and then it runs once more on the closed
+    // tables. Its exception opens all of them.
+    struct ContentCheck {
+        std::size_t table = 0U;
+        std::function<void(ChunkStore& store)> run{};
+    };
     [[nodiscard]] static std::vector<std::shared_ptr<ChunkStore>> BeginExclusiveAll(
-        std::span<const std::shared_ptr<Table>> tables, std::stop_token cancelled = {});
+        std::span<const std::shared_ptr<Table>> tables, std::stop_token cancelled = {},
+        const ContentCheck* check = nullptr);
     // The last step of both, under mutex_ with the table busy and no lease.
     [[nodiscard]] std::shared_ptr<ChunkStore> TakeStoreLocked(bool admitted);
     // Ends BeginExclusive: serving again with `store`, or gone when null.
@@ -660,6 +683,8 @@ class Table : public std::enable_shared_from_this<Table> {
     // from an earlier writer cannot qualify an ACK against this one.
     std::optional<StoreId> slot_member_incarnation_{};
     std::uint64_t next_slot_member_generation_ = 1U;
+    // The term of the leader that the claims and groups belong to.
+    std::uint64_t slot_term_ = 0U;
     std::shared_ptr<FeedSlotAckState> slot_ack_state_;
     std::shared_ptr<std::atomic<std::size_t>> slot_output_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
     std::shared_ptr<std::atomic<std::size_t>> slot_continuation_bytes_ = std::make_shared<std::atomic<std::size_t>>(0U);
@@ -760,13 +785,21 @@ class TableCatalog {
     // `revision` meanwhile.
     [[nodiscard]] bool ApplyReplicatedSchema(const std::shared_ptr<Table>& table, const TableSchema& blocks,
         const TableSchema& chunks, std::uint64_t revision);
-    // A change of a table, of table names, of users or of features, with the
-    // grants that go or move with a table, from the log of a replication group.
+    // A change of a table, of table names, of a slot, of users or of features,
+    // with the grants that go or move with a table, or a migration, from the log
+    // of a replication group.
     // Changes nothing where a restart finds the change done. False if `stop` ended
     // a scan or the wait for one. The table is then as before.
     [[nodiscard]] bool ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop = {});
-    void ApplyReplicatedUsers(const ChangeEntry& entry);
+    // The users and the migration of an entry that has no table to change any more.
+    void ApplyReplicatedRecords(const ChangeEntry& entry);
     void ApplyReplicatedNames(const ChangeEntry& entry);
+    // Every migration but a DROP TABLE (table_catalog_group_migrations.cpp).
+    void ApplyReplicatedMigration(const ChangeEntry& entry);
+    // The change of one slot on every member (table_catalog_slots.cpp). The
+    // caller holds the DDL mutex. `admit` is the last check of the leader, on the
+    // closed table.
+    void MakeSlotChange(const std::shared_ptr<Table>& table, ChangeEntry entry, const std::function<void(ChunkStore&)>& admit = {});
     // ENABLE FEATURE on the leader of a group (table_catalog_features.cpp). False
     // if the directory and every table have the feature.
     [[nodiscard]] bool EnableReplicatedFeature(const FeatureDefinition& feature);
@@ -868,9 +901,24 @@ class TableCatalog {
     // own methods go through the log.
     void AttachUsers(std::shared_ptr<UserRegistry> users);
     // Runs `change`, the part of a statement that changes this directory. A
-    // replication group with synchronous writes takes it on the leader of
-    // `session_term` only, as one entry of its log.
+    // replication group takes it on the leader of `session_term` only, as one
+    // entry of its log.
     void ChangeDirectory(CatalogChange kind, std::uint64_t session_term, const std::function<void()>& change);
+    // CREATE SLOT and DROP SLOT on this very table, also when it has another name
+    // by then (table_catalog_slots.cpp). In a group they run inside
+    // ChangeDirectory. The arguments are those of Table::CreateFeedSlot.
+    void CreateFeedSlot(const std::shared_ptr<Table>& table, std::string_view name, bool if_not_exists,
+        const FeedSlotFilters& filters, std::optional<std::string> owner, bool owner_given, std::uint32_t partitions);
+    void DropFeedSlot(const std::shared_ptr<Table>& table, std::string_view name, bool if_exists);
+    // Gives the slot of a new watch its first owner, or authorizes the watch
+    // against the recorded one, which it returns. In a group the owner goes
+    // through the log.
+    [[nodiscard]] std::string BindFeedSlotOwner(SlotWatch& watch, const std::shared_ptr<Table>& table,
+        std::uint64_t session_term, const std::function<void(std::string_view)>& authorize_owner);
+    // What a slot watch needs of the leader of a group in this term. Null on a
+    // standalone server.
+    [[nodiscard]] std::shared_ptr<const SlotLeadership> LeadSlots(std::uint64_t session_term,
+        std::stop_token stop = {}) const;
     // Find, but throws TableFencedError when the table is fenced and out of
     // service, and TableNotFoundError when there is no such table.
     [[nodiscard]] std::shared_ptr<Table> Require(std::string_view name) const;
@@ -892,7 +940,7 @@ class TableCatalog {
     // `cancelled` ends the wait for a running feature activation or backup.
     void RecoverTable(std::string_view name, std::stop_token cancelled = {});
     // Drops collected deletion identities older than before and reopens the table.
-    // `leader_term` is the caller's term in a group with synchronous writes.
+    // `leader_term` is the caller's term in a replication group.
     [[nodiscard]] std::uint64_t CompactTombstones(std::string_view name, std::uint64_t before,
         std::uint64_t leader_term = 0U);
 
@@ -926,7 +974,7 @@ class TableCatalog {
     void SetOptions(std::string_view name, const TableOptionsUpdate& update);
     // Replaces every option.
     void SetOptions(std::string_view name, const TableOptions& options);
-    // With `leader_term`, the caller's term in a group with synchronous writes,
+    // With `leader_term`, the caller's term in a replication group,
     // the other members build the index too, and the log takes it only once
     // they are ready (ReplicationWrites::CreateIndex).
     void CreateIndex(std::string_view table, std::string name, std::string_view column, bool if_not_exists,
@@ -1098,9 +1146,8 @@ class TableCatalog {
     // Raises the data directory's version floor (chunkdb.manifest) durably,
     // under operations_mutex_ or at startup.
     void RaiseVersionFloor(std::uint64_t floor);
-    // Both need exclusive publication and table admission, or startup.
+    // Needs exclusive publication and table admission.
     void CloseReplicatedTables();
-    void SetReplicatedInventory(std::shared_ptr<const ReplicationGenesis> inventory);
     // Records `floor` as the name floor of the ordinary table in `dir`
     // (ChunkStore::ReportedVersion) durably, when it is higher, before the
     // table takes a name another table may have held. The directory's version
@@ -1146,22 +1193,46 @@ class TableCatalog {
     // exclusive admission, before feature, backup, table and catalog locks.
     std::shared_ptr<Table> CreateAdmitted(std::string_view name, const std::function<TableDefinition()>& definition,
         bool if_not_exists);
-    // `replicated` is the entry of a group that this member applies.
+    // `replicated` is the entry of a group that this member applies. On its
+    // leader `migration` is the record that a DROP by MIGRATE leaves.
     void DropAdmitted(std::string_view name, UserRegistry* users, bool if_exists, std::optional<StoreId> follower_epoch,
-        const ChangeEntry* replicated = nullptr);
+        const ChangeEntry* replicated = nullptr, const ChangeMigration* migration = nullptr);
     void RenameAdmitted(std::string_view name, std::string_view new_name, UserRegistry* users, std::stop_token cancelled,
         std::optional<StoreId> follower_epoch, const ChangeEntry* replicated = nullptr);
     void SwapAdmitted(std::string_view first, std::string_view second, std::stop_token cancelled,
         std::optional<std::pair<StoreId, StoreId>> follower_epochs, const ChangeEntry* replicated = nullptr);
     void SyncCatalogNamespace() const;
     // Migrate for a request with steps after it: every step of one table is
-    // applied under one migration decision, or none is.
+    // applied under one migration decision, or none is. In a replication group
+    // also for one step, except DROP TABLE.
     [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
+    struct MigrationMember;
     struct PreparedUnit;
     // Publishes a prepared unit and returns its tables to service together.
     // `decide` makes the unit durable, runs its argument once after that and
     // only then replaces the files of the unit. Needs operations_mutex_.
     void PublishUnit(PreparedUnit& unit, const std::function<void(const std::function<void()>&)>& decide);
+    // Serves the closed tables again as they were, or retires them once the
+    // catalog is fenced.
+    void ReleaseUnit(std::map<std::string, MigrationMember>& members);
+    // The parts of MIGRATE in a replication group
+    // (table_catalog_group_migrations.cpp). The entry of the log is the journal.
+    //
+    // MIGRATE with DROP TABLE alone. The caller holds shared topology admission.
+    [[nodiscard]] bool MigrateReplicatedDrop(const MigrationRequest& request);
+    // Closes the tables of a unit together, under their DDL mutexes. `check` first
+    // reads the content of `checked`, as in Table::BeginExclusiveAll. False after
+    // `cancelled`.
+    [[nodiscard]] bool CloseReplicatedUnit(std::map<std::string, MigrationMember>& members, std::stop_token cancelled = {},
+        const std::string& checked = {}, const std::function<void(ChunkStore&)>& check = {});
+    // Adds what the steps changed to the entry. A table that stays as it was
+    // serves again, because the wait for the group does not concern it.
+    void AddMemberChanges(PreparedUnit& unit, ChangeEntry* entry);
+    // Decides the entry, or takes it as decided, makes its parts in the files and
+    // opens the tables. `decided` tells whether a failure came after the decision.
+    // Needs operations_mutex_.
+    void PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, DecidedUsersChange* users, bool& decided);
+    void MakeReplicatedParts(const PreparedUnit& unit, const ChangeEntry& entry, DecidedUsersChange* users);
     // Waits for the table's commands, writes its batched writes to their WALs,
     // replaces its manifest with `change` applied (atomically, synced) and
     // reopens it with `options`. Before the manifest is replaced a failure
@@ -1198,6 +1269,8 @@ class TableCatalog {
     // writes from adding values that do not fit meanwhile. Returns the first
     // value that does not fit the narrower type.
     [[nodiscard]] std::optional<std::string> ScanNarrowing(Table& table);
+    // The same with the pending check of `checked`, which the store does not have.
+    [[nodiscard]] static std::optional<std::string> FindUnfitValue(ChunkStore& store, const TableSchema& checked);
     // Records the check `start` makes, scans with ScanNarrowing and ends it
     // with `finish`, or drops it and throws std::invalid_argument with
     // `refusal` of the first value that fails (NarrowColumn, DropColumnNull).
@@ -1267,10 +1340,9 @@ class TableCatalog {
     // Shared writer admission excludes exclusive recovery without authorizing it.
     std::unique_ptr<ProcessLock> shared_process_lock_;
     std::unique_ptr<ProcessLock> replication_serving_lease_;
-    // The managed directory is verified and settled. Makes the mode durable.
-    void EnableSynchronousWrites();
     std::shared_ptr<const CommitOwnerDirectoryContext> commit_owner_context_;
-    // Tables and users change only by applying the replication log.
+    // A member of a replication group: its tables and users change only by applying
+    // the replication log.
     bool managed_writes_ = false;
     // On a member of a replication group, under operations_mutex_. Null until a
     // server opened them. The start applies the log before that.

@@ -66,14 +66,13 @@ ReceivedSnapshot ReceiveReplicationSnapshot(const ReplicationMembership& members
         const auto reply = query(statement + std::to_string(bytes.size()));
         if (bytes.empty() && Field(reply, "state") == "preparing") throw ReplicationCopyPending();
         observed = CheckEnd(reply, term, observed);
-        const DirectoryLogPosition cut{Number(reply, "snapshot_term"), Number(reply, "snapshot_index")};
+        const DirectoryLogPosition cut{term, observed};
         const auto length = Number(reply, "snapshot_size");
         const auto checksum = crypto::Bytes(Field(reply, "sha256"));
         if (Field(reply, "state") != "snapshot" || checksum.size() != digest.size() ||
-            length == 0U || length > kReplicationSnapshotBytes || cut.term != term)
+            length == 0U || length > kReplicationSnapshotBytes)
             Refuse("invalid snapshot header");
         if (bytes.empty()) {
-            if (cut.index != observed) Refuse("snapshot is not at the advertised committed cut");
             position = cut;
             size = length;
             std::ranges::copy(checksum, digest.begin());

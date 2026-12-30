@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -27,6 +29,9 @@ struct MigrationRecord {
     std::string statement;
     friend bool operator==(const MigrationRecord&, const MigrationRecord&) = default;
 };
+// Throws std::runtime_error or std::invalid_argument for a record that no ledger
+// takes.
+void CheckMigrationRecord(const MigrationRecord& record);
 
 struct MigrationFileChange {
     std::string path;
@@ -86,6 +91,13 @@ void RequireValidMigrationName(std::string_view name);
     const std::vector<std::uint8_t>& bytes, const StoreId& data_dir_id);
 // Missing ledger is an empty list; malformed or foreign state is an error.
 [[nodiscard]] std::vector<MigrationRecord> ReadMigrationRecords(const std::filesystem::path& root);
+// Whether the ledger already has `record`, which a replication group gave its place
+// after `count` others. A restart can find it there. Throws if the ledger is not
+// that of the group.
+[[nodiscard]] bool HasReplicatedMigration(
+    const std::vector<MigrationRecord>& ledger, std::size_t count, const MigrationRecord& record);
+// Appends that record durably, or confirms that it is durable.
+void RecordReplicatedMigration(const std::filesystem::path& root, std::size_t count, const MigrationRecord& record);
 // The journal that publishes `images` over the files `root` holds now. The
 // caller keeps those files unchanged until it has committed the journal.
 [[nodiscard]] MigrationJournal MakeMigrationJournal(

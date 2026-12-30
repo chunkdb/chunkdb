@@ -189,8 +189,7 @@ void Create(const Path& root) {
 // Opens the only member of a new group and lets it lead.
 std::shared_ptr<TableCatalog> Lead(const Path& root) {
     auto config = Standalone(root);
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     auto catalog = std::make_shared<TableCatalog>(std::move(config));
     const auto& group = *catalog->replication_group();
     group.writes->Start();
@@ -221,7 +220,7 @@ void ABackupStartsAServerAndAGroup(const std::string& restore, const LostGroup& 
         {
             Session leader(Lead(target));
             lost.ExpectState(target, leader);
-            const auto& membership = *leader.catalog->replication_group()->membership;
+            const auto& membership = leader.catalog->replication_group()->membership;
             assert(membership.group != lost.cut.group && membership.genesis != lost.cut.genesis);
             // Revisions go on above the backup, and the lost write can be sent again.
             assert(Revision(leader.Run("SET BLOCK 0 0 IN t n = 99 ID $1", {"lost"})) > lost.last);
@@ -258,14 +257,14 @@ void GroupsOfOneBackupDoNotMix(LostGroup& lost) {
         for (std::size_t j = 0U; j < members.size(); ++j) {
             if (i == j) continue;
             const auto& there = *members[j]->replication_group();
-            assert(here.membership->group != there.membership->group);
-            assert(here.membership->genesis != there.membership->genesis);
-            assert(here.membership->identity != there.membership->identity);
+            assert(here.membership.group != there.membership.group);
+            assert(here.membership.genesis != there.membership.genesis);
+            assert(here.membership.identity != there.membership.identity);
             const auto self = there.election->Self();
-            assert(Refuses(here, *there.membership, self));
+            assert(Refuses(here, there.membership, self));
             // A name for the group is not enough. The genesis is of one directory.
-            auto disguised = *there.membership;
-            disguised.group = here.membership->group;
+            auto disguised = there.membership;
+            disguised.group = here.membership.group;
             assert(Refuses(here, disguised, self));
         }
     }
@@ -281,7 +280,7 @@ void GroupsOfOneBackupDoNotMix(LostGroup& lost) {
     request.create = true;
     CheckReplicationStartup(request, old);
     assert(old.membership->group == lost.cut.group);
-    request.group = members[1]->replication_group()->membership->group;
+    request.group = members[1]->replication_group()->membership.group;
     std::string refusal;
     try {
         CheckReplicationStartup(request, old);

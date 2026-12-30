@@ -618,6 +618,32 @@ std::vector<MigrationRecord> ReadMigrationRecords(const std::filesystem::path& r
     return DecodeMigrationRecords(*bytes, manifest->data_dir_id);
 }
 
+void CheckMigrationRecord(const MigrationRecord& record) { ValidateRecord(record); }
+
+bool HasReplicatedMigration(const std::vector<MigrationRecord>& ledger, std::size_t count, const MigrationRecord& record) {
+    if (ledger.size() == count + 1U && ledger.back() == record) return true;
+    if (ledger.size() != count || std::ranges::any_of(ledger, [&](const auto& held) { return held.name == record.name; }))
+        throw std::runtime_error("the migration ledger of this member differs from that of its group at migration '" +
+            record.name + "'");
+    return false;
+}
+
+void RecordReplicatedMigration(const std::filesystem::path& root, std::size_t count, const MigrationRecord& record) {
+    const auto path = root / kMigrationsFileName;
+    CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_LEDGER_BEFORE_REPLACE_ONCE");
+    auto ledger = ReadMigrationRecords(root);
+    if (HasReplicatedMigration(ledger, count, record)) {
+        SyncFilePath(path);
+        SyncDirectoryPath(root);
+        return;
+    }
+    const auto manifest = ReadDataDirManifest(root);
+    if (!manifest) throw std::runtime_error("data directory manifest disappeared");
+    ledger.push_back(record);
+    AtomicWrite(path, EncodeMigrationRecords(manifest->data_dir_id, ledger), true, true, nullptr, nullptr, false, {},
+        "CHUNKDB_FAILPOINT_CRASH_REPLICATION_LEDGER_AFTER_REPLACE_ONCE");
+}
+
 MigrationJournal MakeMigrationJournal(
     const std::filesystem::path& root, const StoreId& data_dir_id, const MigrationImages& images) {
     MigrationJournal journal;

@@ -1,4 +1,4 @@
-// Changes of whole tables in a replication group with synchronous writes
+// Changes of whole tables in a replication group
 // (docs/design/SYNCHRONOUS_WRITES.md): the marker that names the last change
 // begun in a directory, what a restart takes from it, and tables that entries
 // find by their epoch.
@@ -436,8 +436,7 @@ std::vector<Change> Changes() {
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 

@@ -9,7 +9,7 @@ Check connectivity, make earlier writes durable, inspect metrics and replication
 - [Online backup and restore](server/backup-and-restore.md) · <a name="arguments"></a>[Arguments](server/backup-and-restore.md#arguments) · <a name="limits"></a>[Limits](server/backup-and-restore.md#limits)
 - [SHOW METRICS](server/metrics.md) · <a name="notes"></a>[Notes](server/metrics.md#notes)
 - [Connection administration](server/connections.md)
-- [SHOW REPLICATION GROUP, ALTER REPLICATION GROUP and bootstrap](server/replication-group.md)
+- [Create a group, SHOW REPLICATION GROUP and ALTER REPLICATION GROUP](server/replication-group.md)
 - [RELOAD TLS](server/tls.md)
 - <a name="errors"></a>[Errors](server/errors.md)
 - [Server flags](../SERVER_FLAGS.md), [logs](../server/logs.md), [cache and memory](../server/cache-and-memory.md), [disk space limits](../server/disk-space.md), [read-only server](../server/read-only.md), and [TLS and PROXY protocol](../server/tls-and-proxy.md)

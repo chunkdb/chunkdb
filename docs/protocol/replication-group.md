@@ -5,32 +5,31 @@
 | State | Fields |
 |---|---|
 | `standalone` | `state` only |
-| `waiting`, `joining` | `state`, `writes_fenced` and `elections_fenced` both true, `member_id`, `endpoint`, `reason` and `detail`. See [A server without a group](#a-server-without-a-group) |
-| `bootstrap_required` | `state`, `writes_fenced` and `elections_fenced` both true, and an empty `voters` array |
-| `bootstrapped` | `state`, both fence booleans, `group_id`, `member_id`, `identity`, `genesis`, unsigned `configuration_index`, `voters`, unsigned `commit_term` and `commit_index`, and unsigned `term` |
+| `waiting`, `joining` | `state`, `writes_fenced`, which is true, `member_id`, `endpoint`, `reason` and `detail`. See [A server without a group](#a-server-without-a-group) |
+| `bootstrapped` | A member of a group. `state`, the boolean `writes_fenced`, `group_id`, `member_id`, `identity`, `genesis`, unsigned `configuration_index`, the arrays `voters`, `incoming_voters` and `learners`, unsigned `commit_term` and `commit_index`, and the [election fields](#election-fields) |
 
-`state` and the identity fields are bulk strings. `group_id` and `identity` are 32 lowercase hexadecimal digits, and `genesis` is 64. Each entry in `voters` is a map with bulk strings `member_id`, `identity` and `endpoint`, in ascending member-ID order. A member that takes the vote of another one also has `replaces` with the identity of that voter. The [identity](../storage-format/replication-membership.md) belongs to one data directory for good. A member with a new disk has a new identity, also under the old member ID.
+`state` and the identity fields are bulk strings. `group_id` and `identity` are 32 lowercase hexadecimal digits, and `genesis` is 64. Each entry in the three arrays of members is a map with bulk strings `member_id`, `identity` and `endpoint`, in ascending member-ID order. A member that takes the vote of another one also has `replaces` with the identity of that voter. The [identity](../storage-format/replication-membership.md) belongs to one data directory for good. A member with a new disk has a new identity, also under the old member ID.
 
-`configuration_index` is the index of the last committed log entry that changed the members, or 1 for the members of the bootstrap. A client that keeps a list of the members replaces it when this number rises and ignores a lower one.
+`configuration_index` is the index of the last committed log entry that changed the members, or 1 for the member that created the group. A client that keeps a list of the members replaces it when this number rises and ignores a lower one.
 
-`term` is the persisted local term. It can be ahead of `commit_term`, which identifies the last committed log entry. Members with learners or election state also include `learners` and `incoming_voters` in the same format as `voters`. These three arrays reflect the committed configuration. During a joint change, `voters` is the old set and `incoming_voters` the proposed set. Otherwise `incoming_voters` is empty.
+`term` is the persisted local term. It can be ahead of `commit_term`, which identifies the last committed log entry. The arrays reflect the committed configuration. During a joint change, `voters` is the old set and `incoming_voters` the proposed set. Otherwise `incoming_voters` is empty.
 
-A managed server appends `quorum_failover` to its final HELLO `features` array and adds `replication.group` with the state, fences, identity fields and `configuration_index` from SHOW. Without synchronous writes its outer `replication.role` is `unknown` and `replication.read_only` is true for table data. After election admission, SHOW and the nested HELLO group include `term`, `role`, `leader_id` and `leader_endpoint`. The server binds the session to this term.
+A member appends `quorum_failover` to its final HELLO `features` array and adds `replication.group` with the state, `writes_fenced`, identity fields, `configuration_index`, `term`, `role`, `leader_id` and `leader_endpoint` from SHOW. The server binds the session to this term.
+
+## Election fields
 
 | Election field | Meaning |
 |---|---|
-| `role` | Bulk string `follower`, `candidate`, `leader`, `learner`, `joining`, `removed` or `fenced`. `joining` is a learner that has no copy of the leader's directory yet. Voting eligibility uses the latest durable configuration, including a pending change. `removed` means that this log or another member says that the group took this member out. It starts no election any more. |
-| `leader_id`, `leader_endpoint` | Advisory member ID and registered URI, empty while unknown. |
-| `writes_fenced` | False only on a leader that takes writes now. With `mode` `synchronous` these are application writes and table definitions: the leader has a quorum of voters in this mode and has applied what its log inherited. It can take changes of the members before that. Without this mode, `writes_fenced` stands for changes of the members alone. User, index and slot changes remain fenced. |
-| `elections_fenced` | True when the election service is disabled or a local failure requires recovery. Learners cannot campaign, and a candidate counts their votes only after its log admits them as voters. |
+| `role` | Bulk string `follower`, `candidate`, `leader`, `learner`, `joining`, `removed` or `fenced`. `joining` is a learner that has no copy of the leader's directory yet. Voting eligibility uses the latest durable configuration, including a pending change. `removed` means that this log or another member says that the group took this member out. It starts no election any more. `fenced` means that this member failed and needs a restart. It takes no part in the group until then. A learner cannot campaign, and a candidate counts its vote only after its log admits it as a voter. |
+| `leader_id`, `leader_endpoint` | Advisory member ID and registered URI, empty while unknown. A leader that has handed over names the member that it asked, until it knows who was elected. |
+| `writes_fenced` | False only on a leader that takes writes now: application writes, changes of definitions, users and slots, and slot watches. The leader has a quorum of voters and has applied what its log inherited. It can take changes of the members before that. |
 | `voted_for` | SHOW only. Member ID of the durable choice in `term`, or an empty string. If that member has left the group, its identity. |
 | `last_term`, `last_index` | SHOW only. Unsigned position of the durable log end, including private uncommitted entries. |
 | `applied_index` | SHOW only. Unsigned index of the last applied entry. |
-| `mode` | `membership`, or `synchronous` when the leader also takes writes to tables. |
-| `durable_index`, `applied_durable_index` | SHOW with `synchronous` only. Unsigned ends of the synced local log and of the entries that the tables hold durably. Both are 0 while `elections_fenced` is true, because the log can have failed. |
-| `progress` | SHOW with `synchronous` only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, and boolean `needs_snapshot`. `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
-| `joining` | SHOW on a `synchronous` leader only. Array of the servers that asked to join under the ID of another member and wait, each a map with `member_id`, `identity` and `endpoint`. A server that has not asked for 10 seconds is left out. |
-| `failures_tolerated` | SHOW on a `synchronous` leader only. Unsigned number of voters that can fail now before writes stop. It counts voters that are connected and at most 1,024 entries behind, less the majority. During a joint change the lower number of both sets counts. |
+| `durable_index`, `applied_durable_index` | SHOW only. Unsigned ends of the synced local log and of the entries that the tables hold durably. Both are 0 while `role` is `fenced`, because the log can have failed. |
+| `progress` | SHOW only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, and boolean `needs_snapshot`. `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
+| `joining` | SHOW on a leader only. Array of the servers that asked to join under the ID of another member and wait, in ascending member-ID order, each a map with `member_id`, `identity` and `endpoint`. A server that has not asked for 10 seconds is left out. |
+| `failures_tolerated` | SHOW on a leader only. Unsigned number of voters that can fail now before writes stop. It counts voters that are connected and at most 1,024 entries behind, less the majority. During a joint change the lower number of both sets counts. |
 
 ## A server without a group
 
@@ -75,20 +74,20 @@ ALTER REPLICATION GROUP REPLACE MEMBER 'id' [WITH 'successor'] [AT CONFIGURATION
 - `REPLACE` with `WITH` moves the vote of the voter `id` to the learner `successor` in one change. Without `WITH` it admits the one server in `joining` that has this member ID, as a learner with `replaces`. That learner takes the vote once it has caught up. Then `voters` has its identity, and `configuration_index` rises again.
 - `AT CONFIGURATION` makes the change only if `n` is the present `configuration_index`.
 
-The leader also gives votes without a statement to learners that joined as `VOTER`, which raises `configuration_index` too. Operating instructions: [change voters](../reference/server/replication-group.md#elect-a-leader-and-change-voters), [replace a lost member](../reference/server/replication-group.md#replace-a-lost-member).
+The leader also gives votes without a statement to learners that joined as `VOTER`, which raises `configuration_index` too. Operating instructions: [change voters](../reference/server/replication-group.md#change-voters), [replace a lost member](../reference/server/replication-group.md#replace-a-lost-member).
 
 | Error | Action |
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` | Connect to the serving leader. |
 | `INVALID_ARGUMENT reason=stale_term` | The session belongs to an earlier term. Rediscover the leader and log in again. |
 | `INVALID_ARGUMENT reason=no_quorum` | Wait for a leader with a committed term start and current quorum contact. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Check election admission. Only group membership changes are writable. |
-| `INVALID_ARGUMENT reason=membership_pending` | Let the current change settle before starting another. |
+| `INVALID_ARGUMENT reason=replication_fenced` | The server is in no group, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=membership_pending` | Let the current change settle before starting another. A leader also answers this while it hands over. |
 | `INVALID_ARGUMENT reason=unknown_member` | The group has no member with this ID. A removed member is no member any more, and its identity cannot return. |
 | `INVALID_ARGUMENT reason=configuration_changed` | The committed members are not those of `AT CONFIGURATION`. Read SHOW and decide again. |
 | `INVALID_ARGUMENT reason=invalid_membership` | The member to add or the successor already has a vote, or the member to replace has none. Keep at least one voter. |
 | `INVALID_ARGUMENT reason=would_lose_quorum` | The voters that are connected and at most 1,024 entries behind are no majority of the new voters or of the present ones. Bring a voter back first. |
-| `INVALID_ARGUMENT reason=leader_removal` | The change would take out the leader that got the statement. Let another member lead first. |
+| `INVALID_ARGUMENT reason=leader_removal` | The change would take out the leader that got the statement. [Transfer the leadership](#leadership-transfer) and send the change to the new leader. |
 | `INVALID_ARGUMENT reason=member_alive` | `REPLACE` without `WITH` only: the leader heard of the old member within the last 2 seconds. Stop that server and repeat the statement. |
 | `INVALID_ARGUMENT reason=no_replacement` | No server with this member ID has asked to join within the last 10 seconds. Start it. A new leader knows of it after its next request. |
 | `INVALID_ARGUMENT reason=ambiguous_replacement` | Several servers in `joining` have this member ID, or another learner already replaces the voter. Stop or remove the wrong one. |
@@ -98,9 +97,30 @@ The leader also gives votes without a statement to learners that joined as `VOTE
 | `INVALID_ARGUMENT reason=log_exhausted` | The remaining index space cannot hold a joint and final entry. |
 | `OUTCOME_UNKNOWN stage=replication_membership` | A proposal may survive a timeout or leadership change. Inspect the committed members on the next serving leader before making another change. |
 
+## Leadership transfer
+
+The leader takes this statement from a session with ADMIN on `*`.
+
+```sql
+ALTER REPLICATION GROUP TRANSFER LEADERSHIP [TO 'id']
+```
+
+With `TO` the named voter leads next. Without it the leader chooses the voter that has the most of the log. The reply is a map with the bulk strings `leader_id` and `leader_endpoint` and the unsigned `term` of the new leader. The old leader sends it once the start of that term is committed in its own log. `TO` with the ID of the present leader changes nothing and gets the same map, so the statement can be repeated after a lost reply.
+
+New writes wait while the leader hands over. The leader gives up a member that it cannot ask within 2 seconds. After the question it waits for the answer or the end of the connection, which takes 2 seconds more at most. The waiting writes run there if the handover fails, and get `not_leader` with the new leader if it succeeds. Sessions of the old leader get `stale_term` or `not_leader` from then on.
+
+| Error | Meaning |
+|---|---|
+| `INVALID_ARGUMENT reason=transfer_failed` | This member leads. The other member is away or more than 1,024 entries behind, stops itself, or did not get ready in time, or a change of a table took longer than 5 seconds. The term is the same then. If the other member lost the election, this one was elected again in a later term. Sessions from before must log in again in that case. The text says which. |
+| `INVALID_ARGUMENT reason=not_leader` | This member does not lead, or another voter than the named one was elected. Send the statement to the leader in the reply if it is still needed. |
+| `INVALID_ARGUMENT reason=unknown_member`, `invalid_membership` | No member has this ID, or it has no vote. |
+| `INVALID_ARGUMENT reason=membership_pending` | A change of the members is not complete. |
+| `INVALID_ARGUMENT reason=stale_term`, `no_quorum`, `replication_fenced` | As for a [write](#synchronous-writes). |
+| `OUTCOME_UNKNOWN stage=replication_transfer` | A member was asked to lead, and no new leader is known 5 seconds after the statement began, or 2 seconds after the question if that is later. Look at `SHOW REPLICATION GROUP` on the members. No write is lost in this case. |
+
 ## Synchronous writes
 
-A directory with synchronous writes advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. A statement can [require a position](read-positions.md) that this cut must have reached. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `CREATE INDEX`, `DROP INDEX` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
+A leader confirms a write after a majority of the voters has it. A member advertises the HELLO feature `sync_replication`. Its `replication.role` is `primary` with `read_only` false on the serving leader, and `follower` with `read_only` true elsewhere. Every member serves reads, watches, `SHOW COMMIT` and `FLUSH WAL` from its applied cut. A statement can [require a position](read-positions.md) that this cut must have reached. Writes, `COMPACT TOMBSTONES`, `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `CREATE INDEX`, `DROP INDEX`, `CREATE SLOT`, `DROP SLOT`, `WATCH` with `SLOT`, `MIGRATE` and `ENABLE FEATURE` need the leader and a session that logged in during its term.
 
 These are the complete replies of a member that is not the leader, of a leader without a quorum, of a leader to a session from an earlier term, and of a write that waited longer than `--replication-quorum-timeout-ms`.
 
@@ -111,7 +131,7 @@ These are the complete replies of a member that is not the leader, of a leader w
 -ERR OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout write outcome unknown: no quorum confirmed it in time; read the data or repeat the write with its ID
 ```
 
-Every `INVALID_ARGUMENT` below is final: the write is not applied and never will be, so it is safe to send again. The connection stays open after each of these replies. Read the code and the fields. The text is for people and can change.
+Every `INVALID_ARGUMENT` below is final: the write is not applied and never will be, so it is safe to send again. The connection stays open after each of these replies, except when `not_leader` [ends an open slot watch](ending-a-watch.md). Read the code and the fields. The text is for people and can change.
 
 | Reply | What a client does |
 |---|---|
@@ -124,11 +144,11 @@ Every `INVALID_ARGUMENT` below is final: the write is not applied and never will
 |---|---|
 | `INVALID_ARGUMENT reason=not_leader` with `leader_id` and `leader_endpoint` | Not applied. Both fields are empty while the leader is unknown. |
 | `INVALID_ARGUMENT reason=stale_term` | Not applied. Log in again. |
-| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on a table of `COMPACT TOMBSTONES`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES` or an index statement, or on any table for `ENABLE FEATURE`. |
+| `INVALID_ARGUMENT reason=no_quorum` | Not applied. The leader has no current quorum, also for a statement that would change nothing, still applies inherited entries, could not claim the chunks within the wait limit, still changes another table, or found an undecided write on a table of `COMPACT TOMBSTONES`, `ALTER TABLE`, `DROP TABLE`, `SWAP TABLES`, `MIGRATE`, a slot statement or an index statement, or on any table for `ENABLE FEATURE`. |
 | `INVALID_ARGUMENT reason=index_build_in_progress` | Not applied. The leader builds an index of the table, or of any table for a feature that tables have too. Wait for `CREATE INDEX`, or end it with `DROP INDEX`. |
 | `INVALID_ARGUMENT reason=index_build_failed` with `member` | Not applied. This member could not build the index, so no member has it. The server logs have the cause. |
-| `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit, or the records of the users that one statement changes, exceed 20 MiB. |
-| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement has no replicated form, as every slot and migration statement, or this member failed and needs a restart. |
+| `INVALID_ARGUMENT reason=entry_too_large` | Not applied. The commit, the records of the users that one statement changes, or the definitions that a migration changes exceed 20 MiB. |
+| `INVALID_ARGUMENT reason=replication_fenced` | Not applied. The statement is one of `APPLY`, `PROMOTE TABLE`, `RECOVER TABLE`, `RESTORE TABLE` and `CREATE TABLE ... WITH follower`, which only a standalone server takes, or this member failed and needs a restart. |
 | `INVALID_ARGUMENT reason=member_feature` with `feature` | Not applied. The text of `ENABLE FEATURE` names the voters that have not said in this term that they know the feature, and the learners that do not know it. Start or upgrade them and repeat the statement. |
 | `INVALID_ARGUMENT reason=feature_unavailable` with `feature` | Not applied. A group cannot use this feature. |
 | `OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout` | The wait limit passed. The entry keeps its chunks and is committed or replaced later. |
@@ -139,11 +159,15 @@ A write with an [ID](request-ids.md) can be repeated on the serving leader after
 
 `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT` and `REVOKE` run on the leader and get the same errors. After an unknown outcome look at `SHOW USERS` on the current leader, or repeat the statement there. A repeated `GRANT`, `REVOKE`, `ALTER USER`, `CREATE USER IF NOT EXISTS` or `DROP USER IF EXISTS` is harmless.
 
-`CREATE INDEX` answers when the log has the index. If the leadership ends during the builds, the reply is `not_leader`. After an unknown outcome look at `DESCRIBE` on the current leader, or repeat the statement there with `IF NOT EXISTS`. For `DROP INDEX` use `IF EXISTS`.
+`CREATE INDEX` answers when the log has the index. If the leadership ends during the builds, also by a transfer or a planned stop, the reply is `not_leader`. After an unknown outcome look at `DESCRIBE` on the current leader, or repeat the statement there with `IF NOT EXISTS`. For `DROP INDEX` use `IF EXISTS`.
+
+`CREATE SLOT` and `DROP SLOT` answer when the leader has applied their entry. After an unknown outcome look at `SHOW SLOTS` on the current leader, or repeat the statement there with `IF NOT EXISTS` or `IF EXISTS`. A consumer that loses its leader [continues on the next one](../reference/feed/slot-delivery.md#in-a-replication-group).
+
+`MIGRATE` answers when the leader has applied all steps. After an unknown outcome repeat the same statement on the current leader. It answers `skipped` if the group has the migration, and applies it otherwise.
 
 ## Peer sessions
 
-The members of a group are no users. A member logs in over TLS with SCRAM channel binding, the name `chunkdb.peer` and the first line of its [peer secret](../reference/server/replication-group.md#change-the-peer-secret) as the password. A login without the binding receives `AUTH_REQUIRED reason=channel_binding`, and a wrong secret `AUTH_FAILED`. A server that cannot read its own secret answers `INTERNAL reason=peer_secret`. A server that runs without elections and looks for no group has no secret and answers `INVALID_ARGUMENT reason=replication_fenced` to HELLO, which does not count towards a ban of the source address. The session of a member has no rights and no limits, and it runs only the statements below and `PING`. Other CQL receives `INVALID_ARGUMENT reason=peer_connection`.
+The members of a group are no users. A member logs in over TLS with SCRAM channel binding, the name `chunkdb.peer` and the first line of its [peer secret](../reference/server/replication-group.md#change-the-peer-secret) as the password. A login without the binding receives `AUTH_REQUIRED reason=channel_binding`, and a wrong secret `AUTH_FAILED`. A server that cannot read its own secret answers `INTERNAL reason=peer_secret`. A server that is in no group and looks for none has no secret and answers `INVALID_ARGUMENT reason=replication_fenced` to HELLO, which does not count towards a ban of the source address. The session of a member has no rights and no limits, and it runs only the statements below and `PING`. Other CQL receives `INVALID_ARGUMENT reason=peer_connection`.
 
 Before a server has a group, it asks others with a statement that needs only this login.
 
@@ -179,7 +203,7 @@ The group ID can be empty. The two numbers are the `entry_version` and `known_fe
 | `INVALID_ARGUMENT reason=member_feature` | The program cannot store the entries of the group or open its directory. Upgrade it. |
 | `INVALID_ARGUMENT reason=group_full` | The group has 64 members. |
 | `INVALID_ARGUMENT reason=log_exhausted` | The log has no index left. |
-| `INVALID_ARGUMENT reason=replication_fenced` | The server is in no group, or its group has no elections or no synchronous writes. |
+| `INVALID_ARGUMENT reason=replication_fenced` | The server is in no group, or this member failed and needs a restart. |
 
 No answer says that the group removed the identity. A server that still asks has nothing of the group, and if it was removed before it heard `admitted`, it gets a new entry with a higher `admitted_index`. A server that heard it stops asking. It learns of its removal from `REPLICATION HELLO`.
 
@@ -191,34 +215,35 @@ The peer then opens a control session with the statement below. The first three 
 REPLICATION HELLO 'group-id' 'sending-identity' 'genesis-sha256' $1
 ```
 
-Connect to the receiving member's registered endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own identity, the common genesis digest and your own [member record](../storage-format/replication-membership.md#member-record) as the parameter. The receiving server checks the group and the genesis, and refuses its own identity. The record must have the member ID and endpoint that the receiver's log has for the sender. On success the reply includes `state` set to `bootstrapped`, both fence booleans, `group_id`, `member_id`, `identity`, `genesis`, `configuration_index`, and the unsigned integers `entry_version` and `known_features`. The first one is 1 and numbers the kinds of log entries that the program can store. The second one has the incompatible [feature bits](../storage-format/feature-flags.md) that it can open. A leader writes a newer kind of entry, or enables a feature, only after every voter has reported in its term that it knows it. Verify the group, the genesis and the receiving identity against the intended destination before treating the connection as a peer.
+Connect to the receiving member's registered endpoint, validate its TLS certificate, and verify the SCRAM server signature. Send the group ID, your own identity, the common genesis digest and your own [member record](../storage-format/replication-membership.md#member-record) as the parameter. The receiving server checks the group and the genesis, and refuses its own identity. The record must have the member ID and endpoint that the receiver's log has for the sender. On success the reply includes `state` set to `bootstrapped`, `writes_fenced`, `group_id`, `member_id`, `identity`, `genesis`, `configuration_index`, and the unsigned integers `entry_version` and `known_features`. The first one is 1 and numbers the kinds of log entries that the program can store. The second one has the incompatible [feature bits](../storage-format/feature-flags.md) that it can open. A leader writes a newer kind of entry, or enables a feature, only after every voter has reported in its term that it knows it. Verify the group, the genesis and the receiving identity against the intended destination before treating the connection as a peer.
 
 A mismatch receives `AUTH_FAILED reason=peer_mismatch`, and the session of a user `AUTH_FAILED reason=peer_required`. A member that the group has removed receives `AUTH_FAILED reason=member_removed` here and for each later VOTE, APPEND or FETCH, also on a connection from before the removal. It must not campaign any more. Believe this answer only after the login has completed and the server signature was right. A repeated admission on the same connection receives `INVALID_ARGUMENT reason=duplicate_peer`. A member can reconnect while its earlier session is still open.
 
 An accepted cancellation or timeout with `applied=false` leaves the member unreserved by that statement. Once admission enters its decision, cancellation cannot replace the admission reply.
 
-The log of the receiver can lack the entry that admitted the sender, while that member already needs a vote or leads. The admitted index in the record tells the two cases apart. If the receiver has committed that index and does not list the sender, the group has removed it. If not, the receiver admits the sender and keeps its record in memory until its own log commits that index. It connects to the endpoint in the record, can then vote for the sender, and takes its entries. It never counts the sender in a quorum before the log names it. A receiver keeps up to 64 such records and answers a further one with `BUSY reason=peer_introductions`. A record with the admitted index 0 is a mismatch. So is one with index 1 from a sender that the bootstrap file of the receiver does not list, as long as the receiver has committed nothing.
+The log of the receiver can lack the entry that admitted the sender, while that member already needs a vote or leads. The admitted index in the record tells the two cases apart. If the receiver has committed that index and does not list the sender, the group has removed it. If not, the receiver admits the sender and keeps its record in memory until its own log commits that index. It connects to the endpoint in the record, can then vote for the sender, and takes its entries. It never counts the sender in a quorum before the log names it. A receiver keeps up to 64 such records and answers a further one with `BUSY reason=peer_introductions`. A record with the admitted index 0 is a mismatch. So is one with index 1 from another server than the founder, as long as the receiver has committed nothing.
 
-Election peers verify the identities in both directions. Their peer HELLO includes the group election fields, boolean `sync_writes` and a random per-process `instance_id` of 32 lowercase hexadecimal digits. The members to connect to are those of the latest and of the committed configuration in the local log, and those that this member admitted before its log names them. So a log entry can add or end a connection at any time. A member that left and came back, or that has another endpoint, needs a new connection. An inbound RPC must carry the instance ID observed on the live outbound connection to that sender's registered TLS endpoint. Closing that connection invalidates the binding. Only the authenticated destination's reply can count for that member.
+Election peers verify the identities in both directions. Their peer HELLO includes the fields `term`, `role`, `leader_id` and `leader_endpoint` and a random per-process `instance_id` of 32 lowercase hexadecimal digits. The members to connect to are those of the latest and of the committed configuration in the local log, and those that this member admitted before its log names them. So a log entry can add or end a connection at any time. A member that left and came back, or that has another endpoint, needs a new connection. An inbound RPC must carry the instance ID observed on the live outbound connection to that sender's registered TLS endpoint. Closing that connection invalidates the binding. Only the authenticated destination's reply can count for that member.
 
 ## Votes and appends
 
 ```sql
 REPLICATION VOTE 'instance' <term> <last-term> <last-index> 'prefix'
-REPLICATION APPEND 'instance' <term> <previous-term> <previous-index> 'prefix' <commit-index> [ENTRIES $1 | SNAPSHOT ['preceding-prefix'] $1]
+REPLICATION APPEND 'instance' <term> <previous-term> <previous-index> 'prefix' <commit-index> [ENTRIES $1 | SNAPSHOT $1]
+REPLICATION TRANSFER 'instance' <term> <last-term> <last-index> 'prefix'
 ```
 
 Send these statements only on admitted election connections. The numbers are unsigned decimal integers. The prefix is the 64-digit lowercase hex digest through the named position, all zeros at genesis. A heartbeat omits ENTRIES and SNAPSHOT. The parameter of ENTRIES is one checked [batch](../storage-format/replication-log.md#segments) that follows the named position. The parameter of SNAPSHOT is one [election catalog record](../storage-format/replication-membership.md#election-catalog-records). The sender's current term can exceed the entry term during reconciliation.
 
-A leader sends SNAPSHOT after a refusal shows that the peer ends below the leader's compacted base or conflicts there. The payload is then the record at the named position itself, and the preceding prefix is the digest just before it. A receiver that already holds the position treats the statement as a heartbeat. Otherwise it checks the record against the prefix, its applied catalog and its committed configuration, makes the base durable and reports a match. It refuses a base at or below its committed index, above the advertised commit index, with an older configuration index than its committed one, or without its own identity. Other members at the same configuration index mean that the bootstrap files differ. The receiver then answers with an `INTERNAL` error and logs the reason. A catalog or table entry is never sent this way. If one lies at the base or above it, the leader names its last committed election record instead.
+A leader sends SNAPSHOT to a peer that misses entries below the first position of its log. The record states the members, users and catalog at that position, whatever the entry there was. A receiver that already holds the position treats the statement as a heartbeat. Any other one refuses it, because its tables follow the log, and needs the leader's directory. It asks for none if the position is at or below its committed index or above the advertised commit index, if the record has an older configuration index than its committed one, or if the record does not name it. Other members at the same configuration index mean that one of the two logs is not of this group. The receiver then answers with an `INTERNAL` error and logs the reason.
 
-A leader with synchronous writes sends SNAPSHOT to a peer in the same mode that misses entries below its base. The record then states only the members at that position, since the entry there can be a write, and the preceding prefix is left out. The receiver never installs it from this statement.
+A receiver that needs the directory opens another peer session to the leader and [fetches a snapshot](#fetch-a-snapshot) at the named position or above.
 
-A receiver in that mode, or one whose applied catalog differs from the record, refuses the statement and needs the leader's directory. It opens another peer session to the leader and [fetches a snapshot](#fetch-a-snapshot) at the named position or above.
+A leader sends up to 1 MiB of entries at once or a single larger one. The receiver syncs what it takes before it reports a match. When its tables are far behind, it takes only the first entries of a batch, or none, and the match names the last one that it holds. Send the rest at the next heartbeat. A member with the role `joining` takes no entry, grants no vote and reports index 0. From the first statement whose commit index reaches its own admission it fetches the directory of the leader. The leader sends it heartbeats without entries meanwhile. A leader can send heartbeats on a second connection while a large append is on its way. They name a position that the peer already confirmed.
 
-A member with synchronous writes sends up to 1 MiB of entries at once or a single larger one, and any other member one election record. The receiver syncs what it takes before it reports a match. When its tables are far behind, it takes only the first entries of a batch, or none, and the match names the last one that it holds. Send the rest at the next heartbeat. A member with the role `joining` takes no entry, grants no vote and reports index 0. From the first statement whose commit index reaches its own admission it fetches the directory of the leader. The leader sends it heartbeats without entries meanwhile. A member refuses a [write or maintenance entry](../storage-format/replication-log.md) unless it has the same mode, which the peer HELLO reports as boolean `sync_writes`. A leader can send heartbeats on a second connection while a large append is on its way. They name a position that the peer already confirmed.
+A leader sends TRANSFER to a voter that shall lead next. The position is the end of its log, and everything through it is committed. The leader sends nothing else until the answer. The receiver treats it as a heartbeat first. If its own log ends at the same position with the same prefix, it begins the next term and campaigns at once. It refuses if it has no vote, stops, installs a directory or scans a table for an entry. The reply is that of an append with the boolean `accepted` in place of `matched`, and with the new `term` if the receiver campaigns. The rules for votes do not change, so the statement can only cause an election, never decide it.
 
-Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. The reply to an append also has unsigned `applied`, the index of the last entry that the tables of the receiver have. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. If the named position lies below the receiver's own compacted base, the refusal reports its committed index with the prefix digest there. A member with synchronous writes does so for every position that it does not hold. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
+The replies to VOTE and APPEND are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. The reply to an append also has unsigned `applied`, the index of the last entry that the tables of the receiver have. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. For a position that the receiver does not hold, the refusal reports its committed index with the prefix digest there. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
 
 ## Index offers
 
@@ -226,7 +251,7 @@ Both replies are maps with unsigned `term` and `index`, a 32-byte binary bulk `p
 REPLICATION PREPARE 'instance' <term> $1
 ```
 
-A leader with synchronous writes sends this statement on its second connection at each heartbeat while it [builds an index](../design/INDEXES.md#replication-groups). The parameter is a [change entry](../storage-format/replication-log.md#definition-entries) with one ALTER of indexes alone, which the log does not have. Its last index definition is the offered one. Its revision is the first one that the leader's table had not given when the leader began to capture writes. The same bytes ask again about the same build. Other bytes are a new offer, also for the same definition.
+A leader sends this statement on its second connection at each heartbeat while it [builds an index](../design/INDEXES.md#replication-groups). The parameter is a [change entry](../storage-format/replication-log.md#definition-entries) with one ALTER of indexes alone, which the log does not have. Its last index definition is the offered one. Its revision is the first one that the leader's table had not given when the leader began to capture writes. The same bytes ask again about the same build. Other bytes are a new offer, also for the same definition.
 
 The receiver begins the build and answers at once with a map.
 
@@ -246,15 +271,15 @@ A member that needs the leader's directory requests a snapshot on an admitted co
 REPLICATION FETCH SNAPSHOT <term> <index> [OFFSET <bytes>]
 ```
 
-A snapshot holds the metadata of the leader's complete applied cut and the digest of its table tree. Offset zero pins those bytes for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_term`, `snapshot_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero. An offset outside the pinned snapshot, or a nonzero offset without one, returns `INVALID_ARGUMENT reason=replication_offset`. A server that is not the serving leader, or that has another term or a lower commit index, returns `INVALID_ARGUMENT reason=replication_fenced`. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
+The leader serves a private copy of its directory at one applied index. While it makes that copy, the reply has only `state` equal to `preparing`, `commit_term` and `commit_index`. Repeat the request at offset zero after a second, also on another connection. One copy serves every peer until ten minutes pass without a request or the term ends.
 
-The receiver checks the common digest, lengths, offsets, group, genesis and snapshot position. The snapshot ends at the leader's last committed election record and carries the users and catalog that the record names. The receiver installs it only while it still follows that leader in that term and its own committed index is lower. No further exchange with the leader is needed. [Managed directory log durability](../durability/replication-group.md)
+A snapshot holds the metadata of the copy and the digest of its table tree. Offset zero pins those bytes for this transfer. Each reply has bulk-string `state` equal to `snapshot`, unsigned `commit_term`, `commit_index`, `snapshot_size` and `offset`, and binary bulk strings `sha256` and `data`. `commit_index` is the index of the copy. The digest is the 32-byte SHA-256 of the entire snapshot. Request consecutive fragments of up to 32,768 bytes on the same connection. The source releases the pinned bytes after the final fragment. A new connection must start at offset zero. An offset outside the pinned snapshot, or a nonzero offset without one, returns `INVALID_ARGUMENT reason=replication_offset`. A server that is not the serving leader, or that has another term or a lower commit index, returns `INVALID_ARGUMENT reason=replication_fenced`. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
 
-A leader with synchronous writes serves a private copy of its directory at one applied index. While it makes that copy, the reply has only `state` equal to `preparing`, `commit_term` and `commit_index`. Repeat the request at offset zero after a second, also on another connection. In a `snapshot` reply `commit_index` is then the index of the copy. One copy serves every peer until ten minutes pass without a request or the term ends.
+The receiver checks the common digest, lengths, offsets, group, genesis and snapshot position. The snapshot starts the log of the receiver at the index of the copy, with a record of the members, users and catalog there. The receiver installs it only while it still follows that leader in that term and its own committed index is lower. No further exchange with the leader is needed. [Managed directory log durability](../durability/replication-group.md)
 
 ## Fetch a table tree
 
-A table entry and a snapshot name their tables by a [tree digest](../storage-format/replication-membership.md#guarded-directory-installation). Request the tree in pieces on an admitted connection.
+A snapshot names its tables by a [tree digest](../storage-format/replication-membership.md#guarded-directory-installation). Request the tree in pieces on an admitted connection.
 
 ```sql
 REPLICATION FETCH TREE 'tree-sha256' [FILE <record-offset>] [OFFSET <bytes>] [LIMIT <bytes>]
@@ -264,6 +289,4 @@ The digest is 64 lowercase hexadecimal digits. Without `FILE` the piece comes fr
 
 Every reply is a map with bulk-string `state` and unsigned `commit_term` and `commit_index`. State `tree` adds the unsigned `offset` and the binary bulk strings `sha256` and `data`. The digest covers this piece alone. State `no_tree` means that the source holds other tables now. Fetch its snapshot again to learn the new tree. A position outside the tree receives `INVALID_ARGUMENT`.
 
-Pieces depend only on the digest and the position. After a lost connection, open another peer session and continue with the first missing byte. Check every piece against `sha256`, every complete file against its record, and the records against the tree digest. A receiver can skip a file that it already holds with the same length and digest. The serving member reads each piece from its live files and keeps no copy for the receiver. A leader with synchronous writes serves the tree of its latest directory copy instead.
-
-A source serves only the tree of its current applied cut.
+Pieces depend only on the digest and the position. After a lost connection, open another peer session and continue with the first missing byte. Check every piece against `sha256`, every complete file against its record, and the records against the tree digest. A receiver can skip a file that it already holds with the same length and digest. The leader serves only the tree of its latest directory copy.

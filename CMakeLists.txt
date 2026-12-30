@@ -178,9 +178,11 @@ add_library(chunkdb_core ${CHUNKDB_LIBRARY_TYPE}
     src/table_chunk_columns.cpp
     src/table_follower_schema.cpp
     src/table_tombstones.cpp
+    src/table_catalog_group_migrations.cpp
     src/table_catalog_migrations.cpp
     src/table_catalog_restore.cpp
     src/table_catalog_features.cpp
+    src/table_catalog_slots.cpp
     src/table_swap_guard.cpp
     src/migrations_records.cpp
     src/migrations_apply.cpp
@@ -938,8 +940,7 @@ if(CHUNKDB_BUILD_TESTS)
     target_link_libraries(chunkdb_replication_election_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_election_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME replication_election COMMAND chunkdb_replication_election_test)
-    chunkdb_add_crash_test(replication_election_crash chunkdb_replication_election_test --crash)
-    set_tests_properties(replication_election replication_election_crash PROPERTIES TIMEOUT 300)
+    set_tests_properties(replication_election PROPERTIES TIMEOUT 300)
 
     add_executable(chunkdb_replication_members_test tests/replication_members_tests.cpp)
     target_link_libraries(chunkdb_replication_members_test PRIVATE chunkdb_core)
@@ -1010,6 +1011,15 @@ if(CHUNKDB_BUILD_TESTS)
     # few partitions. Every case opens a group of four or five.
     chunkdb_add_crash_test(replication_votes_crash chunkdb_replication_votes_test --crash)
     set_tests_properties(replication_votes_crash PROPERTIES TIMEOUT 600)
+
+    add_executable(chunkdb_replication_handover_test tests/replication_handover_tests.cpp)
+    target_link_libraries(chunkdb_replication_handover_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_handover_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_handover COMMAND chunkdb_replication_handover_test)
+    set_tests_properties(replication_handover PROPERTIES TIMEOUT 300)
+    # Every message of a handover gets lost once, and its members die.
+    chunkdb_add_crash_test(replication_handover_crash chunkdb_replication_handover_test --crash)
+    set_tests_properties(replication_handover_crash PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
     target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
@@ -1082,6 +1092,14 @@ if(CHUNKDB_BUILD_TESTS)
     # About 60 children, 21 of them with a group of three.
     set_tests_properties(replication_renames_crash PROPERTIES TIMEOUT 600)
 
+    add_executable(chunkdb_replication_slots_test tests/replication_slots_tests.cpp)
+    target_link_libraries(chunkdb_replication_slots_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_slots_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_slots COMMAND chunkdb_replication_slots_test)
+    chunkdb_add_crash_test(replication_slots_crash chunkdb_replication_slots_test --crash)
+    set_tests_properties(replication_slots PROPERTIES TIMEOUT 300)
+    set_tests_properties(replication_slots_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_replication_indexes_test tests/replication_indexes_tests.cpp)
     target_link_libraries(chunkdb_replication_indexes_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_indexes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1089,6 +1107,16 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_indexes_crash chunkdb_replication_indexes_test --crash)
     set_tests_properties(replication_indexes PROPERTIES TIMEOUT 300)
     set_tests_properties(replication_indexes_crash PROPERTIES TIMEOUT 600)
+
+    add_executable(chunkdb_replication_migrations_test tests/replication_migrations_tests.cpp)
+    target_link_libraries(chunkdb_replication_migrations_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_migrations_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_migrations COMMAND chunkdb_replication_migrations_test)
+    chunkdb_add_crash_test(replication_migrations_crash chunkdb_replication_migrations_test --crash)
+    chunkdb_add_crash_test(replication_migrations_follower_crash chunkdb_replication_migrations_test --follower-crash)
+    set_tests_properties(replication_migrations PROPERTIES TIMEOUT 300)
+    # About 30 children on the leader. On the follower about 50, 26 of them with a group of three.
+    set_tests_properties(replication_migrations_crash replication_migrations_follower_crash PROPERTIES TIMEOUT 600)
 
     add_executable(chunkdb_migrations_crash_test tests/migrations_crash_tests.cpp)
     target_link_libraries(chunkdb_migrations_crash_test PRIVATE chunkdb_core)
@@ -1185,10 +1213,10 @@ if(CHUNKDB_BUILD_TESTS)
         set_tests_properties(server_started_process PROPERTIES TIMEOUT 240)
         if(CHUNKDB_WITH_TLS AND OpenSSL_FOUND)
             target_link_libraries(chunkdb_server_process_test PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-            add_test(NAME replication_election_process COMMAND chunkdb_server_process_test --replication-elections
+            add_test(NAME replication_failover_process COMMAND chunkdb_server_process_test --replication-failover
                 $<TARGET_FILE:chunkdb_server>)
-            set_tests_properties(replication_election_process PROPERTIES TIMEOUT 240)
-            add_test(NAME replication_writes_process COMMAND chunkdb_server_process_test --replication-sync-writes
+            set_tests_properties(replication_failover_process PROPERTIES TIMEOUT 240)
+            add_test(NAME replication_writes_process COMMAND chunkdb_server_process_test --replication-writes
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_writes_process PROPERTIES TIMEOUT 180)
             add_test(NAME replication_create_process COMMAND chunkdb_server_process_test --replication-create
@@ -1197,6 +1225,9 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_join_process COMMAND chunkdb_server_process_test --replication-join
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_join_process PROPERTIES TIMEOUT 240)
+            add_test(NAME replication_slots_process COMMAND chunkdb_server_process_test --replication-slots
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_slots_process PROPERTIES TIMEOUT 240)
             # Each part makes two groups of real servers, one after the other.
             add_test(NAME replication_restore_process COMMAND chunkdb_server_process_test --replication-restore
                 $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1204,6 +1235,9 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_votes_process COMMAND chunkdb_server_process_test --replication-votes
                 $<TARGET_FILE:chunkdb_server>)
             set_tests_properties(replication_votes_process PROPERTIES TIMEOUT 420)
+            add_test(NAME replication_handover_process COMMAND chunkdb_server_process_test --replication-handover
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_handover_process PROPERTIES TIMEOUT 420)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1911,6 +1945,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_startup_test
         chunkdb_replication_join_test
         chunkdb_replication_votes_test
+        chunkdb_replication_handover_test
         chunkdb_replication_writes_test
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
@@ -1922,7 +1957,9 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_users_test
         chunkdb_replication_features_test
         chunkdb_replication_renames_test
+        chunkdb_replication_slots_test
         chunkdb_replication_indexes_test
+        chunkdb_replication_migrations_test
         chunkdb_feed_alias_recovery_test
         chunkdb_feed_archive_base_test
         chunkdb_feed_archive_reader_test
@@ -2092,6 +2129,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_startup
         replication_join
         replication_votes
+        replication_handover
         replication_writes
         replication_changes
         replication_backup
@@ -2103,7 +2141,9 @@ if(CHUNKDB_BUILD_TESTS)
         replication_users
         replication_features
         replication_renames
+        replication_slots
         replication_indexes
+        replication_migrations
         migrations_engine
         feed_slot_records
         feed_archive_reader

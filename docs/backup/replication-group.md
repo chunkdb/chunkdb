@@ -4,7 +4,7 @@ A [replication group](../reference/server/replication-group.md) of three goes on
 
 ## Make backups
 
-Back up one member with synchronous writes. Every member has the whole data, so one backup is enough.
+Back up one member. Every member has the whole data, so one backup is enough.
 
 - Prefer a follower. On the leader the backup can delay writes for a short time.
 - Choose one that is not behind. Run `SHOW REPLICATION GROUP` on the leader and compare `applied_index` in `progress` with `commit_index`.

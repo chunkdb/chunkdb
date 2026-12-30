@@ -128,9 +128,6 @@ void StageReplicationTree(const std::filesystem::path& root, const ReplicationTr
 // Reads the files under `tables` and gives their records to `sink`, if any.
 [[nodiscard]] ReplicationTree DescribeReplicationTree(const std::filesystem::path& tables,
     const AtomicFileSink& sink = {});
-// Copies a prepared tree into private storage and returns its identity.
-[[nodiscard]] ReplicationTree StageLocalReplicationTree(const std::filesystem::path& root,
-    const std::filesystem::path& tables);
 [[nodiscard]] std::filesystem::path StagedReplicationTables(const std::filesystem::path& root,
     const crypto::Sha256Digest& digest);
 [[nodiscard]] ReplicationTreeRecords StagedReplicationRecords(const std::filesystem::path& root,

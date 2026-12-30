@@ -1267,10 +1267,14 @@ void TestPeerStatements() {
     const auto entries = Get<cql::ReplicationRpc>(append + " ENTRIES $1", 1U);
     assert(entries.payload.index == 1U && !entries.snapshot);
     const auto snapshot = Get<cql::ReplicationRpc>(append + " SNAPSHOT $1", 1U);
-    assert(snapshot.payload.index == 1U && snapshot.snapshot && snapshot.preceding.empty());
-    assert(Get<cql::ReplicationRpc>(append + " SNAPSHOT '" + digest + "' $1", 1U).preceding == digest);
-    ExpectError(append + " SNAPSHOT 'ab' $1", "expected a 32-byte digest in hex");
+    assert(snapshot.payload.index == 1U && snapshot.snapshot);
     ExpectError(append + " SNAPSHOT '" + digest + "'", "SNAPSHOT takes a parameter");
+    const auto transfer = "REPLICATION TRANSFER 'i' 3 2 7 '" + digest + "'";
+    const auto asked = Get<cql::ReplicationRpc>(transfer);
+    assert(asked.transfer && !asked.vote && asked.instance == "i" && asked.term == 3U && asked.previous_term == 2U);
+    assert(asked.previous_index == 7U && asked.prefix == digest && asked.payload.index == 0U);
+    assert(!beat.transfer);
+    ExpectError(transfer + " 6", "expected the end of the statement");
     // An election record is no longer part of the line.
     ExpectError(append + " ENTRY 3 '" + std::string(192U, '0') + "'", "expected the end of the statement");
 }
@@ -1287,13 +1291,21 @@ void TestMembershipStatements() {
     assert(with.member == "c" && with.successor == "d" && with.configuration == 0U);
     // An empty name is a name that no member has, not a missing one.
     assert(Get<cql::AlterReplicationGroup>("ALTER REPLICATION GROUP REPLACE MEMBER 'c' WITH ''").successor == "");
-    ExpectError("ALTER REPLICATION GROUP PROMOTE MEMBER 'c'", "expected ADD, REMOVE or REPLACE");
+    ExpectError("ALTER REPLICATION GROUP PROMOTE MEMBER 'c'", "expected ADD, REMOVE, REPLACE or TRANSFER");
     ExpectError("ALTER REPLICATION GROUP ADD MEMBER d", "expected a quoted member ID");
     ExpectError("ALTER REPLICATION GROUP REPLACE MEMBER 'c' WITH d", "expected a quoted member ID");
     ExpectError("ALTER REPLICATION GROUP ADD MEMBER 'd' WITH 'c'", "expected the end of the statement");
     ExpectError("ALTER REPLICATION GROUP REMOVE MEMBER 'c' AT 17", "CONFIGURATION");
     ExpectError("ALTER REPLICATION GROUP REMOVE MEMBER 'c' AT CONFIGURATION '17'", "a configuration index");
     ExpectError("ALTER REPLICATION GROUP REMOVE MEMBER 'c' AT CONFIGURATION -1", "a configuration index");
+    const auto best = Get<cql::AlterReplicationGroup>("alter replication group transfer leadership");
+    assert(best.change == Change::kTransfer && best.member.empty() && !best.successor);
+    const auto chosen = Get<cql::AlterReplicationGroup>("ALTER REPLICATION GROUP TRANSFER LEADERSHIP TO 'b'");
+    assert(chosen.change == Change::kTransfer && chosen.successor == "b");
+    ExpectError("ALTER REPLICATION GROUP TRANSFER TO 'b'", "LEADERSHIP");
+    ExpectError("ALTER REPLICATION GROUP TRANSFER LEADERSHIP 'b'", "expected the end of the statement");
+    ExpectError("ALTER REPLICATION GROUP TRANSFER LEADERSHIP TO b", "expected a quoted member ID");
+    ExpectError("ALTER REPLICATION GROUP TRANSFER LEADERSHIP TO 'b' AT CONFIGURATION 3", "expected the end of the statement");
 }
 
 }  // namespace

@@ -1,2 +1,2 @@
-- `ALTER TABLE ... RENAME TO` and `SWAP TABLES` work in a replication group with synchronous writes. The leader takes them, and every member moves the tables from the log. The grants on a renamed table move in the same log entry. (#483)
+- `ALTER TABLE ... RENAME TO` and `SWAP TABLES` work in a replication group. The leader takes them, and every member moves the tables from the log. The grants on a renamed table move in the same log entry. (#483)
 - A replication group swaps tables also where a file system has no atomic directory exchange. (#483)

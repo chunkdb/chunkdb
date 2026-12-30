@@ -68,7 +68,7 @@ You may change your own password without MANAGES USERS, including ADD VERIFIER a
 The last user who manages users cannot be dropped or lose that right.
 Changes affect connections already logged in.
 Passwords use their exact UTF-8 bytes, without normalization.
-In a [replication group](../server/replication-group.md#take-writes-with-a-quorum) with synchronous writes these statements, except SHOW USERS, run on the leader and reach every member through the log.
+In a [replication group](../server/replication-group.md#take-writes-with-a-quorum) these statements, except SHOW USERS, run on the leader and reach every member through the log.
 
 GRANT and REVOKE apply comma-separated lists atomically.
 REVOKE removes the named right and every higher right; revoking WRITE from ADMIN leaves READ.

@@ -651,7 +651,7 @@ TxnRequestLedger& TableCatalog::Requests() const {
 std::string TableCatalog::CommitTxnGroup(std::vector<TxnGroupTable> tables, std::chrono::milliseconds remaining,
     const CommitRequestBinding* request, const CommitTxn* source) {
     if (request && source) throw std::logic_error("a replicated group takes no local ID");
-    if (replication_group_ && replication_group_->writes)
+    if (replication_group_)
         throw std::logic_error("a managed directory commits through its replication log");
     const auto deadline = std::chrono::steady_clock::now() + remaining;
     if (!commit_owner_context_)

@@ -1,4 +1,4 @@
-// How a server comes into a replication group without a bootstrap file: which of
+// How a server comes into a replication group: which of
 // several servers creates the group, what the others answer while they wait, and
 // how a directory with or without tables becomes a group of one.
 
@@ -39,6 +39,7 @@
 #include "crypto.hpp"
 #include "feature_activation_records.hpp"
 #include "feature_flags.hpp"
+#include "feed_slots.hpp"
 #include "replication_cluster.hpp"
 #include "replication_election.hpp"
 #include "replication_genesis.hpp"
@@ -49,6 +50,7 @@
 #include "replication_startup.hpp"
 #include "replication_writes.hpp"
 #include "scram.hpp"
+#include "slot_watch.hpp"
 #include "store_manifest.hpp"
 #include "test_utils.hpp"
 #include "txn_test_utils.hpp"
@@ -457,7 +459,7 @@ void AWaitingServerAnswersOnlyAboutTheGroup() {
         const auto& group = Item(replication, "group");
         assert(Item(group, "state").text == "waiting" && Item(group, "reason").text == "starting");
         assert(Item(group, "member_id").text == "a" && Item(group, "endpoint").text == Endpoint("a"));
-        assert(Item(group, "writes_fenced").text == "t" && Item(group, "elections_fenced").text == "t");
+        assert(Item(group, "writes_fenced").text == "t");
         // Every user gets the greeting, and only some may see the other servers.
         assert(hello.find("$6\r\ndetail\r\n") == std::string::npos);
         const auto detailed = run(admin, "SHOW REPLICATION GROUP");
@@ -505,8 +507,7 @@ CatalogConfig Standalone(const std::filesystem::path& root) {
 
 CatalogConfig MemberConfig(const std::filesystem::path& root) {
     auto config = Standalone(root);
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 
@@ -581,7 +582,7 @@ void ExpectServes(const std::filesystem::path& root, bool populated) {
     Expect(session.Run("CREATE TABLE late (n u16) CHUNK 4 x 4"), "+OK\r\n");
     Expect(session.Run("DROP TABLE late"), "+OK\r\n");
     const auto status = group.election->Status();
-    assert(status.synchronous && status.members->members.size() == 1U && status.failures_tolerated == 0U);
+    assert(status.members->members.size() == 1U && status.failures_tolerated == 0U);
 }
 
 void AnEmptyDirectoryBecomesAGroup() {
@@ -592,12 +593,12 @@ void AnEmptyDirectoryBecomesAGroup() {
     Create(root);
     const auto membership = Membership(root);
     assert(membership.local_member == "a" && membership.endpoint == Endpoint("a"));
-    assert(!membership.joined && membership.founders.empty() && membership.identity != MemberIdentity{});
+    assert(!membership.joined && membership.identity != MemberIdentity{});
     assert(ReadUsersFile(root)->users.at("admin").manages_users);
     assert(!OpensStandalone(root));
     ExpectVerified(root);
     const auto state = InspectReplicationDirectory(root);
-    assert(state.created() && !state.unfinished && !state.tables && state.users);
+    assert(state.membership && !state.unfinished && !state.tables && state.users);
     ExpectServes(root, false);
     ExpectVerified(root);
     // The same command again changes nothing.
@@ -658,12 +659,93 @@ void ARestoredBackupBecomesAnotherGroup() {
     ExpectVerified(restored);
 }
 
+// The first push of a watch that is a resync, or not, and the changes of its slot
+// until the one with this revision.
+std::pair<bool, std::vector<std::uint64_t>> ReadSlot(Session& session, std::uint64_t through) {
+    const auto reply = session.Run("WATCH t SLOT 's'");
+    if (!reply.starts_with('%')) Expect(reply, "an open watch");
+    const auto watch = std::exchange(session.state.slot_watch, nullptr);
+    (void)watch->Activate();
+    std::optional<bool> resync;
+    std::vector<std::uint64_t> changes;
+    while (changes.empty() || changes.back() < through) {
+        (void)watch->WorkStep();
+        while (const auto output = watch->Take(kDefaultFeedBufferBytes)) {
+            if (!resync) resync = output->bytes->find("\r\nresync\r\n") != std::string::npos;
+            if (output->revision) watch->Sent(*output->revision);
+            watch->Consumed(output->bytes->size());
+            if (output->revision && output->bytes->find("\r\nchange\r\n") != std::string::npos) changes.push_back(*output->revision);
+        }
+        assert(!watch->Finished());
+        std::this_thread::yield();
+    }
+    watch->Cancel();
+    (void)watch->WorkStep();
+    return {resync.value(), changes};
+}
+
+// A slot goes on in the new group where it was. A server of its own can have
+// given a revision that no chunk has, and the group does not give it again: the
+// slot would miss that write. After a restore the next watch starts with resync.
+void ADirectoryKeepsItsSlots() {
+    const test::ScopedTempDir temp{"chunkdb-create"};
+    const auto root = temp.path() / "first";
+    Populate(root);
+    std::uint64_t acked = 0U;
+    {
+        const auto catalog = std::make_shared<TableCatalog>(Standalone(root));
+        Session session(catalog);
+        Expect(session.Run("CREATE SLOT 's' ON t"), "+OK\r\n");
+        Expect(session.Run("ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"), "+OK\r\n");
+        const auto table = catalog->Require("t");
+        {
+            const auto lease = table->Acquire();
+            acked = lease->store().CompletedRevision().value();
+            FeedSlotTestAccess::Slots(lease->store()).Sync(acked);
+        }
+        table->AdvanceFeedSlot("s", {table->store_id(), acked});
+    }
+    const auto check = [&](const std::filesystem::path& directory, bool restored) {
+        const auto catalog = std::make_shared<TableCatalog>(MemberConfig(directory));
+        const auto& group = *catalog->replication_group();
+        group.writes->Start();
+        while (group.writes->ServingTerm() == 0U) {
+            group.election->Tick();
+            std::this_thread::yield();
+        }
+        const auto slots = catalog->Require("t")->ListFeedSlots(true);
+        assert(slots.size() == 1U && !slots.front().lost && slots.front().resync == restored);
+        assert(restored || slots.front().position.revision == acked);
+        Session session(catalog);
+        // Another value each time: a write that changes nothing has no revision of
+        // its own, and the restored directory has the block of the first one.
+        const auto written = Revision(session.Run("SET BLOCK 2 0 IN t n = " + std::string(restored ? "9" : "8")));
+        assert(written > slots.front().position.revision);
+        // The watch opens after the write, so only the saved position can bring it.
+        const auto [resync, changes] = ReadSlot(session, written);
+        assert(resync == restored && changes.size() == 1U && changes.front() == written);
+    };
+    Create(root);
+    check(root, false);
+    ExpectVerified(root);
+
+    const auto backup = std::filesystem::canonical(temp.path()) / "backup";
+    {
+        const auto catalog = std::make_shared<TableCatalog>(MemberConfig(root));
+        (void)catalog->BackupTo(backup, {});
+    }
+    const auto restored = temp.path() / "restored";
+    RestoreBackup(backup, restored);
+    Create(restored, "b");
+    check(restored, true);
+    ExpectVerified(restored);
+}
+
 void OtherDirectoriesAreRefused() {
     const test::ScopedTempDir temp{"chunkdb-create"};
     const auto refuse = [&](const std::string& name, const std::string& statement, std::string_view detail) {
         const auto root = temp.path() / name;
-        if (name == "slot") Older(root);
-        else Populate(root);
+        Populate(root);
         {
             Session session(std::make_shared<TableCatalog>(Standalone(root)));
             Expect(session.Run(statement), "+OK\r\n");
@@ -673,7 +755,6 @@ void OtherDirectoriesAreRefused() {
         assert(ReadDataDirManifest(root)->features.incompat == before && OpensStandalone(root));
         assert(!std::filesystem::exists(root / kUsersFileName));
     };
-    refuse("slot", "CREATE SLOT 's' ON t", "drop the feed slots of table 't'");
     refuse("follower", "CREATE TABLE f (n u16) CHUNK 4 x 4 WITH follower = '0123456789abcdef0123456789abcdef'",
         "table 'f' is a follower");
 }
@@ -795,11 +876,11 @@ void ADecisionHasItsKind() {
         other[field] = 3U;
         WriteLe32(other, Crc32(other));
         AtomicWrite(path, other, true, true);
-        Refused("invalid bootstrap decision header", [&] { (void)InspectReplicationDirectory(root); });
+        Refused("invalid decision header", [&] { (void)InspectReplicationDirectory(root); });
     }
     AtomicWrite(path, decision, true, true);
     const auto state = InspectReplicationDirectory(root);
-    assert(state.unfinished && state.created() && state.membership == membership);
+    assert(state.unfinished && state.membership == membership);
     Refused("is not finished", [&] { (void)TableCatalog(MemberConfig(root)); });
     // The flags do not count any more.
     CreateReplicationGroup(Standalone(root), std::nullopt, {});
@@ -890,9 +971,8 @@ void CrashBoundaries(const std::string& executable) {
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_GENESIS_AFTER_RENAME_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_GENESIS_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_INVENTORY_AFTER_RENAME_ONCE", Left::kDecided},
-        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_BEFORE_RENAME_ONCE", Left::kDecided},
-        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_RENAME_ONCE", Left::kDecided},
-        {"CHUNKDB_FAILPOINT_CRASH_DIRECTORY_LOG_AFTER_SYNC_ONCE", Left::kDecided},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_BEFORE_RENAME_ONCE", Left::kDecided},
+        {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_LOG_HEADER_AFTER_RENAME_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_BEFORE_MEMBERSHIP_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_MEMBERSHIP_AFTER_RENAME_ONCE", Left::kDecided},
         {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_AFTER_MEMBERSHIP_ONCE", Left::kDecided},
@@ -926,6 +1006,7 @@ int main(int argc, char** argv) {
     AnEmptyDirectoryBecomesAGroup();
     APopulatedDirectoryBecomesAGroup();
     ARestoredBackupBecomesAnotherGroup();
+    ADirectoryKeepsItsSlots();
     OtherDirectoriesAreRefused();
     ForeignFilesStayOut();
     AnUnusableTableChangesNothing();

@@ -1,4 +1,4 @@
-// Users and grants of a replication group with synchronous writes
+// Users and grants of a replication group
 // (docs/design/SYNCHRONOUS_WRITES.md, Users and grants): one entry for each
 // statement on every member, the digest that election records repeat, restarts
 // with any users file, copies and backups, and the sessions that are open.
@@ -543,22 +543,22 @@ void ARestartRefusesOtherUsers() {
     }
 }
 
-// The statements without a replicated form are refused in one place, after the
-// check of the leadership. They leave nothing in the log.
-void OtherStatementsAreRefused() {
+// A group has no follower tables, a member recovers by a restart or a copy, and
+// the data of a restored table does not go through the log.
+void OnlyAStandaloneServerTakesThese() {
     Cluster group;
     group.Elect(0U, 1U);
     group.CatchUp(0U, 1U);
     Session leader(group.catalogs[0]);
     Session follower(group.catalogs[1]);
     const auto last = group[0].Status().last;
-    for (const char* const line : {"CREATE SLOT 's' ON t", "DROP SLOT 's' ON t",
-             "MIGRATE 'm' ALTER TABLE t ADD COLUMN m u16 DEFAULT 4"}) {
-        ExpectPart(leader.Run(line), "INVALID_ARGUMENT reason=replication_fenced");
-        ExpectPart(follower.Run(line), "INVALID_ARGUMENT reason=not_leader leader_id=a");
+    for (auto* const session : {&leader, &follower}) {
+        for (const char* const line : {"RECOVER TABLE t", "PROMOTE TABLE t", "RESTORE TABLE t FROM 'snapshot' AS restored"})
+            ExpectPart(session->Run(line), "reason=replication_fenced");
+        ExpectPart(session->Run("APPLY $1", {std::string("x")}), "reason=replication_fenced");
+        ExpectPart(session->Run("CREATE TABLE f (n u16) CHUNK 4 x 4 WITH follower = '0123456789abcdef0123456789abcdef'"),
+            "reason=replication_fenced");
     }
-    for (const char* const line : {"RECOVER TABLE t", "PROMOTE TABLE t"})
-        for (auto* const session : {&leader, &follower}) ExpectPart(session->Run(line), "reason=replication_fenced");
     assert(group[0].Status().last == last && group.Writes(0U).Pending() == 0U);
 }
 
@@ -568,7 +568,7 @@ const std::vector<std::string>& Idle() {
         "DROP USER IF EXISTS nobody", "ALTER USER reader DROP OLD VERIFIER", "CREATE TABLE IF NOT EXISTS t (n u16) CHUNK 4 x 4",
         "DROP TABLE IF EXISTS nothing", "ALTER TABLE t DROP COLUMN IF EXISTS nothing", "SET BLOCK 0 0 IN t n = 1",
         "SET BLOCK 0 0 IN t n = 2 IF VERSION 0", "DELETE BLOCK 1 0 FROM t", "SET AREA 0 0 TO 0 0 IN t n = n",
-        "COMPACT TOMBSTONES t BEFORE 1", "ENABLE FEATURE 'feed_slots'"};
+        "COMPACT TOMBSTONES t BEFORE 1", "ENABLE FEATURE 'feed_slots'", "DROP SLOT IF EXISTS 'nothing' ON t"};
     return lines;
 }
 
@@ -841,7 +841,7 @@ void ACopyHasTheUsersOfItsCut() {
     PeerSession peer(group, 0U);
     const ReplicationQuery query = [&](std::string_view statement) { return peer.Query(statement); };
     auto observed = wanted.position.index;
-    auto snapshot = ReceiveReplicationSnapshot(*group.Group(2U).membership, query, wanted.term, observed);
+    auto snapshot = ReceiveReplicationSnapshot(group.Group(2U).membership, query, wanted.term, observed);
     assert(DecodeUsers(snapshot.users) == cut);
     group.catalogs[2]->InstallElectionDirectory(wanted, snapshot,
         [&](const ReplicationTree& tree, const TableNamespace& names) { StageTreeFromPeer(group.Path(2U), query, tree, names); });
@@ -890,8 +890,7 @@ std::vector<Change> Changes() {
 CatalogConfig SingleConfig(const std::filesystem::path& root) {
     CatalogConfig config;
     config.data_dir = root;
-    config.replication_elections = std::make_shared<ReplicationElectionOptions>();
-    config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>();
+    config.replication = std::make_shared<const ReplicationOptions>();
     return config;
 }
 
@@ -1004,6 +1003,66 @@ void FollowerCrashBoundaries(const std::string& executable) {
     }
 }
 
+// A session of a user who was dropped, and perhaps created again, while its WATCH
+// ran does not become the owner of the slot. The new user of the name can.
+void ADroppedUserBecomesNoOwner() {
+    struct Replace final : CommandEngineTestHook {
+        std::function<void()> call;
+        void Run(Point point, std::string_view) override {
+            if (point == Point::kBeforeSlotOwnerBind && call) std::exchange(call, nullptr)();
+        }
+    };
+    const auto check = [](const Server& server, const std::function<std::string(const std::function<std::string()>&)>& pump) {
+        const auto admin = server.Open("admin");
+        const auto run = [&](const std::string& line) { Expect(pump([&] { return server.Run(*admin, line); }), "+OK\r\n"); };
+        const auto table = server.catalog->Require("words");
+        Replace hook;
+        for (const bool again : {false, true}) {
+            const auto reader = server.Open("reader");
+            hook.call = [&] {
+                // On the thread of the WATCH, which holds nothing yet.
+                Expect(server.Run(*admin, "DROP USER reader"), "+OK\r\n");
+                if (!again) return;
+                Expect(server.Run(*admin, "CREATE USER reader VERIFIER '" + Verifier("secret") + "'"), "+OK\r\n");
+                Expect(server.Run(*admin, "GRANT READ ON words TO reader"), "+OK\r\n");
+            };
+            server.engine->SetHookForTests(&hook);
+            ExpectPart(pump([&] { return server.Run(*reader, "WATCH words SLOT 's'"); }), "AUTH_REQUIRED reason=user_dropped");
+            server.engine->SetHookForTests(nullptr);
+            assert(!hook.call && !table->ListFeedSlots(true).front().owner);
+            if (again) continue;
+            run("CREATE USER reader VERIFIER '" + Verifier("secret") + "'");
+            run("GRANT READ ON words TO reader");
+        }
+        const auto reader = server.Open("reader");
+        const auto reply = pump([&] { return server.Run(*reader, "WATCH words SLOT 's'"); });
+        if (!reply.starts_with('%')) Expect(reply, "an open watch");
+        assert(table->ListFeedSlots(true).front().owner == "reader");
+    };
+    {
+        Cluster group(3U, 0U, {"CREATE SLOT 's' ON words"});
+        group.Elect(0U, 1U);
+        const Server server(group.catalogs[0]);
+        check(server, [&](const auto& call) { return group.Pump(0U, 1U, call); });
+        group.CatchUp(0U, 1U);
+        assert(group.catalogs[1]->Require("words")->ListFeedSlots(true).front().owner == "reader");
+    }
+    const test::ScopedTempDir temp{"chunkdb-standalone-owner"};
+    CatalogConfig config;
+    config.data_dir = temp.path();
+    const auto catalog = std::make_shared<TableCatalog>(config);
+    {
+        Session seed(catalog);
+        Expect(seed.Run("CREATE TABLE words (n u16) CHUNK 4 x 4"), "+OK\r\n");
+        Expect(seed.Run("CREATE SLOT 's' ON words"), "+OK\r\n");
+        const auto verifier = scram::MakeVerifier("secret", crypto::RandomBytes(16U), scram::kMinIterations);
+        UserRegistry users(temp.path(), std::make_pair(std::string("admin"), verifier), std::array<std::uint8_t, 32>{});
+        users.Create("reader", verifier, false);
+        users.Grant("reader", "words", Right::kRead);
+    }
+    check(Server(catalog), [](const auto& call) { return call(); });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1024,12 +1083,13 @@ int main(int argc, char** argv) {
     ARecordBehindAChangeInOneAppend();
     ARestartFindsItsPlaceInTheLog();
     ARestartRefusesOtherUsers();
-    OtherStatementsAreRefused();
+    OnlyAStandaloneServerTakesThese();
     AnOldLeaderFindsNothingToDo();
     NothingToDoNeedsAQuorum();
     ChangesOfUsersHavePositions();
     AWaitingWriteLosesItsRight();
     ACompactionLosesItsRight();
     ACopyHasTheUsersOfItsCut();
+    ADroppedUserBecomesNoOwner();
     return 0;
 }

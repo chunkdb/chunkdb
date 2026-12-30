@@ -12,6 +12,8 @@ Statements are nonempty UTF-8, at most 65536 bytes, without CR/LF/NUL; completed
 MIGRATE preserves keyword case and interior whitespace after trimming its separator and trailing spaces/tabs, and requires one supported schema statement without parameter frames, or 2 to 64 of them separated by `;`, which are one migration and one record.
 SHOW MIGRATIONS derives the ordered step text from the recorded statement and reports `outcome` as `applied` for each completed record. A skipped retry does not write a record or update the original one.
 
+A member of a [replication group](../design/SYNCHRONOUS_WRITES.md#migrations) appends the record of an [entry of the log](replication-log.md#definition-entries) as the last part of a migration. It has the same ledger as every other member and never has the pending file below.
+
 ## Single-table and grant-only decisions
 
 For a migration on one table or a grant-only unit, `data_dir/chunkdb.migration.pending` stores the version-1 durable redo decision, at most 165 MiB:

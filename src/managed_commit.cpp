@@ -3,6 +3,9 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -17,6 +20,7 @@
 #include "chunkdb/file_layout.hpp"
 #include "chunkdb/logging.hpp"
 #include "feature_flags.hpp"
+#include "feed_slots.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
 #include "statement_control.hpp"
@@ -25,7 +29,7 @@
 #include "wal_replay.hpp"
 #include "wal_writer.hpp"
 
-// Commits of a replication group with synchronous writes
+// Commits of a replication group
 // (docs/design/SYNCHRONOUS_WRITES.md). A commit is one native WAL frame for each
 // changed chunk, decided on the leader and applied unchanged by every member.
 namespace chunkdb {
@@ -346,6 +350,37 @@ bool ChunkStore::ApplyManagedCollection(const MaintenanceEntry& entry) {
         throw std::logic_error("a replicated collection names a table this member does not manage");
     ThrowIfDurabilityPoisoned();
     ReserveReplicatedRevision(entry.last_revision());
+    // A tombstone hides what its chunk was before the frames of the live WAL,
+    // and the archive of a slot needs that. A repeat finds it there.
+    // The syncs are shared, because the entries behind this one wait for them.
+    ArchiveSyncs shared;
+    shared.archive = feed_slots_->ArchiveRequired();
+    if (shared.archive) {
+        const ScopedDurabilitySync sync(durability_sync_state_.get());
+        const std::shared_lock maintenance(backup_maintenance_mutex_, std::try_to_lock);
+        if (!maintenance.owns_lock()) return false;
+        const auto prepare = [&](const CollectedChunk& member) {
+            const auto chunk = GetOrLoadRegularChunk(member.coord);
+            std::unique_lock lock(chunk->mutex);
+            AwaitChunkFilesLocked(lock, *chunk);
+            if (!chunk->written || chunk->version != member.version ||
+                    ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))
+                return;
+            FlushWalBatch(member.coord, chunk, /*force_sync=*/false);
+            const std::lock_guard publish(checkpoint_publish_mutex_);
+            (void)feed_slots_->PrepareArchive(member.coord, &shared);
+        };
+        for (const auto& member : entry.chunks) prepare(member);
+        feed_slots_->SyncArchive(shared);
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_COLLECT_AFTER_LINKS_ONCE");
+        shared.step = ArchiveSyncs::Step::kDescribe;
+        const std::set<ChunkCoord> linked(shared.linked.begin(), shared.linked.end());
+        for (const auto& member : entry.chunks)
+            if (linked.contains(member.coord)) prepare(member);
+        feed_slots_->SyncArchive(shared);
+        shared.step = ArchiveSyncs::Step::kReady;
+        CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_COLLECT_AFTER_ARCHIVE_BASE_ONCE");
+    }
     std::pmr::vector<TxnStage::Target> targets;
     targets.reserve(entry.chunks.size());
     for (std::size_t i = 0U; i < entry.chunks.size(); ++i)
@@ -398,7 +433,12 @@ bool ChunkStore::ApplyManagedCollection(const MaintenanceEntry& entry) {
         std::unique_lock lock(chunk->mutex);
         AwaitChunkFilesLocked(lock, *chunk);
         if (chunk->written && !ChunkPopulated(geometry_, chunk->presence_bitmap, chunk->chunk_columns.get()))
-            (void)CheckpointChunk(coord, chunk);
+            (void)CheckpointChunk(coord, chunk, nullptr, nullptr, CheckpointFailureLog::kCheckpoint,
+                &ChunkStore::FlushSecondaryIndexes, std::nullopt, &shared);
+    }
+    {
+        const ScopedDurabilitySync sync(durability_sync_state_.get());
+        feed_slots_->SyncArchive(shared);
     }
     // Every member's clock follows the entry, whatever it collected.
     if (version_clock_.load(std::memory_order_seq_cst) <= entry.last_revision())

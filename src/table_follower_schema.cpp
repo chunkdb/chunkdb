@@ -10,6 +10,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/logging.hpp"
 #include "chunkdb/table_catalog.hpp"
+#include "migrations_records.hpp"
 #include "replication_push.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
@@ -90,14 +91,21 @@ bool TableCatalog::PublishReplicatedIndex(const std::shared_ptr<Table>& table, c
     return true;
 }
 
-void TableCatalog::ApplyReplicatedUsers(const ChangeEntry& entry) {
+void TableCatalog::ApplyReplicatedRecords(const ChangeEntry& entry) {
     const std::lock_guard operations(operations_mutex_);
-    DecidedUsersChange change(config_.data_dir, users_.get());
-    change.Plan(UsersPatchOf(entry.users.value()));
+    std::optional<DecidedUsersChange> change;
+    if (entry.users) {
+        change.emplace(config_.data_dir, users_.get());
+        change->Plan(UsersPatchOf(*entry.users));
+    }
     (void)ReplicationWrites::DecideDefinition({}, entry);
-    change.Publish();
-    LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated users changed",
-        {{"users", std::to_string(entry.users->users.size())}});
+    if (change) {
+        change->Publish();
+        LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated users changed",
+            {{"users", std::to_string(entry.users->users.size())}});
+    }
+    if (const auto& migration = entry.migration)
+        RecordReplicatedMigration(config_.data_dir, migration->ledger_count, RecordOf(*migration));
 }
 
 void TableCatalog::ApplyReplicatedNames(const ChangeEntry& entry) {
@@ -123,8 +131,7 @@ void TableCatalog::ApplyReplicatedNames(const ChangeEntry& entry) {
     // A restart after the move and before its sync or its grants. The marker
     // of this entry came before the move, so the tables are durable.
     SyncDirectoryPath(TablesDir());
-    if (entry.users) ApplyReplicatedUsers(entry);
-    else (void)ReplicationWrites::DecideDefinition({}, entry);
+    ApplyReplicatedRecords(entry);
 }
 
 bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop_token stop) {
@@ -137,12 +144,24 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         RaiseVersionFloor(entry.version_floor);
     }
     if (entry.features != 0U) return ChangeFeatures(entry, /*decided=*/true);
+    if (entry.migration && (entry.tables.empty() || entry.tables.front().action != Action::kDrop)) {
+        ApplyReplicatedMigration(entry);
+        return true;
+    }
     if (!entry.names.empty()) {
         ApplyReplicatedNames(entry);
         return true;
     }
+    if (!entry.slots.empty()) {
+        const auto table = FindByEpoch(entry.slots.front().epoch);
+        if (!table)
+            throw std::runtime_error("a replicated change of slot '" + entry.slots.front().name + "' names an unknown table");
+        const std::lock_guard ddl(table->ddl_mutex_);
+        MakeSlotChange(table, entry);
+        return true;
+    }
     if (entry.tables.empty()) {
-        ApplyReplicatedUsers(entry);
+        ApplyReplicatedRecords(entry);
         return true;
     }
     const auto& change = entry.tables.front();
@@ -162,9 +181,10 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         if (table && table->store_id() == change.epoch) {
             const auto topology = LockTopologyShared(StatementStopToken());
             DropAdmitted(change.name, nullptr, false, std::nullopt, &entry);
-        } else if (entry.users) {
-            // A restart after the table went and before its grants.
-            ApplyReplicatedUsers(entry);
+        } else {
+            // A restart after the table went and before its grants or the record
+            // of its migration.
+            ApplyReplicatedRecords(entry);
         }
         return true;
     }
@@ -203,7 +223,7 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         SyncDirectoryPath(table->dir_);
         auto lease = table->AcquireForApply();
         if (!lease) throw std::runtime_error("table '" + change.name + "' closed under a replicated change");
-        lease->store().WalBarrier();
+        lease->store().MakeAppliedDurable();
         (void)ReplicationWrites::DecideDefinition({}, entry);
         (void)lease->store().ApplyReplicatedProgress(change.revision);
         return true;
