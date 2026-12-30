@@ -1,0 +1,96 @@
+# Example alerts for a replication group (docs/MONITORING.md). Use them beside
+# chunkdb-server.yml. Every member has its own exporter.
+groups:
+  - name: chunkdb-group
+    rules:
+      - alert: ChunkdbGroupTakesNoWrites
+        # Only if every voter is scraped, or the missing one could be the leader.
+        # The next alert covers the other case.
+        expr: >-
+          sum by (group_id) ((1 - chunkdb_group_writes_fenced)
+          * on (job, instance) group_left (group_id) chunkdb_group_info) == 0
+          and on (group_id)
+          count by (group_id) (chunkdb_group_info
+          unless on (job, instance) (chunkdb_group_role{role=~"learner|removed"} == 1))
+          >= on (group_id) max by (group_id) (chunkdb_group_members{kind="voter"}
+          * on (job, instance) group_left (group_id) chunkdb_group_info)
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Group {{ $labels.group_id }} has no leader that takes writes"
+          description: "All voters answer, so look for what keeps them apart: the network, the certificates, the peer secret or a fenced member."
+
+      - alert: ChunkdbGroupNoKnownLeader
+        # Also with members missing. The longer time leaves room for a scrape
+        # that fails and for the election after the loss of a leader.
+        expr: >-
+          sum by (group_id) ((1 - chunkdb_group_writes_fenced)
+          * on (job, instance) group_left (group_id) chunkdb_group_info) == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No scraped member of group {{ $labels.group_id }} takes writes"
+          description: "A member without metrics could be the leader. If ChunkdbDown fires for one, start that server or its exporter first. Then check the network between the voters."
+
+      - alert: ChunkdbGroupMemberFenced
+        expr: chunkdb_group_elections_fenced == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} takes no part in its group"
+          description: "Its log write failed, or it runs without the election flags. Read its log and restart it."
+
+      - alert: ChunkdbGroupWritesStuck
+        expr: chunkdb_group_undecided_writes > 0 and changes(chunkdb_group_commit_index[1m]) == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Writes on {{ $labels.instance }} wait for a quorum"
+          description: "No entry was committed for a minute. Check the connections and the disks of the other voters."
+
+      - alert: ChunkdbGroupToleratesNoFailure
+        expr: chunkdb_group_failures_tolerated == 0 and on (job, instance) chunkdb_group_members{kind="voter"} > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The next failure stops the writes of the group led by {{ $labels.instance }}"
+          description: "A voter is away or far behind. Do not restart another member now."
+
+      - alert: ChunkdbGroupMemberDisconnected
+        expr: chunkdb_group_member_connected == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The leader {{ $labels.instance }} cannot reach member {{ $labels.member_id }}"
+          description: "Check the member, its certificate, the peer secret and the network."
+
+      - alert: ChunkdbGroupMemberBehind
+        expr: chunkdb_group_member_lag_entries > 10000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Member {{ $labels.member_id }} is {{ $value }} entries behind"
+          description: "Its reads are old. Set the limit to what your readers accept, and check its disk."
+
+      - alert: ChunkdbGroupCopiesFail
+        expr: increase(chunkdb_group_snapshot_transfers_total{outcome="failed"}[15m]) > 2
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} cannot take a copy of the leader's directory"
+          description: "It needs room for a second copy of the tables, and so does the leader. Its log has the reason."
+
+      - alert: ChunkdbGroupLeaderChanges
+        expr: increase(chunkdb_group_leader_changes_total[15m]) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} saw several leaders in 15 minutes"
+          description: "Each change stops the writes for a moment. Look for an overloaded member or a slow network."

@@ -36,7 +36,7 @@ A wait returns its line, input and output credit, so it takes nothing that other
 
 The I/O thread looks at the socket of a waiting statement without taking input. If the client has closed it, the wait and the connection end.
 
-The wait comes before the publication gate of the member. An installation of the leader's directory waits for all holders of that gate, and it can be just what the statement waits for.
+The wait comes before the publication gate of the member. An installation of the leader's directory waits for all holders of that gate, and it can be just what the statement waits for. A wait for a position asks nothing of the election either, whose lock an installation holds while it switches files. So `WITHIN`, the statement timeout, CANCEL and KILL end the wait during an installation too. Only the plan of a statement with parameters and the statement itself need the gate. They wait for it [as without `AFTER`](CONNECTIONS.md#ownership), before `WITHIN` begins and after the position is there.
 
 If the member can be behind the position, the table definitions here can be older than the statement expects. They then neither refuse it before the wait nor bound the frames that hold its values. The limits of tags, IDs and messages stay, and so do missing rights. Each frame is charged by the length that its header gives and waits for its credit in the same line as other statements. The statement is checked against the tables when it runs.
 

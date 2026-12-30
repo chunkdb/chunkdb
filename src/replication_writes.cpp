@@ -299,6 +299,9 @@ void ReplicationWrites::RequireLeader(std::uint64_t session_term) const {
 }
 
 void ReplicationWrites::RefuseRead(std::string_view reason) const {
+    // Only this reply names the leader. An installation holds the election's
+    // lock while it switches files, and the others must not wait for that.
+    if (reason != "not_leader") throw ReadRefused(reason, {}, {}, Applied());
     auto status = election_->Status();
     throw ReadRefused(reason, std::move(status.leader), std::move(status.leader_endpoint), Applied());
 }
@@ -337,12 +340,9 @@ std::shared_ptr<ReadTicket> ReplicationWrites::EnterWait(const std::shared_ptr<R
         std::lock_guard lock(mutex_);
         reads_->Enter(wait, Applied());
     }
-    // The quorum can have answered, or this member have left, before the wait
-    // was entered. What follows this look wakes the applying thread.
-    if (!ticket->done()) {
-        if (election_->Progress().removed) ReadWaits::Notify(reads_->Close("replication_fenced"));
-        ConfirmReads();
-    }
+    // The quorum can have answered before the wait was entered. What follows
+    // this look wakes the applying thread. A wait for a position asks nothing.
+    if (!ticket->done()) ConfirmReads();
     return ticket;
 }
 
@@ -398,6 +398,11 @@ void ReplicationWrites::ConfirmLeadership(std::uint64_t session_term) {
 std::size_t ReplicationWrites::Pending() const {
     std::lock_guard lock(mutex_);
     return pending_.size();
+}
+
+std::size_t ReplicationWrites::Undecided(std::uint64_t committed) const {
+    std::lock_guard lock(mutex_);
+    return static_cast<std::size_t>(std::distance(pending_.upper_bound(committed), pending_.end()));
 }
 
 std::uint64_t ReplicationWrites::ServingTerm() const {
@@ -1119,10 +1124,9 @@ bool ReplicationWrites::Step() {
         serving = 0U;
         worked = true;
     }
-    if (reads_->any()) {
-        if (progress.removed) ReadWaits::Notify(reads_->Close("replication_fenced"));
-        ConfirmReads();
-    }
+    // For later waits too, which do not look at the election themselves.
+    if (progress.removed) ReadWaits::Notify(reads_->Close("replication_fenced"));
+    ConfirmReads();
     DirectoryLogPosition cursor{};
     // An installed directory can replace the log between two entries.
     for (;;) {

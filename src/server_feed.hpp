@@ -42,8 +42,8 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     // The clock reading of the read that buffered a request's first bytes,
     // until the Parse that follows it starts its deadlines from it.
     std::optional<std::chrono::steady_clock::time_point> received_at;
-    // While waiting for payload credit: the frame deadline is suspended and
-    // this one bounds the wait.
+    // While waiting for payload credit, or for the end of an installation: the
+    // frame or handshake deadline is suspended and this one bounds the wait.
     server_detail::PhaseDeadline credit_deadline;
     bool record_deadline = false;
     std::string handshake_source, proxy_header;
@@ -64,6 +64,11 @@ struct ServerConnection : public std::enable_shared_from_this<ServerConnection> 
     std::size_t reply_credit_bytes = 0U;
     bool waiting_credit = false, waiting_line_credit = false, control_request = false, framing_started = false;
     bool index_build_request = false;
+    // An installation of a directory holds the planning of the line back. The
+    // connection then waits as for credit, with `waiting_credit` set too.
+    bool waiting_plan = false;
+    // Meanwhile it takes the statement's timeout and a CANCEL.
+    std::shared_ptr<StatementControl> held_statement;
     std::size_t payload_credit_bytes = 0U;
     std::shared_ptr<ConnectionRecord> record = std::make_shared<ConnectionRecord>();
     // The I/O thread's poller token while it owns the connection; that thread alone uses it.

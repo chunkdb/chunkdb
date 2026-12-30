@@ -1675,6 +1675,11 @@ void TestSlotStatements() {
     ExpectError(f.Run("CREATE SLOT IF NOT EXISTS 'parts' ON world"), "INVALID_ARGUMENT reason=slot_filters");
     ExpectError(f.Run("CREATE SLOT IF NOT EXISTS 'consumer' ON world PARTITIONS 2"), "INVALID_ARGUMENT reason=slot_filters");
     ExpectError(f.Run("MIGRATE 'partitioned' CREATE SLOT 'migrated' ON world PARTITIONS 2"), "INVALID_ARGUMENT");
+    const std::string reserved = "INVALID_ARGUMENT slot names that begin with chunkdb_ are reserved for the server";
+    ExpectError(f.Run("CREATE SLOT 'chunkdb_mine' ON world"), reserved);
+    ExpectError(f.Run("CREATE SLOT IF NOT EXISTS 'chunkdb_mine' ON world"), reserved);
+    ExpectError(f.Run("MIGRATE 'reserved' CREATE SLOT 'chunkdb_mine' ON world"), reserved);
+    ExpectError(f.Run("MIGRATE 'reserved' CREATE SLOT 'chunkdb_mine' ON world; DROP SLOT IF EXISTS 'missing' ON world"), reserved);
     const auto parts = f.Run("SHOW SLOTS ON world PREFIX 'parts'");
     assert(Contains(parts, "$10\r\npartitions\r\n*3\r\n%5\r\n$9\r\npartition\r\n:0\r\n"));
     assert(Contains(parts, "%5\r\n$9\r\npartition\r\n:2\r\n$5\r\nacked\r\n:"));

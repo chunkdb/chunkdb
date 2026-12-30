@@ -86,6 +86,14 @@ void RecordTimedWrite(const ServerConnection& connection, int result, RequestTim
     if (result > 0 && timing) timing->Written(attempt);
 }
 
+// How soon a request that an installation of a directory holds back is tried
+// again. Nothing tells this thread the end of the installation.
+constexpr std::chrono::milliseconds kHeldRequestRetry{20};
+bool HeldBack(const ServerConnection& connection) {
+    return connection.waiting_plan ||
+        (connection.phase == ServerConnection::Phase::kReady && connection.control_request);
+}
+
 void LogTransportTimeout(SocketHandle socket, std::string_view peer, const ConnectionTermination& termination) {
     LogMessage(LogLevel::kWarn, LogComponent::kServer, "connection terminated", {
         {"phase", termination.phase}, {"reason", termination.reason}, {"error", termination.error},
@@ -515,21 +523,47 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         !connection.waiting_credit)
         connection.input_deadline = now() +
             std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
-    if (connection.request_line.empty()) {
+    if (connection.request_line.empty() || connection.waiting_plan) {
         if (!connection.session.greeted) {
             const auto& pending = connection.pending;
             const auto end = pending.bytes.find('\n', pending.cursor);
             if ((end == std::string::npos ? pending.unconsumed_size() : end - pending.cursor + 1U) > LineBytes(connection))
                 throw std::runtime_error("a request line before login takes at most " + std::to_string(LineBytes(connection)) + " bytes");
         }
-        connection.pending.enforce_partial_line_limit(server_.config_.max_line_bytes);
-        if (!connection.pending.extract_line(&connection.request_line, server_.config_.max_line_bytes)) return true;
+        if (!connection.waiting_plan) {
+            connection.pending.enforce_partial_line_limit(server_.config_.max_line_bytes);
+            if (!connection.pending.extract_line(&connection.request_line, server_.config_.max_line_bytes)) return true;
+        }
         // After authentication the line had its own deadline; the frames
         // that follow it start another. Before it, the HELLO deadline bounds
         // the whole exchange.
         if (connection.session.greeted) RestartPieceDeadline(connection, now());
-        connection.payload = server_.engine_->PlanPayloadWithSyntaxCache(
-            connection.session, connection.request_line, block_syntax_budget_);
+        if (worker) {
+            connection.payload = server_.engine_->PlanPayloadWithSyntaxCache(
+                connection.session, connection.request_line, block_syntax_budget_);
+        } else {
+            std::optional<StatementStopReason> stopped;
+            if (connection.waiting_plan) stopped = connection.held_statement->TakeQueuedStop();
+            std::optional<CommandEngine::PayloadRequest> payload;
+            if (!stopped)
+                payload = server_.engine_->TryPlanPayload(connection.session, connection.request_line, block_syntax_budget_);
+            // A stop that was accepted until now still ends the statement.
+            if (connection.waiting_plan && (stopped || payload)) stopped = EndPlanHold(connection);
+            if (stopped) {
+                // Its unread frames follow the line, so the connection closes.
+                connection.input_deadline.reset();
+                connection.session.close_after_reply = true;
+                ReplyStopped(connection, *stopped);
+                return true;
+            }
+            if (!payload) {
+                connection.waiting_plan = connection.waiting_credit = true;
+                Hold(connection);
+                return true;
+            }
+            connection.payload = std::move(*payload);
+        }
+        // Only now: a line that was held back is planned again as a whole.
         connection.request_line.erase(0U, connection.payload.after_bytes);
         connection.control_request = !connection.session.greeted ||
             ControlRequest(connection.request_line, connection.index_build_request);
@@ -682,16 +716,7 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
     connection.session.request_admitted = true;
     connection.phase = ServerConnection::Phase::kReady;
     if (connection.control_request) {
-        std::string_view line = connection.request_line;
-        // SHOW CONNECTIONS is built here, one listing at a time, before its
-        // encoded size is reserved.
-        const bool listing = Protocol::CommandEquals(cql::lexer::TakeRequestWord(line), "SHOW");
-        auto response = connection.payload.plan == CommandEngine::PayloadPlan::kDiscard ?
-            server_.engine_->RejectPayload(connection.session, connection.request_line, connection.payload.reject_response) :
-            !connection.payload_rejection.empty() ? server_.engine_->RejectPayload(connection.session,
-                connection.request_line, std::move(connection.payload_rejection)) :
-            server_.engine_->Execute(connection.session, connection.request_line, connection.parameters);
-        Reply(connection, std::move(response), listing);
+        RunControl(connection);
     } else {
         // The admission time matters only to a statement deadline.
         const auto timeout_ms =
@@ -742,6 +767,55 @@ bool IdleIo::Parse(ServerConnection& connection, bool worker, bool record_locked
         if (killed_statement) (void)killed_statement->RequestStop(StatementStopReason::kKilled);
     }
     return true;
+}
+
+void IdleIo::RunControl(ServerConnection& connection) {
+    std::string_view line = connection.request_line;
+    // SHOW CONNECTIONS is built here, one listing at a time, before its
+    // encoded size is reserved.
+    const bool listing = Protocol::CommandEquals(cql::lexer::TakeRequestWord(line), "SHOW");
+    auto response = connection.payload.plan == CommandEngine::PayloadPlan::kDiscard ?
+        server_.engine_->RejectPayload(connection.session, connection.request_line, connection.payload.reject_response) :
+        !connection.payload_rejection.empty() ? server_.engine_->RejectPayload(connection.session,
+            connection.request_line, std::move(connection.payload_rejection)) :
+        server_.engine_->TryExecute(connection.session, connection.request_line, connection.parameters);
+    if (!response) {
+        Hold(connection);
+        return;
+    }
+    if (std::exchange(connection.credit_deadline, std::nullopt) && !connection.session.greeted)
+        // The rest of the login has its whole time.
+        connection.handshake_deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+    Reply(connection, std::move(*response), listing);
+}
+
+void IdleIo::Hold(ServerConnection& connection) {
+    // As for credit, this wait is not the client's lateness.
+    connection.input_deadline.reset();
+    if (connection.credit_deadline) return;
+    const auto now = std::chrono::steady_clock::now();
+    connection.credit_deadline = now + std::chrono::milliseconds(server_.config_.client_io_timeout_ms);
+    if (!connection.waiting_plan) return;
+    connection.held_statement = std::make_shared<StatementControl>(now,
+        connection.session.hello_options.statement_timeout_ms.value_or(server_.config_.statement_timeout_ms));
+    std::string_view line = connection.request_line;
+    std::lock_guard lock(connection.record->mutex);
+    connection.record->state = "queued";
+    connection.record->verb = cql::lexer::TakeRequestWord(line).substr(0, 32U);
+    connection.record->statement = connection.held_statement;
+}
+
+std::optional<StatementStopReason> IdleIo::EndPlanHold(ServerConnection& connection) {
+    connection.waiting_plan = connection.waiting_credit = false;
+    connection.credit_deadline.reset();
+    {
+        std::lock_guard lock(connection.record->mutex);
+        connection.record->state = "idle";
+        connection.record->verb.clear();
+        connection.record->statement.reset();
+    }
+    return std::exchange(connection.held_statement, nullptr)->Complete();
 }
 
 void IdleIo::CheckStatements() {
@@ -1522,11 +1596,13 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
     if (connection->record->killed.load()) {
         // The control request can arrive after this pass scanned queued
         // stops. Leave an undispatched statement for the next scan.
-        if (connection->phase == Phase::kReady) return;
+        if (connection->phase == Phase::kReady && !connection->control_request) return;
         alive = connection->phase == Phase::kReply && (connection->irreversible_reply ||
             connection->killed_statement_reply || connection->record->self_kill_reply.load());
     }
     try {
+        // The wait for a plan ends when a new attempt succeeds.
+        if (connection->waiting_plan) connection->waiting_credit = false;
         if (alive && !connection->waiting_credit) {
             // A quiet worker handoff has yet to be polled on this owner.
             // Registered connections use the readiness reported by the poll.
@@ -1544,7 +1620,8 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
         alive = RejectProtocol(*connection, error);
     }
     const auto now = std::chrono::steady_clock::now();
-    if (alive && !connection->session.greeted && !DelayedLoginReply(*connection) &&
+    const bool held = HeldBack(*connection);
+    if (alive && !connection->session.greeted && !DelayedLoginReply(*connection) && !held &&
         now >= connection->handshake_deadline) {
         if (connection->phase == Phase::kTls || connection->phase == Phase::kProxy) {
             LogHandshakeTimeout(*connection);
@@ -1564,11 +1641,16 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
                 Protocol::Error("PROTOCOL", "HELLO 3 was not completed within the I/O timeout",
                     {{"reason", "hello_timeout"}}));
         }
-    } else if (alive && connection->waiting_credit) {
+    } else if (alive && (connection->waiting_credit || held)) {
         if (connection->credit_deadline && now >= *connection->credit_deadline) {
             // Unread frames follow the line, so the refused request closes.
+            // One that is held back is no failed login, and not audited.
+            std::optional<StatementStopReason> stopped;
+            if (connection->waiting_plan) stopped = EndPlanHold(*connection);
+            const std::string_view reason = held ? "replication_install" : "input_budget";
             LogMessage(LogLevel::kWarn, LogComponent::kServer, "request refused", {
-                {"reason", "input_budget"}, {"error", "payload credit was not granted within the I/O timeout"},
+                {"reason", reason}, {"error", held ? "an installation of a directory held the request back for the I/O timeout"
+                                                   : "payload credit was not granted within the I/O timeout"},
                 {"phase", "input_credit"}, {"requested_bytes", std::to_string(connection->payload_credit_bytes)},
                 {"socket", std::to_string(connection->socket)}, {"peer", connection->peer_endpoint},
             });
@@ -1577,7 +1659,9 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
             connection->session.close_after_reply = true;
             if (auto* hook = server_.delivery_test_hook_.load(std::memory_order_acquire))
                 hook->Run(FeedDeliveryTestHook::Point::kAfterPayloadCreditRefused, connection->session.connection_id);
-            Reply(*connection, Protocol::Error("BUSY", "input byte budget is full", {{"reason", "input_budget"}}));
+            if (stopped) ReplyStopped(*connection, *stopped);
+            else Reply(*connection, Protocol::Error("BUSY", held ? "this member replaces its tables" : "input byte budget is full",
+                {{"reason", reason}}));
         }
     } else if (alive && ((connection->input_deadline && now >= *connection->input_deadline) ||
         (connection->output_deadline && now >= *connection->output_deadline) ||
@@ -1607,6 +1691,8 @@ void IdleIo::Serve(std::shared_ptr<ServerConnection>& connection, bool first_ser
         server_.CloseClient(*connection);
         connection.reset();
         PumpCredits<Measure>();
+    } else if (connection->phase == Phase::kReady && connection->control_request) {
+        RunControl(*connection);
     } else if (connection->phase == Phase::kReady) {
         // Out of this thread's wait before another thread can own or close the socket.
         if constexpr (Measure) {
@@ -1646,11 +1732,12 @@ std::chrono::steady_clock::time_point IdleIo::NextDeadline(const ServerConnectio
     auto due = Clock::time_point::max();
     const auto until = [&](Clock::time_point at) { due = std::min(due, at); };
     if (delayed) until(connection.session.reply_not_before);
-    if (!connection.session.greeted && !DelayedLoginReply(connection)) until(connection.handshake_deadline);
+    const bool held = HeldBack(connection);
+    if (!connection.session.greeted && !DelayedLoginReply(connection) && !held) until(connection.handshake_deadline);
     if (connection.input_deadline) until(*connection.input_deadline);
     if (connection.output_deadline) until(*connection.output_deadline);
     if (connection.read_waiting) until(connection.read_ticket->deadline());
-    if (connection.waiting_credit && connection.credit_deadline) until(*connection.credit_deadline);
+    if ((connection.waiting_credit || held) && connection.credit_deadline) until(*connection.credit_deadline);
     else if (connection.phase == ServerConnection::Phase::kInput && !connection.input_deadline) until(connection.idle_deadline);
     return due;
 }
@@ -1674,6 +1761,8 @@ void IdleIo::Run() {
     // every pass. immediate: buffered input or granted credit, served by a
     // pass that does not wait.
     std::vector<std::uint64_t> serve, waiting, immediate;
+    // Whether one of `waiting` is held back.
+    bool held_back = false;
     std::vector<std::shared_ptr<ServerConnection>> arrived;
     std::vector<std::weak_ptr<ServerConnection>> touched;
     std::vector<server_detail::ReadinessPoller::Ready> ready;
@@ -1811,7 +1900,9 @@ void IdleIo::Run() {
             return;
         }
         const bool delayed = connection.phase == Phase::kReply && Clock::now() < connection.session.reply_not_before;
-        const bool parked = connection.phase == Phase::kReady || connection.waiting_line_credit;
+        const bool held = HeldBack(connection);
+        held_back = held_back || held;
+        const bool parked = connection.phase == Phase::kReady || connection.waiting_line_credit || held;
         const bool watched = connection.read_waiting && connection.read_watched;
         const auto events = static_cast<short>(watched ? POLLIN :
             parked || delayed || connection.waiting_credit ? 0 : connection.io_wait);
@@ -1915,6 +2006,7 @@ void IdleIo::Run() {
             credit_ready_.clear();
             serve.insert(serve.end(), waiting.begin(), waiting.end());
             waiting.clear();
+            held_back = false;
             serve.insert(serve.end(), immediate.begin(), immediate.end());
             immediate.clear();
             const auto due_now = Clock::now();
@@ -2001,6 +2093,7 @@ void IdleIo::Run() {
                 release_backup(*entry.second);
                 return true;
             });
+            if (held_back) limit_wait(kHeldRequestRetry);
             if (!immediate.empty()) timeout = 0;
             if (!server_.running_.load()) break;
             (void)poller_.Wait(timeout, ready);

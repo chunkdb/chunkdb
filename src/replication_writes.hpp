@@ -360,8 +360,11 @@ class ReplicationWrites {
     void ConfirmReads();
     // This member could not apply or store an entry and needs a restart.
     [[nodiscard]] bool Failed() const noexcept { return failed_.load(std::memory_order_acquire); }
-    // The entries that are staged and not decided yet.
+    // The entries that are staged here and not applied yet.
     [[nodiscard]] std::size_t Pending() const;
+    // Those of them that lie above this committed index: no quorum has decided
+    // them.
+    [[nodiscard]] std::size_t Undecided(std::uint64_t committed) const;
     // The statements that wait for a quorum to confirm that this member leads,
     // in ConfirmLeadership or behind AFTER LATEST.
     [[nodiscard]] std::size_t Confirming() const { return reads_->Confirming(); }
