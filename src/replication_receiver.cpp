@@ -70,7 +70,10 @@ ElectionReply ParseReceipt(const ChunkReplyMap& fields, const ElectionRequest& r
     if (prefix.size() != result.prefix.size() || (accepted != "t" && accepted != "f"))
         throw std::runtime_error("invalid election reply");
     std::ranges::copy(prefix, result.prefix.begin());
-    if (!request.vote) result.applied = Number(fields, "applied");
+    if (!request.vote) {
+        result.applied = Number(fields, "applied");
+        result.copy = ReadCopyFields(fields);
+    }
     return result;
 }
 
@@ -424,7 +427,8 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
             auto observed = wanted->position.index;
             auto snapshot = ReceiveReplicationSnapshot(membership, query, wanted->term, observed);
             install(*wanted, snapshot, [&](const ReplicationTree& tree, const TableNamespace& names) {
-                StageTreeFromPeer(root, query, tree, names);
+                StageTreeFromPeer(root, query, tree, names,
+                    [&](const ReplicationTreeProgress& progress) { election.NoteCopied(progress); });
             });
             LogMessage(LogLevel::kInfo, LogComponent::kRecovery, "installed the leader's directory",
                 {{"leader", name}, {"index", std::to_string(snapshot.boundary.entry.position.index)}});
@@ -433,9 +437,11 @@ void RunDirectoryInstalls(std::stop_token stop, const ReplicationGroup& group,
         } catch (const ChunkConnectionStopped&) {
             return;
         } catch (const ReplicationCopyPending&) {
+            election.NoteCopyPreparing();
             WaitUntil(stop, Clock::now() + 5 * kReplicationHeartbeat);
         } catch (const std::exception& error) {
             group.snapshots_failed.fetch_add(1U, std::memory_order_relaxed);
+            election.NoteCopyFailed();
             const bool fenced = group.RecoveryRequired();
             if (fenced || reported != error.what()) {
                 reported = error.what();

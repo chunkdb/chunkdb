@@ -110,6 +110,23 @@ std::string MemberLabels(const ReplicationPushValue& map) {
         std::string(Get(map, "identity").text) + "\"";
 }
 
+// The numbers of a copy, or no sample where SHOW has NULL.
+void CompareCopy(const Metrics& metrics, const ReplicationPushValue& show, const std::string& prefix,
+    const std::string& labels) {
+    const auto& copy = Get(show, "copy");
+    assert(copy.type == '%' || copy.type == '_');
+    for (const auto* const field : {"bytes", "total_bytes", "files", "total_files", "failed_tries"}) {
+        const auto name = prefix + "copy_" + field + labels;
+        const auto* const value = copy.type == '%' ? &Get(copy, field) : nullptr;
+        const bool known = value != nullptr && value->type != '_';
+        assert(metrics.Has(name) == known);
+        if (known) metrics.Expect(name, value->unsigned_value);
+    }
+    const auto idle = prefix + "copy_idle_seconds" + labels;
+    assert(metrics.Has(idle) == (copy.type == '%'));
+    if (copy.type == '%') metrics.Expect(idle, Number(copy, "idle_ms") / 1000U);
+}
+
 // Every metric of the group has the value of its field in SHOW REPLICATION
 // GROUP. Nothing runs between the two statements.
 Metrics Compare(const Cluster& group, std::size_t member) {
@@ -133,6 +150,7 @@ Metrics Compare(const Cluster& group, std::size_t member) {
     assert(metrics.Has("chunkdb_group_failures_tolerated") == (tolerated != nullptr));
     if (tolerated != nullptr) metrics.Expect("chunkdb_group_failures_tolerated", tolerated->unsigned_value);
 
+    CompareCopy(metrics, show, "chunkdb_group_", {});
     const auto& progress = Get(show, "progress").items;
     for (const auto* const family : {"connected", "matched_index", "applied_index", "needs_snapshot"})
         assert(metrics.Count("chunkdb_group_member_" + std::string(family)) == progress.size());
@@ -142,6 +160,7 @@ Metrics Compare(const Cluster& group, std::size_t member) {
         metrics.Expect("chunkdb_group_member_matched_index" + labels, Number(peer, "matched_index"));
         metrics.Expect("chunkdb_group_member_applied_index" + labels, Number(peer, "applied_index"));
         metrics.Expect("chunkdb_group_member_needs_snapshot" + labels, Flag(peer, "needs_snapshot"));
+        CompareCopy(metrics, peer, "chunkdb_group_member_", labels);
         const auto lag = "chunkdb_group_member_lag_entries" + labels;
         const auto applied = Number(peer, "applied_index");
         assert(metrics.Has(lag) == (applied != 0U));
@@ -295,6 +314,13 @@ void TheMetricsCountDirectoryCopies() {
     (void)Revision(group.Write(0U, 1U, s, "SET BLOCK 0 0 IN t n = 6"));
     Compare(group, 2U).Expect("chunkdb_group_snapshot_needed", 0U);
     OfferDirectory(group);
+    // The next receipt tells the leader of the copy.
+    (void)group.Deliver(0U, 2U);
+    // Only for a look, or C would campaign below.
+    group.now += 1500ms;
+    Compare(group, 2U).Expect("chunkdb_group_copy_idle_seconds", 1U);
+    Compare(group, 0U).Expect("chunkdb_group_member_copy_idle_seconds{member_id=\"c\",identity=\"" + StoreIdHex(Id("c")) + "\"}", 1U);
+    group.now -= 1500ms;
     Compare(group, 0U).Expect("chunkdb_group_member_needs_snapshot{member_id=\"c\",identity=\"" + StoreIdHex(Id("c")) + "\"}", 1U);
     Compare(group, 2U).Expect("chunkdb_group_snapshot_needed", 1U);
 
@@ -319,10 +345,12 @@ void TheMetricsCountDirectoryCopies() {
         }
     }
     Compare(group, 2U).Expect(installed, 0U);
+    assert(Compare(group, 2U).Value("chunkdb_group_copy_failed_tries") != 0U);
     TakeDirectory(group, 0U);
     const auto after = Compare(group, 2U);
     after.Expect(installed, 1U);
     after.Expect("chunkdb_group_snapshot_needed", 0U);
+    assert(!after.Has("chunkdb_group_copy_bytes"));
 }
 
 // An installation holds back every statement, for as long as an older one

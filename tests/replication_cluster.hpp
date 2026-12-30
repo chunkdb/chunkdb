@@ -380,7 +380,8 @@ inline void TakeDirectory(const Cluster& group, std::size_t source, const std::f
     auto snapshot = receive();
     group.catalogs[2]->InstallElectionDirectory(wanted, snapshot,
         [&](const ReplicationTree& tree, const TableNamespace& names) {
-            StageTreeFromPeer(group.Path(2U), query, tree, names);
+            StageTreeFromPeer(group.Path(2U), query, tree, names,
+                [&](const ReplicationTreeProgress& progress) { group[2].NoteCopied(progress); });
             if (staged) staged();
         });
 }

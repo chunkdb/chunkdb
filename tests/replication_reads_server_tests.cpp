@@ -468,6 +468,83 @@ void WhoeverGetsTheAnswerConfirms() {
     workers.clear();
 }
 
+// C takes a copy of the directory of A, with the threads of a running server on both.
+// What C tells of it reaches A only in the answers to the heartbeats of A.
+void TheLeaderReadsHowFarACopyIs() {
+    using chunkdb::replication_test::Id;
+    Relay to_leader;
+    Relay to_copy;
+    Cluster group(3U, 0U, {}, {to_leader.Uri(), "chunks://127.0.0.1:1/", to_copy.Uri()});
+    group.options.retain_bytes = 1U;
+    group.Open(0U);
+    group.Elect(0U, 1U);
+    {
+        chunkdb::replication_test::Session session(group.catalogs[0]);
+        for (const auto* const n : {"5", "6"})
+            assert(group.Write(0U, 1U, session, std::string("SET BLOCK 0 0 IN t n = ") + n).starts_with(':'));
+    }
+    group.Writes(0U).MakeAppliedDurable();
+    for (unsigned int i = 0U; i < 3U && !group[2].WantedDirectory(); ++i) (void)group.Deliver(0U, 2U);
+    assert(group[2].WantedDirectory());
+
+    const auto path = group.temp.path() / "secret";
+    std::ofstream(path) << "a-secret-of-this-group\n";
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    const auto secret = std::make_shared<const chunkdb::PeerSecret>(path.string());
+    const Server leader(group, 0U, secret);
+    const Server copy(group, 2U, secret);
+    to_leader.Start(leader.port());
+    to_copy.Start(copy.port());
+    const chunkdb::ReplicationPeerCredentials credentials{secret, (group.temp.path() / "test-cert.pem").string()};
+    // The answer of C as A has it, and what C says itself.
+    const auto known = [&] {
+        for (const auto& peer : group[0].Status().peers)
+            if (peer.identity == Id("c")) return peer.copy;
+        return std::optional<chunkdb::ElectionCopy>{};
+    };
+    const auto own = [&] { return group[2].Status().copy; };
+    const auto both = [&](const char* what, const auto& condition) {
+        Await(what, [&] {
+            const auto here = own();
+            const auto there = known();
+            return here && there && condition(*here) && condition(*there);
+        });
+    };
+
+    // No message carried this one yet.
+    group[2].NoteCopyFailed();
+    auto workers = chunkdb::StartElectionWorkers(group.Group(0U), credentials, group.Path(0U),
+        [](const chunkdb::ElectionDirectory&, chunkdb::ReceivedSnapshot&, const chunkdb::ReplicationTreeStager&) {});
+    both("the failed try", [](const chunkdb::ElectionCopy& seen) { return seen.failed_tries == 1U; });
+
+    // The leader has no thread that makes its private copy, so C stays there.
+    std::atomic<bool> staged{false};
+    std::atomic<bool> released{false};
+    auto takers = chunkdb::StartElectionWorkers(group.Group(2U), credentials, group.Path(2U),
+        [&](const chunkdb::ElectionDirectory& source, chunkdb::ReceivedSnapshot& snapshot,
+            const chunkdb::ReplicationTreeStager& stage) {
+            group.catalogs[2]->InstallElectionDirectory(source, snapshot,
+                [&](const chunkdb::ReplicationTree& tree, const chunkdb::TableNamespace& names) {
+                    stage(tree, names);
+                    staged = true;
+                    while (!released) std::this_thread::sleep_for(1ms);
+                });
+        });
+    both("the preparation", [](const chunkdb::ElectionCopy& seen) { return seen.state == "preparing"; });
+    group.Writes(0U).MakeCopy();
+    Await("the tables", [&] { return staged.load(); });
+    both("the whole copy", [](const chunkdb::ElectionCopy& seen) {
+        return seen.state == "copying" && seen.bytes != 0U && seen.bytes == seen.total_bytes && seen.files != 0U &&
+            seen.files == seen.total_files;
+    });
+    released = true;
+    Await("the switch", [&] { return group.Group(2U).snapshots_installed.load() == 1U && !own() && !known(); });
+    for (auto* const threads : {&takers, &workers}) {
+        for (auto& worker : *threads) worker.request_stop();
+        threads->clear();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -489,5 +566,6 @@ int main() {
     run("ThePipelineWaitsForLineCredit", ThePipelineWaitsForLineCredit);
     run("APlainClientLeaves", APlainClientLeaves);
     run("WhoeverGetsTheAnswerConfirms", WhoeverGetsTheAnswerConfirms);
+    run("TheLeaderReadsHowFarACopyIs", TheLeaderReadsHowFarACopyIs);
     return 0;
 }

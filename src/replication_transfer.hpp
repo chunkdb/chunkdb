@@ -1,13 +1,18 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 #include "chunk_connection.hpp"
+#include "replication_election.hpp"
 #include "replication_snapshot.hpp"
+#include "replication_tree.hpp"
 
 namespace chunkdb {
 
@@ -27,6 +32,13 @@ class ReplicationCopyPending final : public std::runtime_error {
 // table with the same epoch replaces a fetch if its bytes match. Pieces stay
 // staged after an error, so a later call continues from them.
 void StageTreeFromPeer(const std::filesystem::path& root, const ReplicationQuery& query,
-    const ReplicationTree& tree, const TableNamespace& names);
+    const ReplicationTree& tree, const TableNamespace& names, const ReplicationTreeReport& report = {});
+
+// The fields of a receipt that say how far the copy of its sender is, and their number.
+// A number that the sender does not know has no field.
+std::size_t AppendCopyFields(std::string& reply, const ElectionCopy& copy);
+// Nothing for a receipt without them: the sender takes no copy, or its program is older.
+// Throws std::runtime_error for what no member sends.
+[[nodiscard]] std::optional<ElectionCopy> ReadCopyFields(const ChunkReplyMap& reply);
 
 }  // namespace chunkdb

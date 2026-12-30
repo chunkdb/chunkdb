@@ -1,7 +1,12 @@
 #include "replication_metrics.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -70,6 +75,29 @@ void AppendMembers(MetricsText& text, const GroupMembers& members) {
     text.Sample(count([](const MemberRecord& member) { return !member.voter && !member.incoming; }), "kind=\"learner\"");
 }
 
+// The numbers of a copy: the end of the metric's name, what it counts, and the value.
+struct CopyMetric {
+    std::string_view name;
+    std::string_view help;
+    std::optional<std::uint64_t> (*value)(const ElectionCopy&);
+};
+constexpr std::array<CopyMetric, 6U> kCopyMetrics{{
+    {"copy_bytes", "Table bytes of the leader's directory that the copy has.",
+        [](const ElectionCopy& copy) { return std::optional(copy.bytes); }},
+    {"copy_total_bytes", "Table bytes of the leader's directory in all, once the leader has said it.",
+        [](const ElectionCopy& copy) { return copy.total_bytes; }},
+    {"copy_files", "Table files of the leader's directory that the copy has.",
+        [](const ElectionCopy& copy) { return std::optional(copy.files); }},
+    {"copy_total_files", "Table files of the leader's directory in all, once the leader has said it.",
+        [](const ElectionCopy& copy) { return copy.total_files; }},
+    {"copy_failed_tries", "Tries of the copy that failed since the member needs it.",
+        [](const ElectionCopy& copy) { return std::optional(copy.failed_tries); }},
+    {"copy_idle_seconds", "Full seconds since the copy last got further than any try before.",
+        [](const ElectionCopy& copy) {
+            return std::optional(static_cast<std::uint64_t>(std::chrono::floor<std::chrono::seconds>(copy.idle).count()));
+        }},
+}};
+
 // What the leader knows of the others.
 void AppendPeers(MetricsText& text, const ElectionStatus& status) {
     const auto family = [&](std::string_view name, std::string_view help, const auto& value) {
@@ -94,6 +122,9 @@ void AppendPeers(MetricsText& text, const ElectionStatus& status) {
         });
     family("chunkdb_group_member_needs_snapshot", "Whether the member needs a copy of the leader's directory.",
         [](const Peer& peer) { return peer.needs_snapshot ? 1U : 0U; });
+    for (const auto& metric : kCopyMetrics)
+        family("chunkdb_group_member_" + std::string(metric.name), metric.help,
+            [&](const Peer& peer) { return peer.copy ? metric.value(*peer.copy) : std::nullopt; });
 }
 
 }  // namespace
@@ -131,6 +162,11 @@ std::string RenderReplicationMetrics(const ReplicationGroup& group) {
     text.Gauge("chunkdb_group_last_index", "End of the log of this member, with entries that are not committed.", status.last.index);
     text.Gauge("chunkdb_group_snapshot_needed", "Whether this member needs a copy of the leader's directory.",
         status.wants_directory ? 1U : 0U);
+    // No sample without a copy on its way.
+    for (const auto& metric : kCopyMetrics) {
+        text.Family("chunkdb_group_" + std::string(metric.name), metric.help);
+        if (const auto value = status.copy ? metric.value(*status.copy) : std::nullopt) text.Sample(*value);
+    }
     text.Family("chunkdb_group_snapshot_transfers_total", "Copies of a leader's directory for this member, by outcome.", "counter");
     text.Sample(group.snapshots_installed.load(std::memory_order_relaxed), "outcome=\"installed\"");
     text.Sample(group.snapshots_failed.load(std::memory_order_relaxed), "outcome=\"failed\"");

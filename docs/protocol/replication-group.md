@@ -27,10 +27,11 @@ A member appends `quorum_failover` to its final HELLO `features` array and adds 
 | `last_term`, `last_index` | SHOW only. Unsigned position of the durable log end, including private uncommitted entries. |
 | `applied_index` | SHOW only. Unsigned index of the last applied entry. |
 | `durable_index`, `applied_durable_index` | SHOW only. Unsigned ends of the synced local log and of the entries that the tables hold durably. Both are 0 while `role` is `fenced`, because the log can have failed. |
-| `progress` | SHOW only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, boolean `needs_snapshot`, and `entry_version` and `known_features` as in [versions](#versions-of-the-members). `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
+| `progress` | SHOW only. On the leader an array with a map for each other member in ascending member-ID order: `member_id`, `identity`, boolean `connected`, unsigned `matched_index` and `applied_index`, boolean `needs_snapshot`, `entry_version` and `known_features` as in [versions](#versions-of-the-members), and `copy` as in [progress of a copy](#progress-of-a-copy). `applied_index` is the last entry that the tables of the member had in its last answer. Empty elsewhere. |
 | `joining` | SHOW on a leader only. Array of the servers that asked to join under the ID of another member and wait, in ascending member-ID order, each a map with `member_id`, `identity` and `endpoint`. A server that has not asked for 10 seconds is left out. |
 | `pending_changes` | SHOW on a leader only. Array of the [changes of the members](#changes-on-their-way) that are not complete. |
 | `entry_version`, `known_features`, `log_entry_version`, `log_features` | SHOW only. Unsigned [versions](#versions-of-the-members) of this member. |
+| `copy` | SHOW only. Map with the [progress of the copy](#progress-of-a-copy) that this member takes of the leader's directory, or NULL if it takes none. |
 | `peer_secret_digests` | SHOW with ADMIN on `*` only. Array of [digests](#digests-of-the-peer-secret) of the peer secret. |
 | `failures_tolerated` | SHOW on a leader only. Unsigned number of voters that can fail now before writes stop. It counts voters that are connected and at most 1,024 entries behind, less the majority. During a joint change the lower number of both sets counts. |
 
@@ -67,6 +68,24 @@ The first two are the numbers of the [peer greeting](#peer-sessions). Each membe
 An old program can read the log and the directory of a member if its `entry_version` is not below `log_entry_version` and its `known_features` has every bit of `log_features`. Note both numbers of the old program before an upgrade and compare them on every member before you go back.
 
 Enable no feature from this comparison until the first voter with the old program is connected. The leader goes by what a voter said last in its term, so while that voter is stopped it still counts with the new program, and `ENABLE FEATURE` is accepted. The old program then refuses the entry. Once `progress` shows the voter as connected with the numbers of the old program, read `log_features` and `log_entry_version` again before you go on with the next member. If the old program does not know them, start the new program again on that member. From then on the leader writes nothing that this voter does not know, also in a later term.
+
+### Progress of a copy
+
+A member with the role `joining`, and one that has fallen behind the log of the leader, copies the directory of the leader. `copy` says how far it is.
+
+| Field | Meaning |
+|---|---|
+| `state` | `waiting`: the member needs a copy and no try is running, because it has just begun to look for one or pauses after a failed try. `preparing`: the leader makes the private copy that it will serve. `copying`: the tables arrive. `installing`: all of them are here, and the member waits for its statements to end and switches. |
+| `bytes`, `total_bytes` | Unsigned table bytes that are here, and all of them. |
+| `files`, `total_files` | The same in files. |
+| `failed_tries` | Unsigned number of tries that failed since the member began to need this copy. The log of the member has the cause. |
+| `idle_ms` | Unsigned milliseconds since the copy last got further, measured with a clock that no change of the time of day moves. It gets further when a try has more bytes or files than every try before it, and when the leader has finished its private copy. Before that it is the time since the member began to need the copy. |
+
+- `total_bytes` and `total_files` are NULL until the leader has said them. While the state is `waiting` or `preparing`, the numbers are those of the last try.
+- Each try counts from 0 again. Bytes that an earlier try left count as soon as they are checked, so `bytes` then rises fast, but `idle_ms` goes on until the try has more than the ones before it. If the leader has made another private copy meanwhile, the tries count for that copy alone. A file that proves wrong at its end counts no more.
+- `failed_tries` and `idle_ms` go on when another member leads, as long as the member still needs a copy.
+- A copy that hangs or that fails again and again at the same place has an `idle_ms` that grows. In the second case `failed_tries` rises too. In the state `installing` it grows while a statement holds up the switch. While the leader prepares a large directory, or the member checks one large file, nothing moves for a while either.
+- The leader has the same map in `progress`, from the last answer of the member to a heartbeat, and counts `idle_ms` on from there. If `connected` is false, it is what the member said last. It is NULL if the member takes no copy or has not said anything to this leader yet. An older program of the member does not report it, and then `needs_snapshot` is all that the leader knows.
 
 ### Digests of the peer secret
 
@@ -306,7 +325,7 @@ A leader sends up to 1 MiB of entries at once or a single larger one. The receiv
 
 A leader sends TRANSFER to a voter that shall lead next. The position is the end of its log, and everything through it is committed. The leader sends nothing else until the answer. The receiver treats it as a heartbeat first. If its own log ends at the same position with the same prefix, it begins the next term and campaigns at once. It refuses if it has no vote, stops, installs a directory or scans a table for an entry. The reply is that of an append with the boolean `accepted` in place of `matched`, and with the new `term` if the receiver campaigns. The rules for votes do not change, so the statement can only cause an election, never decide it.
 
-The replies to VOTE and APPEND are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. The reply to an append also has unsigned `applied`, the index of the last entry that the tables of the receiver have. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. For a position that the receiver does not hold, the refusal reports its committed index with the prefix digest there. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
+The replies to VOTE and APPEND are maps with unsigned `term` and `index`, a 32-byte binary bulk `prefix`, and a boolean `granted` for votes or `matched` for appends. The reply to an append also has unsigned `applied`, the index of the last entry that the tables of the receiver have. While the receiver needs a copy of the directory, the reply also has the [progress of the copy](#progress-of-a-copy): the bulk string `copy_state` and unsigned `copy_bytes`, `copy_files`, `copy_failed_tries` and `copy_idle_ms`, and `copy_total_bytes` and `copy_total_files` once they are known. Accept a state that you do not know. A grant echoes the candidate's position proof. A match confirms the exact durable prefix through the supplied entry or heartbeat position. A refusal reports the receiver's last index as a probe hint and a zero digest. For a position that the receiver does not hold, the refusal reports its committed index with the prefix digest there. The leader can continue from that index if its log has the same digest. Step down on a higher term. Never count a refusal, duplicate, outdated term or mismatched proof. A connection without peer admission receives `AUTH_FAILED reason=peer_required`.
 
 ## Index offers
 

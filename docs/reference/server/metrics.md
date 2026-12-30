@@ -33,7 +33,7 @@ The expiry metrics appear for each serving primary table with an [`expire_column
 
 ### Replication group
 
-Every member of a replication group has these metrics, and a standalone server has none. They come from the same look at the member as [SHOW REPLICATION GROUP](replication-group.md#inspect-membership), read no file and wait for no other member. A field and its metric have the same name after `chunkdb_group_`, or after `chunkdb_group_member_` for a map in `progress`. Fences and other booleans are 0 or 1.
+Every member of a replication group has these metrics, and a standalone server has none. They come from the same look at the member as [SHOW REPLICATION GROUP](replication-group.md#inspect-membership), read no file and wait for no other member. A field and its metric have the same name after `chunkdb_group_`, or after `chunkdb_group_member_` for a map in `progress`. The fields of `copy` begin with `copy_` there. Fences and other booleans are 0 or 1.
 
 - `chunkdb_group_info` is always 1. Join it to the other metrics by `instance` to get the group and the member.
 - `chunkdb_group_role` has one sample for each role, 1 for the present one.
@@ -43,6 +43,7 @@ Every member of a replication group has these metrics, and a standalone server h
 - `chunkdb_group_undecided_writes` is the number of writes in the log of this leader that no quorum has decided yet. Writes that are decided and not applied do not count. A busy leader always has some. It is a problem when `chunkdb_group_commit_index` stands still meanwhile.
 - `chunkdb_group_member_lag_entries` is the number of committed entries that the tables of the member lacked in its last answer to the leader. It counts log entries, not time. There is no sample until the member has reported an applied entry in the present term. The number grows for a member that is away. It also grows while a member changes a whole table or scans one for an index, because later entries count only after the end of that change. It then falls at once.
 - `chunkdb_group_snapshot_needed` is 1 while this member needs a copy of the leader's directory. `chunkdb_group_snapshot_transfers_total` counts the copies that it installed and the tries that failed since its start. It tries again by itself.
+- `chunkdb_group_copy_bytes`, `chunkdb_group_copy_total_bytes`, `chunkdb_group_copy_files`, `chunkdb_group_copy_total_files` and `chunkdb_group_copy_failed_tries` are the [progress of the copy](../../protocol/replication-group.md#progress-of-a-copy) that this member takes now, and `chunkdb_group_copy_idle_seconds` is its `idle_ms` in full seconds. They have no sample without a copy. A member with the role `joining` answers no SHOW METRICS, so read the same numbers with `chunkdb_group_member_copy_` in front on the leader.
 
 - `chunkdb_group_durable_index` and `chunkdb_group_applied_durable_index` have no sample on a fenced member.
 
