@@ -8,8 +8,8 @@ The server replicates tables asynchronously, promotes a follower table by hand, 
 | `PROMOTE TABLE` | Works on standalone servers |
 | [Managed groups](../reference/server/replication-group.md): creation, joining, bootstrap, directory log, directory transfer, elections, membership | Works |
 | [Application writes with a quorum](#synchronous-writes) | Works in a group from `--replication-create`, and with `--replication-sync-writes on` in a bootstrapped one. Without either every member refuses them. |
-| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, renames, swaps, users, grants and features in such a group | Works |
-| Indexes, slots and migrations in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
+| `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, renames, swaps, `CREATE INDEX`, `DROP INDEX`, users, grants and features in such a group | Works |
+| Slots and migrations in a group | Not in the server. See [the last section](#changes-that-a-group-refuses). |
 
 ## Manual promotion
 
@@ -125,4 +125,4 @@ A client can act on [the exact replies](../protocol/replication-group.md#synchro
 
 ## Changes that a group refuses
 
-A group with synchronous writes answers index, slot and migration statements and `RESTORE TABLE` with `replication_fenced`. An index build spans many writes, and a slot has a cursor and an archive on one server only, so neither is one decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).
+A group with synchronous writes answers slot and migration statements and `RESTORE TABLE` with `replication_fenced`. A slot has a cursor and an archive on one server only, so it is no decided effect yet. `BACKUP` changes nothing in the group, so [every member runs it](BACKUP_DESIGN.md#members-of-a-replication-group).

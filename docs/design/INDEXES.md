@@ -100,6 +100,21 @@ DROP INDEX of a ready definition syncs the removal from the table manifest first
 An indeterminate manifest sync fences the table and holds its catalog revision unsettled. Index DDL refreshes the catalog under the table’s DDL gate so successive index changes are observed in order.
 ALTER TABLE that drops, renames or changes the type of an indexed column is refused while the index exists, naming it. Other schema changes keep the index.
 
+## Replication groups
+
+In a [group with synchronous writes](SYNCHRONOUS_WRITES.md#index-definitions) the log gets an index only when the members have built it. If the log took the definition first, every member would hold up the later writes of the table for the whole scan.
+
+1. The leader checks CREATE INDEX, picks the index ID, begins its capture and its scan, and offers the definition to every connected member with [REPLICATION PREPARE](../protocol/replication-group.md#index-offers). It repeats the offer at each heartbeat, and the answer says how far the member is.
+2. A member waits until its directory has `secondary_indexes` and its table has every write and every change of columns and indexes that the leader's table had at the start of the capture. Then it begins the same capture and scan. Its thread for the log goes on, so writes reach all tables meanwhile.
+3. The leader waits until its own build, those of a quorum and those of all members that follow it are ready. A member follows if it is connected and has confirmed a position within 1,024 entries of the commit index, with or without a vote. A member that stops following is not waited for.
+4. Then the leader takes its turn among the changes of the log, closes the table for the cut and stages the definition. Each member makes the cut at the same entry with the build that it has.
+
+If one build fails, for example on a full disk or at the capture limit, the statement is refused and no member gets the index. A member forgets an offered build when the leader has not asked for it during ten seconds, when it has applied the start of a later term, and at a restart. It keeps a build whose definition can still come through the log. An offer for the same table takes the place of the one before, as soon as the table has everything that the new one needs.
+
+A member without a build for a definition in its log scans at that entry. Reads go on, and later entries wait after the first one of this table. A voter in this state waits 6 seconds longer before it campaigns, because as the leader it could take no write before the end of its scan.
+
+On the leader, other changes of the table are refused with `index_build_in_progress` while its index is being built. DROP INDEX of that name and DROP TABLE end the build. A member that applies an entry which closes the table ends its own build first, and so does the installation of a directory. The build begins again after the change or on the new table, so an earlier rename or `ENABLE FEATURE` that the member still had to apply is no failure.
+
 ## Query reads
 
 Fixed-width column runs and prefix runs have a constant entry width and a fixed number of entries per full data block. A seek binary-searches the first entries in checksum-verified data blocks. A page merges the runs with a bounded set of residents from the delta, skipping entries shadowed by newer committed resident or listed layers. It rechecks candidates from an unlisted run and the layers it may shadow against the authoritative value. Candidate discovery copies bounded positions and records the publication counter under the layer lock. Candidate rechecks hold neither the layer lock nor mutation admission. Before a reply is admitted, a short acquisition of mutation admission validates the counter. A publication anywhere in the table invalidates the page, including an insertion that was absent from the copied candidates. The server returns BUSY, without retrying the statement internally.

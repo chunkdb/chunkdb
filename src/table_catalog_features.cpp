@@ -114,7 +114,8 @@ bool TableCatalog::ChangeFeatures(const ChangeEntry& entry, bool decided) {
     }
     for (const auto& table : tables) {
         options.push_back(table->Info().options);
-        // Its pin would hold up the log until the scan ends.
+        // Its pin would hold up the log until the scan ends. The leader refuses
+        // the statement while it builds an index, and nothing has changed yet.
         StopIndexBuild(*table);
     }
     stores = Table::BeginExclusiveAll(tables);

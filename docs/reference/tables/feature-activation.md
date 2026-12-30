@@ -44,6 +44,8 @@ Upgrade every member first. Each voter must have been connected to the leader si
 
 A feature that tables have too closes all tables on each member until its files are written. Running statements finish first. `migrations`, `secondary_indexes` and `catalog_apply` close no table.
 
+A feature that closes the tables is refused with `reason=index_build_in_progress` while the leader builds an index.
+
 A group cannot use `shared_durability_log`, `wal_archive` and `wal_archive_time`.
 
 ## Failures

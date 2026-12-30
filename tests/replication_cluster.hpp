@@ -331,8 +331,8 @@ struct PeerSession {
         session.replication_peer = std::make_shared<const MemberRecord>(
             group.Group(source).membership->founders.at(member));
     }
-    ChunkReplyMap Query(std::string_view statement) {
-        const auto wire = engine.Execute(session, std::string(statement) + "\r\n");
+    ChunkReplyMap Query(std::string_view statement, const Parameters& parameters = {}) {
+        const auto wire = engine.Execute(session, std::string(statement) + "\r\n", parameters);
         const auto reply = DecodeReplicationValue(wire);
         assert(reply.type == '%');
         ChunkReplyMap fields;

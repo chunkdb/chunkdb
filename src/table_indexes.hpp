@@ -113,6 +113,8 @@ struct TableIndexBuild {
     std::atomic<std::uint64_t> chunks_total{0U};
     // A replicated change publishes this build, so nobody else may discard it.
     std::atomic<bool> taken{false};
+    // A change from a replication log stopped this build, which is no failure.
+    std::atomic<bool> interrupted{false};
     mutable std::mutex mutex;
     std::condition_variable_any completed;
     // The scan is over, and its pin about to go.

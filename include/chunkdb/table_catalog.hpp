@@ -38,6 +38,7 @@ class WalArchiver;
 
 struct StoreManifest;
 struct ChangeEntry;
+struct ChangeTable;
 struct FeatureDefinition;
 class ReplicationGroup;
 struct ReplicationElectionOptions;
@@ -709,6 +710,11 @@ struct PreparedIndex {
     [[nodiscard]] explicit operator bool() const noexcept { return build != nullptr; }
 };
 
+// Runs once the table captures its writes for a build, before the scan and
+// without a lock. `change` is the ALTER that would publish the index. Its
+// revision is the first one that the table had not given by then.
+using IndexCaptured = std::function<void(const PreparedIndex& index, const ChangeTable& change)>;
+
 // What a statement changes in a directory besides the content of its tables.
 enum class CatalogChange : std::uint8_t {
     kTable,  // CREATE, ALTER or DROP TABLE.
@@ -910,8 +916,11 @@ class TableCatalog {
     void SetOptions(std::string_view name, const TableOptionsUpdate& update);
     // Replaces every option.
     void SetOptions(std::string_view name, const TableOptions& options);
+    // With `leader_term`, the caller's term in a group with synchronous writes,
+    // the other members build the index too, and the log takes it only once
+    // they are ready (ReplicationWrites::CreateIndex).
     void CreateIndex(std::string_view table, std::string name, std::string_view column, bool if_not_exists,
-        const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U);
+        const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U, std::uint64_t leader_term = 0U);
     // The steps of CREATE INDEX. A replication group prepares the index on its
     // members, and publishes it only once they are ready. PrepareIndex checks
     // the statement, captures the writes from then on and scans the chunks. No
@@ -919,9 +928,11 @@ class TableCatalog {
     // by PublishIndex, and before that by the state of the build. `refresh`
     // runs as in CreateIndex, but not for an index that is returned.
     [[nodiscard]] PreparedIndex PrepareIndex(std::string_view table, std::string name, std::string_view column,
-        bool if_not_exists, const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U);
+        bool if_not_exists, const std::function<void(bool)>& refresh = {}, std::uint32_t prefix = 0U,
+        const IndexCaptured& captured = {});
     // The same for a definition with an ID, which another member chose.
-    [[nodiscard]] PreparedIndex PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition);
+    [[nodiscard]] PreparedIndex PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
+        const IndexCaptured& captured = {});
     // Closes the table for the cut and adds the definition. In a replication
     // group this is a change of the log. After an exception the build is gone.
     void PublishIndex(const PreparedIndex& index, const std::function<void(bool)>& refresh = {});
@@ -1159,7 +1170,7 @@ class TableCatalog {
     // caller holds both locks. They are free again when the scan starts.
     [[nodiscard]] PreparedIndex BuildIndex(const std::shared_ptr<Table>& table, TableIndexDefinition definition,
         std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl,
-        std::stop_token stop = {});
+        std::stop_token stop = {}, const IndexCaptured& captured = {});
     // The ready build of a definition that the replication log publishes: one
     // that this member prepared, or a new one. Nothing if the index cannot have
     // its directory while the table is open, or after `stop`.
@@ -1168,7 +1179,9 @@ class TableCatalog {
     void EndIndexBuild(const PreparedIndex& index, bool publish, const std::function<void(bool)>& refresh);
     // In a replication group, before a change closes the table, under its DDL
     // mutex. The build has a pin during its scan, and the change would hold up
-    // the log until the scan ends.
+    // the log until the scan ends. On the leader the statement of the change is
+    // refused instead, because its owner still waits for the index. A change of
+    // several tables calls this for all of them before it closes one.
     void StopIndexBuild(Table& table) const;
     // Reads every stored value of the column the table's recorded narrowing
     // names, under a lease and without catalog admission; the narrowing keeps

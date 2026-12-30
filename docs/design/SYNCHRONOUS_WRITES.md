@@ -99,7 +99,7 @@ A configuration change can overlap writes. A proposal needs no earlier configura
 
 `SET BLOCK`, `DELETE BLOCK`, `SET CHUNK` and `COMMIT` of a write run on the leader with all their forms. `SET` and `DELETE` over an area or a block range and `SET CHUNKS` claim every chunk they select, evaluate all of them under the chunk locks and put the changed ones in one entry with one revision. A failed condition of one chunk refuses the statement. A conditional write is an ordinary entry, since the condition is decided under the claim. Expiry runs on the leader and commits each chunk like a write. Reads, transactions that only read, `WATCH`, `SHOW COMMIT`, `CHECK TABLE` and `FLUSH WAL` run on every member. [Replies](../protocol/replication-group.md#synchronous-writes)
 
-[Table definitions](#table-definitions), [users](#users-and-grants) and [features](#features) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
+[Table definitions](#table-definitions), [index definitions](#index-definitions), [users](#users-and-grants), [names](#renames-and-swaps) and [features](#features) change through the log as well. Everything else that changes state is [refused](FAILOVER.md#changes-that-a-group-refuses) with `replication_fenced`.
 
 A statement can find nothing to do: a repeated `GRANT`, an `IF EXISTS` or `IF NOT EXISTS` that applies, a value that is there already, or a condition that fails. It stages no entry, so no quorum has seen it. An old leader that does not know of the next one would answer from an old state. The leader therefore begins a round of contact after it has looked, and answers once a quorum has answered requests from after that. A member answers only while it has voted for no later leader, so the round needs no clock. Without it the statement gets `stale_term`, `not_leader` or `no_quorum`.
 
@@ -131,11 +131,21 @@ A standalone server replaces an empty chunk with a tombstone at its next checkpo
 
 An `ALTER` has its own revision, so the feeds of all members carry the new columns at the same position. Catalog watches run on every member and keep the catalog epoch of their server.
 
-The entry of an index change has the resulting manifest too, and a member takes only the index definitions from it. No statement writes such an entry yet. A member uses a scan for this index that it has prepared, or scans first while reads go on, and closes the table only for the cut. A dropped index closes the table for a reopen. A scan keeps its table pinned, so every change that closes the table first stops a scan for an index there. The installation of a directory stops all scans, also that of an entry which the member applies, because the new directory has the effect of the entry. If the installation is given up, the member makes the change again. The end of a server stops such a scan too, and the next start makes the change from the log. Only a build at a reopen runs to its end.
-
 Entries find their tables by epoch. The name in an entry is the one that the table had when the entry was staged.
 
 `DROP TABLE` raises the version floor in `chunkdb.manifest`. The vote is in the same file, so the election writes both under its lock.
+
+## Index definitions
+
+`CREATE INDEX` first makes the members [build the index](INDEXES.md#replication-groups). Nothing is decided and no other change waits during that time. Then the publication is one entry like a change of a table. `DROP INDEX` needs no preparation.
+
+| Leadership ends | `CREATE INDEX` |
+|---|---|
+| During the builds | `not_leader`. All members drop their builds. |
+| After the entry was staged | `OUTCOME_UNKNOWN reason=leader_changed`. The next leader keeps or replaces the entry, and the members keep their builds until they know. |
+| After the commit, in the statement's turn | The statement finishes. |
+
+The entry of an index change has the resulting manifest, and a member takes only the index definitions from it. A member uses a scan for this index that it has prepared, or scans first while reads go on, and closes the table only for the cut. A dropped index closes the table for a reopen. A scan keeps its table pinned, so every change that closes the table first stops a scan for an index there. The installation of a directory stops all scans, also that of an entry which the member applies, because the new directory has the effect of the entry. If the installation is given up, the member makes the change again. The end of a server stops such a scan too, and the next start makes the change from the log. Only a build at a reopen runs to its end.
 
 ## Users and grants
 

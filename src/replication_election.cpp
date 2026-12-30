@@ -86,6 +86,9 @@ constexpr std::uint64_t kLearnerLag = 1024U;
 // The longest time that a voter waits for its leader.
 constexpr auto kLongestSilence = 10 * kReplicationHeartbeat;
 
+// How much longer a voter waits that could not serve yet as a leader.
+constexpr auto kCampaignDelay = 3 * kLongestSilence;
+
 // A server that has not repeated its request to join for so long is gone.
 constexpr auto kJoinMemory = 50 * kReplicationHeartbeat;
 
@@ -161,6 +164,8 @@ struct ReplicationElection::State {
     MemberIdentity leader{};
     // Another member said that the group took this one out.
     bool removed = false;
+    // See DelayCampaign.
+    bool delayed = false;
     bool enabled;
     const bool synchronous;
     // One owner of the log file at a time. A batch is written without the
@@ -828,6 +833,7 @@ struct ReplicationElection::State {
             return;
         }
         if (!Electable()) return;
+        if (delayed && !Alone() && now() < deadline + kCampaignDelay) return;
         if (Hard().term == std::numeric_limits<std::uint64_t>::max()) {
             Follow();
             enabled = false;
@@ -1241,6 +1247,36 @@ std::vector<std::string> ReplicationElection::MembersWithout(const MemberVersion
     const auto& s = *state_;
     std::lock_guard lock(s.mutex);
     return s.MembersWithout(needed);
+}
+
+ElectionFollowers ReplicationElection::Followers() const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    ElectionFollowers followers;
+    if (!s.enabled || s.role != Role::kLeader) return followers;
+    followers.term = s.Hard().term;
+    followers.leader = s.local;
+    followers.members = s.boundaries.back().members;
+    for (const auto& member : followers.members->members) {
+        const auto peer = s.FindPeer(member.identity);
+        if (peer && s.Follows(*peer)) followers.following.push_back(member.identity);
+    }
+    return followers;
+}
+
+bool ReplicationElection::FollowsLeader(const MemberIdentity& leader, std::string_view instance_id,
+    std::uint64_t term) const {
+    const auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    const auto peer = s.FindPeer(leader);
+    return s.enabled && s.role == Role::kFollower && s.leader == leader && s.Hard().term == term && peer &&
+        !instance_id.empty() && peer->instance == instance_id;
+}
+
+void ReplicationElection::DelayCampaign(bool delay) {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    s.delayed = delay;
 }
 
 std::optional<ElectionRequest> ReplicationElection::Request(const MemberIdentity& identity) {

@@ -35,6 +35,7 @@
 #include "table_indexes.hpp"
 #include "returning.hpp"
 #include "replication_group.hpp"
+#include "replication_indexes.hpp"
 #include "replication_peer_secret.hpp"
 #include "replication_startup.hpp"
 #include "replication_writes.hpp"
@@ -426,15 +427,16 @@ std::string CommandEngine::Execute(
 }
 
 namespace {
-// What keeps a leader and its members in contact. It uses only the election,
-// which has its own lock.
+// What keeps a leader and its members in contact. It uses only the election and
+// the index builds of this member, which have their own locks.
 bool PeerContact(const SessionState& session, std::string_view line) {
     if (!session.replication_peer) return false;
     const auto verb = TakeRequestWord(line);
     if (Protocol::CommandEquals(verb, "PING")) return true;
     if (!Protocol::CommandEquals(verb, "REPLICATION")) return false;
     const auto request = TakeRequestWord(line);
-    return Protocol::CommandEquals(request, "APPEND") || Protocol::CommandEquals(request, "VOTE");
+    return Protocol::CommandEquals(request, "APPEND") || Protocol::CommandEquals(request, "VOTE") ||
+        Protocol::CommandEquals(request, "PREPARE");
 }
 }  // namespace
 
@@ -1142,6 +1144,9 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
                 {"leader_id", refused->leader()}, {"leader_endpoint", refused->endpoint()}});
         return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", refused->reason()}});
     }
+    if (const auto* failed = dynamic_cast<const IndexBuildFailedError*>(&error))
+        return Protocol::Error("INVALID_ARGUMENT", error.what(),
+            {{"reason", "index_build_failed"}, {"member", failed->member()}});
     if (const auto* outcome = dynamic_cast<const ReplicationOutcomeUnknownError*>(&error))
         return Protocol::Error("OUTCOME_UNKNOWN", error.what(), {{"stage", outcome->stage()}, {"reason", outcome->reason()}});
     if (const auto* outcome = dynamic_cast<const WriteOutcomeUnknownError*>(&error)) {
