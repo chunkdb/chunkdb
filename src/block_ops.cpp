@@ -1530,9 +1530,9 @@ std::optional<std::string> ChunkStore::FindValueNotFitting(
     bool has_cursor = false;
     ChunkCoord cursor{};
     while (true) {
+        if (managed_) ReplicationWrites::RequireDecidingLeader();
         const auto page = ScanPopulatedChunks(has_cursor, cursor, kMaxChunkScanLimit);
         for (const auto& coord : page.coords) {
-            if (managed_) ReplicationWrites::RequireDecidingLeader();
             const auto chunk = GetOrLoadRegularChunk(coord);
             auto lock = LockStatementChunkShared(chunk->mutex);
             if (fixed == nullptr) {
@@ -1585,9 +1585,9 @@ std::optional<std::string> ChunkStore::FindCheckFailure(const Geometry* pending)
     bool has_cursor = false;
     ChunkCoord cursor{};
     while (true) {
+        if (managed_) ReplicationWrites::RequireDecidingLeader();
         const auto page = ScanPopulatedChunks(has_cursor, cursor, kMaxChunkScanLimit);
         for (const auto& coord : page.coords) {
-            if (managed_) ReplicationWrites::RequireDecidingLeader();
             const auto chunk = GetOrLoadRegularChunk(coord);
             auto lock = LockStatementChunkShared(chunk->mutex);
             if (auto failure = checks->FindPendingFailure(coord, chunk->payload, chunk->presence_bitmap, chunk->vars)) {

@@ -1251,7 +1251,10 @@ ReplicationWrites::Turn::~Turn() {
 }
 
 void ReplicationWrites::Turn::RequireTerm() const {
-    if (!owner_.Serves(session_term_)) owner_.Refuse("not_leader");
+    // The applying thread, which ends the service of a term, can wait for a table that
+    // this statement has closed. The election knows the end without it.
+    const auto progress = owner_.election_->Progress();
+    if (!owner_.Serves(session_term_) || !progress.leading || progress.term != session_term_) owner_.Refuse("not_leader");
 }
 
 void ReplicationWrites::RequireDecidingLeader() {
