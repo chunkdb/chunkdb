@@ -77,18 +77,21 @@ struct Broken {
     std::array<std::string_view, 2> found{};
     // Whether a rebuilt map uses change IDs again.
     bool reuse = false;
+    // Where the search begins, only to save time. After a change of the model
+    // it goes on to a later seed.
+    std::uint64_t first_seed = 1U;
 };
 constexpr std::array<Broken, 10> kBroken{{
-    {Mutation::kAnyFreeze, "any freeze", {kLost, kLost}, false},
-    {Mutation::kNoProof, "no proof", {kOneOwner, kOneOwner}, false},
-    {Mutation::kEarlyEnds, "early ends", {kLost, kLost}, false},
-    {Mutation::kUncommittedAnswer, "uncommitted answer", {kOneOwner, kOneOwner}, false},
-    {Mutation::kLateCancel, "late cancel", {kOneOwner, kTwoWriters}, false},
-    {Mutation::kForgottenCancel, "forgotten cancel", {kStaysOpen, kOtherMap}, false},
-    {Mutation::kLastCut, "last cut", {kLost, kLost}, false},
-    {Mutation::kBlindWrites, "blind writes", {kTwice, kTwice}, false},
-    {Mutation::kLowClock, "low clock", {kFalling, kFalling}, false},
-    {Mutation::kAnyPlan, "any plan", {kOneOwner, kTwoWriters}, true},
+    {Mutation::kAnyFreeze, "any freeze", {kLost, kLost}, false, 3U},
+    {Mutation::kNoProof, "no proof", {kOneOwner, kOneOwner}, false, 4U},
+    {Mutation::kEarlyEnds, "early ends", {kLost, kLost}, false, 39U},
+    {Mutation::kUncommittedAnswer, "uncommitted answer", {kOneOwner, kOneOwner}, false, 1U},
+    {Mutation::kLateCancel, "late cancel", {kOneOwner, kTwoWriters}, false, 15U},
+    {Mutation::kForgottenCancel, "forgotten cancel", {kStaysOpen, kOtherMap}, false, 42U},
+    {Mutation::kLastCut, "last cut", {kLost, kLost}, false, 25U},
+    {Mutation::kBlindWrites, "blind writes", {kTwice, kTwice}, false, 1U},
+    {Mutation::kLowClock, "low clock", {kFalling, kFalling}, false, 1U},
+    {Mutation::kAnyPlan, "any plan", {kOneOwner, kTwoWriters}, true, 15U},
 }};
 
 class Violation : public std::runtime_error {
@@ -345,16 +348,18 @@ class World {
     void Run(std::size_t steps, bool reuse) {
         for (std::size_t i = 0U; i < steps; ++i) {
             const auto roll = Below(100U);
-            if (roll < 30U) (void)ClientWrite();
-            else if (roll < 52U) CommitSome();
-            else if (roll < 55U) ChangeLeader(Below(kGroups), true);
-            else if (roll < 57U) Fail();
-            else if (roll < 61U) (void)PlanSomething();
-            else if (roll < 63U) (void)CancelSomething();
-            else if (roll < 64U) (void)(reuse || Below(2U) == 0U ? Rebuild(reuse) : AnyStep());
+            // Most steps go on with the open changes. Otherwise few of them would
+            // end before the last step.
+            if (roll < 15U) (void)ClientWrite();
+            else if (roll < 40U) CommitSome();
+            else if (roll < 42U) ChangeLeader(Below(kGroups), true);
+            else if (roll < 43U) Fail();
+            else if (roll < 47U) (void)PlanSomething();
+            else if (roll < 48U) (void)CancelSomething();
+            else if (roll < 49U) (void)(reuse || Below(2U) == 0U ? Rebuild(reuse) : AnyStep());
             else (void)AnyStep();
             for (auto& group : groups_)
-                if ((!group.up || !group.quorum) && Below(20U) == 0U) group.up = group.quorum = true;
+                if ((!group.up || !group.quorum) && Below(10U) == 0U) group.up = group.quorum = true;
             Check();
         }
     }
@@ -523,7 +528,7 @@ class World {
 
     void CommitSome() {
         const auto g = Below(kGroups);
-        for (auto left = 1U + Below(4U); left != 0U; --left) (void)Commit(g);
+        for (auto left = 1U + Below(8U); left != 0U; --left) (void)Commit(g);
     }
 
     // The write is acknowledged now.
@@ -801,7 +806,7 @@ class World {
     bool Freeze(std::size_t g, RangeId id) {
         const auto& range = groups_[g].tail.records->ranges.at(id);
         if (!range.writable() || !range.changing()) return false;
-        if (!TargetsFollow(range) && (fair_ || Below(8U) != 0U)) return false;
+        if (!TargetsFollow(range) && (fair_ || Below(50U) != 0U)) return false;
         const auto& state = mutation_ == Mutation::kEarlyEnds ? groups_[g].applied : groups_[g].tail;
         const auto data = state.data.find(id);
         if (data == state.data.end()) return false;
@@ -940,7 +945,7 @@ class World {
             case 7U: return Settle(g, id);
             case 8U: return Freeze(g, id);
             case 9U: return Decide(g, id);
-            case 10U: return Below(4U) == 0U && Thaw(g, id);
+            case 10U: return Below(20U) == 0U && Thaw(g, id);
             default: return CleanUp(g, id);
         }
     }
@@ -1100,7 +1105,9 @@ class EveryOrder {
             moves_ = false;
             const auto node = current_;
             Expand(node);
-            if (!moves_) CheckEnd(node);
+            // With the broken rule a copy can also be left that never ends. The
+            // search goes on until it finds the lost write.
+            if (!moves_ && !any_freeze_) CheckEnd(node);
         }
         Require(moved_ && cancelled_, "the change does not end in both ways");
         return seen_.size();
@@ -1187,7 +1194,7 @@ class EveryOrder {
         try {
             next = rule(records_[static_cast<std::size_t>(records)]);
         } catch (const RangeStepRefusedError& error) {
-            Require(kind != kFinish, error.what());
+            Require(kind != kFinish || any_freeze_, error.what());
         }
         const auto result = next ? Intern(*next) : kNothing;
         after_.emplace(key, result);
@@ -1371,7 +1378,7 @@ class EveryOrder {
 
 void RandomHistory(Mutation mutation, std::uint64_t seed, bool reuse) {
     World world(mutation, seed, static_cast<std::size_t>(seed % kGroups), false);
-    world.Run(400U, reuse);
+    world.Run(1200U, reuse);
     // A change with a used ID may have to stay open. No state on the way may be
     // wrong.
     if (reuse) world.End();
@@ -1457,13 +1464,14 @@ int main(int argc, char** argv) {
 
     // The model is worth something only if it notices a broken rule.
     for (const auto& broken : kBroken) {
-        std::uint64_t seed = 1U;
+        const auto last = broken.first_seed + 2000U;
+        auto seed = broken.first_seed;
         const auto finds = [&] {
             const auto message = Violated([&] { RandomHistory(broken.mutation, seed, broken.reuse); });
             return message && std::ranges::find(broken.found, *message) != broken.found.end();
         };
-        while (seed <= 2000U && !finds()) ++seed;
-        if (seed > 2000U) {
+        while (seed < last && !finds()) ++seed;
+        if (seed == last) {
             std::cerr << "no history finds the broken rule '" << broken.name << "'\n";
             return 1;
         }

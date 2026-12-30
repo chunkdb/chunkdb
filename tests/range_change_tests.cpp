@@ -259,6 +259,10 @@ void Cancels() {
     assert(!AcceptPlan(cluster.source, 1U, cluster.plan) && !FreezeRange(cluster.source, 1U, 1U, at_50));
     const auto answer = AnswerAbout(cluster.source, 1U, 1U);
     assert(answer.kind == Kind::kCancelled);
+    // A cancel counts whatever else the answer says.
+    auto named = answer;
+    named.successors = cluster.plan.targets;
+    assert(FinishImport(cluster.target, 3U, named).value().ranges.empty());
     cluster.target = FinishImport(cluster.target, 3U, answer).value();
     assert(cluster.target.ranges.empty());
     // The same answer once more, a late one, and a late plan.

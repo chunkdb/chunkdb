@@ -356,9 +356,9 @@ std::optional<RangeRecords> FinishImport(const RangeRecords& records, RangeId ra
     const auto* found = Held(records, range);
     if (found == nullptr || found->state != RangeState::kImporting) return std::nullopt;
     if (answer.kind != Kind::kMoved && answer.kind != Kind::kCancelled) return std::nullopt;
-    // A cancelled change has no successors any more. One that moved to others
-    // than this copy cannot have counted a report of it.
-    if (!Names(answer, records, range, *found)) return Without(records, range);
+    // A source that moved to others than this copy cannot have counted a report
+    // of it.
+    if (answer.kind == Kind::kCancelled || !Names(answer, records, range, *found)) return Without(records, range);
     // The source counted a report of this group for this very freeze, so
     // another number means that one of the two lost committed entries.
     if (answer.freeze != found->freeze) Differs("the range ended with a freeze that is not complete here");
