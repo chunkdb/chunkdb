@@ -789,6 +789,8 @@ enum class TxnConflictReason {
     kTableChanged,
     // A table could not be included in a completed directory cut.
     kSnapshotBusy,
+    // The range of the transaction went to another group.
+    kRangeMoved,
 };
 
 [[nodiscard]] const char* TxnConflictReasonName(TxnConflictReason reason) noexcept;

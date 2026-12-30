@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +25,7 @@ namespace chunkdb {
 struct ChangeTable;
 struct DataDirManifest;
 struct DirectoryLogEntry;
+class RangeRoutes;
 class ReplicationDirectoryLog;
 
 // The ranges that a member keeps in chunkdb.ranges, and the table directories
@@ -85,9 +87,10 @@ void RequireHeldParts(const RangeRecords& before, const RangeRecords& after, con
 // The range records after an entry of the log, applied here or not.
 struct FollowedRanges {
     crypto::Sha256Digest digest{};
-    // Null where only the digest is known: before the last applied entry.
+    // Null where only the digest is known.
     std::shared_ptr<const RangeRecords> records{};
 };
+[[nodiscard]] FollowedRanges WithDigest(RangeRecords records);
 // Moves them behind an entry. A member calls this before it stores the entry, so it
 // throws std::runtime_error for one that it could not apply: a change without the
 // feature range_parts in `features`, the bits of the directory by then, one that
@@ -127,22 +130,29 @@ class RangeStore {
     [[nodiscard]] bool exists() const;
     // Never null.
     [[nodiscard]] std::shared_ptr<const RangeRecords> Records() const;
+    // The same with their digest.
+    [[nodiscard]] FollowedRanges Followed() const;
     // The last log entry that changed the records.
     [[nodiscard]] DirectoryLogPosition applied() const;
+    // The published records as statements use them, and a number that changes with
+    // them. It is 0 while the records have no sharded table.
+    [[nodiscard]] std::shared_ptr<const RangeRoutes> Routes() const;
+    [[nodiscard]] std::uint64_t routes_version() const noexcept { return routes_version_.load(std::memory_order_acquire); }
 
     // Makes a file without records unless there is one, and never replaces one.
     // Durable afterwards.
     void Create();
     // Replaces the file, durably. Readers keep the earlier records until Publish.
     // After an exception the file can be either one, and only a restart may go on.
-    void Write(const RangeRecords& records, DirectoryLogPosition position);
+    void Write(FollowedRanges ranges, DirectoryLogPosition position);
     void Publish();
     // Reads the file again after an installed directory replaced it.
     void Reload(bool required);
 
   private:
-    // Under writer_.
-    void WriteFile(const RangeRecords& records, DirectoryLogPosition position);
+    // Both under writer_, the second one also under mutex_.
+    void WriteFile(FollowedRanges ranges, DirectoryLogPosition position);
+    void PublishLocked(std::shared_ptr<const RangeRoutes> routes);
 
     const std::filesystem::path root_;
     const StoreId directory_;
@@ -151,8 +161,11 @@ class RangeStore {
     mutable std::mutex mutex_;
     bool exists_ = false;
     DirectoryLogPosition applied_{};
-    std::shared_ptr<const RangeRecords> written_;
-    std::shared_ptr<const RangeRecords> records_;
+    FollowedRanges written_;
+    FollowedRanges published_;
+    std::shared_ptr<const RangeRoutes> routes_;
+    std::uint64_t changes_ = 0U;
+    std::atomic<std::uint64_t> routes_version_{0U};
 };
 
 }  // namespace chunkdb

@@ -50,6 +50,7 @@
 #include "cql.hpp"
 #include "expr.hpp"
 #include "feature_flags.hpp"
+#include "range_route.hpp"
 #include "read_plan.hpp"
 #include "backup.hpp"
 #include "catalog_feed.hpp"
@@ -711,12 +712,7 @@ std::size_t ValueReplyBytes(const ColumnValue& value) {
     return index;
 }
 
-void RequireDimensions(const Geometry& geometry, std::uint8_t dims) {
-    if (geometry.dims() != dims)
-        throw std::invalid_argument("coordinate dimensions differ from the table: the table has " +
-                                    std::to_string(geometry.dims()) + " and the statement " + std::to_string(dims) +
-                                    "; give one coordinate per table dimension (DESCRIBE shows dims)");
-}
+void RequireDimensions(const Geometry& geometry, std::uint8_t dims) { chunkdb::RequireDimensions(geometry.dims(), dims); }
 
 ChunkCoord BlockCoord(const Geometry& geometry, std::int64_t x, std::int64_t y, std::int64_t z) {
     return geometry.dims() == 3U ? geometry.BlockToChunk(x, y, z) : geometry.BlockToChunk(x, y);
@@ -924,6 +920,23 @@ std::vector<std::size_t> ColumnsOf(const ChunkLayout& layout, const std::vector<
     return columns;
 }
 
+// The name of a table under `key`. A part of a sharded table has the name of its
+// table and a second key, `range`.
+void AppendTableName(std::string& reply, std::string_view key, const std::string& name) {
+    const auto part = ParsePartName(name);
+    Protocol::AppendBulk(reply, key);
+    Protocol::AppendBulk(reply, part ? part->first : name);
+    if (!part) return;
+    Protocol::AppendBulk(reply, "range");
+    Protocol::AppendInteger(reply, part->second);
+}
+
+// RANGE names a range of a sharded table, and `part` is what the statement got.
+void RequireRangeOf(const TablePart* part, const std::optional<RangeId>& range, const std::string& table) {
+    if (range && part == nullptr)
+        throw TableArgumentError("not_sharded", "table '" + table + "' is not sharded, so it has no range; leave out RANGE");
+}
+
 template<class Statement>
 FeedSlotFilters SlotFilters(const std::shared_ptr<Table>& table, const Statement& statement) {
     for (const auto& area : statement.areas) RequireDimensions(table->geometry(), area.dims);
@@ -1054,10 +1067,11 @@ void SetCommitTimeDefault(Column& column) {
 // large-chunk sizes, options, epoch and completed revision, and why it is
 // fenced when it is. A fenced table has no `store` and a null revision. A
 // catalog record (`revision` false) has no revision: it describes the table,
-// not its data.
+// not its data. `info` can be of a part of a sharded table. With `whole` it
+// stands for the table, which has no epoch and no revision of its own.
 [[nodiscard]] std::string DescribeReply(
     const TableInfo& info, const ChunkStore* store, const std::string* fenced, bool revision = true,
-    const TxnSnapshot* snapshot = nullptr) {
+    const TxnSnapshot* snapshot = nullptr, bool whole = false) {
     std::string reply;
     const auto key = [&reply](std::string_view name) { Protocol::AppendBulk(reply, name); };
     const auto sides = [&reply, &info](std::uint64_t first, std::uint64_t second, std::uint64_t third) {
@@ -1069,9 +1083,18 @@ void SetCommitTimeDefault(Column& column) {
     const auto& checks = info.schema.checks;
     const bool history = !revision && info.schema.version > 1U;
     Protocol::AppendMapHeader(reply, (revision ? 10U : 9U) + (fenced != nullptr ? 1U : 0U) +
+        (info.part ? (whole ? 1U : 2U) : 0U) +
         (checks.empty() ? 0U : 1U) + (info.indexes.empty() && !info.building_index ? 0U : 1U) + (history ? 2U : 0U));
     key("table");
-    Protocol::AppendBulk(reply, info.name);
+    Protocol::AppendBulk(reply, info.part ? ParsePartName(info.name).value().first : info.name);
+    if (info.part) {
+        key("map");
+        Protocol::AppendBulk(reply, info.part->map);
+        if (!whole) {
+            key("range");
+            Protocol::AppendInteger(reply, info.part->range);
+        }
+    }
     key("version");
     Protocol::AppendInteger(reply, info.schema.version);
     key("columns");
@@ -1117,7 +1140,8 @@ void SetCommitTimeDefault(Column& column) {
         Protocol::AppendInteger(reply, static_cast<std::uint64_t>(*info.options.max_disk_bytes));
     }
     key("epoch");
-    Protocol::AppendBulk(reply, StoreIdHex(store != nullptr ? store->store_id() : info.store_id));
+    if (whole) Protocol::AppendNull(reply);
+    else Protocol::AppendBulk(reply, StoreIdHex(store != nullptr ? store->store_id() : info.store_id));
     if (revision) {
         key("revision");
         const auto completed = snapshot != nullptr ? std::optional(snapshot->version())
@@ -2333,6 +2357,31 @@ CatalogState CommandEngine::ReadCatalog(const CatalogScope& scope) const {
                 CatalogValue{.full = SlotRecord(slot, true), .limited = SlotRecord(slot, false)});
         }
     }
+    if (catalog_->RoutesVersion() != 0U) {
+        // One record for each sharded table, without anything of a range. The group
+        // can lose its last part of a table that others still have. The record stays
+        // then, because the table did not end, but nobody here knows the columns.
+        const auto routes = catalog_->Routes();
+        for (const auto& [name, table] : routes->records().tables) {
+            if (!scope.all_tables && !std::ranges::binary_search(names, name)) continue;
+            std::string record;
+            if (const auto part = catalog_->FindPart(name)) {
+                record = DescribeReply(part->Info(), nullptr, nullptr, false, nullptr, /*whole=*/true);
+            } else {
+                Protocol::AppendMapHeader(record, 5U);
+                Protocol::AppendBulk(record, "table");
+                Protocol::AppendBulk(record, name);
+                Protocol::AppendBulk(record, "map");
+                Protocol::AppendBulk(record, table.map);
+                for (const auto* const field : {"version", "columns", "epoch"}) {
+                    Protocol::AppendBulk(record, field);
+                    Protocol::AppendNull(record);
+                }
+            }
+            state.records.emplace(CatalogKey{.kind = CatalogKind::kTable, .table = name, .name = {}},
+                CatalogValue{.full = record, .limited = record});
+        }
+    }
     state.topology_unresolved = catalog_->CatalogTopologyUnresolved();
     if (config_.users) {
         for (const auto& [name, user] : config_.users->Snapshot().users) {
@@ -2377,9 +2426,142 @@ std::array<std::uint8_t, 16> CommandEngine::CatalogDigest() const {
     return digest;
 }
 
+const RangeRoutes* CommandEngine::RoutesOf(SessionState& session) const {
+    const auto version = catalog_->RoutesVersion();
+    if (version == 0U) [[likely]] return nullptr;
+    // They can be newer than the number, and then the next statement reads them again.
+    if (session.ranges.version != version) session.ranges = {version, catalog_->Routes(), {}};
+    return session.ranges.routes.get();
+}
+
+void CommandEngine::RouteStatement(SessionState& session, const cql::Parsed& parsed) {
+    session.route = {};
+    auto* const txn = session.transaction.get();
+    const auto* const routes = RoutesOf(session);
+    if (routes == nullptr && (txn == nullptr || !txn->range)) [[likely]] return;
+    const auto use = TableUseOf(parsed.statement);
+    if (use.kind == TableUse::Kind::kNone) return;
+    const auto& group = catalog_->replication_group()->membership.group;
+    if (txn != nullptr && txn->range && (routes == nullptr || !routes->Reads(*txn->range, group)))
+        throw TransactionConflictError(TxnConflictReason::kRangeMoved,
+            "range " + std::to_string(*txn->range) + " of the transaction went to another group; nothing was written");
+    // SHOW SLOTS of all tables.
+    if (use.table == nullptr) return;
+    const bool one_table = use.other == nullptr && use.more.empty();
+    if (txn == nullptr && one_table && *use.table == session.ranges.other_table) [[likely]] return;
+
+    const auto sharded = [&](const std::string* name) { return name != nullptr && routes->Sharded(*name); };
+    const auto* named = sharded(use.table) ? use.table : sharded(use.other) ? use.other : nullptr;
+    for (const auto* const name : use.more)
+        if (named == nullptr && sharded(name)) named = name;
+    if (named == nullptr) {
+        if (one_table) session.ranges.other_table = *use.table;
+        if (txn == nullptr || !txn->range) return;
+        RequireRight(session, *use.table, use.right);
+        (void)catalog_->Require(*use.table);
+        throw RangeRefusedError("cross_range", "a transaction uses one range or tables that are not sharded, not both; "
+            "this statement read and wrote nothing");
+    }
+    if (use.kind == TableUse::Kind::kRefused) {
+        // As for a table that does not exist: names do not leak.
+        RequireRight(session, *named, use.right);
+        throw RangeRefusedError("sharded_table", "this statement does not work on the sharded table '" + *named +
+            "'; nothing was changed");
+    }
+    if (!use.monitor || !HasServerRight(session, ServerRight::kMonitor)) {
+        RequireRight(session, *use.table, use.right);
+        if (use.other != nullptr) RequireRight(session, *use.other, Right::kRead);
+    }
+    if (use.other != nullptr) {
+        const auto& tables = routes->records().tables;
+        if (!sharded(use.table) || !sharded(use.other) || tables.at(*use.table).map != tables.at(*use.other).map)
+            throw RangeRefusedError("cross_range", "a copy between two tables works only for sharded tables of one map, "
+                "or for tables that are not sharded; nothing was read or written");
+    }
+    session.route.sharded = true;
+    if (use.kind == TableUse::Kind::kTable && !use.range) {
+        // In a transaction the table looks as in its snapshot.
+        if (txn != nullptr && txn->range && txn->tables.contains(*use.table)) session.route.range = txn->range;
+        return;
+    }
+
+    // The size of a chunk, which each part knows.
+    const auto shape_of = [&](const std::string& name) {
+        const auto* const held = session.table.get();
+        const auto part = held != nullptr && held->part() != nullptr && held->table_name() == name
+            ? session.table : catalog_->FindPart(name);
+        return part ? std::optional(part->shape()) : std::nullopt;
+    };
+    NamedChunks chunks;
+    if (use.kind == TableUse::Kind::kRange) {
+        const auto shape = shape_of(*use.table);
+        const auto source = use.other == nullptr ? shape : shape_of(*use.other);
+        if (shape && source) {
+            chunks = ChunksOf(parsed.statement, *shape, *source);
+        } else if (!use.range) {
+            throw RangeRefusedError("range_not_here", "this group has no range of table '" + *use.table +
+                "'; nothing was read or written. Load the map of the ranges and try again");
+        }
+    }
+    if (txn != nullptr && txn->range) {
+        if (use.range && *use.range != *txn->range)
+            throw RangeRefusedError("cross_range", "the transaction uses range " + std::to_string(*txn->range) +
+                "; this statement read and wrote nothing");
+        // A scan without an area names its range here too, or it would look like one of
+        // the whole table.
+        const bool named = chunks.named || use.range;
+        session.route.range = routes->Find(*use.table, group, chunks, named ? txn->range : std::nullopt, /*writes=*/false);
+        return;
+    }
+    // The writes of a transaction are private, and COMMIT asks again.
+    const auto range = routes->Find(*use.table, group, chunks, use.range, use.writes && txn == nullptr);
+    if (txn != nullptr) BindTransaction(session, *txn, range);
+    session.route.range = range;
+}
+
+void CommandEngine::BindTransaction(SessionState& session, SessionTransaction& txn, std::uint64_t range) {
+    if (std::ranges::any_of(txn.tables, [](const auto& item) { return item.second.touched; }))
+        throw RangeRefusedError("cross_range", "a transaction uses one range or tables that are not sharded, not both; "
+            "this statement read and wrote nothing");
+    if (std::exchange(txn.captured, false)) {
+        // PING or a refused statement took it. Nothing came out of it.
+        (void)txn.Detach({});
+        txn.aborted.reset();
+    }
+    CaptureTxnTables(session, txn, range);
+    txn.range = range;
+    // The snapshot is of a time when the range was here.
+    const auto* const routes = RoutesOf(session);
+    if (routes == nullptr || !routes->Reads(range, catalog_->replication_group()->membership.group))
+        throw TransactionConflictError(TxnConflictReason::kRangeMoved,
+            "range " + std::to_string(range) + " went to another group while the transaction began; nothing was written");
+}
+
+std::shared_ptr<Table> CommandEngine::RequireRoutedPart(SessionState& session, const std::string& name) const {
+    const auto range = session.route.range.value();
+    if (auto table = catalog_->FindPart(name, range)) return table;
+    try {
+        (void)catalog_->Require(PartName(name, range));
+    } catch (const TableNotFoundError&) {
+        // The table, or this range of it, went since the statement began.
+    }
+    const auto* const routes = RoutesOf(session);
+    if (routes == nullptr || !routes->Sharded(name)) throw TableNotFoundError("table '" + name + "' does not exist");
+    throw RangeRoutes::Refusal(routes->records(), catalog_->replication_group()->membership.group, range, /*writes=*/false);
+}
+
+std::string CommandEngine::DescribeSharded(SessionState& session, const std::string& name) const {
+    const auto part = catalog_->FindPart(name);
+    RecheckRight(session, name, Right::kRead);
+    if (part == nullptr)
+        throw RangeRefusedError("range_not_here", "this group has no range of table '" + name +
+            "', so it does not know its columns. Load the map of the ranges and ask another group");
+    return DescribeReply(part->Info(), nullptr, nullptr, true, nullptr, /*whole=*/true);
+}
+
 std::shared_ptr<Table> CommandEngine::RequireNamedTable(SessionState& session, const std::string& name, Right needed) const {
     AfterTableRightCheck(name);
-    auto table = catalog_->Require(name);
+    auto table = session.route.range ? RequireRoutedPart(session, name) : catalog_->Require(name);
     RecheckRight(session, name, needed);
     return table;
 }
@@ -2390,8 +2572,13 @@ Table::Lease CommandEngine::AcquireNamedTable(SessionState& session, const std::
     const auto not_found = [&name] {
         return TableNotFoundError("table '" + name + "' does not exist");
     };
-    if (session.table == nullptr || session.table->name() != name) {
-        session.table = catalog_->Require(name);
+    const auto find = [&] { return session.route.range ? RequireRoutedPart(session, name) : catalog_->Require(name); };
+    const auto fits = [&](const Table& table) {
+        if (!session.route.range) [[likely]] return table.name() == name;
+        return table.part() != nullptr && table.part()->range == *session.route.range && table.table_name() == name;
+    };
+    if (session.table == nullptr || !fits(*session.table)) {
+        session.table = find();
     }
     if (auto lease = session.table->Acquire(); lease.has_value()) {
         if (needed) RecheckRight(session, name, *needed);
@@ -2399,7 +2586,7 @@ Table::Lease CommandEngine::AcquireNamedTable(SessionState& session, const std::
     }
     // Dropped, fenced or recovered since the last statement; a table of that
     // name may exist again.
-    session.table = catalog_->Require(name);
+    session.table = find();
     auto lease = session.table->Acquire();
     if (!lease.has_value()) {
         throw not_found();
@@ -2508,6 +2695,8 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     // right is read after the lookup, so it belongs to the table found.
     const auto find = [this, &session](const std::string& name) -> std::shared_ptr<Table> {
         auto table = catalog_->Find(name);
+        // Each part of a sharded table takes the same values.
+        if (table == nullptr && RoutesOf(session) != nullptr) table = catalog_->FindPart(name);
         return RightOnTable(session, name).has_value() ? table : nullptr;
     };
     // A fenced table reads as fenced, not absent.
@@ -2519,6 +2708,10 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
         } catch (const TableNotFoundError&) {
             // Absent, as answered below.
         }
+        if (const auto* const routes = RoutesOf(session);
+            routes != nullptr && routes->Sharded(name) && RightOnTable(session, name).has_value())
+            return reject(ErrorReply(RangeRefusedError("range_not_here", "this group has no range of table '" + name +
+                "'; nothing was read or written. Load the map of the ranges and try again")));
         return reject(Protocol::Error("NO_TABLE", "table '" + name + "' does not exist; use SHOW TABLES to list accessible tables"));
     };
     if (std::holds_alternative<cql::CreateUser>(parsed.statement) ||
@@ -2894,11 +3087,16 @@ std::string CommandEngine::ExecuteStatement(
                 }, parsed.statement);
                 if (table != nullptr) {
                     RequireRight(session, *table, right);
-                    (void)LeaseTxnEntry(txn, TxnTable(txn, *table));
+                    // One that does not belong to the transaction is refused anyway.
+                    const auto* const routes = RoutesOf(session);
+                    if ((routes != nullptr && routes->Sharded(*table)) == txn.range.has_value())
+                        (void)LeaseTxnEntry(txn, TxnTable(txn, *table));
                 }
             }
             return std::move(*payload_rejection);
         }
+        // Before a snapshot, because the range of the statement decides what is in it.
+        if (session.transaction != nullptr) RouteStatement(session, parsed);
         if (auto* txn = session.transaction.get(); txn != nullptr && !txn->captured &&
             !SessionControl(parsed.statement) && !std::holds_alternative<cql::Begin>(parsed.statement) &&
             !std::holds_alternative<cql::Commit>(parsed.statement) && !std::holds_alternative<cql::Rollback>(parsed.statement)) {
@@ -2967,6 +3165,8 @@ std::string CommandEngine::ExecuteStatement(
                 return reply;
             }
         }
+        // After the result of a repeated write, which its first group still has.
+        if (session.transaction == nullptr) RouteStatement(session, parsed);
         // EXPLAIN reads no chunk, so it does not count with the reads.
         const auto read_class = [&parsed](MetricsRegistry::CommandClass read) {
             return parsed.explain ? MetricsRegistry::CommandClass::kAdmin : read;
@@ -3275,6 +3475,7 @@ std::string CommandEngine::ExecuteStatement(
                     // WATCH REPLICATION needs no right on the table itself.
                     auto table = watch.replication ? catalog_->Require(watch.table)
                                                    : RequireNamedTable(session, watch.table, Right::kRead);
+                    RequireRangeOf(table->part(), watch.range, watch.table);
                     const auto filters = SlotFilters(table, watch);
                     if (session.reserve_watch && !session.reserve_watch())
                         return Protocol::Error("BUSY", "maximum watches reached");
@@ -3380,7 +3581,12 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::ShowSlots& show) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    std::vector<std::pair<std::string, FeedSlot>> slots;
+                    struct TableSlot {
+                        std::string table{};
+                        std::optional<RangeId> range{};
+                        FeedSlot slot{};
+                    };
+                    std::vector<TableSlot> slots;
                     std::size_t admitted = 64U; // RESP array header.
                     const std::function<void(std::size_t)> reserve_slots = reserve_reply ?
                         std::function<void(std::size_t)>{[&](std::size_t bytes) {
@@ -3391,15 +3597,23 @@ std::string CommandEngine::ExecuteStatement(
                         }} : std::function<void(std::size_t)>{};
                     // MONITOR lists the slots of every table; owners stay hidden.
                     const bool monitor = HasServerRight(session, ServerRight::kMonitor);
+                    // Each range of a sharded table has its own slots and positions.
                     const auto append = [&](const std::string& name) {
-                        const auto table = monitor ? catalog_->Require(name) : RequireNamedTable(session, name, Right::kRead);
+                        const auto part = ParsePartName(name);
+                        const auto& shown = part ? part->first : name;
+                        const auto* const routes = part ? RoutesOf(session) : nullptr;
+                        if (part && (routes == nullptr || !routes->Reads(part->second, catalog_->replication_group()->membership.group)))
+                            return;
+                        if (!monitor) AfterTableRightCheck(name);
+                        const auto table = catalog_->Require(name);
+                        if (!monitor) RecheckRight(session, shown, Right::kRead);
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kBeforeSlotTableList, name);
                         CheckStatementCancellation();
                         for (auto& slot : table->ListFeedSlots(true, show.prefix.value_or(""), reserve_slots))
-                            slots.emplace_back(name, std::move(slot));
+                            slots.push_back({shown, part ? std::optional(part->second) : std::nullopt, std::move(slot)});
                     };
-                    if (show.table) {
+                    if (show.table && !session.route.sharded) {
                         if (!monitor) RequireRight(session, *show.table, Right::kRead);
                         append(*show.table);
                     } else {
@@ -3407,7 +3621,9 @@ std::string CommandEngine::ExecuteStatement(
                         if (auto* hook = hook_.load(std::memory_order_acquire))
                             hook->Run(CommandEngineTestHook::Point::kAfterSlotTablesListed, {});
                         for (const auto& info : tables) {
-                            if (!monitor && !RightOnTable(session, info.name)) continue;
+                            const auto shown = info.part ? ParsePartName(info.name).value().first : info.name;
+                            if (show.table && shown != *show.table) continue;
+                            if (!monitor && !RightOnTable(session, shown)) continue;
                             try {
                                 append(info.name);
                             } catch (const TableNotFoundError&) {
@@ -3436,10 +3652,14 @@ std::string CommandEngine::ExecuteStatement(
                                 std::chrono::duration_cast<std::chrono::milliseconds>(now - *last_ack).count())));
                         } else Protocol::AppendNull(reply);
                     };
-                    for (const auto& [name, slot] : slots) {
-                        Protocol::AppendMapHeader(reply, 15);
+                    for (const auto& [name, range, slot] : slots) {
+                        Protocol::AppendMapHeader(reply, range ? 16U : 15U);
                         Protocol::AppendBulk(reply, "table");
                         Protocol::AppendBulk(reply, name);
+                        if (range) {
+                            Protocol::AppendBulk(reply, "range");
+                            Protocol::AppendInteger(reply, *range);
+                        }
                         Protocol::AppendBulk(reply, "name");
                         Protocol::AppendBulk(reply, slot.name);
                         Protocol::AppendBulk(reply, "epoch");
@@ -4287,7 +4507,7 @@ std::string CommandEngine::ExecuteStatement(
                                 (void)ClipToBox(store.geometry(), *selection.blocks, coord, entry->presence_bitmap);
                             if (filter) (void)filter->Apply(coord, entry->payload, entry->presence_bitmap, entry->vars,
                                 entry->chunk_columns.get());
-                            aggregator.Add(entry->payload, entry->presence_bitmap);
+                            aggregator.Add(entry->payload, entry->presence_bitmap, entry->vars);
                             if (!aggregate.by_chunk || aggregator.blocks() == 0U) return true;
                             Protocol::AppendArrayHeader(rows, aggregate.dims + aggregator.functions());
                             Protocol::AppendInteger(rows, coord.x);
@@ -4297,7 +4517,8 @@ std::string CommandEngine::ExecuteStatement(
                             ++row_count;
                             if (rows.size() > budget) throw too_large();
                             return true;
-                        }, filter && filter->needs_vars(), table != nullptr ? table->snapshot.get() : nullptr, read);
+                        }, aggregator.needs_vars() || (filter && filter->needs_vars()),
+                        table != nullptr ? table->snapshot.get() : nullptr, read);
                     if (page.has_more) throw std::logic_error("AGGREGATE left cells of its selector unvisited");
                     if (info != nullptr) info->chunks = chunks;
                     std::string reply;
@@ -4497,6 +4718,7 @@ std::string CommandEngine::ExecuteStatement(
                     {
                         const auto lease = AcquireNamedTable(session, stats.table, needed);
                         auto& store = lease.store();
+                        RequireRangeOf(store.part(), stats.range, stats.table);
                         table = session.table;
                         feeds = table->CountFeeds(lease);
                         dir = store.data_dir();
@@ -4504,7 +4726,12 @@ std::string CommandEngine::ExecuteStatement(
                         geometry.emplace(store.geometry());
                         const auto revision = store.CompletedRevision();
                         const auto coordinates = store.CoordinateStats();
-                        Protocol::AppendMapHeader(reply, 22U);
+                        const auto* const part = store.part();
+                        Protocol::AppendMapHeader(reply, part != nullptr ? 23U : 22U);
+                        if (part != nullptr) {
+                            Protocol::AppendBulk(reply, "range");
+                            Protocol::AppendInteger(reply, part->range);
+                        }
                         Protocol::AppendBulk(reply, "epoch");
                         Protocol::AppendBulk(reply, StoreIdHex(epoch));
                         Protocol::AppendBulk(reply, "revision");
@@ -4533,7 +4760,7 @@ std::string CommandEngine::ExecuteStatement(
                         hook->Run(CommandEngineTestHook::Point::kBeforeTableStatsListing, stats.table);
                     const auto files = ReadTableFileUsage(dir, stats.table, *geometry, epoch, /*include_totals=*/true);
                     const auto archive = catalog_->SampledWalArchiveUsage(epoch);
-                    if (catalog_->Find(stats.table) != table)
+                    if (catalog_->Find(table->name()) != table)
                         throw TableNotFoundError("table '" + stats.table + "' changed while reading its file stats");
                     Protocol::AppendBulk(reply, "files");
                     Protocol::AppendInteger(reply, files.files);
@@ -4579,6 +4806,7 @@ std::string CommandEngine::ExecuteStatement(
                     {
                         const auto lease = AcquireNamedTable(session, check.table, needed);
                         auto& store = lease.store();
+                        RequireRangeOf(store.part(), check.range, check.table);
                         if (check.area) {
                             RequireDimensions(store.geometry(), check.area->dims);
                             area.emplace(*check.area);
@@ -4635,12 +4863,16 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::ShowTables&) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
-                    // Only the tables the user has a right on, fenced ones too. The
-                    // name of a part is hidden.
+                    // Only the tables the user has a right on, fenced ones too. A
+                    // sharded table counts once, by its own name.
                     std::set<std::string> listed;
                     for (const auto& info : catalog_->List())
-                        if (!ParsePartName(info.name)) listed.insert(info.name);
-                    for (const auto& fence : catalog_->Fences()) listed.insert(fence.table);
+                        if (!info.part) listed.insert(info.name);
+                    for (const auto& fence : catalog_->Fences())
+                        if (!ParsePartName(fence.table)) listed.insert(fence.table);
+                    // The cluster has them, whether or not a range of them is here.
+                    if (const auto* const routes = RoutesOf(session))
+                        for (const auto& [name, _] : routes->records().tables) listed.insert(name);
                     std::vector<std::string> names;
                     for (const auto& name : listed) {
                         if (RightOnTable(session, name).has_value()) {
@@ -4657,21 +4889,25 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::Describe& describe) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, describe.table, Right::kRead);
+                    if (session.route.sharded && !session.route.range) return DescribeSharded(session, describe.table);
                     if (session.transaction != nullptr) {
                         const auto lease = TxnLease(session, describe.table);
                         auto& table = TxnTable(*session.transaction, describe.table);
+                        RequireRangeOf(table.table->part(), describe.range, describe.table);
                         auto reply = DescribeReply(table.table->Info(), &lease.store(), nullptr, true, table.snapshot.get());
                         session.transaction->Touch(table);
                         return reply;
                     }
+                    const auto held = session.route.range ? PartName(describe.table, *session.route.range) : describe.table;
                     const auto fenced = [&]() -> std::optional<std::string> {
-                        const auto fence = catalog_->Fence(describe.table);
+                        const auto fence = catalog_->Fence(held);
                         if (!fence || !fence->info) return std::nullopt;
                         RecheckRight(session, describe.table, Right::kRead);
                         return DescribeReply(*fence->info, nullptr, &fence->reason);
                     };
                     if (auto reply = fenced()) return std::move(*reply);
                     const auto table = RequireNamedTable(session, describe.table, Right::kRead);
+                    RequireRangeOf(table->part(), describe.range, describe.table);
                     if (const auto lease = table->Acquire())
                         return DescribeReply(table->Info(/*include_build=*/true), &lease->store(), nullptr);
                     // Fenced or dropped since the first look.
@@ -4781,9 +5017,8 @@ std::string CommandEngine::ExecuteStatement(
                             Protocol::AppendBulk(reply, "cuts");
                             Protocol::AppendArrayHeader(reply, result.tables.size());
                             for (const auto& cut : result.tables) {
-                                Protocol::AppendMapHeader(reply, 3);
-                                Protocol::AppendBulk(reply, "table");
-                                Protocol::AppendBulk(reply, cut.name);
+                                Protocol::AppendMapHeader(reply, ParsePartName(cut.name) ? 4U : 3U);
+                                AppendTableName(reply, "table", cut.name);
                                 Protocol::AppendBulk(reply, "epoch");
                                 Protocol::AppendBulk(reply, StoreIdHex(cut.epoch));
                                 Protocol::AppendBulk(reply, "revision");
@@ -4794,9 +5029,8 @@ std::string CommandEngine::ExecuteStatement(
                                 Protocol::AppendArrayHeader(reply, result.skipped.size());
                             }
                             for (const auto& chunk : result.skipped) {
-                                Protocol::AppendMapHeader(reply, 5U);
-                                Protocol::AppendBulk(reply, "table");
-                                Protocol::AppendBulk(reply, chunk.table);
+                                Protocol::AppendMapHeader(reply, ParsePartName(chunk.table) ? 6U : 5U);
+                                AppendTableName(reply, "table", chunk.table);
                                 Protocol::AppendBulk(reply, "chunk");
                                 Protocol::AppendArrayHeader(reply, chunk.dims);
                                 Protocol::AppendInteger(reply, chunk.coord.x);
@@ -4992,6 +5226,7 @@ std::string CommandEngine::ExecuteStatement(
                     const auto lease = session.transaction != nullptr ? TxnLease(session, scan.table)
                                                                       : AcquireNamedTable(session, scan.table, Right::kRead);
                     const auto& geometry = lease.store().geometry();
+                    RequireRangeOf(lease.store().part(), scan.range, scan.table);
                     if (scan.after) RequireDimensions(geometry, scan.dims);
                     if (scan.has_area) RequireDimensions(geometry, scan.area.dims);
                     const ChunkAreaSelector* area = scan.has_area ? &scan.area : nullptr;
@@ -5384,12 +5619,16 @@ std::string CommandEngine::ExecuteStatement(
                     Protocol::AppendBulk(reply, "uptime_ms"); Protocol::AppendInteger(reply, static_cast<std::uint64_t>(uptime.count()));
                     Protocol::AppendBulk(reply, "read_only"); Protocol::AppendBoolean(reply, catalog_->access_mode() == AccessMode::kReadOnly);
                     Protocol::AppendBulk(reply, "directory"); Protocol::AppendMapHeader(reply, 4U); flags(status.directory);
+                    const auto header = [&](const std::string& name, std::size_t fields) {
+                        const auto part = ParsePartName(name);
+                        Protocol::AppendMapHeader(reply, fields + (part ? 1U : 0U));
+                        AppendTableName(reply, "name", name);
+                    };
                     // Tables whose features can be read; `fenced` lists the others.
                     Protocol::AppendBulk(reply, "tables"); Protocol::AppendArrayHeader(reply, readable);
                     for (const auto& table : status.tables) {
                         if (!table.features) continue;
-                        Protocol::AppendMapHeader(reply, 9U);
-                        Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, table.name);
+                        header(table.name, 9U);
                         // A frozen table is fenced too; its slots' durable frontier stopped with it.
                         const bool frozen = table.frontier_frozen && table.fence;
                         Protocol::AppendBulk(reply, "state");
@@ -5406,8 +5645,7 @@ std::string CommandEngine::ExecuteStatement(
                     for (const auto& table : status.tables) {
                         if (table.features) continue;
                         if (!table.fence) throw std::logic_error("a table without features must be fenced");
-                        Protocol::AppendMapHeader(reply, 2U);
-                        Protocol::AppendBulk(reply, "name"); Protocol::AppendBulk(reply, table.name);
+                        header(table.name, 2U);
                         Protocol::AppendBulk(reply, "reason"); Protocol::AppendBulk(reply, *table.fence);
                     }
                     Protocol::AppendBulk(reply, "activation_pending"); Protocol::AppendBoolean(reply, status.activation_pending);
@@ -5590,11 +5828,22 @@ void CommandEngine::EndExpiredTransactions() {
     }
 }
 
-std::string CommandEngine::ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas) {
+std::string CommandEngine::ReplaceWatchAreas(SessionState& session, const std::vector<FeedArea>& areas) const {
     if (session.slot_watch)
         return Protocol::Error("INVALID_ARGUMENT", "a slot watch keeps the areas of its slot", {{"reason", "slot_filters"}});
     if (session.catalog_watch) return Protocol::Error("INVALID_ARGUMENT", "WATCH CATALOG has no areas");
     if (!session.watch) return Protocol::Error("INVALID_ARGUMENT", "no watch is open");
+    if (const auto* const part = session.table->part(); part != nullptr) {
+        // A watch gets no change of another range, so an area there would look quiet.
+        const auto* const routes = RoutesOf(session);
+        const auto& group = catalog_->replication_group()->membership.group;
+        if (routes == nullptr || !routes->Reads(part->range, group))
+            return ErrorReply(RangeRoutes::Refusal(*catalog_->Ranges(), group, part->range, /*writes=*/false));
+        for (const auto& area : areas)
+            if (!part->box.Contains(RangeBox{area.first, area.last}))
+                return ErrorReply(RangeRefusedError("cross_range", "the watch follows range " + std::to_string(part->range) +
+                    ", and an area leaves it; the areas stay as they were"));
+    }
     FeedPosition position;
     try {
         position = session.watch->SetAreas(areas);
@@ -5806,6 +6055,7 @@ std::string CommandEngine::GetBlocksByValue(SessionState& session, const cql::Ge
     auto& store = lease.store();
     const auto& geometry = store.geometry();
     const auto& layout = geometry.layout();
+    RequireRangeOf(store.part(), get.range, get.table);
     auto* table = txn != nullptr ? &TxnTable(*txn, get.table) : nullptr;
     const auto limit = get.limit.value_or(kBlockLookupRows);
     if (limit == 0U || limit > kBlockLookupRows)
@@ -6195,7 +6445,7 @@ struct SnapshotBudgetFull final : std::invalid_argument {
 
 }  // namespace
 
-void CommandEngine::CaptureTxnTables(SessionState& session, SessionTransaction& txn) {
+void CommandEngine::CaptureTxnTables(SessionState& session, SessionTransaction& txn, std::optional<std::uint64_t> range) {
     const User* user = CurrentUser(session);
     struct Reservation {
         TxnBudget& budget;
@@ -6216,7 +6466,7 @@ void CommandEngine::CaptureTxnTables(SessionState& session, SessionTransaction& 
             return true;
         };
         SessionTransaction::Tables tables;
-        for (auto& captured : catalog_->CaptureTxnSnapshots(TxnRemaining(txn), StatementStopToken(), reserve_entry)) {
+        for (auto& captured : catalog_->CaptureTxnSnapshots(TxnRemaining(txn), StatementStopToken(), reserve_entry, range)) {
             auto& entry = tables[std::move(captured.name)];
             entry.table = std::move(captured.table);
             entry.snapshot = std::move(captured.snapshot);
@@ -7368,6 +7618,12 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
         once.emplace(AdmitCommit(session, *txn));
         if (once->retained()) return TxnGroupReply(*once->retained());
     }
+    if (txn->range && txn->writer != nullptr) {
+        const auto* const routes = RoutesOf(session);
+        if (routes == nullptr || !routes->Reads(*txn->range, catalog_->replication_group()->membership.group))
+            throw TransactionConflictError(TxnConflictReason::kRangeMoved,
+                "range " + std::to_string(*txn->range) + " of the transaction went to another group; nothing was written");
+    }
     std::vector<CatalogTxnParticipant> participants;
     for (const auto& [_, table] : txn->tables)
         if (table.touched) participants.push_back({table.table, table.snapshot.get()});
@@ -7376,7 +7632,7 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
     const auto leases = catalog_->AcquireTxnTables(participants, remaining, StatementStopToken());
     if (txn->writer == nullptr) {
         for (const auto& held : leases)
-            (void)held.lease.store().CommitTransaction(*TxnTable(*txn, held.table->name()).snapshot, {}, {});
+            (void)held.lease.store().CommitTransaction(*TxnTable(*txn, held.table->table_name()).snapshot, {}, {});
         return NullReply();
     }
     std::optional<ScopedWriteMetadata> write_metadata;
@@ -7389,14 +7645,15 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
         std::vector<TxnGroupTable> tables;
         tables.reserve(leases.size());
         for (const auto& held : leases) {
-            auto& table = TxnTable(*txn, held.table->name());
+            const auto& name = held.table->table_name();
+            auto& table = TxnTable(*txn, name);
             const bool writing = TxnWrittenChunkCount(table) != 0U;
             if (writing) {
-                RequireRight(session, held.table->name(), Right::kWrite);
+                RequireRight(session, name, Right::kWrite);
                 catalog_->RequireDiskRoom(held.table.get());
             }
             auto& participant = tables.emplace_back(TxnGroupTable{
-                .store = &held.lease.store(), .snapshot = table.snapshot.get(), .name = held.table->name(),
+                .store = &held.lease.store(), .snapshot = table.snapshot.get(), .name = name,
                 .reads = {table.read_set.begin(), table.read_set.end()},
                 .deltas = table.blocks ? &table.blocks->deltas : nullptr,
                 .memory = table.blocks ? &table.blocks->memory : nullptr,
@@ -7407,7 +7664,16 @@ std::string CommandEngine::TxnCommit(SessionState& session) {
         }
         const auto* request = once ? &once->request() : nullptr;
         if (replicated == nullptr) return catalog_->CommitTxnGroup(std::move(tables), TxnRemaining(*txn), request);
-        const auto decision = CommitReplicated(session, *replicated, std::move(tables), TxnRemaining(*txn), request);
+        const auto decision = [&] {
+            try {
+                return CommitReplicated(session, *replicated, std::move(tables), TxnRemaining(*txn), request);
+            } catch (const RangeRefusedError& error) {
+                // A frozen range can still take the same transaction. One that went
+                // away never does, and its new owner has other snapshots.
+                if (error.busy()) throw;
+                throw TransactionConflictError(TxnConflictReason::kRangeMoved, error.what());
+            }
+        }();
         if (!decision) return NullReply();
         if (txn->multiple_writers || request) return TxnGroupReply(*decision);
         std::string reply;

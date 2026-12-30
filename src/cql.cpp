@@ -952,10 +952,17 @@ class Parser {
         return std::make_shared<const expr::Expression>(expr::ParseConditionAt(line_, &at_, &parameters_));
     }
 
+    // After the name of a table: RANGE n, or nothing.
+    [[nodiscard]] std::optional<std::uint64_t> RangeClause() {
+        if (!Accept("range")) return std::nullopt;
+        return Unsigned("a range ID", std::numeric_limits<std::uint64_t>::max());
+    }
+
     // After GET BLOCKS FROM.
     [[nodiscard]] GetBlockValues BlockValuesRead() {
         GetBlockValues get;
         get.table = Name("a table name");
+        get.range = RangeClause();
         while (true) {
             const auto column = Peek().column;
             if (IsKeyword(Peek(), "columns")) {
@@ -1147,12 +1154,8 @@ class Parser {
             else if (Accept("avg")) function.kind = Kind::kAvg;
             else Fail(column, "expected COUNT, SUM, MIN, MAX or AVG, got " + Quote(Peek()));
             ExpectToken(TokenKind::kOpen, "(");
-            if (function.kind == Kind::kCount) {
-                if (Peek().kind != TokenKind::kStar) Fail(Peek().column, "COUNT takes *, got " + Quote(Peek()));
-                Take();
-            } else {
-                function.column = Name("a column name");
-            }
+            if (function.kind != Kind::kCount || !AcceptToken(TokenKind::kStar))
+                function.column = Name(function.kind == Kind::kCount ? "* or a column name" : "a column name");
             ExpectToken(TokenKind::kClose, ")");
             if (std::find(aggregate.functions.begin(), aggregate.functions.end(), function) != aggregate.functions.end())
                 Fail(column, AggregateFunctionName(function) + " is given twice");
@@ -1951,7 +1954,9 @@ class Parser {
             if (Accept("connections")) return ShowConnections{};
             if (Accept("table")) {
                 Expect("stats");
-                return ShowTableStats{.table = Name("a table name")};
+                ShowTableStats stats{.table = Name("a table name")};
+                stats.range = RangeClause();
+                return stats;
             }
             if (Accept("status")) return ShowStatus{};
             if (Accept("replication")) {
@@ -1996,7 +2001,9 @@ class Parser {
             return KillConnection{Unsigned("a connection id", std::numeric_limits<std::uint64_t>::max())};
         }
         if (Accept("describe")) {
-            return Describe{.table = Name("a table name")};
+            Describe describe{.table = Name("a table name")};
+            describe.range = RangeClause();
+            return describe;
         }
         if (Accept("recover")) {
             Expect("table");
@@ -2005,6 +2012,7 @@ class Parser {
         if (Accept("check")) {
             Expect("table");
             CheckTable check{.table = Name("a table name"), .area = {}};
+            check.range = RangeClause();
             check.area = OptionalChunkSelector();
             return check;
         }
@@ -2111,6 +2119,7 @@ class Parser {
                 return watch;
             }
             watch.table = Name("a table name");
+            watch.range = RangeClause();
             while (true) {
                 const auto column = Peek().column;
                 if (Accept("slot")) {
@@ -2163,6 +2172,7 @@ class Parser {
             Expect("from");
             ScanChunks scan;
             scan.table = Name("a table name");
+            scan.range = RangeClause();
             if (Accept("area")) {
                 scan.has_area = true;
                 auto& area = scan.area;
@@ -2289,7 +2299,7 @@ std::string AggregateFunctionName(const AggregateFunction& function) {
     using Kind = AggregateFunction::Kind;
     const char* name = function.kind == Kind::kCount ? "count" : function.kind == Kind::kSum ? "sum"
         : function.kind == Kind::kMin ? "min" : function.kind == Kind::kMax ? "max" : "avg";
-    return std::string(name) + "(" + (function.kind == Kind::kCount ? std::string("*") : function.column) + ")";
+    return std::string(name) + "(" + (function.column.empty() ? std::string("*") : function.column) + ")";
 }
 
 HelloRequest ParseHello(std::string_view line, std::string* parsed_user) {

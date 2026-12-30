@@ -12,10 +12,10 @@ SET selection IN table column = expression [, ...] [WHERE condition] [RETURNING 
 DELETE selection FROM table [WHERE condition] [RETURNING [OLD] (* | column, ...)] [TAG $n]
 GET selection FROM table [COLUMNS column, ...] [WITH SCHEMA] [LIMIT n] [AFTER cx cy [cz]]
     [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition] [ALLOW SCAN]
-SCAN CHUNKS FROM table [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
+SCAN CHUNKS FROM table [RANGE n] [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
     [COLUMNS column, ...]
 COMPACT TOMBSTONES table BEFORE revision
-SHOW TABLE STATS table
+SHOW TABLE STATS table [RANGE n]
 
 selection:
     AREA cx0 cy0 [cz0] TO cx1 cy1 [cz1]

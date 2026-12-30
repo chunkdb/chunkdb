@@ -58,6 +58,7 @@ class UserRegistry;
 class DecidedUsersChange;
 struct Users;
 struct RangeRecords;
+class RangeRoutes;
 struct TablePart;
 class RangeStore;
 struct HeldTables;
@@ -262,6 +263,8 @@ struct TableInfo {
     std::optional<TableIndexDefinition> building_index{};
     std::uint64_t index_chunks_done = 0U;
     std::uint64_t index_chunks_total = 0U;
+    // Of a part of a sharded table.
+    std::shared_ptr<const TablePart> part{};
 };
 
 struct CatalogTableStatus {
@@ -383,6 +386,9 @@ class Table : public std::enable_shared_from_this<Table> {
     Table& operator=(const Table&) = delete;
 
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
+    // The name in statements and replies. Every part of a sharded table has the
+    // name of its table.
+    [[nodiscard]] const std::string& table_name() const noexcept { return table_name_; }
     [[nodiscard]] const StoreId& store_id() const noexcept { return store_id_; }
     // A follower table (docs/design/REPLICATION_APPLY.md), fixed when the
     // table opens: APPLY alone changes its data, schema, tombstones and slots.
@@ -396,6 +402,9 @@ class Table : public std::enable_shared_from_this<Table> {
     [[nodiscard]] const TablePart* part() const noexcept { return part_.get(); }
     // Changes when the table's columns change.
     [[nodiscard]] Geometry geometry() const;
+    // Its axes and the size of its chunks, which never change. The bits of a block
+    // do.
+    [[nodiscard]] const GeometryConfig& shape() const noexcept { return shape_; }
     [[nodiscard]] TableInfo Info(bool include_build = false) const;
     // Waits while the table is being reopened. std::nullopt once it was
     // dropped: a table of the same name created later is another table.
@@ -633,6 +642,8 @@ class Table : public std::enable_shared_from_this<Table> {
     FileStats file_stats_{};
     const std::optional<TableLineage> lineage_;
     const std::shared_ptr<const TablePart> part_;
+    const std::string table_name_;
+    const GeometryConfig shape_;
     const bool follower_;
     const std::size_t feed_buffer_bytes_;
     std::atomic<std::size_t> effective_feed_buffer_bytes_;
@@ -827,7 +838,8 @@ class TableCatalog {
     // The parts of an entry that come and go, with the records of their ranges
     // and the rights on a table that goes (table_catalog_ranges.cpp). On the
     // leader the entry is a plan. Then the version floor and the users join it.
-    void MakePartsChange(ChangeEntry entry);
+    void MakePartsChange(ChangeEntry entry, std::shared_ptr<const RangeRecords> made = {});
+    [[nodiscard]] std::uint64_t PublishedRoutes() const noexcept;
     // Throws FeatureAdmissionError unless the directory has range_parts.
     void RequireRangeParts() const;
     // The tables that this member serves, parts and others.
@@ -892,14 +904,20 @@ class TableCatalog {
     [[nodiscard]] std::shared_ptr<Table> Find(std::string_view name) const;
     // The serving table whose epoch (store id) is `epoch`, or null.
     [[nodiscard]] std::shared_ptr<Table> FindByEpoch(const StoreId& epoch) const;
+    // Any part of a sharded table that this member has, or null. Each of them has
+    // the same columns and the same options.
+    [[nodiscard]] std::shared_ptr<Table> FindPart(const std::string& table) const;
+    // The part of a range, or null.
+    [[nodiscard]] std::shared_ptr<Table> FindPart(const std::string& table, std::uint64_t range) const;
     // Captures one common directory boundary before the first transaction
-    // statement. Callers hold no table lease. A table without a certified
+    // statement. That is every table that is not sharded, or with `range` the
+    // parts of this range alone, by the names of their tables. Callers hold no table lease. A table without a certified
     // snapshot contributes its captured error for later authorized use.
     // An optional callback filters names and reserves their credit before
     // any snapshot is registered. It runs under the shared directory mutex.
     [[nodiscard]] std::vector<CatalogTxnSnapshot> CaptureTxnSnapshots(
         std::chrono::milliseconds max_duration, std::stop_token cancelled = {},
-        const std::function<bool(const std::string&)>& reserve_entry = {});
+        const std::function<bool(const std::string&)>& reserve_entry = {}, std::optional<std::uint64_t> range = std::nullopt);
     // Admits a statement on its original table. The participant owns the
     // table for the lifetime of the returned lease.
     [[nodiscard]] Table::Lease AcquireTxnTable(const CatalogTxnParticipant& participant,
@@ -912,7 +930,8 @@ class TableCatalog {
         std::chrono::milliseconds max_duration, std::stop_token cancelled = {});
     // Sorted by name.
     [[nodiscard]] std::vector<TableInfo> List() const;
-    // Capture the requested name-to-table mapping and fences under one lock.
+    // Capture the requested name-to-table mapping and fences under one lock. Parts
+    // of sharded tables are not among them.
     [[nodiscard]] std::vector<CatalogTableView> CatalogTables(std::span<const std::string> names, bool all) const;
     [[nodiscard]] std::size_t TableCount() const;
     // Local role summary for HELLO, without inspecting individual stores.
@@ -938,6 +957,10 @@ class TableCatalog {
     // The records name a new part only once Find returns it, and a part that goes
     // stays there until they no longer do.
     [[nodiscard]] std::shared_ptr<const RangeRecords> Ranges() const;
+    // The same as statements use it, and a number that changes with it. The number
+    // is 0 without a sharded table, and then there are no routes.
+    [[nodiscard]] std::uint64_t RoutesVersion() const noexcept { return ranges_ ? PublishedRoutes() : 0U; }
+    [[nodiscard]] std::shared_ptr<const RangeRoutes> Routes() const;
     // Changes the records together with the parts that come and go with them, as
     // one entry of the log. Runs inside ChangeDirectory on the leader. `step`
     // returns the next records, or nothing if there is nothing to do, and must

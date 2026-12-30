@@ -277,11 +277,12 @@ void CheckCover(const RangeMap& map, const ChunkAreaSelector& area, const std::v
         }
         assert(clips <= 1U && (!inside || clips == 1U));
     }
-    for (const auto& part : cover) assert(bounds.Contains(part.box) && map.Find(part.range)->box.Contains(part.box));
+    for (const auto& part : cover) assert(bounds->Contains(part.box) && map.Find(part.range)->box.Contains(part.box));
     // Every range in the answer has a chunk of the area, as long as the area
     // lies in the space that was looked at.
+    if (!bounds) assert(cover.empty() && !cursor.First());
     const RangeBox seen{{kFirst, kFirst, area.dims == 2U ? 0 : kFirst}, {kLast, kLast, area.dims == 2U ? 0 : kLast}};
-    if (seen.Contains(bounds)) assert(std::ranges::all_of(met, [](bool value) { return value; }));
+    if (bounds && seen.Contains(*bounds)) assert(std::ranges::all_of(met, [](bool value) { return value; }));
 }
 
 void RandomAreas() {
@@ -316,6 +317,9 @@ void RandomAreas() {
             if (first.z > last.z) std::swap(first.z, last.z);
             CheckCover(map, Area(area_dims, first, last), space);
             CheckCover(map, Ball(area_dims, coordinate(), random.Between(0, 6)), space);
+            auto clipped = Ball(area_dims, coordinate(), random.Between(0, 6));
+            clipped.within = {true, first, last};
+            CheckCover(map, clipped, space);
         }
 
         auto parts = map.Parts();
@@ -348,6 +352,18 @@ void AreaEdges() {
     expect(Ball(2U, {kLowest, kHighest, 0}, 1), {1U, 3U});
     expect(Ball(2U, {kLowest, kHighest - 1, 0}, 1), {1U, 2U});
     expect(Ball(2U, {kLowest, kHighest - 1, 0}, 2), every);
+
+    // WITHIN can leave a ball on one side of a border that the whole one crosses.
+    const RangeMap halves(2U, std::vector<RangeMapNode>{Split(0U, 0), Leaf(1U), Leaf(2U)});
+    auto ball = Ball(2U, {0, 0, 0}, 10);
+    assert(halves.Cover(ball).size() == 2U);
+    ball.within = {true, {5, 0, 0}, {9, 9, 0}};
+    const auto one = halves.Cover(ball);
+    const RangeBox kept{{5, 0, 0}, {9, 8, 0}};
+    assert(one.size() == 1U && one[0].range == 2U && one[0].box == kept && AreaBounds(ball) == kept);
+    // Or without a chunk.
+    ball.within = {true, {9, 9, 0}, {20, 20, 0}};
+    assert(halves.Cover(ball).empty() && !AreaBounds(ball));
 
     const auto bounds = AreaBounds(Ball(3U, {kHighest - 1, kLowest, 5}, 3));
     const RangeBox clipped{{kHighest - 4, kLowest, 2}, {kHighest, kLowest + 3, 8}};

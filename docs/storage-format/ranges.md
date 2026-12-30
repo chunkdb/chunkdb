@@ -1,6 +1,6 @@
 # Ranges of a cluster
 
-A cluster divides chunk space into ranges and gives each range to one [replication group](replication-membership.md). This page describes the records of the ranges, the file and the log entries that hold them, and the steps of a split or a move. The incompatible [feature bit](feature-flags.md) `range_parts` (`0x20000`) admits the file, the entry `CKMR` and the parts. Only a replication group can enable it. No statement changes ranges yet, and no server version writes or applies the entry `CKMI`.
+A cluster divides chunk space into ranges and gives each range to one [replication group](replication-membership.md). This page describes the records of the ranges, the file and the log entries that hold them, and the steps of a split or a move. The incompatible [feature bit](feature-flags.md) `range_parts` (`0x20000`) admits the file, the entry `CKMR` and the parts. Only a replication group can enable it. [Statements](../reference/tables/range-statements.md) use ranges, but none changes them yet, and no server version writes or applies the entry `CKMI`.
 
 Integers are little-endian, and signed ones are two's complement. A text is a length (`u8`) and that many bytes. A range ID and a change ID are `u64` and never 0. A cluster, a group and a table epoch have 16 bytes, not all zero.
 
@@ -69,7 +69,7 @@ A body ends with optional extensions in ascending type order: type (`u16`), flag
 | 4 | Last change that the range took part in (`u64`), or 0 |
 | 5 | Number of the last freeze (`u64`), or 0 |
 | 6 | Range and group that it came from (`u64`, 16 bytes), or zeros |
-| 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order, at most 64 |
+| 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order, at most 64. None once the data is gone |
 | 8 | Where this range ends, in the same form. Only while it is frozen or retired |
 | 9 | Successors: count (`u8`, 0 to 2) and parts |
 

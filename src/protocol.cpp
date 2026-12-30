@@ -48,6 +48,11 @@ std::string Protocol::Error(std::string_view code, std::string_view message) {
 std::string Protocol::Error(
     std::string_view code, std::string_view message,
     std::initializer_list<std::pair<std::string_view, std::string_view>> fields) {
+    return ErrorWithFields(code, message, {fields.begin(), fields.size()});
+}
+
+std::string Protocol::ErrorWithFields(std::string_view code, std::string_view message,
+    std::span<const std::pair<std::string_view, std::string_view>> fields) {
     std::string result = "-ERR " + std::string(code);
     constexpr char hex[] = "0123456789ABCDEF";
     for (const auto& [key, value] : fields) {

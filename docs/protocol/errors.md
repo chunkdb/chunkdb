@@ -14,11 +14,11 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | --- | --- | --- |
 | AUTH_FAILED | A login or peer admission failed. | `channel_binding`, `stale_login`, `auth_failure_limit`, `peer_mismatch`, `peer_required`, `member_removed` |
 | AUTH_REQUIRED | The connection has no valid login. | `channel_binding`, `user_dropped`, `auth_failure_limit` |
-| BUSY | A shared resource is full or in use. | `reply_budget`, `closing_reply_budget`, `input_budget`, `request_line_budget`, `handshake_limit`, `index_build_capacity`, `index_changed`, `index_resource`, `large_chunk_cache_full`, `peer_introductions`, `read_wait_budget`, `replication_install`, `slot_worker_limit` with `table`, `user_admission_memory` |
+| BUSY | A shared resource is full or in use. | `reply_budget`, `closing_reply_budget`, `input_budget`, `request_line_budget`, `handshake_limit`, `index_build_capacity`, `index_changed`, `index_resource`, `large_chunk_cache_full`, `peer_introductions`, `range_frozen` with `range`, `read_wait_budget`, `replication_install`, `slot_worker_limit` with `table`, `user_admission_memory` |
 | CANCELLED | The statement was stopped before it applied. | `connection_killed`; always `applied=false` |
 | CHECK_FAILED | A CHECK constraint is false. Nothing changed. | `check` names the constraint. |
 | CONDITION_FAILED | The IF condition refused a block write. | `current` is the chunk version. |
-| CONFLICT | The transaction ended without writing. | `chunk_changed`, `duration`, `history_limit`, `snapshot_busy`, `table_changed` |
+| CONFLICT | The transaction ended without writing. | `chunk_changed`, `duration`, `history_limit`, `range_moved`, `snapshot_busy`, `table_changed` |
 | DISK_FULL | There is no room for the write. | `min_free_disk`, `max_disk_bytes`, `disk_full`; see [Disk-full replies](disk-full.md) |
 | INTERNAL | The server could not run the statement. The server log has the cause. | `index_ddl_committed`, `index_recovery_required`, `peer_secret`, `slot_watch_failed`, `transaction_recovery`, `watch_feed_failed` |
 | INVALID_ARGUMENT | The statement cannot run as sent, or the server's configuration rules it out. | See [INVALID_ARGUMENT reasons](#invalid_argument-reasons). |
@@ -49,6 +49,8 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | CONFLICT | Run the whole transaction again. |
 | OUTCOME_UNKNOWN | Inspect the state after recovery; never retry automatically. A request with an [ID](request-ids.md) can be repeated once the writer has recovered, or at once on the leader of a [replication group](replication-group.md#synchronous-writes). |
 | INVALID_ARGUMENT with `not_leader`, `stale_term` or `no_quorum` | The write was not applied. [Find the leader or wait](replication-group.md#synchronous-writes), then send it again. |
+| INVALID_ARGUMENT with `range_moved` | Send the statement to [the ranges in `next`](../reference/tables/range-statements.md#refusals). |
+| INVALID_ARGUMENT with `range_not_here` | Read the map of the ranges again, wait a little and send the statement again. |
 | TIMEOUT with `position_timeout` | [Ask another member](read-positions.md#require-a-position), or wait longer. |
 | All other and unknown codes | Correct the request or resolve the reported condition. |
 
@@ -64,6 +66,7 @@ Values percent-encode bytes 0x00–0x20, 0x7f–0xff, `%` and `=`. Every error i
 | [Followers and APPLY](../reference/feed/apply.md) | `follower`, `not_follower`, `epoch_in_use`, `apply`, `group_required`, `group_incomplete`, `group_position`, `catalog_conflict`, `catalog_seed_required`, `catalog_snapshot_required` |
 | [Restore](../reference/server/backup-and-restore.md) and [backup stream](backup-stream.md) | `backup_invalid`, `split_transactions`, `backup_stream_pipeline` |
 | [Replication group](replication-group.md) | `replication_fenced`, `replication_offset`, `peer_connection`, `duplicate_peer`, `peer_introductions`, `not_leader`, `stale_term`, `no_quorum`, `membership_pending`, `configuration_changed`, `unknown_member`, `invalid_membership`, `would_lose_quorum`, `leader_removal`, `transfer_failed`, `member_alive`, `no_replacement`, `ambiguous_replacement`, `learner_behind`, `member_feature`, `log_exhausted`, `entry_too_large`, `index_build_in_progress`, and `index_build_failed` with `member` |
+| [Sharded tables](../reference/tables/range-statements.md#refusals) | `cross_range`, `range_not_here`, `range_required`, `sharded_table`, `not_sharded`, and `range_moved` with `range`, `next` and, after a split, `axis` and `at` |
 | [Read positions](read-positions.md) | `position_group`, `position_version`, `position_unknown`, `position_invalid`, `position_in_transaction` |
 | [Parameters](parameters.md) | `statement_parameter_limit` |
 

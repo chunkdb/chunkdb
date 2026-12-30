@@ -790,9 +790,9 @@ RangeFile DecodeRangeFile(std::span<const std::uint8_t> bytes) {
     });
 }
 
-RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after) {
+RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after, const crypto::Sha256Digest* known) {
     RangeEntry entry;
-    entry.before = RangeRecordsDigest(before);
+    entry.before = known != nullptr ? *known : RangeRecordsDigest(before);
     entry.after = RangeRecordsDigest(after);
     const auto old_images = Images(before);
     auto new_images = Images(after);
@@ -815,8 +815,8 @@ RangeEntry MakeRangeEntry(const RangeRecords& before, const RangeRecords& after)
     return entry;
 }
 
-RangeRecords ApplyRangeEntry(const RangeRecords& records, const RangeEntry& entry) {
-    const auto digest = RangeRecordsDigest(records);
+RangeRecords ApplyRangeEntry(const RangeRecords& records, const RangeEntry& entry, const crypto::Sha256Digest* known) {
+    const auto digest = known != nullptr ? *known : RangeRecordsDigest(records);
     if (digest == entry.after) return records;
     if (digest != entry.before) Damaged("the entry changes other records than these");
     auto result = records;

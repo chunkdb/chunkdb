@@ -273,9 +273,11 @@ struct GetBlockValues {
     std::optional<std::uint64_t> limit{};
     std::optional<std::string> after{};
     bool allow_scan = false;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 
-// One function of AGGREGATE; `column` is empty for COUNT(*).
+// One function of AGGREGATE; `column` is empty for COUNT(*) only.
 struct AggregateFunction {
     enum class Kind : std::uint8_t { kCount, kSum, kMin, kMax, kAvg };
     Kind kind = Kind::kCount;
@@ -445,6 +447,8 @@ struct ShowSlots {
 };
 struct Describe {
     std::string table;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 struct FlushWal {};
 struct Backup {
@@ -567,6 +571,8 @@ struct Watch {
     bool replication = false;
     std::vector<std::string> channels{};
     std::optional<std::string> member{};
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 struct Unwatch {};
 struct Ack {
@@ -651,6 +657,8 @@ struct ScanChunks {
     ChunkAreaSelector area{};
     // BLOCKS a TO b: clip the blocks in each intersecting chunk.
     std::optional<ScanBlockRange> blocks{};
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 
 struct PromoteTable {
@@ -667,7 +675,11 @@ struct CompactTombstones {
     std::string table;
     std::uint64_t before = 0U;
 };
-struct ShowTableStats { std::string table; };
+struct ShowTableStats {
+    std::string table;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
+};
 // APPLY $1: one WATCH t REPLICATION push (docs/design/REPLICATION_APPLY.md).
 struct Apply {
     enum class Kind { kTable, kCatalog, kGroup };
@@ -679,6 +691,8 @@ struct Apply {
 struct CheckTable {
     std::string table;
     std::optional<ChunkAreaSelector> area;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 
 using Statement = std::variant<
@@ -772,7 +786,7 @@ struct Parsed {
 [[nodiscard]] std::vector<Statement> ParseMigrationSteps(std::string_view text,
                                                          std::vector<std::string>* step_texts = nullptr);
 // How AGGREGATE names `function` in its reply and errors: `count(*)`,
-// `sum(a)`, `min(a)`, `max(a)` or `avg(a)`.
+// `count(a)`, `sum(a)`, `min(a)`, `max(a)` or `avg(a)`.
 [[nodiscard]] std::string AggregateFunctionName(const AggregateFunction& function);
 // The USER field of a member of the server's replication group. The dot keeps it
 // apart from every user, whose name is one word.

@@ -6,7 +6,7 @@
 CREATE SLOT [IF NOT EXISTS] 'name' ON table [IF EPOCH 'epoch'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [OWNER user] [PARTITIONS n] [CHANNEL 'name' [, 'name' ...]]
 DROP SLOT [IF EXISTS] 'name' ON table [IF EPOCH 'epoch']
 SHOW SLOTS [ON table] [PREFIX 'name']
-WATCH table [SLOT 'name'] [PARTITION p [, p ...] | MEMBER 'worker'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER] [CHANNEL 'name' [, 'name' ...]]
+WATCH table [RANGE n] [SLOT 'name'] [PARTITION p [, p ...] | MEMBER 'worker'] [AREA bounds [, AREA bounds ...]] [COLUMNS a,b] [NO BEFORE] [CHUNKS] [AFTER epoch revision] [ACK TIMEOUT ms] [TAKEOVER] [CHANNEL 'name' [, 'name' ...]]
 WATCH CATALOG [AFTER epoch revision]
 WATCH AREA bounds [, AREA bounds ...]
 ACK revision [GENERATION 'token']

@@ -26,6 +26,7 @@
 
 #include "commit_group_format.hpp"
 #include "crypto.hpp"
+#include "range_store.hpp"
 #include "replication_election.hpp"
 #include "replication_log_entry.hpp"
 #include "replication_reads.hpp"
@@ -342,9 +343,11 @@ class ReplicationWrites {
     // everything before it. On an applying thread the entry is decided already.
     // Then the directory durably names the entry, so that a restart finishes
     // exactly this change. The decided entry, in which every altered table and
-    // every new slot has the next revisions of its store in `stores`. After an
+    // every new slot has the next revisions of its store in `stores`. An entry
+    // that changes ranges comes with the records that it was made from. After an
     // exception nothing may change here.
-    [[nodiscard]] static ChangeEntry DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry);
+    [[nodiscard]] static ChangeEntry DecideDefinition(std::span<const ChunkStore* const> stores, ChangeEntry entry,
+        std::shared_ptr<const RangeRecords> ranges = {});
     // The position of the definition that this thread makes, once it is decided.
     // On an applying thread also before that.
     [[nodiscard]] static DirectoryLogPosition DecidedPosition();
@@ -359,7 +362,7 @@ class ReplicationWrites {
     using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
     [[nodiscard]] bool ChangeRanges(std::uint64_t session_term, const RangeStep& step);
     // On the leader: the records after the last entry of its log.
-    [[nodiscard]] std::shared_ptr<const RangeRecords> StagedRanges();
+    [[nodiscard]] FollowedRanges StagedRanges();
     // Whether this member leads and gives the table new revisions. A part gets
     // them only while this group serves its range.
     [[nodiscard]] bool GivesRevisions(const ChunkStore& store) const;
@@ -540,13 +543,14 @@ class ReplicationWrites {
     // that ends has its last one in the log.
     [[nodiscard]] std::uint64_t NextRevision(const ChunkStore& store, std::uint64_t count = 1U);
     void Stage(ManagedCommit& commit, const WriteEntry& entry);
-    [[noreturn]] static void RefuseRange(const TablePart& part);
+    [[noreturn]] void RefuseRange(const RangeRecords& records, const TablePart& part) const;
     // Whether the group of these records takes writes in the range.
     [[nodiscard]] bool TakesWrites(const RangeRecords& records, const TablePart& part) const;
     // Puts a payload into the log, under the order mutex.
     [[nodiscard]] std::shared_ptr<PendingWrite> StagePayload(std::vector<std::uint8_t> payload,
         std::shared_ptr<WriteClaims::Request> claims, const std::optional<CommitRequestBinding>& request,
-        std::uint64_t session_term, bool exclusive = false, std::set<StoreId> tables = {});
+        std::uint64_t session_term, bool exclusive = false, std::set<StoreId> tables = {},
+        std::shared_ptr<const RangeRecords> ranges = {});
     // Returns once this member applied the entry. Throws the unknown outcome.
     void Await(PendingWrite& pending);
     [[noreturn]] static void ThrowUnknown(bool waiting, std::string_view reason);
@@ -564,10 +568,10 @@ class ReplicationWrites {
         // Stages the entry that `encode` makes under the order mutex, waits
         // for its turn and marks it as begun. `scope` has the tables that the
         // statement holds closed. After an exception nothing may change here. If
-        // the entry is committed by then, this member has failed already. `staged`
-        // runs once the entry has its place, still under the order mutex.
+        // the entry is committed by then, this member has failed already.
+        // `ranges` are the range records after an entry that changes them.
         void Take(const ChangeScope& scope, const std::function<std::vector<std::uint8_t>()>& encode,
-            const std::function<void()>& staged = {});
+            FollowedRanges ranges = {});
         // Of its entry, once it was taken.
         [[nodiscard]] DirectoryLogPosition position() const noexcept { return pending_->position; }
         [[nodiscard]] ReplicationWrites& owner() const noexcept { return owner_; }
@@ -723,8 +727,8 @@ class ReplicationWrites {
     std::mutex order_mutex_;
     std::uint64_t next_txn_ = 1U;
     std::map<StoreId, std::uint64_t> next_revision_{};
-    // The range records after the last entry of this leader's log. Never null.
-    std::shared_ptr<const RangeRecords> ranges_ = std::make_shared<const RangeRecords>();
+    // The range records after the last entry of this leader's log.
+    FollowedRanges ranges_ = WithDigest({});
 
     mutable std::mutex mutex_;
     WriteClaims claims_{};

@@ -26,6 +26,7 @@
 #include "chunkdb/server_defaults.hpp"
 #include "cql.hpp"
 #include "cql_lexer.hpp"
+#include "range_route.hpp"
 #include "feature_flags.hpp"
 #include "store_manifest.hpp"
 #include "scram.hpp"
@@ -1380,6 +1381,11 @@ std::string CommandEngine::ErrorReply(const std::exception& error) {
     if (const auto* failed = dynamic_cast<const CheckFailedError*>(&error); failed != nullptr) {
         return Protocol::Error("CHECK_FAILED", error.what(), {{"check", failed->check()}});
     }
+    if (const auto* range = dynamic_cast<const RangeRefusedError*>(&error); range != nullptr) {
+        std::vector<std::pair<std::string_view, std::string_view>> fields{{"reason", range->reason()}};
+        for (const auto& [key, value] : range->fields()) fields.emplace_back(key, value);
+        return Protocol::ErrorWithFields(range->busy() ? "BUSY" : "INVALID_ARGUMENT", error.what(), fields);
+    }
     if (const auto* table = dynamic_cast<const TableArgumentError*>(&error); table != nullptr)
         return Protocol::Error("INVALID_ARGUMENT", error.what(), {{"reason", table->reason()}});
     if (dynamic_cast<const std::invalid_argument*>(&error) != nullptr) {
@@ -1825,30 +1831,60 @@ std::string CommandEngine::RenderMetrics() const {
     };
     // The state gauges list every table by name, fenced ones out of service too.
     std::vector<MetricsRegistry::TableState> states;
+    // The parts of a sharded table follow each other, and their table has one
+    // sample. The order stays that of the names, because a dot comes before every
+    // character that a name can go on with.
+    const auto of_table = [](const auto& samples, const std::string& name) { return !samples.empty() && samples.back().table == name; };
+    const auto* const member = catalog_->replication_group();
+    const auto routes = catalog_->RoutesVersion() == 0U ? nullptr : catalog_->Routes();
+    // The last sharded table with a part that is left out.
+    std::string partial;
     for (const auto& info : catalog_->List()) {
         const auto table = catalog_->Find(info.name);
         if (table == nullptr) {
             continue;
         }
         // A read-only server runs no expiry.
+        const auto& name = table->table_name();
         if (const auto status = expiry_now ? table->Expiry(*expiry_now) : std::nullopt) {
-            expiry.push_back(expiry_sample(info.name, *status));
+            auto sample = expiry_sample(name, *status);
+            if (of_table(expiry, name)) {
+                auto& sum = expiry.back();
+                sum.lag_ms = std::max(sum.lag_ms, sample.lag_ms);
+                sum.expired_blocks += sample.expired_blocks;
+                sum.failed_passes += sample.failed_passes;
+            } else {
+                expiry.push_back(std::move(sample));
+            }
         }
-        auto& state = states.emplace_back(MetricsRegistry::TableState{.table = info.name, .fenced = false, .slot_frontier_frozen = std::nullopt});
+        if (!of_table(states, name))
+            states.push_back({.table = name, .fenced = false, .slot_frontier_frozen = std::nullopt});
+        auto& state = states.back();
         const auto lease = table->TryAcquire();
-        if (!lease) continue;
+        if (!lease && table->part() != nullptr) {
+            // Its other parts alone would look like the whole table.
+            partial = name;
+            if (of_table(tables, name)) tables.pop_back();
+        }
+        if (!lease || name == partial) continue;
         auto& store = lease->store();
         const auto files = table->SampledFileStats();
-        TableRuntimeStats sample{.table = info.name, .stats = store.RuntimeStats(),
+        TableRuntimeStats sample{.table = name, .stats = store.RuntimeStats(),
             .present_blocks = store.SampledPresentBlocks(), .image_bytes = files.image_bytes,
             .wal_bytes = files.wal_bytes, .archive_bytes = files.archive_bytes, .index_bytes = files.index_bytes,
             .wal_archive_bytes = catalog_->SampledWalArchiveUsage(store.store_id()).bytes, .cache_bytes = store.LoadedChunkBytes(),
             .feed_bytes = table->FeedBytes(*lease), .open_transactions = store.OpenTransactionCount()};
-        state.slot_frontier_frozen = table->SlotFrontierFrozen(*lease);
-        tables.push_back(std::move(sample));
+        // The same blocks are still, or already, in another range.
+        if (const auto* const part = table->part(); part != nullptr && routes && !routes->Reads(part->range, member->membership.group))
+            sample.present_blocks = 0U;
+        state.slot_frontier_frozen = state.slot_frontier_frozen.value_or(false) || table->SlotFrontierFrozen(*lease);
+        if (of_table(tables, name)) AddPart(tables.back(), sample);
+        else tables.push_back(std::move(sample));
     }
     // Fences waits for no table.
-    for (const auto& fence : catalog_->Fences(expiry_now)) {
+    for (auto& fence : catalog_->Fences(expiry_now)) {
+        // One fenced part is enough for an alert on its table.
+        if (auto part = ParsePartName(fence.table)) fence.table = std::move(part->first);
         if (fence.expiry) {
             const auto at = std::lower_bound(expiry.begin(), expiry.end(), fence.table,
                 [](const MetricsRegistry::TableExpiryMetrics& sample, const std::string& name) { return sample.table < name; });
@@ -1861,10 +1897,9 @@ std::string CommandEngine::RenderMetrics() const {
         if (at != states.end() && at->table == fence.table) at->fenced = true;
         else states.insert(at, MetricsRegistry::TableState{.table = fence.table, .fenced = true, .slot_frontier_frozen = std::nullopt});
     }
-    const auto* const group = catalog_->replication_group();
     return metrics_->RenderPrometheus(tables, static_cast<std::size_t>(catalog_->resources()->LoadedChunkCount()),
                catalog_->resources().get(), expiry) +
-        MetricsRegistry::RenderTableStates(states) + (group ? RenderReplicationMetrics(*group) : std::string());
+        MetricsRegistry::RenderTableStates(states) + (member ? RenderReplicationMetrics(*member) : std::string());
 }
 
 

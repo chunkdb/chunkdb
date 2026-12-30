@@ -31,6 +31,8 @@ thread_local std::vector<const void*> g_thread_chunk_locks;
             return "the table was altered or dropped during the transaction";
         case TxnConflictReason::kSnapshotBusy:
             return "the table was busy during transaction snapshot capture";
+        case TxnConflictReason::kRangeMoved:
+            return "the range of the transaction went to another group";
     }
     return "transaction conflict";
 }
@@ -49,6 +51,8 @@ const char* TxnConflictReasonName(TxnConflictReason reason) noexcept {
             return "table_changed";
         case TxnConflictReason::kSnapshotBusy:
             return "snapshot_busy";
+        case TxnConflictReason::kRangeMoved:
+            return "range_moved";
     }
     return "unknown";
 }

@@ -958,7 +958,18 @@ void TestAggregate() {
     assert(!chunk.around && chunk.dims == 3U && chunk.by_chunk && chunk.functions.size() == 1U);
     assert(chunk.x0 == 5 && chunk.x1 == 5 && chunk.y0 == -6 && chunk.y1 == -6 && chunk.z0 == 7 && chunk.z1 == 7);
     ExpectError("AGGREGATE AREA 0 0 TO 1 1 FROM t", "expected COUNT, SUM, MIN, MAX or AVG, got the end of the statement");
-    ExpectError("AGGREGATE AREA 0 0 TO 1 1 FROM t COUNT(a)", "COUNT takes *, got 'a'");
+    const auto counted = Get<cql::Aggregate>("AGGREGATE CHUNK 0 0 FROM t COUNT(a), COUNT(*)").functions;
+    assert(counted[0].column == "a" && counted[1].column.empty() && cql::AggregateFunctionName(counted[0]) == "count(a)");
+    // RANGE comes right after the table.
+    assert(Get<cql::Describe>("DESCRIBE t RANGE 7").range == 7U && !Get<cql::Describe>("DESCRIBE t").range);
+    assert(Get<cql::Describe>("DESCRIBE t RANGE 18446744073709551615").range == std::numeric_limits<std::uint64_t>::max());
+    const auto ranged = Get<cql::ScanChunks>("SCAN CHUNKS FROM t RANGE 7 AREA 0 0 TO 1 1 LIMIT 5");
+    assert(ranged.range == 7U && ranged.has_area && ranged.limit == 5U);
+    ExpectError("SCAN CHUNKS FROM t LIMIT 5 RANGE 7", "expected the end of the statement, got 'RANGE'");
+    ExpectError("SHOW TABLE STATS t RANGE x", "expected a range ID, got 'x'");
+    ExpectError("GET BLOCK 0 0 FROM t RANGE 7", "expected the end of the statement, got 'RANGE'");
+    ExpectError("AGGREGATE AREA 0 0 TO 1 1 FROM t COUNT(1)", "expected * or a column name, got '1'");
+    ExpectError("AGGREGATE AREA 0 0 TO 1 1 FROM t COUNT(a), COUNT(a)", "count(a) is given twice");
     ExpectError("AGGREGATE AREA 0 0 TO 1 1 FROM t SUM(*)", "expected a column name, got '*'");
     ExpectError("AGGREGATE AREA 0 0 TO 1 1 FROM t SUM a", "expected (, got 'a'");
     ExpectError("AGGREGATE AREA 0 0 TO 1 1 FROM t MEDIAN(a)", "expected COUNT, SUM, MIN, MAX or AVG, got 'MEDIAN'");

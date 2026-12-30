@@ -1,0 +1,2 @@
+- Statements on a sharded table are answered from the one range that has their chunks. `RANGE n` after the table name selects a range for `SCAN CHUNKS`, `WATCH`, `CHECK TABLE`, `SHOW TABLE STATS`, `DESCRIBE` and `GET BLOCKS FROM`. A statement that crosses a border, or whose range is not there, is refused before it reads or writes, with `cross_range`, `range_moved`, `range_not_here`, `range_required` or `range_frozen`. (#490)
+- `AGGREGATE` takes `COUNT(column)`, the number of blocks whose value in the column is not NULL. (#490)

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -24,6 +25,9 @@ class Protocol {
     [[nodiscard]] static std::string Error(
         std::string_view code, std::string_view message,
         std::initializer_list<std::pair<std::string_view, std::string_view>> fields);
+    // The same with fields that are counted only when it runs.
+    [[nodiscard]] static std::string ErrorWithFields(std::string_view code, std::string_view message,
+        std::span<const std::pair<std::string_view, std::string_view>> fields);
     [[nodiscard]] static std::string Bulk(std::string_view payload);
 
     // RESP3 value types (docs/protocol/reply-encoding.md), appended to `out`.

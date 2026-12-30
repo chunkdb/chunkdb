@@ -77,13 +77,13 @@ Aggregator::Aggregator(const ChunkLayout& layout, std::span<const cql::Aggregate
     accumulators_.reserve(functions.size());
     for (const auto& function : functions) {
         Accumulator accumulator{.function = function};
-        if (function.kind != Kind::kCount) {
+        if (function.kind != Kind::kCount || !function.column.empty()) {
             const auto index = layout.FindColumn(function.column);
             if (index == std::string_view::npos)
                 throw std::invalid_argument("the table has no column " + function.column);
             const auto& column = layout.schema().columns[index];
             const auto kind = column.type.kind;
-            if (kind != ColumnKind::kUnsigned && kind != ColumnKind::kSigned &&
+            if (function.kind != Kind::kCount && kind != ColumnKind::kUnsigned && kind != ColumnKind::kSigned &&
                 kind != ColumnKind::kFloat32 && kind != ColumnKind::kFloat64)
                 throw std::invalid_argument(cql::AggregateFunctionName(function) +
                     " takes an integer or float column; " + function.column + " is not one");
@@ -95,7 +95,17 @@ Aggregator::Aggregator(const ChunkLayout& layout, std::span<const cql::Aggregate
     }
 }
 
-void Aggregator::Add(std::span<const std::uint8_t> payload, std::span<const std::uint8_t> presence) {
+bool Aggregator::CountsBlocks(const Accumulator& accumulator) noexcept {
+    return accumulator.function.kind == Kind::kCount && (accumulator.column == nullptr || !accumulator.column->nullable);
+}
+
+bool Aggregator::needs_vars() const noexcept {
+    return std::ranges::any_of(accumulators_, [](const Accumulator& accumulator) {
+        return accumulator.column != nullptr && accumulator.fixed == nullptr && !CountsBlocks(accumulator);
+    });
+}
+
+void Aggregator::Add(std::span<const std::uint8_t> payload, std::span<const std::uint8_t> presence, const ChunkVars& vars) {
     // A chunk without blocks, such as one with only chunk-column values, has
     // an empty presence bitmap.
     if (presence.empty()) return;
@@ -113,6 +123,17 @@ void Aggregator::Add(std::span<const std::uint8_t> payload, std::span<const std:
                 if (accumulator.fixed != nullptr) AddValue(accumulator, payload.data(), block);
         }
     }
+    for (auto& accumulator : accumulators_) {
+        if (accumulator.column == nullptr || accumulator.fixed != nullptr || CountsBlocks(accumulator)) continue;
+        // A NULL has no entry. A condition can have left blocks out whose values stay.
+        std::size_t seen = 0U;
+        for (auto at = vars.lower_bound({.column_id = accumulator.column->id}); at != vars.end(); ++at) {
+            if (seen++ % kBlocksPerCheck == 0U) CheckStatementCancellation();
+            const auto key = (*at).key;
+            if (key.column_id != accumulator.column->id) break;
+            if (((presence[key.block_index / 8U] >> (key.block_index % 8U)) & 1U) != 0U) ++accumulator.values;
+        }
+    }
 }
 
 void Aggregator::AddValue(Accumulator& accumulator, const std::uint8_t* payload, std::size_t block) {
@@ -125,6 +146,7 @@ void Aggregator::AddValue(Accumulator& accumulator, const std::uint8_t* payload,
     const auto kind = accumulator.function.kind;
     const bool first = accumulator.values == 0U;
     ++accumulator.values;
+    if (kind == Kind::kCount) return;
     if (accumulator.floating) {
         const double number = type == ColumnKind::kFloat32
             ? static_cast<double>(std::bit_cast<float>(static_cast<std::uint32_t>(raw))) : std::bit_cast<double>(raw);
@@ -160,7 +182,7 @@ void Aggregator::AppendResult(std::string& out, std::size_t index) const {
     const auto& accumulator = accumulators_.at(index);
     const auto kind = accumulator.function.kind;
     if (kind == Kind::kCount) {
-        Protocol::AppendInteger(out, blocks_);
+        Protocol::AppendInteger(out, CountsBlocks(accumulator) ? blocks_ : accumulator.values);
     } else if (accumulator.values == 0U) {
         Protocol::AppendNull(out);
     } else if (kind == Kind::kAvg) {

@@ -263,6 +263,8 @@ A crash between two of these steps leaves the marker, and the restart makes what
 
 Only `NextRevision` gives a table a revision. It refuses a part while this group does not serve its range, so no write, expiry, collection, compaction or change of columns can follow a freeze in the log or run on a part that is still a copy. The leader reads such a part for empty chunks once its range serves again.
 
+A statement finds a part only by its route. Before it takes a table it looks up its chunks, or the range that it names, in the published records, and it goes on with the part of that range alone. The type of every statement is listed there, so a new one does not compile before someone decides what it does with a sharded table. A read begins while its range is here. If the range is handed over during the read, the reply shows the state at the hand-over, because the old part never changes after that. A write is checked once more when it gets its revision. A transaction looks at its range before each statement, after its snapshot and at COMMIT. A group without a sharded table tests one number for each statement.
+
 ## The change marker
 
 A compaction, a change of a definition, a rename, a swap, a migration, a change of a slot, of users, of features or of ranges with their parts is one entry with its complete effect, and changes run one after another. Before the first effect each member replaces `chunkdb.replication.apply` with the position and digest of the entry and syncs it. The tables of the change are closed by then, and their writes and slot positions are durable, except those of a table that the change drops. A failure before the marker leaves everything as it was.

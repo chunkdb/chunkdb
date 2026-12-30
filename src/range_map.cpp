@@ -60,17 +60,10 @@ std::pair<RangeBox, RangeBox> SplitBox(const RangeBox& box, std::uint8_t axis, s
     return {lower, upper};
 }
 
-RangeBox AreaBounds(const ChunkAreaSelector& area) {
-    // It checks the area.
-    (void)detail::AreaCursor(area);
-    if (!area.around) return {area.first, area.last};
-    RangeBox bounds{area.first, area.first};
-    const auto radius = static_cast<std::uint64_t>(area.radius);
-    for (std::size_t i = 0U; i < area.dims; ++i) {
-        bounds.first.*kAxes[i] = detail::AreaSubtractClipped(area.first.*kAxes[i], radius);
-        bounds.last.*kAxes[i] = detail::AreaAddClipped(area.first.*kAxes[i], radius);
-    }
-    return bounds;
+std::optional<RangeBox> AreaBounds(const ChunkAreaSelector& area) {
+    const auto bounds = detail::AreaCursor(area).Bounds();
+    if (!bounds) return std::nullopt;
+    return RangeBox{bounds->first, bounds->second};
 }
 
 std::uint8_t ReplacementAxis(std::uint8_t dims, const RangeBox& box, std::span<const RangePart> parts) {
@@ -225,8 +218,9 @@ std::vector<RangePart> RangeMap::Cover(const ChunkAreaSelector& area) const {
     if (area.dims < dims_) Refuse("the area has fewer axes than the map");
     const detail::AreaCursor cursor(area);
     std::vector<RangePart> result;
-    Visit(bounds, [&](std::size_t index, const RangeBox& box) {
-        const auto clip = box.Intersection(bounds);
+    if (!bounds) return result;
+    Visit(*bounds, [&](std::size_t index, const RangeBox& box) {
+        const auto clip = box.Intersection(*bounds);
         if (!clip) return;
         if (area.around) {
             // A round area can miss a corner of its bounds. It meets the clip
