@@ -717,6 +717,9 @@ struct Parsed {
     Statement statement;
     // The parameter frames that follow the line: $1 to $parameters, each used.
     std::size_t parameters = 0;
+    // EXPLAIN: report how `statement`, a read of an area or by value, will run
+    // instead of running it. A flag, so every rule for the read also holds here.
+    bool explain = false;
 };
 
 // Whether `line` has a `$` outside quotes, so frames may follow it; a line

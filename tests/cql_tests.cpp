@@ -1293,6 +1293,28 @@ void TestMigrationSteps() {
     ExpectError(many + "; DROP TABLE extra", "a migration has at most 64 steps");
 }
 
+// EXPLAIN marks the read it stands before.
+void TestExplain() {
+    const auto explained = [](const std::string& read, std::size_t parameters = 0U) {
+        const auto parsed = cql::Parse("EXPLAIN " + read);
+        assert(parsed.explain && parsed.parameters == parameters && !cql::Parse(read).explain);
+        assert(parsed.statement.index() == cql::Parse(read).statement.index());
+    };
+    explained("GET AREA 0 0 TO 1 1 FROM t");
+    explained("GET BLOCKS 0 0 TO 1 1 FROM t WHERE a = $1 ALLOW SCAN", 1U);
+    explained("GET BLOCKS FROM t WHERE a = $2 AND b = $1", 2U);
+    explained("SCAN CHUNKS FROM t WHERE a = 1");
+    explained("AGGREGATE CHUNK 0 0 FROM t COUNT(*)");
+    assert(cql::Parse("explain\tget area 0 0 to 1 1 from t").explain);
+    constexpr auto takes = "column 9: EXPLAIN takes GET AREA, GET BLOCKS with TO or WHERE, SCAN CHUNKS or AGGREGATE";
+    for (const auto* other : {"GET BLOCK 0 0 FROM t", "GET CHUNK 0 0 FROM t", "GET BLOCKS (0 0) FROM t", "PING",
+             "DELETE AREA 0 0 TO 1 1 FROM t", "EXPLAIN GET AREA 0 0 TO 1 1 FROM t", ""})
+        ExpectError(std::string("EXPLAIN ") + other, takes);
+    ExpectError("MIGRATE 'm' EXPLAIN GET AREA 0 0 TO 1 1 FROM t", "EXPLAIN is only the first word of a line");
+    ExpectError("EXPLIN GET AREA 0 0 TO 1 1 FROM t", "did you mean EXPLAIN?");
+    ExpectError("EXPLAIN GET AREA 0 0 TO 1 1 FROM t WHERE", "column");
+}
+
 int main() {
     assert(Get<cql::Cancel>("CANCEL 18446744073709551615").id == UINT64_MAX);
     assert(Get<cql::KillConnection>("KILL CONNECTION 0").id == 0U);
@@ -1324,6 +1346,7 @@ int main() {
     TestChunkAndAreaStatements();
     TestAggregate();
     TestSelections();
+    TestExplain();
     TestLiterals();
     TestFloatLocale();
     TestParameters();

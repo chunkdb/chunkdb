@@ -113,6 +113,10 @@ struct Node {
     std::string name{};
     // Indexes into Expression::nodes, all below this node's own.
     std::vector<std::uint32_t> operands{};
+    // Where a condition or an operand of AND is written in the line, with the
+    // parentheses around it. Zero for every other node.
+    std::size_t begin = 0;
+    std::size_t end = 0;
 };
 
 // The nodes of one expression, each after its operands; the root is last.
@@ -164,6 +168,12 @@ struct WriteExpressions {
     std::size_t* position,
     std::set<std::size_t>* parameters,
     const Limits& limits = {});
+// `condition` as `line` writes it, the line it was parsed from. With `without`
+// its other conjuncts joined by AND, or none when that node is all of it.
+[[nodiscard]] std::optional<std::string> ConditionText(
+    std::string_view line,
+    const Expression& condition,
+    std::optional<std::uint32_t> without = std::nullopt);
 [[nodiscard]] std::vector<AssignmentExpression> ParseAssignmentsAt(
     std::string_view line,
     std::size_t* position,
