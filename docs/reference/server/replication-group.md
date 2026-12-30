@@ -18,7 +18,7 @@ The server gives the group a random ID, elects itself and takes writes. A group 
 
 The first start enables the features `feature_activation`, `commit_groups`, `catalog_revision` and `table_lineage` where they are missing, and moves tables with the [shared durability log](../../storage-format/shared-durability-log.md) to native WAL. It first checks the directory and reads every table completely, and it refuses one with a feed slot, a follower table, a damaged table or a file that it cannot read. The directory then stays a standalone one, so correct the cause and start again. After that it reads all data twice more. Files at the top of the directory that chunkdb did not create, such as `lost+found` on a volume, are ignored. If the start is interrupted, run the same command again. Until the server logs `replication group created`, the directory can already be closed to a standalone server.
 
-The port is closed while the directory is converted. For large tables that takes as long as three complete reads, and an interrupted conversion reads the data again. So turn off a liveness check with a short limit for this start, or it stops the server again and again. A termination signal takes effect when the conversion is done.
+The port is closed while the directory is converted. For large tables that takes as long as three complete reads, and an interrupted conversion reads the data again. So hold a liveness check back until [`chunkdb-healthcheck started`](../../MONITORING.md#when-a-server-has-started) passes, or turn it off for this start. Otherwise it stops the server again and again. A termination signal takes effect when the conversion is done.
 
 ### Look for the group first
 

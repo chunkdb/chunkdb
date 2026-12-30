@@ -209,6 +209,8 @@ struct ReplicationElection::State {
     // The leader's last offer that appends alone cannot satisfy.
     std::optional<ElectionDirectory> wanted{};
     bool installing = false;
+    // See CatchUpTarget.
+    std::optional<std::uint64_t> catch_up_target{};
 
     State(const std::filesystem::path& directory, const DataDirManifest& admitted,
         const ReplicationElectionOptions* options)
@@ -988,6 +990,12 @@ struct ReplicationElection::State {
         Elect();
     }
 
+    // `announced` is the commit index of the leader in this term.
+    void NoteCommit(std::uint64_t announced) {
+        if (catch_up_target || announced > committed || At(committed).position.term != Hard().term) return;
+        catch_up_target = committed;
+    }
+
     bool WantsDirectory() const {
         return enabled && wanted && wanted->leader == leader && wanted->term == Hard().term &&
             wanted->position.index > committed;
@@ -1217,6 +1225,14 @@ std::optional<ElectionDirectory> ReplicationElection::WantedDirectory() const {
     const auto& s = *state_;
     std::lock_guard lock(s.mutex);
     return s.WantsDirectory() ? s.wanted : std::nullopt;
+}
+
+std::optional<std::uint64_t> ReplicationElection::CatchUpTarget() {
+    auto& s = *state_;
+    std::lock_guard lock(s.mutex);
+    if (!s.enabled) return std::nullopt;
+    if (s.role == Role::kLeader) s.NoteCommit(s.committed);
+    return s.catch_up_target;
 }
 
 std::shared_ptr<const ReplicationGenesis> ReplicationElection::InstallDirectory(const ElectionDirectory& source,
@@ -1581,6 +1597,7 @@ ElectionReply ReplicationElection::Receive(const MemberIdentity& sender, std::st
         // A slow local sync must not count as silence of the leader.
         s.ResetDeadline();
     } else s.Append(previous, request.entries.empty() ? nullptr : &request.entries.front(), end, request.commit);
+    s.NoteCommit(request.commit);
     return {s.Hard().term, true, matched.index, s.At(matched.index).prefix, applied()};
 }
 
