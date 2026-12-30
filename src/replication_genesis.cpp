@@ -78,11 +78,12 @@ std::vector<CutName> CutNames(const std::filesystem::path& root, bool native = t
             continue;
         }
         const auto type = it->symlink_status().type();
-        if (native && relative.parent_path().parent_path() == "tables") {
-            if (relative.filename() == kNativeWalConversionFileName)
+        if (native && relative.parent_path().parent_path() == "tables" &&
+                (relative.filename() == kNativeWalConversionFileName || relative.filename() == kSharedDurabilityDirectory)) {
+            // Both can be there, and a directory has no fixed order.
+            if (std::filesystem::exists(it->path().parent_path() / kNativeWalConversionFileName))
                 BadCut("native WAL conversion is pending", it->path());
-            if (relative.filename() == kSharedDurabilityDirectory)
-                BadCut("a replication group requires native WAL tables without shared_durability_log", it->path());
+            BadCut("a replication group requires native WAL tables without shared_durability_log", it->path());
         }
         if (Excluded(relative)) {
             it.disable_recursion_pending();

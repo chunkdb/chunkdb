@@ -280,7 +280,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(chunkdb_group_role{role=\"fenced\", instance=~\"$instance\"})",
+          "expr": "sum(chunkdb_group_role{role=\"fenced\",instance=~\"$instance\"})",
           "legendFormat": ""
         }
       ]

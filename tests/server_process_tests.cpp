@@ -52,6 +52,7 @@
 #include <unistd.h>
 #endif
 
+#include "catalog_revision.hpp"
 #include "chunk_form.hpp"
 #include "listener_port_test_utils.hpp"
 #include "test_utils.hpp"
@@ -957,22 +958,20 @@ void TestReplicationTransport(const std::string& binary) {
         (void)RunToExit(binary, log, std::move(options), 86);
     }
     const auto decided = ReadReplicationDecision(data, ReadDataDirManifest(data).value()).value();
-    const auto files = [&] {
-        std::map<std::filesystem::path, std::optional<std::string>> found;
-        for (auto it = std::filesystem::recursive_directory_iterator(data);
-                it != std::filesystem::recursive_directory_iterator(); ++it) {
-            const auto name = it->path().filename().string();
-            if (name == ".chunkdb.lock" || name.starts_with("chunkdb.replication.")) {
-                it.disable_recursion_pending();
-                continue;
-            }
-            if (it->path() == DataDirManifestPath(data)) continue;
-            found.emplace(it->path().lexically_relative(data),
-                it->is_directory() ? std::nullopt : std::optional(ReadFile(it->path())));
+    // The chunks, the users and the catalog. A start also writes the clocks and the
+    // generations of the tables that it opens.
+    const auto contents = [&] {
+        std::map<std::filesystem::path, std::string> found;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(data)) {
+            const auto name = entry.path().filename();
+            if (name == kUsersFileName || name == kCatalogRevisionFileName || name.extension() == ".wal" ||
+                name.extension() == ".chk")
+                found.emplace(entry.path().lexically_relative(data), ReadFile(entry.path()));
         }
         return found;
     };
-    const auto before = files();
+    const auto before = contents();
+    assert(before.size() >= 3U);
     refuse_plaintext();
     const auto pending = ReadDataDirManifest(data).value();
     assert(!pending.replication_membership && ReadReplicationDecision(data, pending) == decided);
@@ -981,7 +980,8 @@ void TestReplicationTransport(const std::string& binary) {
     refused(tls(key), "audit log");
     const auto finished = ReadDataDirManifest(data).value();
     assert(finished.replication_membership == decided && finished.replication_term_vote == ReplicationTermVote{});
-    assert(!ReadReplicationDecision(data, finished) && files() == before);
+    assert(!ReadReplicationDecision(data, finished));
+    assert(contents() == before);
     {
         using namespace slot_socket_test;
         ServerProcess member(binary, data, tls(key));
@@ -1329,6 +1329,13 @@ class GroupServers {
         servers_.at(i).reset();
         relays_.at(i).clear();
     }
+    // Leaves tables that are durable through everything that the member applied.
+    void Stop(std::size_t i) {
+        const int status = servers_.at(i)->Terminate();
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        servers_.at(i).reset();
+        relays_.at(i).clear();
+    }
     [[nodiscard]] std::unique_ptr<chunkdb::slot_socket_test::Client> Connect(std::size_t i) {
         auto client = std::make_unique<chunkdb::slot_socket_test::Client>(servers_.at(i)->port(), true);
         client->Login();
@@ -1407,10 +1414,16 @@ void TestLiveElections(const std::string& binary) {
         if (std::chrono::steady_clock::now() >= told) throw std::runtime_error("the removed member was not told");
     const auto last = group.Leader();
     const auto result = group.Connect(last)->Command("SHOW REPLICATION GROUP");
-    for (std::size_t i = 0U; i < 3U; ++i) group.Kill(i);
+    // Only a clean stop makes the committed end durable at once. After a crash a member
+    // that is alone does not know yet that the last entries of its log are committed,
+    // so it would still report the voters before them.
+    group.Stop(last);
+    for (std::size_t i = 0U; i < 3U; ++i)
+        if (i != last) group.Kill(i);
     group.Start(last);
     const auto restarted = group.Connect(last)->Command("SHOW REPLICATION GROUP");
     assert(Field(restarted, "voters") == Field(result, "voters"));
+    assert(Field(restarted, "configuration_index") == Field(result, "configuration_index"));
     assert(Boolean(Field(restarted, "writes_fenced")));
 }
 
@@ -2720,7 +2733,7 @@ void TestDirectoryTransfer(const std::string& binary) {
     for (std::size_t i = 0U; i < 3U; ++i) group.Start(i, {}, kCut);
     // Hexadecimal noise stays large even if it is compressed.
     constexpr std::size_t kWriters = 8U;
-    constexpr std::size_t kBlocks = 256U;
+    constexpr std::size_t kBlocks = 384U;
     std::vector<std::thread> writers;
     std::atomic<unsigned int> failed{0U};
     for (std::size_t w = 0U; w < kWriters; ++w)

@@ -22,6 +22,7 @@
 #include "chunkdb/logging.hpp"
 #include "range_store.hpp"
 #include "replication_catalog_replay.hpp"
+#include "replication_genesis.hpp"
 #include "replication_snapshot.hpp"
 #include "replication_write_entry.hpp"
 #include "statement_control.hpp"
@@ -1297,15 +1298,25 @@ void ReplicationElection::InstallDirectory(const ElectionDirectory& source, cons
         return *record;
     };
     DataDirManifest admitted;
+    crypto::Sha256Digest inventory{};
     {
         std::unique_lock lock(s.mutex);
         s.WaitForLog(lock);
         (void)check();
         admitted = s.manifest;
+        inventory = s.log.inventory_digest();
         const std::array<crypto::Sha256Digest, 1U> keep{snapshot.tree.digest};
         PruneReplicationTrees(s.root, keep, /*reuse=*/true);
     }
+    // The switch needs the inventory after the tables have closed, and only another
+    // installation replaces it. So a damaged one is refused before the transfer, and
+    // again after it, because that can take long.
+    const auto check_inventory = [&] {
+        (void)ReplicationGenesis::ReadTables(s.root / kReplicationInventoryName, inventory);
+    };
+    check_inventory();
     StageElectionDirectory(s.root, admitted, snapshot, stage);
+    check_inventory();
     admit();
     std::unique_lock lock(s.mutex);
     s.WaitForLog(lock);

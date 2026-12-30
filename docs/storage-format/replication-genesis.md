@@ -1,6 +1,6 @@
 # Replication genesis
 
-Genesis is the checked cut of a stopped directory from which every member of a [replication group](replication-membership.md) starts.
+Genesis is the checked cut of the stopped directory that became the first member of a [replication group](replication-membership.md). Its digest and the group ID name the group for all members. The others start with an empty directory and copy that of the leader.
 
 The server seals genesis by syncing the selected files and directories before writing `chunkdb.replication.pending`. This decision contains `CKRG`, a version `u16` equal to 2, a kind `u8`, a stage `u8`, the 16-byte data-directory ID, a [membership value](replication-membership.md) with term 0 and no vote, and CRC32 over the preceding bytes. Kind 1 with stage 0 founds the group in this directory, with `--replication-create`. Kind 2 belongs to a directory that [joins a group](#a-directory-that-joins). A reader refuses every other kind and stage, and version 1, which was never released. Startup verifies the decision against the live directory ID and cut. It publishes and syncs the genesis inventory, then the empty directory log, before the manifest acquires the membership. Once the replacement manifest and its parent are synced, the server removes the decision and syncs the parent again.
 
@@ -27,4 +27,4 @@ Version `2` adds one nonzero `u64` after the manifest digest. This version floor
 
 The server streams the inventory while it writes and reads it. Its format limits are `2^32 − 1` bytes per pathname and `2^61 − 1` total bytes for the SHA-256 bit length. Filesystem limits apply. Sealing temporarily holds the sorted path list.
 
-An inventory describes its cut and not the present files, because the tables of a member change with every write. Startup checks the file against the digest in the directory log. An installation of the leader's directory replaces the table records with those of the new tables and uses the old ones to tell which tables it replaces. A decided creation that did not finish compares the whole directory with the genesis digest again.
+An inventory describes its cut and not the present files, because the tables of a member change with every write. Startup and `chunkdb_verify` check the file against the digest in the directory log and refuse a missing or damaged one. An installation checks it again before it closes a table. An installation of the leader's directory replaces the table records with those of the new tables and uses the old ones to tell which tables it replaces. A decided creation that did not finish compares the whole directory with the genesis digest again.
