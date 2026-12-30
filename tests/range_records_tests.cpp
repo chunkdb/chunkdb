@@ -181,8 +181,7 @@ Bytes SplittingBytes(bool complete = true) {
     Put(cluster, 3U, 8U);
     Put(cluster, 1U, 8U);
     Put(cluster, 0U, 8U);
-    Put(cluster, 0U, 8U);
-    Put(cluster, 0U, 8U);
+    cluster.push_back(0U);
     Record(out, 1U, {}, cluster);
     for (std::uint8_t i = 1U; i <= 2U; ++i) {
         Bytes group;
@@ -191,6 +190,8 @@ Bytes SplittingBytes(bool complete = true) {
         group.push_back(1U);
         PutName(group, "chunks://" + name + "-0.example:4242");
         Put(group, 0U, 8U);
+        Put(group, 0U, 8U);
+        group.push_back(0U);
         Record(out, 2U, IdKey(Id(i)), group);
     }
     Bytes map;
@@ -226,7 +227,6 @@ Bytes SplittingBytes(bool complete = true) {
     Put(plan, Id(1U));
     PutBox(plan, kLowest, kHighest);
     parts(plan);
-    Put(plan, 0U, 8U);
     Record(out, 5U, NumberKey(1U), plan);
     Bytes frozen;
     PutName(frozen, "terrain");
@@ -236,8 +236,6 @@ Bytes SplittingBytes(bool complete = true) {
     frozen.push_back(0U);
     Put(frozen, 1U, 8U);
     Put(frozen, 1U, 8U);
-    Put(frozen, 0U, 8U);
-    Put(frozen, 0U, 8U);
     Put(frozen, 0U, 8U);
     Put(frozen, StoreId{});
     frozen.push_back(0U);
@@ -252,8 +250,6 @@ Bytes SplittingBytes(bool complete = true) {
     copy.push_back(0U);
     Put(copy, 1U, 8U);
     Put(copy, 1U, 8U);
-    Put(copy, 0U, 8U);
-    Put(copy, 0U, 8U);
     Put(copy, 1U, 8U);
     Put(copy, Id(1U));
     ends(copy);
@@ -381,11 +377,10 @@ void RecordRules() {
     refused("records without a cluster", [](auto& records) { records.cluster.reset(); });
     refused("zero cluster", [](auto& records) { records.cluster->id = {}; });
     refused("map version", [](auto& records) { records.cluster->version = 0U; });
-    refused("map version", [](auto& records) { records.cluster->map_group = Id(2U); });
-    refused("only the map group has maps", [](auto& records) {
-        records.cluster->map_group = Id(2U);
-        records.cluster->version = 0U;
-    });
+    refused("only the map group has maps", [](auto& records) { records.cluster->map_group = Id(2U); });
+    refused("too long", [](auto& records) { records.cluster->stopped.assign(kMaxStoppedBytes + 1U, 'x'); });
+    refused("state of a group", [](auto& records) { records.groups.at(Id(2U)).closed = 2U; });
+    refused("state of a group", [](auto& records) { records.groups.at(Id(1U)).removed = true; });
     refused("group name", [](auto& records) { records.groups.at(Id(2U)).name = "a"; });
     refused("group name", [](auto& records) { records.groups.at(Id(2U)).name = "B"; });
     refused("1 to 64 endpoints", [](auto& records) { records.groups.at(Id(2U)).endpoints.clear(); });

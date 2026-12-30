@@ -30,7 +30,7 @@ void Number(std::string& reply, std::string_view key, std::uint64_t value) {
 
 // Only the map group has a version.
 void Version(std::string& reply, const ClusterRecord& cluster) {
-    if (cluster.version != 0U) {
+    if (cluster.group == cluster.map_group) {
         Number(reply, "version", cluster.version);
         return;
     }

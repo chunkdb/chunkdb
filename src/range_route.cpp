@@ -130,7 +130,9 @@ RangeRefusedError Crosses(const std::string& table) {
         "'; nothing was read or written. Send one statement for each range"};
 }
 
-bool Owns(const RangeRecords& records, const StoreId& group) { return records.cluster && records.cluster->group == group; }
+bool Owns(const RangeRecords& records, const StoreId& group) {
+    return records.cluster && records.cluster->group == group && records.cluster->stopped.empty();
+}
 
 }  // namespace
 
@@ -326,11 +328,13 @@ bool RangeRoutes::Reads(RangeId range, const StoreId& group) const {
 
 RangeRefusedError RangeRoutes::Refusal(const RangeRecords& records, const StoreId& group, RangeId range, bool writes) {
     const auto name = "range " + std::to_string(range);
+    if (records.cluster && records.cluster->group == group && !records.cluster->stopped.empty())
+        return NotHere("this group stopped, because its files or those of the map group are older than the cluster: " +
+            records.cluster->stopped);
     if (!Owns(records, group)) return NotHere("this group is a copy that owns no ranges yet");
     const auto found = records.ranges.find(range);
     if (found == records.ranges.end()) return NotHere(name + " is not in this group");
     if (found->second.state == RangeState::kRetired) return Moved(records, range, found->second);
-    if (found->second.detached) return NotHere(name + " waits here until the map group confirms it");
     if (found->second.state == RangeState::kFrozen && writes)
         return {"range_frozen", name + " is being handed over and takes no writes now; nothing was written, so try again",
             {{"range", std::to_string(range)}}, /*busy=*/true};
@@ -355,7 +359,8 @@ RangeId RangeRoutes::Find(const std::string& table, const StoreId& group, const 
         throw RangeRefusedError("range_required", "table '" + table +
             "' is divided into ranges; name one after the table, for example RANGE 7, or give an area");
     const auto nowhere = [&] { return NotHere("this group does not serve these chunks of table '" + table + "'"); };
-    if (map == nullptr || !Owns(*records_, group)) throw nowhere();
+    if (!Owns(*records_, group)) throw Refusal(*records_, group, 0U, writes);
+    if (map == nullptr) throw nowhere();
     for (const auto& [id, held] : map->live) {
         if (!held->readable() || crosses(*held)) continue;
         // Nothing is written in an area without a chunk.

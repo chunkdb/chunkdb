@@ -47,6 +47,8 @@ struct RangeExtension {
 // In ascending type order.
 using RangeExtensions = std::vector<RangeExtension>;
 
+inline constexpr std::size_t kMaxStoppedBytes = 255U;
+
 struct ClusterRecord {
     StoreId id{};
     // The group whose log has the maps.
@@ -54,21 +56,18 @@ struct ClusterRecord {
     // The group that these records belong to. A restored directory gets another
     // group ID, so it owns nothing until this record changes.
     StoreId group{};
-    // Counts published changes. Only on the map group, 0 on the others.
+    // On the map group it counts what clients read from it. Another group has the highest
+    // one that it was told, which shows a map group that was put back to an older state.
     std::uint64_t version = 0U;
-    // On the map group the last IDs that were given out. On another one the highest
-    // that it took part in, which shows a map group that was put back.
+    // On the map group the last IDs that were given out. On another one the highest that
+    // it took part in, for the same reason.
     RangeId last_range = 0U;
     RangeChangeId last_change = 0U;
-    // The number of the last confirmation that this group got from the map group after
-    // all of its members had restarted (range_change.hpp).
-    std::uint64_t life = 0U;
-    // The last change ID of the map group at that confirmation. Every change up to it that
-    // a copy of this group could still begin is over.
-    RangeChangeId settled = 0U;
-    // Of the map group: rises when all of its own members restarted. Another group has the
-    // highest one that it was told, and takes no plan of an earlier one.
-    std::uint64_t map_life = 0U;
+    // Counts the changes of the table records of this group, dropped ones included.
+    std::uint64_t definitions = 0U;
+    // Why this group stopped: what shows that it, or its map, was put back. Then it serves
+    // no range and changes none until an operator decides. Empty otherwise.
+    std::string stopped{};
     RangeExtensions extensions{};
     friend bool operator==(const ClusterRecord&, const ClusterRecord&) = default;
 };
@@ -78,9 +77,13 @@ struct ClusterRecord {
 struct GroupRecord {
     std::string name{};
     std::vector<std::string> endpoints{};
-    // On the map group: the last life that it gave to the group. What the group said in
-    // an earlier one counts for nothing.
-    std::uint64_t life = 0U;
+    // The rest is only on the map group. What the group had at least: the highest change
+    // that it took part in and that ended, and its count of definitions.
+    RangeChangeId closed = 0U;
+    std::uint64_t definitions = 0U;
+    // An operator took the group out. Its ID stays here, so that it learns this when it
+    // returns.
+    bool removed = false;
     RangeExtensions extensions{};
     friend bool operator==(const GroupRecord&, const GroupRecord&) = default;
 };
@@ -122,8 +125,6 @@ struct RangePlan {
     std::uint8_t dims = 2U;
     RangePart source{};
     std::vector<RangePart> targets{};
-    // The map_life of the map group.
-    std::uint64_t life = 0U;
     RangeExtensions extensions{};
     friend bool operator==(const RangePlan&, const RangePlan&) = default;
 };
@@ -171,19 +172,11 @@ struct LocalRange {
     // Of a retired range: the map names the successors, and the data is gone.
     bool published = false;
     bool dropped = false;
-    // The map group did not confirm the range, or not yet. It answers nothing, keeps its
-    // data, and a later confirmation can bring it back.
-    bool detached = false;
-    // The change that this group decided to end after a restart. Its targets give up their
-    // copies then, and only one that serves already can still take the range.
-    RangeChangeId ending = 0U;
-    // Of an imported range: the life of the source when the import began.
-    std::uint64_t source_life = 0U;
     RangeExtensions extensions{};
 
-    [[nodiscard]] bool writable() const noexcept { return state == RangeState::kServing && !detached; }
+    [[nodiscard]] bool writable() const noexcept { return state == RangeState::kServing; }
     [[nodiscard]] bool readable() const noexcept {
-        return (state == RangeState::kServing || state == RangeState::kFrozen) && !detached;
+        return state == RangeState::kServing || state == RangeState::kFrozen;
     }
     // Whether a change of this range has begun and is not decided yet.
     [[nodiscard]] bool changing() const noexcept { return readable() && !successors.empty(); }

@@ -28,7 +28,6 @@ constexpr std::uint16_t kRequired = 1U;
 constexpr std::uint16_t kRemoved = 2U;
 constexpr std::uint8_t kPublished = 1U;
 constexpr std::uint8_t kDropped = 2U;
-constexpr std::uint8_t kDetached = 4U;
 constexpr std::size_t kMaxTextBytes = 255U;
 constexpr std::size_t kMaxEndpoints = 64U;
 constexpr std::size_t kMaxLength16 = 65535U;
@@ -109,8 +108,6 @@ void CheckRange(RangeId id, const LocalRange& range) {
         if (range.change == 0U) Refuse("a range has successors without a change");
     }
     const bool published = range.published || range.dropped;
-    if (range.ending != 0U && !range.detached) Refuse("only a detached range ends a change after a restart");
-    if (range.source_life != 0U && range.parent == 0U) Refuse("a first range has no source");
     switch (range.state) {
         case RangeState::kImporting:
             if (range.parent == 0U || range.change == 0U || !range.successors.empty() || !range.ends.empty() || published ||
@@ -126,7 +123,6 @@ void CheckRange(RangeId id, const LocalRange& range) {
         case RangeState::kRetired:
             if (range.successors.empty() || range.freeze == 0U) Refuse("invalid retired range");
             if (range.dropped && (!range.published || !range.ends.empty())) Refuse("invalid dropped range");
-            if (range.detached) Refuse("a retired range is detached");
             return;
     }
     Refuse("unknown state of a range");
@@ -358,9 +354,8 @@ Bytes ClusterBody(const ClusterRecord& cluster) {
     WriteLe64(out, cluster.version);
     WriteLe64(out, cluster.last_range);
     WriteLe64(out, cluster.last_change);
-    WriteLe64(out, cluster.life);
-    WriteLe64(out, cluster.settled);
-    WriteLe64(out, cluster.map_life);
+    WriteLe64(out, cluster.definitions);
+    PutText(out, cluster.stopped);
     PutExtensions(out, cluster.extensions);
     return out;
 }
@@ -373,9 +368,8 @@ ClusterRecord TakeCluster(Reader& input) {
     cluster.version = input.U64();
     cluster.last_range = input.U64();
     cluster.last_change = input.U64();
-    cluster.life = input.U64();
-    cluster.settled = input.U64();
-    cluster.map_life = input.U64();
+    cluster.definitions = input.U64();
+    cluster.stopped = input.Text();
     cluster.extensions = TakeExtensions(input);
     return cluster;
 }
@@ -385,7 +379,9 @@ Bytes GroupBody(const GroupRecord& group) {
     PutText(out, group.name);
     out.push_back(static_cast<std::uint8_t>(group.endpoints.size()));
     for (const auto& endpoint : group.endpoints) PutText(out, endpoint);
-    WriteLe64(out, group.life);
+    WriteLe64(out, group.closed);
+    WriteLe64(out, group.definitions);
+    out.push_back(group.removed ? 1U : 0U);
     PutExtensions(out, group.extensions);
     return out;
 }
@@ -394,7 +390,11 @@ GroupRecord TakeGroup(Reader& input) {
     GroupRecord group;
     group.name = input.Text();
     for (std::size_t left = input.U8(); left != 0U; --left) group.endpoints.push_back(input.Text());
-    group.life = input.U64();
+    group.closed = input.U64();
+    group.definitions = input.U64();
+    const auto removed = input.U8();
+    if (removed > 1U) Refuse("invalid state of a group");
+    group.removed = removed != 0U;
     group.extensions = TakeExtensions(input);
     return group;
 }
@@ -441,7 +441,6 @@ Bytes PlanBody(const RangePlan& plan) {
     out.push_back(plan.dims);
     PutPart(out, plan.dims, plan.source);
     PutParts(out, plan.dims, plan.targets);
-    WriteLe64(out, plan.life);
     PutExtensions(out, plan.extensions);
     return out;
 }
@@ -452,7 +451,6 @@ RangePlan TakePlan(Reader& input) {
     plan.dims = input.U8();
     plan.source = TakePart(input, plan.dims);
     plan.targets = TakeParts(input, plan.dims);
-    plan.life = input.U64();
     plan.extensions = TakeExtensions(input);
     return plan;
 }
@@ -463,12 +461,9 @@ Bytes RangeBody(const LocalRange& range) {
     out.push_back(range.dims);
     PutBox(out, range.dims, range.box);
     out.push_back(static_cast<std::uint8_t>(range.state));
-    out.push_back(static_cast<std::uint8_t>((range.published ? kPublished : 0U) | (range.dropped ? kDropped : 0U) |
-        (range.detached ? kDetached : 0U)));
+    out.push_back(static_cast<std::uint8_t>((range.published ? kPublished : 0U) | (range.dropped ? kDropped : 0U)));
     WriteLe64(out, range.change);
     WriteLe64(out, range.freeze);
-    WriteLe64(out, range.ending);
-    WriteLe64(out, range.source_life);
     WriteLe64(out, range.parent);
     Put(out, range.parent_group);
     PutEnds(out, range.begins);
@@ -485,14 +480,11 @@ LocalRange TakeRange(Reader& input) {
     range.box = TakeBox(input, range.dims);
     range.state = static_cast<RangeState>(input.U8());
     const auto flags = input.U8();
-    if ((flags & ~(kPublished | kDropped | kDetached)) != 0) Damaged("unknown flag of a range");
+    if ((flags & ~(kPublished | kDropped)) != 0) Damaged("unknown flag of a range");
     range.published = (flags & kPublished) != 0U;
     range.dropped = (flags & kDropped) != 0U;
-    range.detached = (flags & kDetached) != 0U;
     range.change = input.U64();
     range.freeze = input.U64();
-    range.ending = input.U64();
-    range.source_life = input.U64();
     range.parent = input.U64();
     range.parent_group = input.Id();
     range.begins = TakeEnds(input);
@@ -796,7 +788,8 @@ void CheckRangeRecords(const RangeRecords& records) {
     if (cluster.id == StoreId{} || cluster.map_group == StoreId{} || cluster.group == StoreId{}) Refuse("zero cluster or group ID");
     CheckExtensions(cluster.extensions);
     const bool map_group = cluster.group == cluster.map_group;
-    if (map_group != (cluster.version != 0U)) Refuse("only the map group has a map version");
+    if (map_group && cluster.version == 0U) Refuse("the map group has no map version");
+    if (cluster.stopped.size() > kMaxStoppedBytes) Refuse("the reason of a stopped group is too long");
     if (!map_group && (!records.maps.empty() || !records.changes.empty()))
         Refuse("only the map group has maps and changes");
 
@@ -807,7 +800,9 @@ void CheckRangeRecords(const RangeRecords& records) {
         if (!IsValidTableName(group.name) || !names.insert(group.name).second) Refuse("invalid or repeated group name");
         if (group.endpoints.empty() || group.endpoints.size() > kMaxEndpoints) Refuse("a group has 1 to 64 endpoints");
         for (const auto& endpoint : group.endpoints) CheckEndpoint(endpoint);
-        if (!map_group && group.life != 0U) Refuse("only the map group gives lives");
+        if (!map_group && (group.closed != 0U || group.definitions != 0U || group.removed))
+            Refuse("only the map group keeps what other groups had");
+        if (group.closed > cluster.last_change || (group.removed && id == cluster.map_group)) Refuse("invalid state of a group");
         CheckExtensions(group.extensions);
     }
     CheckMaps(records);

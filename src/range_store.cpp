@@ -52,9 +52,7 @@ std::optional<RangeId> ChangingRange(const RangeRecords& records, const std::str
     for (const auto& [_, plan] : records.changes)
         if (plan.map == map) return plan.source.range;
     for (const auto& [id, range] : records.ranges)
-        // A detached range waits for the map group and takes definitions meanwhile.
-        if (range.map == map && range.state != RangeState::kRetired && !range.detached && (!range.writable() || range.changing()))
-            return id;
+        if (range.map == map && range.state != RangeState::kRetired && (!range.writable() || range.changing())) return id;
     return std::nullopt;
 }
 

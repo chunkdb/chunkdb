@@ -1,6 +1,8 @@
 #include "range_change.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -50,7 +52,6 @@ bool Names(const RangeAnswer& answer, const RangeRecords& records, RangeId id, c
 
 // Only a range that serves can begin a change or refuse one in advance.
 void RequireIdle(const LocalRange& range, RangeId id) {
-    if (range.detached) throw RangeStepRefusedError("range_detached", "range " + std::to_string(id) + " waits for the map group");
     if (range.state == RangeState::kRetired) Differs("range " + std::to_string(id) + " ended with an earlier change");
     if (range.state != RangeState::kServing || range.changing()) Busy(id);
 }
@@ -106,9 +107,9 @@ RangeRecords Plan(const RangeRecords& records, const Place& place, const std::ve
     plan.map = place.map;
     plan.dims = place.dims;
     plan.source = place.part;
-    plan.life = cluster.map_life;
     for (const auto& [group, box] : targets) {
-        if (!records.groups.contains(group)) throw RangeStepRefusedError("unknown_group", "the cluster does not have the group");
+        if (const auto found = records.groups.find(group); found == records.groups.end() || found->second.removed)
+            throw RangeStepRefusedError("unknown_group", "the cluster does not have the group");
         plan.targets.push_back({++cluster.last_range, group, box});
     }
 
@@ -166,12 +167,11 @@ RangeRecords Without(const RangeRecords& records, RangeId id) {
     return next;
 }
 
-// Another group than the map group remembers the highest IDs that it took part in.
-void NoteIds(RangeRecords& records, RangeChangeId change, RangeId range, std::uint64_t map_life) {
+// Every group remembers the highest IDs that it took part in.
+void NoteIds(RangeRecords& records, RangeChangeId change, RangeId range) {
     auto& cluster = *records.cluster;
     cluster.last_change = std::max(cluster.last_change, change);
     cluster.last_range = std::max(cluster.last_range, range);
-    cluster.map_life = std::max(cluster.map_life, map_life);
 }
 
 void Reopen(LocalRange& range) {
@@ -236,16 +236,19 @@ std::optional<RangeRecords> AddRangeMap(const RangeRecords& records, const std::
 
 RangeRecords WithMapVersion(const RangeRecords& before, RangeRecords after) {
     // A new cluster and a map that is built again bring their own version.
-    if (!before.cluster || !after.cluster || before.cluster->id != after.cluster->id || before.cluster->version == 0U ||
-            after.cluster->version == 0U)
-        return after;
-    // No client reads the life of a group.
+    if (!before.cluster || !after.cluster || before.cluster->id != after.cluster->id) return after;
+    auto& cluster = *after.cluster;
+    const bool tables = before.tables != after.tables;
+    if (tables || before.dropped_tables != after.dropped_tables)
+        cluster.definitions = std::max(cluster.definitions, before.cluster->definitions + 1U);
+    if (cluster.group != cluster.map_group) return after;
+    // No client reads what the map group keeps of the others.
     const auto same = [](const auto& one, const auto& other) {
         return one.first == other.first && one.second.name == other.second.name && one.second.endpoints == other.second.endpoints &&
-            one.second.extensions == other.second.extensions;
+            one.second.removed == other.second.removed && one.second.extensions == other.second.extensions;
     };
-    if (!std::ranges::equal(before.groups, after.groups, same) || before.maps != after.maps || before.tables != after.tables)
-        after.cluster->version = std::max(after.cluster->version, before.cluster->version + 1U);
+    if (tables || !std::ranges::equal(before.groups, after.groups, same) || before.maps != after.maps)
+        cluster.version = std::max(cluster.version, before.cluster->version + 1U);
     return after;
 }
 
@@ -267,7 +270,6 @@ RangeRecords PlanMove(const RangeRecords& records, RangeId range, const StoreId&
 
 RangeAnswer AnswerAbout(const RangeRecords& records, RangeId range, RangeChangeId change) {
     RangeAnswer answer;
-    if (records.cluster) answer.life = records.cluster->life;
     const auto found = records.ranges.find(range);
     // A missing record says nothing: this member may be behind the plan, or the
     // record of a range that ended long ago has made room.
@@ -278,7 +280,7 @@ RangeAnswer AnswerAbout(const RangeRecords& records, RangeId range, RangeChangeI
         answer.kind = Kind::kCancelled;
         return answer;
     }
-    if (local.state == RangeState::kImporting || local.detached) return answer;
+    if (local.state == RangeState::kImporting) return answer;
     answer.successors = local.successors;
     switch (local.state) {
         case RangeState::kImporting:
@@ -292,6 +294,7 @@ RangeAnswer AnswerAbout(const RangeRecords& records, RangeId range, RangeChangeI
             break;
         case RangeState::kRetired:
             answer.kind = Kind::kMoved;
+            answer.dropped = local.dropped;
             break;
     }
     answer.freeze = local.freeze;
@@ -302,17 +305,22 @@ std::optional<RangeRecords> CloseChange(const RangeRecords& records, RangeChange
     const auto open = records.changes.find(change);
     if (open == records.changes.end() || (answer.kind != Kind::kMoved && answer.kind != Kind::kCancelled)) return std::nullopt;
     const auto& plan = open->second;
-    // The group was put back since, and what it says now can differ.
-    if (answer.life < records.groups.at(plan.source.group).life) return std::nullopt;
     if (answer.kind == Kind::kMoved && answer.successors != plan.targets)
         Differs("the range went to others than change " + std::to_string(change) + " says");
     auto next = records;
-    next.changes.erase(change);
+    // From now on these groups have a log that knows the change.
+    const auto note = [&](const StoreId& group) {
+        auto& closed = next.groups.at(group).closed;
+        closed = std::max(closed, change);
+    };
+    note(plan.source.group);
     if (answer.kind == Kind::kMoved) {
+        for (const auto& target : plan.targets) note(target.group);
         auto& map = next.maps.at(plan.map).map;
         map = map.Replace(plan.source.range, plan.targets);
         ++next.cluster->version;
     }
+    next.changes.erase(change);
     return next;
 }
 
@@ -323,8 +331,6 @@ bool IsClosed(const RangeRecords& records, RangeChangeId change) noexcept {
 std::optional<RangeRecords> AcceptPlan(const RangeRecords& records, RangeChangeId change, const RangePlan& plan) {
     if (Cluster(records).group != plan.source.group)
         Differs("the plan names another group for the range");
-    // The map group can have given its ID to another plan since.
-    if (plan.life < Cluster(records).map_life) return std::nullopt;
     auto range = Range(records, plan.source.range);
     if (range.change == change && !range.successors.empty() && range.successors != plan.targets)
         Differs("another change of the range has this ID");
@@ -336,14 +342,14 @@ std::optional<RangeRecords> AcceptPlan(const RangeRecords& records, RangeChangeI
     range.change = change;
     range.successors = plan.targets;
     auto next = With(records, plan.source.range, std::move(range));
-    for (const auto& target : plan.targets) NoteIds(next, change, target.range, plan.life);
+    for (const auto& target : plan.targets) NoteIds(next, change, target.range);
     return next;
 }
 
 std::optional<RangeRecords> FreezeRange(const RangeRecords& records, RangeId range, RangeChangeId change,
     std::vector<RangeEnd> ends) {
     auto local = Range(records, range);
-    if (local.change != change || !local.writable() || !local.changing()) return std::nullopt;
+    if (local.change != change || local.state != RangeState::kServing || !local.changing()) return std::nullopt;
     for (const auto& end : ends) {
         const auto begin = std::ranges::find(local.begins, end.table, &RangeEnd::table);
         if (begin != local.begins.end() && end.revision < begin->revision)
@@ -359,7 +365,7 @@ std::optional<RangeRecords> FreezeRange(const RangeRecords& records, RangeId ran
 
 std::optional<RangeRecords> ThawRange(const RangeRecords& records, RangeId range, std::uint64_t freeze) {
     auto local = Range(records, range);
-    if (local.state != RangeState::kFrozen || local.detached || local.freeze != freeze) return std::nullopt;
+    if (local.state != RangeState::kFrozen || local.freeze != freeze) return std::nullopt;
     Reopen(local);
     return With(records, range, std::move(local));
 }
@@ -372,7 +378,10 @@ std::optional<RangeRecords> CancelChange(const RangeRecords& records, RangeId ra
     Reopen(local);
     local.change = change;
     local.successors.clear();
-    return With(records, range, std::move(local));
+    auto next = With(records, range, std::move(local));
+    // Also of a change whose plan never came here. The map group counts it as known.
+    NoteIds(next, change, 0U);
+    return next;
 }
 
 std::optional<RangeReport> ReportOf(const RangeRecords& records, RangeId range) {
@@ -390,7 +399,7 @@ std::optional<RangeReport> ReportOf(const RangeRecords& records, RangeId range) 
 
 std::optional<RangeRecords> HandOver(const RangeRecords& records, RangeId range, std::span<const RangeReport> reports) {
     auto local = Range(records, range);
-    if (local.state != RangeState::kFrozen || local.detached) return std::nullopt;
+    if (local.state != RangeState::kFrozen) return std::nullopt;
     // The ends follow from the number. Both are compared, because a wrong
     // decision cannot be taken back.
     if (!AllReport(local, reports, [&](const RangeReport& report) {
@@ -441,7 +450,7 @@ std::optional<RangeRecords> BeginImport(const RangeRecords& records, RangeId ran
     const auto target = std::ranges::find(plan.targets, range, &RangePart::range);
     if (target == plan.targets.end() || target->group != Cluster(records).group)
         Differs("the plan has no such range for this group");
-    if (answer.kind != Kind::kOpen || plan.life < Cluster(records).map_life) return std::nullopt;
+    if (answer.kind != Kind::kOpen) return std::nullopt;
     if (answer.successors != plan.targets) Differs("another change of the range has this ID");
     RequireSameTables(records, plan.map, answer.tables);
     if (records.ranges.size() >= kMaxHeldRanges) throw RangeStepRefusedError("range_limit", "a group has at most 8192 ranges");
@@ -453,16 +462,15 @@ std::optional<RangeRecords> BeginImport(const RangeRecords& records, RangeId ran
     local.change = change;
     local.parent = plan.source.range;
     local.parent_group = plan.source.group;
-    local.source_life = answer.life;
     auto next = With(records, range, std::move(local));
-    NoteIds(next, change, range, plan.life);
+    NoteIds(next, change, range);
     return next;
 }
 
 std::optional<RangeRecords> CompleteImport(const RangeRecords& records, RangeId range, const RangeAnswer& answer,
     const std::vector<RangeEnd>& applied) {
     const auto* found = Held(records, range);
-    if (found == nullptr || found->state != RangeState::kImporting || answer.kind != Kind::kFrozen || answer.life < found->source_life ||
+    if (found == nullptr || found->state != RangeState::kImporting || answer.kind != Kind::kFrozen ||
         answer.freeze <= found->freeze || applied != answer.ends || !Names(answer, records, range, *found))
         return std::nullopt;
     auto local = *found;
@@ -473,8 +481,7 @@ std::optional<RangeRecords> CompleteImport(const RangeRecords& records, RangeId 
 
 std::optional<RangeRecords> FinishImport(const RangeRecords& records, RangeId range, const RangeAnswer& answer) {
     const auto* found = Held(records, range);
-    if (found == nullptr || found->state != RangeState::kImporting || found->detached || answer.life < found->source_life)
-        return std::nullopt;
+    if (found == nullptr || found->state != RangeState::kImporting) return std::nullopt;
     if (answer.kind != Kind::kMoved && answer.kind != Kind::kCancelled) return std::nullopt;
     // A source that moved to others than this copy cannot have counted a report
     // of it.
@@ -482,11 +489,9 @@ std::optional<RangeRecords> FinishImport(const RangeRecords& records, RangeId ra
     // The source counted a report of this group for this very freeze, so
     // another number means that one of the two lost committed entries.
     if (answer.freeze != found->freeze) Differs("the range ended with a freeze that is not complete here");
+    if (answer.dropped) Differs("the source has dropped its data, so this copy served before");
     auto local = *found;
     local.state = RangeState::kServing;
-    // A group that was put back can activate a copy that served before. No change that ended
-    // since may begin again.
-    if (records.cluster) local.change = std::max(local.change, records.cluster->settled);
     return With(records, range, std::move(local));
 }
 
@@ -500,179 +505,212 @@ std::optional<RangeRecords> AbandonImport(const RangeRecords& records, RangeId r
     return Without(records, range);
 }
 
-RangeRecords StartLife(const RangeRecords& records, const StoreId& group, std::uint64_t held) {
-    if (!records.groups.contains(group)) throw RangeStepRefusedError("unknown_group", "the cluster does not have the group");
-    // Of the map group, whose lives rise even after both groups were put back.
-    const auto map_life = Cluster(records).map_life;
-    constexpr std::uint64_t kLives = std::uint64_t{1} << 32U;
-    if (map_life >= kLives) throw std::length_error("the map group has too many lives");
-    auto next = records;
-    auto& life = next.groups.at(group).life;
-    // Also above one that a map group gave which was put back since.
-    life = std::max({life, held, map_life * kLives}) + 1U;
-    return next;
-}
-
 ClusterView ViewFor(const RangeRecords& records, const StoreId& group) {
     const auto& cluster = Cluster(records);
+    const auto found = records.groups.find(group);
+    if (found == records.groups.end()) throw RangeStepRefusedError("unknown_group", "the cluster does not have the group");
+    if (found->second.removed) throw RangeStepRefusedError("group_removed", "an operator took this group out of the cluster");
     ClusterView view;
-    view.life = records.groups.at(group).life;
-    view.map_life = cluster.map_life;
+    view.version = cluster.version;
     view.last_range = cluster.last_range;
     view.last_change = cluster.last_change;
+    view.closed = found->second.closed;
+    view.definitions = found->second.definitions;
     for (const auto& [_, record] : records.maps)
         for (const auto& node : record.map.nodes())
             if (node.axis == RangeMapNode::kLeaf && node.group == group) view.ranges.push_back(node.range);
     std::ranges::sort(view.ranges);
-    for (const auto& [id, plan] : records.changes) {
-        if (plan.source.group == group) view.changes.emplace(id, plan);
-        for (const auto& target : plan.targets)
-            if (target.group == group) view.copies.push_back(target.range);
-    }
-    std::ranges::sort(view.copies);
+    for (const auto& [id, plan] : records.changes)
+        if (Takes(plan, group)) view.changes.emplace(id, plan);
+    for (const auto& [id, record] : records.groups)
+        if (record.removed) view.removed.push_back(id);
     return view;
 }
 
-RangeRecords StartMapLife(const RangeRecords& records, std::uint64_t held) {
-    auto next = records;
-    auto& life = next.cluster.value().map_life;
-    life = std::max(life, held) + 1U;
-    for (auto& [_, plan] : next.changes) plan.life = life;
-    return next;
-}
-
-RangeRecords TakeMapLife(const RangeRecords& records, std::uint64_t life) {
-    if (Cluster(records).map_life >= life) Differs("the map group had this life before");
-    auto next = records;
-    next.cluster->map_life = life;
-    return next;
-}
-
-bool KnowsMore(const RangeRecords& group, const RangeRecords& map) {
-    return group.cluster && map.cluster && (group.cluster->last_range > map.cluster->last_range ||
-        group.cluster->last_change > map.cluster->last_change);
-}
-
-std::optional<RangeRecords> EndImport(const RangeRecords& records, RangeId range, RangeChangeId change, std::uint64_t life) {
-    const auto* found = Held(records, range);
-    if (found == nullptr || found->state != RangeState::kImporting || found->change != change || life < found->source_life)
-        return std::nullopt;
-    return Without(records, range);
-}
-
-bool TargetIsAhead(std::span<const RangeReport> reports, const RangePlan& plan, const std::vector<RangeEnd>& own) {
-    return std::ranges::any_of(plan.targets, [&](const RangePart& target) {
-        const auto report = std::ranges::find(reports, target.range, &RangeReport::range);
-        return report != reports.end() && std::ranges::any_of(report->through, [&](const RangeEnd& reached) {
-            const auto end = std::ranges::find(own, reached.table, &RangeEnd::table);
-            return end == own.end() || end->revision < reached.revision;
-        });
-    });
+std::vector<GroupQuestion> QuestionsFor(const RangeRecords& records, const ClusterView& view) {
+    const auto& own = Cluster(records).group;
+    std::vector<GroupQuestion> questions;
+    const auto ask = [&](const StoreId& group, RangeId range, RangeChangeId change, bool target) {
+        if (std::ranges::find(view.removed, group) != view.removed.end()) return;
+        if (GroupQuestion question{group, range, change, target}; std::ranges::find(questions, question) == questions.end())
+            questions.push_back(question);
+    };
+    for (const auto& [change, plan] : view.changes) {
+        if (plan.source.group == own)
+            for (const auto& target : plan.targets) ask(target.group, target.range, change, true);
+        else
+            ask(plan.source.group, plan.source.range, change, false);
+    }
+    // The map can have closed the change of a copy before the copy serves.
+    for (const auto& [_, range] : records.ranges)
+        if (range.state == RangeState::kImporting) ask(range.parent_group, range.parent, range.change, false);
+    return questions;
 }
 
 namespace {
 
-enum class Settled : std::uint8_t { kWaits, kServes, kMoved };
+std::string Name(RangeId range) { return "range " + std::to_string(range); }
 
-// What becomes of a range with an open change. `local` is detached and gets `ending`.
-Settled SettleChange(LocalRange& local, RangeChangeId change, const RangePlan& plan, std::span<const RangeReport> reports,
-    const std::vector<RangeEnd>& own) {
-    std::vector<const RangeReport*> answers;
-    for (const auto& target : plan.targets)
-        if (const auto report = std::ranges::find(reports, target.range, &RangeReport::range); report != reports.end())
-            answers.push_back(&*report);
-    // Only the hand-over of this range can have made it serve.
-    if (std::ranges::any_of(answers, &RangeReport::active)) return Settled::kMoved;
-    if (answers.size() != plan.targets.size()) return Settled::kWaits;
-    // Every target has all of the range through one freeze, and this group does not know
-    // what followed that freeze. It can have handed the range over then, and it can do so
-    // now. After it has asked the targets to give up it cannot, because one may have done so.
-    const auto freeze = answers.front()->freeze;
-    const bool complete = freeze != 0U && std::ranges::all_of(answers, [&](const RangeReport* report) {
-        return !report->ended && report->freeze == freeze;
+// Whether the copy has a revision that is not in `own`.
+bool IsAhead(const std::vector<RangeEnd>& through, const std::vector<RangeEnd>& own) {
+    return std::ranges::any_of(through, [&](const RangeEnd& reached) {
+        const auto end = std::ranges::find(own, reached.table, &RangeEnd::table);
+        return reached.revision != 0U && (end == own.end() || end->revision < reached.revision);
     });
-    const bool copying = local.state == RangeState::kImporting;
-    if (complete && local.ending != change &&
-            (copying || local.freeze < freeze || (local.state == RangeState::kFrozen && local.freeze == freeze)))
-        return Settled::kMoved;
-    if (TargetIsAhead(reports, plan, own)) return Settled::kWaits;
-    if (local.ending != change) {
-        // First in this log. A deposed leader cannot write it, so it cannot make a target
-        // give up a copy to which another leader hands the range over.
-        local.ending = change;
-        return Settled::kWaits;
-    }
-    return std::ranges::all_of(answers, &RangeReport::ended) ? Settled::kServes : Settled::kWaits;
 }
 
-// The range ended with the change, as after HandOver.
-void EndWith(LocalRange& local, RangeChangeId change, const RangePlan& plan, std::span<const RangeReport> reports,
-    std::vector<RangeEnd> ends) {
-    std::uint64_t freeze = 0U;
+// What the targets of one change of a range here show.
+std::vector<PutBackSign> CopySigns(const RangeRecords& records, RangeChangeId change, const RangePlan& plan,
+    std::span<const RangeReport> reports, const std::vector<RangeEnd>& own) {
+    using Kind = PutBackSign::Kind;
+    std::vector<PutBackSign> signs;
+    const auto source = records.ranges.find(plan.source.range);
+    if (source == records.ranges.end()) return signs;
+    const auto& local = source->second;
+    const auto from = Name(plan.source.range);
     for (const auto& target : plan.targets) {
         const auto report = std::ranges::find(reports, target.range, &RangeReport::range);
         if (report == reports.end()) continue;
-        // A copy that still waits compares this number.
-        if (!report->active && report->freeze != 0U) freeze = report->freeze;
-        for (const auto& known : report->ends) {
-            const auto end = std::ranges::find(ends, known.table, &RangeEnd::table);
-            if (end != ends.end()) end->revision = std::max(end->revision, known.revision);
-        }
+        const auto copy = Name(target.range);
+        if (local.change < change)
+            signs.push_back({Kind::kUnknownCopy, copy + " is a copy of " + from + " for change " + std::to_string(change) +
+                ", which this group does not know"});
+        if (!local.readable()) continue;
+        if (report->active)
+            signs.push_back({Kind::kServingCopy, copy + " serves in place of " + from});
+        else if (report->freeze > local.freeze)
+            signs.push_back({Kind::kLaterFreeze, copy + " is complete for a later freeze of " + from});
+        if (IsAhead(report->through, own)) signs.push_back({Kind::kLaterWrites, copy + " has later writes of " + from});
     }
-    local.freeze = freeze != 0U ? freeze : std::max<std::uint64_t>(local.freeze, 1U);
-    local.state = RangeState::kRetired;
-    local.change = change;
-    local.successors = plan.targets;
-    local.ends = std::move(ends);
-    local.detached = false;
-    local.ending = 0U;
+    return signs;
+}
+
+// The source counted a report of this group before it handed a range over to it, so the
+// copy with this freeze was here.
+std::vector<PutBackSign> MovedCopySigns(const RangeRecords& records, const ClusterView& view,
+    const std::map<RangeChangeId, RangeAnswer>& answers) {
+    std::vector<PutBackSign> signs;
+    const auto look = [&](const RangeAnswer& answer, RangeId id) {
+        const auto found = records.ranges.find(id);
+        if (answer.kind != RangeAnswer::Kind::kMoved || (found != records.ranges.end() &&
+                (found->second.state != RangeState::kImporting || (found->second.freeze == answer.freeze && !answer.dropped))))
+            return;
+        signs.push_back({PutBackSign::Kind::kMovedCopy, Name(id) + " was handed over to a copy that is not here"});
+    };
+    const auto& own = Cluster(records).group;
+    for (const auto& [change, answer] : answers) {
+        if (const auto open = view.changes.find(change); open != view.changes.end()) {
+            for (const auto& target : open->second.targets)
+                if (target.group == own) look(answer, target.range);
+            continue;
+        }
+        for (const auto& [id, range] : records.ranges)
+            if (range.state == RangeState::kImporting && range.change == change && Names(answer, records, id, range)) look(answer, id);
+    }
+    return signs;
+}
+
+std::vector<RangeEnd> Of(const std::map<RangeId, std::vector<RangeEnd>>& own, RangeId range) {
+    const auto held = own.find(range);
+    return held == own.end() ? std::vector<RangeEnd>{} : held->second;
+}
+
+void Add(std::vector<PutBackSign>& signs, std::vector<PutBackSign> more) {
+    std::ranges::move(more, std::back_inserter(signs));
 }
 
 }  // namespace
 
-RangeRecords Confirm(const RangeRecords& records, const ClusterView& view, std::span<const RangeReport> reports,
-    const std::map<RangeId, std::vector<RangeEnd>>& own) {
+std::vector<PutBackSign> PutBackSigns(const RangeRecords& records, const ClusterView& view, std::span<const RangeReport> reports,
+    const std::map<RangeChangeId, RangeAnswer>& answers, const std::map<RangeId, std::vector<RangeEnd>>& own) {
+    using Kind = PutBackSign::Kind;
     const auto& cluster = Cluster(records);
-    if (view.life <= cluster.life || view.map_life < cluster.map_life || view.last_range < cluster.last_range || view.last_change < cluster.last_change)
-        Differs("the map group knows less than this group, so it was put back to an older state");
-    auto next = records;
-    for (auto it = next.ranges.begin(); it != next.ranges.end();) {
-        const auto id = it->first;
-        auto& local = it->second;
-        if (local.state == RangeState::kRetired) {
-            ++it;
-            continue;
-        }
-        const bool copying = local.state == RangeState::kImporting;
-        const bool named = std::ranges::binary_search(view.ranges, id);
-        if (copying && !named && !std::ranges::binary_search(view.copies, id)) {
-            // It served and ended, or its change was cancelled.
-            it = next.ranges.erase(it);
-            continue;
-        }
-        ++it;
-        const auto open = std::ranges::find_if(view.changes, [&](const auto& change) { return change.second.source.range == id; });
-        auto settled = named || copying ? Settled::kServes : Settled::kWaits;
-        local.detached = true;
-        if (named && open != view.changes.end()) {
-            const auto held = own.find(id);
-            const auto ends = held == own.end() ? std::vector<RangeEnd>{} : held->second;
-            settled = SettleChange(local, open->first, open->second, reports, ends);
-            if (settled == Settled::kMoved) EndWith(local, open->first, open->second, reports, ends);
-        }
-        if (settled != Settled::kServes) continue;
-        local.detached = false;
-        local.ending = 0U;
-        // It goes on with its source.
-        if (copying) continue;
-        // Every change that the map had by now is over, also one that this group forgot.
-        Reopen(local);
-        local.successors.clear();
-        local.change = std::max(local.change, view.last_change);
+    std::vector<PutBackSign> signs;
+    if (view.closed > cluster.last_change)
+        signs.push_back({Kind::kClosedChange, "change " + std::to_string(view.closed) + " ended with this group, which does not know it"});
+    if (view.definitions > cluster.definitions)
+        signs.push_back({Kind::kDefinitions, "this group had later definitions of its tables"});
+    for (const auto range : view.ranges)
+        if (!records.ranges.contains(range)) signs.push_back({Kind::kMissingRange, Name(range) + " of this group is missing"});
+    for (const auto& [id, range] : records.ranges) {
+        if (!range.readable()) continue;
+        // Between the activation of a range and the end of its change the map has the old one.
+        const bool named = std::ranges::binary_search(view.ranges, id) || std::ranges::any_of(view.changes, [&, range = id](const auto& change) {
+            return std::ranges::any_of(change.second.targets, [&](const RangePart& target) {
+                return target.range == range && target.group == cluster.group;
+            });
+        });
+        if (!named) signs.push_back({Kind::kOtherOwner, "the map does not give " + Name(id) + " to this group"});
+        // The map group ends a change only after this group did.
+        else if (range.changing() && !view.changes.contains(range.change))
+            signs.push_back({Kind::kEndedChange, "change " + std::to_string(range.change) + " of " + Name(id) + " ended"});
     }
-    next.cluster->life = view.life;
-    next.cluster->settled = view.last_change;
-    NoteIds(next, view.last_change, view.last_range, view.map_life);
+    for (const auto& [change, plan] : view.changes)
+        if (plan.source.group == cluster.group) Add(signs, CopySigns(records, change, plan, reports, Of(own, plan.source.range)));
+    Add(signs, MovedCopySigns(records, view, answers));
+    return signs;
+}
+
+std::vector<PutBackSign> LaterSigns(const RangeRecords& records, const ClusterView& view, const std::set<RangeId>& waiting,
+    std::span<const RangeReport> reports, const std::map<RangeChangeId, RangeAnswer>& answers,
+    const std::map<RangeId, std::vector<RangeEnd>>& own) {
+    std::vector<PutBackSign> signs;
+    for (const auto& [change, plan] : view.changes)
+        if (waiting.contains(plan.source.range)) Add(signs, CopySigns(records, change, plan, reports, Of(own, plan.source.range)));
+    Add(signs, MovedCopySigns(records, view, answers));
+    return signs;
+}
+
+std::string OldMapSign(const RangeRecords& group, const RangeRecords& map) {
+    const auto& own = Cluster(group);
+    const auto& cluster = Cluster(map);
+    const auto name = "group " + StoreIdHex(own.group);
+    if (own.last_change > cluster.last_change) return name + " knows change " + std::to_string(own.last_change);
+    if (own.last_range > cluster.last_range) return name + " knows " + Name(own.last_range);
+    if (own.version > cluster.version) return name + " knows version " + std::to_string(own.version) + " of the maps";
+    return {};
+}
+
+std::optional<RangeRecords> StopGroup(const RangeRecords& records, std::string reason) {
+    if (reason.empty()) throw std::logic_error("a group stops for a reason");
+    if (!Cluster(records).stopped.empty()) return std::nullopt;
+    auto next = records;
+    reason.resize(std::min(reason.size(), kMaxStoppedBytes));
+    next.cluster->stopped = std::move(reason);
+    return next;
+}
+
+std::optional<RangeRecords> HearVersion(const RangeRecords& records, std::uint64_t version) {
+    if (Cluster(records).version >= version) return std::nullopt;
+    if (Cluster(records).group == Cluster(records).map_group) Differs("another group knows a later version of the maps");
+    auto next = records;
+    next.cluster->version = version;
+    return next;
+}
+
+std::optional<RangeRecords> HearDefinitions(const RangeRecords& records, const StoreId& group, std::uint64_t definitions) {
+    const auto found = records.groups.find(group);
+    if (found == records.groups.end() || found->second.removed || found->second.definitions >= definitions) return std::nullopt;
+    auto next = records;
+    next.groups.at(group).definitions = definitions;
+    return next;
+}
+
+std::optional<RangeRecords> RemoveGroup(const RangeRecords& records, const StoreId& group) {
+    // More than the group can have seen above these records if they are old ones.
+    constexpr std::uint64_t kUnseen = std::uint64_t{1} << 32U;
+    RequireMapGroup(records);
+    const auto found = records.groups.find(group);
+    if (found == records.groups.end()) throw RangeStepRefusedError("unknown_group", "the cluster does not have the group");
+    if (group == Cluster(records).map_group) throw std::invalid_argument("the map group cannot be removed");
+    if (found->second.removed) return std::nullopt;
+    auto next = records;
+    next.groups.at(group).removed = true;
+    auto& cluster = *next.cluster;
+    for (auto* const last : {&cluster.version, &cluster.last_range, &cluster.last_change}) {
+        if (*last > std::numeric_limits<std::uint64_t>::max() - kUnseen) throw std::length_error("no more numbers for ranges");
+        *last += kUnseen;
+    }
     return next;
 }
 
