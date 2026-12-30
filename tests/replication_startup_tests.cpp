@@ -703,33 +703,40 @@ void ForeignFilesStayOut() {
 void AnUnusableTableChangesNothing() {
     const test::ScopedTempDir temp{"chunkdb-create"};
     const auto refuse = [&](const std::filesystem::path& root, std::string_view detail) {
+        const auto opened = OpensStandalone(root);
         const auto before = LoadFile(DataDirManifestPath(root));
         Refused(detail, [&] { Create(root); });
         assert(LoadFile(DataDirManifestPath(root)) == before);
-        assert(!std::filesystem::exists(root / kUsersFileName) && OpensStandalone(root));
+        assert(!std::filesystem::exists(root / kUsersFileName) && OpensStandalone(root) == opened);
+        return opened;
     };
     const auto linked = temp.path() / "linked";
     Older(linked);
     std::error_code unsupported;
     std::filesystem::create_symlink("nowhere", linked / "tables" / "t" / "link", unsupported);
-    if (!unsupported) refuse(linked, "expected a plain file or directory");
+    if (!unsupported) assert(refuse(linked, "expected a plain file or directory"));
 
-    // A start does not read the chunks, and the conversion of the shared log does.
-    const auto damaged = temp.path() / "damaged";
-    Populate(damaged, true);
-    {
-        const auto catalog = std::make_shared<TableCatalog>(Standalone(damaged));
-        const auto lease = catalog->Require("t")->Acquire();
-        lease->store().CheckpointForTests(0, 0);
-    }
-    std::filesystem::path image;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(damaged / "tables" / "t"))
-        if (entry.path().extension() == ".chk") image = entry.path();
-    assert(!image.empty());
-    auto bytes = LoadFile(image);
-    bytes.back() ^= 0xffU;
-    AtomicWrite(image, bytes, true, true);
-    refuse(damaged, "chunk image section 2 checksum mismatch");
+    const auto damage = [&](const std::string& name, bool durable) {
+        const auto damaged = temp.path() / name;
+        Populate(damaged, durable);
+        {
+            const auto catalog = std::make_shared<TableCatalog>(Standalone(damaged));
+            const auto lease = catalog->Require("t")->Acquire();
+            lease->store().CheckpointForTests(0, 0);
+        }
+        std::filesystem::path image;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(damaged / "tables" / "t"))
+            if (entry.path().extension() == ".chk") image = entry.path();
+        assert(!image.empty());
+        auto bytes = LoadFile(image);
+        bytes.back() ^= 0xffU;
+        AtomicWrite(image, bytes, true, true);
+        return damaged;
+    };
+    // A start does not read the chunks of a relaxed table, so the server still runs.
+    assert(refuse(damage("relaxed", false), "table 't' is damaged"));
+    // With the shared log a start reads them itself.
+    (void)refuse(damage("durable", true), "checksum mismatch");
 }
 
 // An older chunkdb wrote no chunkdb.manifest. Its directory is not an empty one.
