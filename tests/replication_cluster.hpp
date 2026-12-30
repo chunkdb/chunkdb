@@ -115,6 +115,8 @@ struct Cluster {
     std::size_t members;
     std::vector<std::string> names{};
     test::ScopedTempDir temp{"chunkdb-writes"};
+    // Of a member that opens after it was set.
+    std::uint64_t min_free_disk_bytes = 0U;
     ElectionClock::time_point now{};
     // How far the clock of each member is behind `now`.
     std::vector<ElectionClock::duration> slow{};
@@ -179,6 +181,7 @@ struct Cluster {
         // Tests start each expiry sweep.
         config.expiry_interval = 0ms;
         config.maintenance_workers = 1U;
+        config.min_free_disk_bytes = min_free_disk_bytes;
         config.replication_sync_writes = std::make_shared<const ReplicationWriteOptions>(options);
         return config;
     }
