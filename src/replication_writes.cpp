@@ -1,6 +1,7 @@
 #include "replication_writes.hpp"
 
 #include <algorithm>
+#include <array>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -627,7 +628,18 @@ void ReplicationWrites::RefuseRange(const RangeRecords& records, const TablePart
 
 void ReplicationWrites::RequireServingRange(const TablePart& part) const {
     const auto records = catalog_.ranges_->Records();
+    RequireQuietMap(*records, part.map);
     if (!TakesWrites(*records, part)) RefuseRange(*records, part);
+}
+
+void ReplicationWrites::RequireQuietParts(std::span<const ChunkStore* const> stores) const {
+    std::string checked;
+    for (const auto* const store : stores) {
+        const auto* const part = store->part();
+        if (part == nullptr || part->map == checked) continue;
+        RequireQuietMap(*ranges_.records, part->map);
+        checked = part->map;
+    }
 }
 
 FollowedRanges ReplicationWrites::StagedRanges() {
@@ -1396,6 +1408,10 @@ ChangeEntry ReplicationWrites::DecideDefinition(std::span<const ChunkStore* cons
         if (entry.ranges && turn.owner().ranges_.digest != entry.ranges->before)
             throw TableArgumentError("range_busy",
                 "the ranges of this group changed meanwhile; nothing was changed, so try again");
+        if (!entry.ranges) {
+            turn.owner().RequireQuietParts(stores);
+            RequireWholeTables(*turn.owner().ranges_.records, entry.tables);
+        }
         for (auto& slot : entry.slots) {
             if (slot.action != ChangeSlot::Action::kCreate) continue;
             const auto store = std::ranges::find_if(stores,
@@ -2182,6 +2198,8 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
         ChangeScope scope;
         scope.tables.insert(entry.epoch);
         turn.Take(scope, [&] {
+            const std::array<const ChunkStore*, 1U> stores{&store};
+            RequireQuietParts(stores);
             entry.revision = NextRevision(store);
             return EncodeMaintenanceEntry(entry);
         });

@@ -138,6 +138,9 @@ TableUse TableUseOf(const cql::Statement& statement) {
     const auto refused = [](const std::string& table) {
         return TableUse{.kind = Kind::kRefused, .table = &table, .right = Right::kAdmin};
     };
+    const auto parts = [](const std::string& table) {
+        return TableUse{.kind = Kind::kParts, .table = &table, .right = Right::kAdmin};
+    };
     return std::visit(Overloaded{
         [](const OneOf<cql::GetBlock, cql::GetBlockPoints, cql::GetBlockValues, cql::GetChunk, cql::GetArea, cql::Aggregate,
             cql::ScanChunks> auto& read) {
@@ -162,8 +165,9 @@ TableUse TableUseOf(const cql::Statement& statement) {
         [](const cql::Watch& watch) {
             // An open watch keeps its range, and the catalog has none.
             if (watch.catalog || watch.table.empty()) return TableUse{};
-            // A slot and a push for a follower belong to a whole table.
-            const auto kind = watch.slot || watch.replication ? Kind::kRefused : Kind::kRange;
+            // A push for a follower belongs to a whole table. A slot has its positions
+            // in each range.
+            const auto kind = watch.replication ? Kind::kRefused : Kind::kRange;
             return TableUse{.kind = kind, .table = &watch.table, .range = watch.range};
         },
         [](const cql::Describe& describe) {
@@ -172,8 +176,17 @@ TableUse TableUseOf(const cql::Statement& statement) {
         [](const cql::ShowSlots& show) {
             return TableUse{.kind = Kind::kTable, .table = show.table ? &*show.table : nullptr, .monitor = true};
         },
-        [&](const OneOf<cql::AlterTable, cql::DropTable, cql::RecoverTable, cql::CreateSlot, cql::DropSlot, cql::CompactTombstones,
-            cql::CreateIndex, cql::DropIndex, cql::PromoteTable> auto& change) { return refused(change.table); },
+        // The revision is one of a single range.
+        [](const cql::CompactTombstones& compact) {
+            return TableUse{.kind = Kind::kRange, .writes = true, .table = &compact.table, .right = Right::kAdmin,
+                .range = compact.range};
+        },
+        [&](const cql::AlterTable& alter) {
+            // The parts have the name in the names of their directories.
+            return std::holds_alternative<cql::RenameTable>(alter.change) ? refused(alter.table) : parts(alter.table);
+        },
+        [&](const OneOf<cql::DropTable, cql::CreateSlot, cql::DropSlot, cql::DropIndex> auto& change) { return parts(change.table); },
+        [&](const OneOf<cql::RecoverTable, cql::CreateIndex, cql::PromoteTable> auto& change) { return refused(change.table); },
         [&](const cql::RestoreTable& restore) { return refused(restore.name); },
         [&](const cql::SwapTables& swap) {
             auto use = refused(swap.first);
@@ -187,7 +200,7 @@ TableUse TableUseOf(const cql::Statement& statement) {
                     // A new table has a name that no other one has, and rights have no range.
                     [](const OneOf<cql::CreateTable, cql::GrantRight> auto&) {},
                     [&](const OneOf<cql::AlterTable, cql::DropTable, cql::CreateSlot, cql::DropSlot> auto& change) {
-                        if (use.table == nullptr) use = refused(change.table);
+                        if (use.table == nullptr) use = parts(change.table);
                         else use.more.push_back(&change.table);
                     },
                 }, step);

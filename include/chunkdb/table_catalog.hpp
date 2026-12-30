@@ -552,12 +552,12 @@ class Table : public std::enable_shared_from_this<Table> {
     // `cancelled`. Without that token the stop of the statement throws. Throws
     // TableNotFoundError if a table is gone. All tables are open again then.
     //
-    // `check` reads the content of one of them, which can take long. It runs while
-    // that table takes no statement and the others still serve. An entry of the log
-    // can change the table meanwhile, and then it runs once more on the closed
-    // tables. Its exception opens all of them.
+    // `check` reads the content of some of them, which can take long. It runs while
+    // those take no statement and the others still serve. An entry of the log can
+    // change one meanwhile, and then it runs once more on that one when all are
+    // closed. Its exception opens all of them.
     struct ContentCheck {
-        std::size_t table = 0U;
+        std::vector<std::size_t> tables{};
         std::function<void(ChunkStore& store)> run{};
     };
     [[nodiscard]] static std::vector<std::shared_ptr<ChunkStore>> BeginExclusiveAll(
@@ -822,8 +822,9 @@ class TableCatalog {
     // The users and the migration of an entry that has no table to change any more.
     void ApplyReplicatedRecords(const ChangeEntry& entry);
     void ApplyReplicatedNames(const ChangeEntry& entry);
-    // Every migration but a DROP TABLE (table_catalog_group_migrations.cpp).
-    void ApplyReplicatedMigration(const ChangeEntry& entry);
+    // Every migration but a DROP TABLE, and a change of all parts of a sharded table
+    // (table_catalog_group_migrations.cpp).
+    void ApplyReplicatedUnit(const ChangeEntry& entry);
     // The change of one slot on every member (table_catalog_slots.cpp). The
     // caller holds the DDL mutex. `admit` is the last check of the leader, on the
     // closed table.
@@ -973,7 +974,24 @@ class TableCatalog {
     // records changed meanwhile, and what `step` throws.
     using RangeStep = std::function<std::optional<RangeRecords>(const RangeRecords&)>;
     using PartDefinition = std::function<StoreManifest(const std::string& table, RangeId range)>;
-    [[nodiscard]] bool ChangeParts(const RangeStep& step, const PartDefinition& define);
+    //
+    // With `migration` the entry also has its record. It is then false if the ledger
+    // has the record already, and without a change the entry has the record alone.
+    [[nodiscard]] bool ChangeParts(const RangeStep& step, const PartDefinition& define,
+        const MigrationRequest* migration = nullptr);
+    // Statements on a sharded table, inside ChangeDirectory on the leader. Each is one
+    // entry for all parts that this group has, and does nothing in a group that knows
+    // the table and has none. They throw TableArgumentError with range_busy while a
+    // range of the map is split or moved.
+    //
+    // CREATE TABLE ... IN MAP, with a part in each range of the map here. `migration`
+    // is as in ChangeParts. False if nothing changed.
+    bool CreateSharded(const std::string& name, const std::string& map, const std::function<TableDefinition()>& definition,
+        bool if_not_exists, const MigrationRequest* migration = nullptr);
+    bool DropSharded(const std::string& name, bool if_exists, const MigrationRequest* migration = nullptr);
+    // One step that changes the columns, the options, an index or a slot: ALTER TABLE,
+    // DROP INDEX, CREATE SLOT or DROP SLOT. `change` has no record.
+    void ChangeSharded(const MigrationRequest& change);
     // CREATE SLOT and DROP SLOT on this very table, also when it has another name
     // by then (table_catalog_slots.cpp). In a group they run inside
     // ChangeDirectory. The arguments are those of Table::CreateFeedSlot.
@@ -1278,6 +1296,14 @@ class TableCatalog {
     // applied under one migration decision, or none is. In a replication group
     // also for one step, except DROP TABLE.
     [[nodiscard]] bool MigrateUnit(const MigrationRequest& request, UserRegistry* users);
+    // The names of the parts of a sharded table that a definition changes: one in each
+    // range that did not end here. A range that ended never serves again, so its part
+    // stays as it is until it goes. Throws RangeRefusedError if this group owns
+    // nothing, TableArgumentError with range_busy while a range of the map changes, and
+    // std::runtime_error unless the parts have the same definition.
+    [[nodiscard]] std::vector<std::string> PartsToChange(const std::string& table) const;
+    // Throws RangeRefusedError for a group that owns no ranges, such as a restored one.
+    void RequireOwnRanges(const RangeRecords& records) const;
     struct MigrationMember;
     struct PreparedUnit;
     // Publishes a prepared unit and returns its tables to service together.
@@ -1290,13 +1316,16 @@ class TableCatalog {
     // The parts of MIGRATE in a replication group
     // (table_catalog_group_migrations.cpp). The entry of the log is the journal.
     //
+    // The next record of the ledger, or nothing if the ledger has the migration. On
+    // the leader, where no other definition changes meanwhile.
+    [[nodiscard]] std::optional<ChangeMigration> PlanReplicatedRecord(const MigrationRequest& request) const;
     // MIGRATE with DROP TABLE alone. The caller holds shared topology admission.
     [[nodiscard]] bool MigrateReplicatedDrop(const MigrationRequest& request);
     // Closes the tables of a unit together, under their DDL mutexes. `check` first
     // reads the content of `checked`, as in Table::BeginExclusiveAll. False after
     // `cancelled`.
     [[nodiscard]] bool CloseReplicatedUnit(std::map<std::string, MigrationMember>& members, std::stop_token cancelled = {},
-        const std::string& checked = {}, const std::function<void(ChunkStore&)>& check = {});
+        std::span<const std::string> checked = {}, const std::function<void(ChunkStore&)>& check = {});
     // Adds what the steps changed to the entry. A table that stays as it was
     // serves again, because the wait for the group does not concern it.
     void AddMemberChanges(PreparedUnit& unit, ChangeEntry* entry);

@@ -345,6 +345,8 @@ struct CreateTable {
     std::vector<ColumnDefinition> chunk_columns;
     // CHECK clauses after the columns.
     std::vector<CheckDefinition> checks{};
+    // IN MAP m: a sharded table with a part in each range of the map.
+    std::optional<std::string> map{};
 };
 struct AddColumn {
     ColumnDefinition column;
@@ -674,6 +676,8 @@ struct ShowMigrations {};
 struct CompactTombstones {
     std::string table;
     std::uint64_t before = 0U;
+    // RANGE n: a range of a sharded table.
+    std::optional<std::uint64_t> range{};
 };
 struct ShowTableStats {
     std::string table;

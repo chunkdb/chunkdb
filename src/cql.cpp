@@ -1686,6 +1686,10 @@ class Parser {
                     do {
                         create.options.push_back(OptionAssignment());
                     } while (AcceptToken(TokenKind::kComma));
+                } else if (Accept("in")) {
+                    if (create.map) Fail(column, "IN MAP is given twice");
+                    Expect("map");
+                    create.map = Name("a map name");
                 } else break;
             }
             if (large_dims && *large_dims != create.dims) Fail(1, "CHUNK and LARGE have different dimensions");
@@ -2061,6 +2065,7 @@ class Parser {
         if (Accept("compact")) {
             Expect("tombstones");
             CompactTombstones compact{.table = Name("a table name")};
+            compact.range = RangeClause();
             Expect("before");
             compact.before = Unsigned("a revision", std::numeric_limits<std::uint64_t>::max());
             return compact;

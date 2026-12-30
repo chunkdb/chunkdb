@@ -1,6 +1,8 @@
 #include "range_store.hpp"
 
 #include <algorithm>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -38,18 +40,41 @@ WantedPart PartOf(RangeId id, const LocalRange& range, const std::string& table)
 }
 
 // A split or a move copies the tables that the map had when it began.
+std::string DescribeBusy(RangeId range, const std::string& map) {
+    return "range " + std::to_string(range) + " of map '" + map + "' is being split or moved; wait for the end of that change";
+}
+
 void RequireQuiet(const RangeRecords& records, const std::string& map) {
-    const auto busy = [&](RangeId range) {
-        throw RangeStepRefusedError("range_busy", "range " + std::to_string(range) + " of map '" + map +
-            "' is being split or moved; wait for the end of that change");
-    };
-    for (const auto& [_, plan] : records.changes)
-        if (plan.map == map) busy(plan.source.range);
-    for (const auto& [id, range] : records.ranges)
-        if (range.map == map && range.state != RangeState::kRetired && (!range.writable() || range.changing())) busy(id);
+    if (const auto busy = ChangingRange(records, map)) throw RangeStepRefusedError("range_busy", DescribeBusy(*busy, map));
 }
 
 }  // namespace
+
+std::optional<RangeId> ChangingRange(const RangeRecords& records, const std::string& map) {
+    for (const auto& [_, plan] : records.changes)
+        if (plan.map == map) return plan.source.range;
+    for (const auto& [id, range] : records.ranges)
+        if (range.map == map && range.state != RangeState::kRetired && (!range.writable() || range.changing())) return id;
+    return std::nullopt;
+}
+
+void RequireQuietMap(const RangeRecords& records, const std::string& map) {
+    if (const auto busy = ChangingRange(records, map))
+        throw TableArgumentError("range_busy", DescribeBusy(*busy, map) + "; nothing was changed");
+}
+
+void RequireWholeTables(const RangeRecords& records, std::span<const ChangeTable> tables) {
+    std::map<std::string, std::set<RangeId>> changed;
+    for (const auto& table : tables)
+        if (table.action == ChangeTable::Action::kAlter)
+            if (const auto part = ParsePartName(table.name)) changed[part->first].insert(part->second);
+    for (const auto& [name, ranges] : changed) {
+        const auto& map = records.tables.at(name).map;
+        for (const auto& [id, range] : records.ranges)
+            if (range.map == map && range.state != RangeState::kRetired && !ranges.contains(id))
+                throw std::logic_error("a change of table '" + name + "' leaves its part in range " + std::to_string(id) + " as it is");
+    }
+}
 
 bool WantedPart::Fits(const TablePart& held, const StoreId& own_epoch) const noexcept {
     if (held.map != map || held.dims != dims || held.range != range || held.box != box) return false;

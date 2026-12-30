@@ -14,7 +14,7 @@ GET selection FROM table [COLUMNS column, ...] [WITH SCHEMA] [LIMIT n] [AFTER cx
     [SCALE k USING MAX | MIN | MODE | FIRST | ANY] [WHERE condition] [ALLOW SCAN]
 SCAN CHUNKS FROM table [RANGE n] [selection] [AFTER cx cy [cz]] [LIMIT count] [SINCE revision] [WHERE condition] [WITH DATA]
     [COLUMNS column, ...]
-COMPACT TOMBSTONES table BEFORE revision
+COMPACT TOMBSTONES table [RANGE n] BEFORE revision
 SHOW TABLE STATS table [RANGE n]
 
 selection:

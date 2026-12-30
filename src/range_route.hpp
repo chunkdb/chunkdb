@@ -47,6 +47,8 @@ struct TableUse {
         kRange,
         // Shows the table itself, or with RANGE one of its ranges.
         kTable,
+        // Changes all parts of the table that this group has.
+        kParts,
         // Does not work on a sharded table.
         kRefused,
     };

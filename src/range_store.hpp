@@ -98,6 +98,16 @@ struct FollowedRanges {
 // ask for.
 void FollowRanges(const DirectoryLogEntry& entry, std::uint32_t features, FollowedRanges* ranges);
 
+// A range of the map that is being split or moved, or nothing. A definition waits
+// for the end of such a change, because this range, its copies or a range that takes
+// its place could later serve without it.
+[[nodiscard]] std::optional<RangeId> ChangingRange(const RangeRecords& records, const std::string& map);
+// Throws TableArgumentError with range_busy for such a range.
+void RequireQuietMap(const RangeRecords& records, const std::string& map);
+// Throws std::logic_error if the entry alters some parts of a sharded table that can
+// serve, and not all of them.
+void RequireWholeTables(const RangeRecords& records, std::span<const ChangeTable> tables);
+
 // The records with a new table in a map, and those without a table. A table
 // comes and goes only while no range of its map changes: this throws
 // RangeStepRefusedError with range_busy, and std::invalid_argument for a table

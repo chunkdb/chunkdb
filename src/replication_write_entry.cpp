@@ -728,6 +728,15 @@ std::optional<FeedSlotRecord> DecodeSlotRecord(const ChangeSlot& slot) {
 }
 
 namespace {
+// The ledger takes less than an entry can hold.
+void RequireLedgerRecord(const ChangeEntry& entry) {
+    try {
+        CheckMigrationRecord(RecordOf(entry.migration.value()));
+    } catch (const std::invalid_argument& error) {
+        Damaged(error.what());
+    }
+}
+
 // The parts that a migration can have together: a new table, columns, checks and
 // options of others, slots of tables that it does not create, and grants. Its
 // DROP stands alone, apart from the grants on that table.
@@ -751,19 +760,16 @@ void RequireApplicableMigration(const ChangeEntry& entry) {
             }))
             Damaged("this version applies no slot of a table that the same migration creates");
     }
-    // The ledger takes less than an entry can hold.
-    try {
-        CheckMigrationRecord(RecordOf(entry.migration.value()));
-    } catch (const std::invalid_argument& error) {
-        Damaged(error.what());
-    }
+    RequireLedgerRecord(entry);
 }
 
-// Parts that come or go with their ranges, and the rights on a table that goes.
+// Parts that come or go with their ranges, the rights on a table that goes, and
+// the record of a migration that makes or drops a table.
 void RequireApplicableParts(const ChangeEntry& entry) {
     using Action = ChangeTable::Action;
-    if (!entry.names.empty() || !entry.slots.empty() || entry.features != 0U || entry.migration)
-        Damaged("this version changes ranges only with their parts and with users");
+    if (!entry.names.empty() || !entry.slots.empty() || entry.features != 0U)
+        Damaged("this version changes ranges only with their parts, with users and with a migration");
+    if (entry.migration) RequireLedgerRecord(entry);
     if (entry.users && RemovedTables(*entry.ranges).empty())
         Damaged("this version changes users with ranges only for a table that goes");
     for (const auto& table : entry.tables) {
@@ -788,10 +794,29 @@ void RequireNoParts(const ChangeEntry& entry) {
             Damaged("a part of a sharded table keeps its name");
 }
 
+// A statement on a sharded table makes one change to all of its parts. A slot names
+// its part by epoch only.
+bool ChangesOneShardedTable(const ChangeEntry& entry) {
+    if (!entry.names.empty() || entry.users || entry.features != 0U || entry.tables.empty() == entry.slots.empty()) return false;
+    if (!entry.slots.empty()) {
+        const auto& first = entry.slots.front();
+        return first.action != ChangeSlot::Action::kOwner && std::ranges::all_of(entry.slots, [&](const ChangeSlot& slot) {
+            return slot.action == first.action && slot.name == first.name;
+        });
+    }
+    const auto& first = entry.tables.front();
+    const auto part = ParsePartName(first.name);
+    return part && std::ranges::all_of(entry.tables, [&](const ChangeTable& table) {
+        const auto other = ParsePartName(table.name);
+        return table.action == ChangeTable::Action::kAlter && other && other->first == part->first &&
+            table.aspects == first.aspects && table.schema_before == first.schema_before && table.schema_after == first.schema_after;
+    });
+}
+
 // Without a migration one statement changes one of these.
 void RequireApplicableStatement(const ChangeEntry& entry) {
-    if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) + entry.slots.size() > 1U)
-        Damaged("this version changes several tables and slots only with a migration");
+    if (entry.tables.size() + (entry.names.empty() ? 0U : 1U) + entry.slots.size() > 1U && !ChangesOneShardedTable(entry))
+        Damaged("this version changes several tables and slots only with a migration or as the parts of one sharded table");
     if (!entry.slots.empty() && entry.users) Damaged("this version changes a slot only alone");
     if (entry.features != 0U) {
         if (!entry.tables.empty() || !entry.names.empty() || !entry.slots.empty() || entry.users)

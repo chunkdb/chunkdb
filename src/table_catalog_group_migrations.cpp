@@ -2,7 +2,8 @@
 // (docs/design/SYNCHRONOUS_WRITES.md, Migrations). One entry of the log has the
 // tables, slots and users of all steps and the record of the ledger. It is the
 // journal, so chunkdb.migration.pending of a standalone directory never exists
-// here.
+// here. A statement on a sharded table changes all of its parts in the same way,
+// and its entry has no record.
 
 #include <algorithm>
 #include <cstddef>
@@ -63,19 +64,26 @@ class PartSteps {
     std::size_t part_ = 0U;
 };
 
-// A member takes from the manifest of the entry only what a migration changes,
+// A member takes from the manifest of the entry only what the change is about,
 // like an ALTER.
-void ReplaceColumnsAndOptions(const std::filesystem::path& dir, const ChangeTable& change) {
+void ReplaceDefinition(const std::filesystem::path& dir, const ChangeTable& change) {
     const auto path = StoreManifestPath(dir);
     auto manifest = ReadStoreManifest(dir);
     if (!manifest || manifest->store_id != change.epoch)
         throw std::runtime_error("the manifest of table '" + change.name + "' is not that of the migration");
     const auto before = SerializeStoreManifest(*manifest);
     const auto image = ParseStoreManifest(change.manifest);
-    ReplaceTableOptions(&*manifest, DecodeTableOptions(image.options));
-    manifest->geometry.block_bits = image.geometry.block_bits;
-    manifest->schema = image.schema;
-    manifest->chunk_schema = image.chunk_schema;
+    if (change.aspects == kChangeIndexes) {
+        // The table opens without the files of an index that is gone.
+        manifest->indexes = image.indexes;
+        if (image.indexes.empty()) manifest->features.incompat &= ~kFeatureSecondaryIndexes;
+        else manifest->features.incompat |= kFeatureSecondaryIndexes;
+    } else {
+        ReplaceTableOptions(&*manifest, DecodeTableOptions(image.options));
+        manifest->geometry.block_bits = image.geometry.block_bits;
+        manifest->schema = image.schema;
+        manifest->chunk_schema = image.chunk_schema;
+    }
     const auto after = SerializeStoreManifest(*manifest);
     if (after == before) {
         // A restart can find a replacement that nothing synced.
@@ -139,27 +147,34 @@ std::uint64_t LastRevision(const ChangeEntry& entry, const StoreId& epoch) {
 
 }  // namespace
 
-bool TableCatalog::MigrateReplicatedDrop(const MigrationRequest& request) {
+std::optional<ChangeMigration> TableCatalog::PlanReplicatedRecord(const MigrationRequest& request) const {
     if (auto* hook = migration_health_->hook.load(std::memory_order_acquire))
         hook->Run(MigrationTestHook::Point::kBeforeAdmission, request.record.name);
+    // No other change of a definition runs beside this statement, so what this
+    // finds stays as it is without the lock.
+    const std::lock_guard operations(operations_mutex_);
+    migration_health_->Check();
+    const auto root = ReadDataDirManifest(config_.data_dir);
+    if (!root) throw std::runtime_error("data directory manifest disappeared");
+    RequireFeature(root->features, *FindFeature("migrations"));
+    if (HasAppliedMigration(request, config_.data_dir)) return std::nullopt;
+    auto ledger = ReadMigrationRecords(config_.data_dir);
+    auto record = request.record;
+    record.applied_ms = UnixMillisNow();
+    auto migration = MakeChangeMigration(ledger.size(), record);
+    ledger.push_back(std::move(record));
+    // The ledger has its own limits, and no member can refuse later.
+    (void)EncodeMigrationRecords(root->data_dir_id, ledger);
+    return migration;
+}
+
+bool TableCatalog::MigrateReplicatedDrop(const MigrationRequest& request) {
     ChangeEntry decision;
+    decision.migration = PlanReplicatedRecord(request);
+    if (!decision.migration) return false;
     {
-        // No other change of a definition runs beside this statement, so what this
-        // finds stays as it is without the lock.
         const std::lock_guard operations(operations_mutex_);
-        migration_health_->Check();
-        const auto root = ReadDataDirManifest(config_.data_dir);
-        if (!root) throw std::runtime_error("data directory manifest disappeared");
-        RequireFeature(root->features, *FindFeature("migrations"));
-        if (HasAppliedMigration(request, config_.data_dir)) return false;
         ThrowIfFenced(request.table);
-        auto ledger = ReadMigrationRecords(config_.data_dir);
-        auto record = request.record;
-        record.applied_ms = UnixMillisNow();
-        decision.migration = MakeChangeMigration(ledger.size(), record);
-        ledger.push_back(std::move(record));
-        // The ledger has its own limits, and no member can refuse later.
-        (void)EncodeMigrationRecords(root->data_dir_id, ledger);
         if (!Find(request.table)) {
             if (!request.if_exists) throw TableNotFoundError("table '" + request.table + "' does not exist");
             // Only the name is recorded.
@@ -174,7 +189,7 @@ bool TableCatalog::MigrateReplicatedDrop(const MigrationRequest& request) {
 }
 
 bool TableCatalog::CloseReplicatedUnit(std::map<std::string, MigrationMember>& members, std::stop_token cancelled,
-    const std::string& checked, const std::function<void(ChunkStore&)>& check) {
+    std::span<const std::string> checked, const std::function<void(ChunkStore&)>& check) {
     std::vector<MigrationMember*> closing;
     std::vector<std::shared_ptr<Table>> tables;
     Table::ContentCheck content;
@@ -184,7 +199,7 @@ bool TableCatalog::CloseReplicatedUnit(std::map<std::string, MigrationMember>& m
         // Its pin would hold up the log until the scan ends. The leader refuses the
         // statement while it builds an index, and nothing has changed yet.
         StopIndexBuild(*member.table);
-        if (name == checked) content.table = tables.size();
+        if (std::ranges::find(checked, name) != checked.end()) content.tables.push_back(tables.size());
         closing.push_back(&member);
         tables.push_back(member.table);
     }
@@ -212,7 +227,7 @@ void TableCatalog::AddMemberChanges(PreparedUnit& unit, ChangeEntry* entry) {
         if (member.manifest_changed) {
             auto& altered = entry->tables.emplace_back();
             altered.action = ChangeTable::Action::kAlter;
-            altered.aspects = kChangeColumns;
+            altered.aspects = member.indexes_changed ? kChangeIndexes : kChangeColumns;
             altered.epoch = epoch;
             altered.name = name;
             altered.schema_before = member.table->Info().schema.version;
@@ -283,9 +298,14 @@ void TableCatalog::PublishReplicatedUnit(PreparedUnit& unit, ChangeEntry entry, 
         MakeReplicatedParts(unit, entry, users);
     });
     CrashAtFailpoint("CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_AFTER_OPEN_ONCE");
-    LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated migration applied",
-        {{"migration", entry.migration.value().name}, {"tables", std::to_string(entry.tables.size())},
-            {"slots", std::to_string(entry.slots.size())}});
+    const auto tables = std::to_string(entry.tables.size());
+    const auto slots = std::to_string(entry.slots.size());
+    if (entry.migration)
+        LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated migration applied",
+            {{"migration", entry.migration->name}, {"tables", tables}, {"slots", slots}});
+    else
+        LogMessage(LogLevel::kInfo, LogComponent::kStore, "replicated change of a sharded table applied",
+            {{"parts", tables}, {"slots", slots}});
 }
 
 void TableCatalog::MakeReplicatedParts(const PreparedUnit& unit, const ChangeEntry& entry, DecidedUsersChange* users) {
@@ -310,7 +330,7 @@ void TableCatalog::MakeReplicatedParts(const PreparedUnit& unit, const ChangeEnt
     for (const auto& table : entry.tables) {
         if (table.action != ChangeTable::Action::kAlter) continue;
         parts.Next();
-        ReplaceColumnsAndOptions(table_of(table.epoch).dir_, table);
+        ReplaceDefinition(table_of(table.epoch).dir_, table);
     }
     for (auto first = entry.slots.begin(); first != entry.slots.end();) {
         const auto last = std::find_if(first, entry.slots.end(),
@@ -324,15 +344,15 @@ void TableCatalog::MakeReplicatedParts(const PreparedUnit& unit, const ChangeEnt
         parts.Next();
         users->Publish();
     }
-    parts.Next();
-    const auto& migration = entry.migration.value();
-    RecordReplicatedMigration(config_.data_dir, migration.ledger_count, RecordOf(migration));
+    if (const auto& migration = entry.migration) {
+        parts.Next();
+        RecordReplicatedMigration(config_.data_dir, migration->ledger_count, RecordOf(*migration));
+    }
     parts.Next();
 }
 
-void TableCatalog::ApplyReplicatedMigration(const ChangeEntry& entry) {
+void TableCatalog::ApplyReplicatedUnit(const ChangeEntry& entry) {
     using Action = ChangeTable::Action;
-    const auto& migration = entry.migration.value();
     const auto topology = LockTopologyShared(StatementStopToken());
     const auto feature_metadata = LockFeatureMetadataShared();
     // As a statement: a backup copies all tables before the migration or after it.
@@ -342,7 +362,7 @@ void TableCatalog::ApplyReplicatedMigration(const ChangeEntry& entry) {
     std::map<std::string, MigrationMember> members;
     const auto join = [&](const StoreId& epoch, const std::string& what) -> MigrationMember& {
         auto table = FindByEpoch(epoch);
-        if (!table) throw std::runtime_error("a replicated migration changes " + what + " of an unknown table");
+        if (!table) throw std::runtime_error("a replicated change of several tables names " + what + " of an unknown table");
         auto& member = members[table->name()];
         member.table = std::move(table);
         return member;
@@ -370,11 +390,11 @@ void TableCatalog::ApplyReplicatedMigration(const ChangeEntry& entry) {
         // right after it.
         if (image.schema.version != table.schema_after || !image.chunk_schema ||
                 (version != table.schema_before && version != table.schema_after))
-            throw std::runtime_error("a replicated migration does not continue the columns of table '" + table.name + "'");
+            throw std::runtime_error("a replicated change does not continue the columns of table '" + table.name + "'");
         member.next_options = DecodeTableOptions(image.options);
     }
     for (const auto& slot : entry.slots) join(slot.epoch, "slots").dropped_slots.push_back(slot.name);
-    if (!CloseReplicatedUnit(members)) throw std::runtime_error("a replicated migration was cancelled");
+    if (!CloseReplicatedUnit(members)) throw std::runtime_error("a replicated change of several tables was cancelled");
 
     // Declared before the lock, so that the callbacks of a change of users run
     // without it.
@@ -385,9 +405,11 @@ void TableCatalog::ApplyReplicatedMigration(const ChangeEntry& entry) {
     try {
         migration_health_->Check();
         PreparedUnit unit{.members = members, .images = {}, .creation_admission = nullptr, .user_change = std::nullopt};
-        unit.images.ledger.assign(1U, RecordOf(migration));
-        // Another ledger stops this member before its first effect.
-        (void)HasReplicatedMigration(ReadMigrationRecords(config_.data_dir), migration.ledger_count, unit.images.ledger.back());
+        if (const auto& migration = entry.migration) {
+            unit.images.ledger.assign(1U, RecordOf(*migration));
+            // Another ledger stops this member before its first effect.
+            (void)HasReplicatedMigration(ReadMigrationRecords(config_.data_dir), migration->ledger_count, unit.images.ledger.back());
+        }
         for (auto& [_, member] : members) {
             auto& store = *member.store;
             store.ThrowIfDurabilityPoisoned();

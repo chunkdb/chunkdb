@@ -369,6 +369,10 @@ class ReplicationWrites {
     // Throws the refusal of a part whose range takes no writes here. For work that
     // would find that out only at its end.
     void RequireServingRange(const TablePart& part) const;
+    // Under the order mutex, for a change of these stores that is no write. While a
+    // range of a map is split or moved, its tables and slots stay as they are.
+    // Throws TableArgumentError with range_busy.
+    void RequireQuietParts(std::span<const ChunkStore* const> stores) const;
     // Ends a long scan of a statement that would decide a definition: throws the
     // refusal once the term of that statement is over. Does nothing elsewhere.
     static void RequireDecidingLeader();

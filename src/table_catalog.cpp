@@ -1431,9 +1431,10 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
     // the thread that applies a log.
     std::size_t busy = 0U;
     std::size_t held = 0U;
-    // The table of `check` once it is busy, and its next revision before the check.
-    Table* checked = nullptr;
-    std::uint64_t checked_clock = 0U;
+    // The tables of `check` once they are busy, and their next revisions before it.
+    std::vector<Table*> checked;
+    std::vector<std::uint64_t> checked_clocks;
+    const auto is_checked = [&](const Table* table) { return std::ranges::find(checked, table) != checked.end(); };
     const auto admit_application = [&] {
         for (; held != 0U; --held) {
             auto& table = *tables[held - 1U];
@@ -1455,11 +1456,15 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
     const auto reopen = [&] {
         admit_application();
         for (; busy != 0U; --busy)
-            if (tables[busy - 1U].get() != checked) open(*tables[busy - 1U]);
+            if (!is_checked(tables[busy - 1U].get())) open(*tables[busy - 1U]);
+    };
+    const auto open_checked = [&] {
+        for (auto* const table : checked) open(*table);
+        checked.clear();
     };
     ScopeExit undo([&] {
         reopen();
-        if (checked != nullptr) open(*checked);
+        open_checked();
     });
     // The caller holds the lock of the table.
     const auto close = [](Table& table) {
@@ -1469,36 +1474,48 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
         table.state_.store(State::kBusy, std::memory_order_seq_cst);
     };
     if (check != nullptr) {
-        auto& table = *tables[check->table];
-        {
-            std::unique_lock lock(table.mutex_);
+        // As below, none of them is busy while this waits for a pin of another.
+        checked.reserve(check->tables.size());
+        while (checked.size() != check->tables.size()) {
+            open_checked();
+            for (const auto at : check->tables) {
+                auto& table = *tables[at];
+                std::unique_lock lock(table.mutex_);
 #ifdef CHUNKDB_FAILPOINTS
-            if (!unpinned(table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
+                if (!unpinned(table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
 #endif
-            if (!wait(table, lock, [&] { return unpinned(table); })) return {};
-            table.migration_health_->Check();
-            close(table);
-            checked = &table;
+                if (!wait(table, lock, [&] { return unpinned(table); })) return {};
+            }
+            for (const auto at : check->tables) {
+                auto& table = *tables[at];
+                {
+                    const std::lock_guard lock(table.mutex_);
+                    table.migration_health_->Check();
+                    if (!unpinned(table)) break;
+                    close(table);
+                    checked.push_back(&table);
+                }
+                table.cv_.notify_all();
+            }
         }
-        table.cv_.notify_all();
-        {
-            std::unique_lock lock(table.mutex_);
-            const auto drained = [&] { return table.active_leases_.load(std::memory_order_seq_cst) == 0U; };
+        for (auto* const table : checked) {
+            std::unique_lock lock(table->mutex_);
+            const auto drained = [&] { return table->active_leases_.load(std::memory_order_seq_cst) == 0U; };
 #ifdef CHUNKDB_FAILPOINTS
             if (!drained()) WaitTestHook::Notify(WaitTestHook::Point::kLeases);
 #endif
-            if (!wait(table, lock, drained)) return {};
+            if (!wait(*table, lock, drained)) return {};
             // Under this lock no entry is half applied.
-            checked_clock = table.store_->version_clock_.load(std::memory_order_seq_cst);
+            checked_clocks.push_back(table->store_->version_clock_.load(std::memory_order_seq_cst));
         }
-        check->run(*table.store_);
+        for (auto* const table : checked) check->run(*table->store_);
     }
     while (busy != tables.size()) {
         // One wait at a time, with every table open. An earlier one can change
         // meanwhile, so each is looked at again as it closes. Nothing pins the
-        // checked one, because it is busy.
+        // checked ones, because they are busy.
         for (const auto& table : tables) {
-            if (table.get() == checked) continue;
+            if (is_checked(table.get())) continue;
             std::unique_lock lock(table->mutex_);
 #ifdef CHUNKDB_FAILPOINTS
             if (!unpinned(*table)) WaitTestHook::Notify(WaitTestHook::Point::kTablePins);
@@ -1510,7 +1527,7 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
             return {};
         }
         for (const auto& table : tables) {
-            if (table.get() == checked) {
+            if (is_checked(table.get())) {
                 ++busy;
                 continue;
             }
@@ -1545,8 +1562,9 @@ std::vector<std::shared_ptr<ChunkStore>> Table::BeginExclusiveAll(std::span<cons
         ++held;
     }
     // Only an entry whose statement stopped waiting can have come after the check.
-    if (checked != nullptr && checked->store_->version_clock_.load(std::memory_order_seq_cst) != checked_clock)
-        check->run(*checked->store_);
+    for (std::size_t i = 0U; i < checked.size(); ++i)
+        if (checked[i]->store_->version_clock_.load(std::memory_order_seq_cst) != checked_clocks[i])
+            check->run(*checked[i]->store_);
     std::vector<std::shared_ptr<ChunkStore>> stores;
     stores.reserve(tables.size());
     undo.Dismiss();

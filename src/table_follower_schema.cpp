@@ -148,8 +148,9 @@ bool TableCatalog::ApplyReplicatedDefinition(const ChangeEntry& entry, std::stop
         MakePartsChange(entry);
         return true;
     }
-    if (entry.migration && (entry.tables.empty() || entry.tables.front().action != Action::kDrop)) {
-        ApplyReplicatedMigration(entry);
+    if (entry.tables.size() + entry.slots.size() > 1U ||
+            (entry.migration && (entry.tables.empty() || entry.tables.front().action != Action::kDrop))) {
+        ApplyReplicatedUnit(entry);
         return true;
     }
     if (!entry.names.empty()) {

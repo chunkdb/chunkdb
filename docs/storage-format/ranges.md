@@ -1,6 +1,6 @@
 # Ranges of a cluster
 
-A cluster divides chunk space into ranges and gives each range to one [replication group](replication-membership.md). This page describes the records of the ranges, the file and the log entries that hold them, and the steps of a split or a move. The incompatible [feature bit](feature-flags.md) `range_parts` (`0x20000`) admits the file, the entry `CKMR` and the parts. Only a replication group can enable it. [Statements](../reference/tables/range-statements.md) use ranges, but none changes them yet, and no server version writes or applies the entry `CKMI`.
+A cluster divides chunk space into ranges and gives each range to one [replication group](replication-membership.md). This page describes the records of the ranges, the file and the log entries that hold them, and the steps of a split or a move. The incompatible [feature bit](feature-flags.md) `range_parts` (`0x20000`) admits the file, the entry `CKMR` and the parts. Only a replication group can enable it. [Statements](../reference/tables/range-statements.md) use ranges and make and drop sharded tables, but none makes, splits or moves a range yet, and no server version writes or applies the entry `CKMI`.
 
 Integers are little-endian, and signed ones are two's complement. A text is a length (`u8`) and that many bytes. A range ID and a change ID are `u64` and never 0. A cluster, a group and a table epoch have 16 bytes, not all zero.
 

@@ -33,6 +33,7 @@
 #include "chunk_store_internal.hpp"
 #include "chunkdb/table_catalog.hpp"
 #include "feature_flags.hpp"
+#include "migrations_records.hpp"
 #include "range_change.hpp"
 #include "range_map.hpp"
 #include "range_records.hpp"
@@ -601,7 +602,7 @@ void ARangeThatDoesNotServeStaysAsItIs() {
         } catch (const TableArgumentError& error) {
             reason = error.reason();
         }
-        Expect(reason, "range_frozen");
+        Expect(reason, "range_busy");
         unchanged();
     };
     refused(CatalogChange::kTable, [&] {
@@ -942,15 +943,58 @@ struct Point {
     bool begun = true;
 };
 
+constexpr const char* kPart1 = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_1_ONCE";
+constexpr const char* kPart2 = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_2_ONCE";
+constexpr const char* kPart3 = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_BEFORE_PART_3_ONCE";
+constexpr const char* kPartWritten = "CHUNKDB_FAILPOINT_CRASH_TABLE_ALTER_AFTER_RENAME_ONCE";
+constexpr const char* kPartsOpened = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_MIGRATION_AFTER_OPEN_ONCE";
+constexpr const char* kLedgerBefore = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_LEDGER_BEFORE_REPLACE_ONCE";
+constexpr const char* kLedgerAfter = "CHUNKDB_FAILPOINT_CRASH_REPLICATION_LEDGER_AFTER_REPLACE_ONCE";
+
 // What a crash interrupts: "add" and "remove" a table with its part, "freeze" a
-// range.
+// range, or a statement that changes both parts of a table. "create" is "add" by a
+// migration.
+bool Adds(std::string_view change) { return change == "add" || change == "create"; }
+struct ShardedStatement {
+    const char* change;
+    const char* statement;
+    const char* reply;
+};
+constexpr std::array<ShardedStatement, 4U> kStatements{{
+    {"alter", "ALTER TABLE world ADD COLUMN x u8 DEFAULT 7", "+OK\r\n"},
+    {"index", "DROP INDEX by_n ON world", "+OK\r\n"},
+    {"slot", "CREATE SLOT 's' ON world", "+OK\r\n"},
+    {"migrate", "MIGRATE 'm' ALTER TABLE world ADD COLUMN x u8 DEFAULT 7", "+applied\r\n"},
+}};
+const ShardedStatement* StatementOf(std::string_view change) {
+    const auto found = std::ranges::find_if(kStatements, [&](const auto& item) { return change == item.change; });
+    return found == kStatements.end() ? nullptr : &*found;
+}
+// Tables with an index for the statements above.
+const std::vector<std::string> kIndexed{"ENABLE FEATURE 'secondary_indexes'", "CREATE TABLE indexed (n u16) CHUNK 4 x 4",
+    "CREATE INDEX by_n ON indexed (n)"};
 std::vector<Point> Points(std::string_view change) {
     if (change == "freeze")
         return {{"CHUNKDB_FAILPOINT_CRASH_REPLICATION_RANGES_BEFORE_FILE_ONCE", false}, {kFileBefore, false}, {kFileAfter},
             {"CHUNKDB_FAILPOINT_CRASH_REPLICATION_RANGES_AFTER_FILE_ONCE"}};
-    if (change == "add")
-        return {{kBeforeMarker, false}, {kAfterMarker}, {kStep1}, {"CHUNKDB_FAILPOINT_CRASH_TABLE_CREATE_AFTER_PUBLISH_ONCE"},
-            {kStep2}, {kFileBefore}, {kFileAfter}, {kStep3}, {kStep4}, {kStep5}, {kOpened}};
+    if (Adds(change)) {
+        std::vector<Point> points{{kBeforeMarker, false}, {kAfterMarker}, {kStep1},
+            {"CHUNKDB_FAILPOINT_CRASH_TABLE_CREATE_AFTER_PUBLISH_ONCE"}, {kStep2}, {kFileBefore}, {kFileAfter}, {kStep3}, {kStep4},
+            {kStep5}};
+        if (change == "create")
+            for (const auto* const later : {kLedgerBefore, kLedgerAfter}) points.push_back({later});
+        points.push_back({kOpened});
+        return points;
+    }
+    if (StatementOf(change) != nullptr) {
+        std::vector<Point> points{{kBeforeMarker, false}, {kAfterMarker}, {kPart1}};
+        if (change != "slot") points.push_back({kPartWritten});
+        for (const auto* const later : {kPart2, kPart3}) points.push_back({later});
+        if (change == "migrate")
+            for (const auto* const later : {kLedgerBefore, kLedgerAfter}) points.push_back({later});
+        points.push_back({kPartsOpened});
+        return points;
+    }
     return {{kBeforeMarker, false}, {kAfterMarker}, {kStep1}, {kStep2}, {kFileBefore}, {kFileAfter}, {kStep3},
         {"CHUNKDB_FAILPOINT_CRASH_TABLE_DROP_AFTER_RENAME_ONCE"}, {kStep4}, {kUsersBefore}, {kUsersAfter}, {kStep5}, {kOpened}};
 }
@@ -958,7 +1002,16 @@ std::vector<Point> Points(std::string_view change) {
 // Everything before the change. The user reader gets a right on the table.
 void Prepare(const Leader& leader, std::string_view change) {
     MakeCluster(leader);
-    if (change == "add") return;
+    if (Adds(change)) return;
+    if (StatementOf(change) != nullptr) {
+        assert(AddTable(leader, "world", "indexed"));
+        PlanTheSplit(leader);
+        BeginImports(leader);
+        assert(Freeze(leader));
+        HandOverAll(leader);
+        PublishTheSplit(leader);
+        return;
+    }
     assert(AddTable(leader, "world"));
     const auto users = std::make_shared<UserRegistry>(leader.Root(), std::nullopt, std::array<std::uint8_t, 32>{});
     leader.catalog->AttachUsers(users);
@@ -970,6 +1023,21 @@ void Prepare(const Leader& leader, std::string_view change) {
 }
 
 void Make(const Leader& leader, std::string_view change) {
+    if (const auto* const statement = StatementOf(change)) {
+        // The change must not overtake what it follows.
+        for (const auto& [range, coord] : {std::pair(kLower, ChunkCoord{0, 0, 0}), std::pair(kUpper, ChunkCoord{kBorder, 0, 0})})
+            (void)leader.Write(PartName("world", range), coord);
+        Session session(leader.catalog);
+        leader.pump([&] { Expect(session.Run(statement->statement), statement->reply); });
+        return;
+    }
+    if (change == "create") {
+        Session session(leader.catalog);
+        leader.pump([&] {
+            Expect(session.Run("MIGRATE 'm' CREATE TABLE world (n u16) CHUNK 4 x 4 IN MAP terrain"), "+applied\r\n");
+        });
+        return;
+    }
     if (change != "add") (void)leader.Write(PartName("world", kFirst), {0, 0, 0});
     if (change == "add") (void)AddTable(leader, "world");
     else if (change == "remove") (void)RemoveTable(leader, "world");
@@ -981,12 +1049,26 @@ void ExpectState(const TableCatalog& catalog, std::string_view change, bool made
     const auto& root = catalog.data_dir();
     const auto records = catalog.Ranges();
     CheckRangeDirectory(root, ReadDataDirManifest(root).value());
-    const bool table = change == "freeze" || (change == "add") == made;
+    if (StatementOf(change) != nullptr) {
+        for (const auto range : {kLower, kUpper}) {
+            const auto part = catalog.Require(PartName("world", range));
+            const auto info = part->Info();
+            assert(info.schema.columns.size() == (made && (change == "alter" || change == "migrate") ? 2U : 1U));
+            assert(info.indexes.empty() == (made && change == "index"));
+            assert(part->ListFeedSlots(true).size() == (made && change == "slot" ? 1U : 0U));
+            const auto manifest = ReadStoreManifest(root / "tables" / PartName("world", range)).value();
+            assert(manifest.schema == info.schema && manifest.indexes == info.indexes);
+        }
+        assert(catalog.Migrations().size() == (made && change == "migrate" ? 1U : 0U));
+        return;
+    }
+    const bool table = change == "freeze" || Adds(change) == made;
+    assert(catalog.Migrations().size() == (made && change == "create" ? 1U : 0U));
     assert(records->tables.contains("world") == table);
     assert(std::filesystem::exists(root / "tables" / PartName("world", kFirst)) == table);
     assert(static_cast<bool>(catalog.Find(PartName("world", kFirst))) == table);
     assert((records->ranges.at(kFirst).state == RangeState::kFrozen) == (change == "freeze" && made));
-    if (change != "add") {
+    if (!Adds(change)) {
         const auto users = ReadUsersFile(root).value();
         assert(users.users.at("reader").grants.contains("world") == table);
     }
@@ -1003,7 +1085,7 @@ int LeaderChild(const Path& root, std::string_view change, const char* point) {
 
 // The same on B, which follows. The parent finds its directory in `out`.
 int FollowerChild(const Path& out, std::string_view change, const char* point) {
-    Cluster group;
+    Cluster group(3U, 0U, kIndexed);
     group.Elect(0U, 1U);
     const auto leader = Of(group, 0U, 1U);
     Prepare(leader, change);
@@ -1048,10 +1130,10 @@ void ExpectCrash(const std::string& executable, const std::vector<std::string>& 
         Expect(arguments.back() + " exited " + std::to_string(code) + '\n' + child.Output(), "86");
 }
 
-constexpr std::array<const char*, 3U> kChanges{"add", "remove", "freeze"};
+constexpr std::array<const char*, 8U> kChanges{"add", "create", "remove", "freeze", "alter", "index", "slot", "migrate"};
 
 void LeaderCrashBoundaries(const std::string& executable) {
-    Cluster group(1U);
+    Cluster group(1U, 0U, kIndexed);
     group.catalogs[0].reset();
     const auto prepared = group.temp.path() / "prepared";
     const auto root = group.temp.path() / "crashed";
@@ -1060,7 +1142,7 @@ void LeaderCrashBoundaries(const std::string& executable) {
         CopyDirectory(group.Path(0U), prepared);
         Prepare(Serve(std::make_shared<TableCatalog>(SingleConfig(prepared))), change);
         auto points = Points(change);
-        if (std::string_view(change) != "freeze") points.push_back({kUndecided, false});
+        if (Adds(change) || std::string_view(change) == "remove") points.push_back({kUndecided, false});
         for (const auto& point : points) {
             std::filesystem::remove_all(root);
             CopyDirectory(prepared, root);

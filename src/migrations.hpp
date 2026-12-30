@@ -15,8 +15,12 @@
 namespace chunkdb {
 
 struct MigrationRequest {
-    enum class Kind { kCreate, kAlter, kDrop, kGrant, kCreateSlot, kDropSlot };
+    // kDropIndex only outside a migration.
+    enum class Kind { kCreate, kAlter, kDrop, kGrant, kCreateSlot, kDropSlot, kDropIndex };
     MigrationRecord record;
+    // False for a statement on a sharded table, which changes all of its parts as
+    // one unit and leaves no record in the ledger.
+    bool recorded = true;
     std::stop_token cancelled{};
     Kind kind = Kind::kCreate;
     std::string table;
@@ -42,7 +46,12 @@ struct MigrationRequest {
     bool slot_owner_given = false;
     bool if_not_exists = false;
     bool if_exists = false;
+    // More than 1 only outside a migration.
+    std::uint32_t slot_partitions = 1U;
+    std::string index{};
     std::function<TableDefinition()> definition;
+    // kCreate of a sharded table.
+    std::optional<std::string> map{};
     std::function<bool(const TableSchema&)> columns_if_needed;
     bool chunk_column = false;
     // Throws when the caller may not learn whether a recorded name is skipped

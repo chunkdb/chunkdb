@@ -2462,6 +2462,11 @@ void CommandEngine::RouteStatement(SessionState& session, const cql::Parsed& par
         throw RangeRefusedError("cross_range", "a transaction uses one range or tables that are not sharded, not both; "
             "this statement read and wrote nothing");
     }
+    if (use.kind == TableUse::Kind::kParts) {
+        // The statement asks for its rights itself.
+        session.route.sharded = true;
+        return;
+    }
     if (use.kind == TableUse::Kind::kRefused) {
         // As for a table that does not exist: names do not leak.
         RequireRight(session, *named, use.right);
@@ -2981,6 +2986,91 @@ CommandEngine::PayloadRequest CommandEngine::PlanParameters(SessionState& sessio
     return request;
 }
 
+namespace {
+
+// One step of a unit that alters a table. It refers to the statement.
+void FillAlterStep(const cql::AlterTable& alter, MigrationRequest& step) {
+    step.kind = MigrationRequest::Kind::kAlter;
+    step.table = alter.table;
+    std::visit(Overloaded{
+        [&](const cql::AddColumn& add) {
+            step.chunk_column = add.chunk_column;
+            if (add.if_not_exists)
+                step.columns_if_needed = [&add](const TableSchema& schema) { return !HasColumn(schema, add.column.name); };
+            step.alter = [&add](StoreManifest& m) {
+                if (add.chunk_column) *m.chunk_schema = AddChunkColumn(*m.chunk_schema,
+                    ColumnFrom(add.column, m.chunk_schema->next_column_id), true);
+                else m.schema = AddColumn(m.schema, ColumnFrom(add.column, m.schema.next_column_id), true);
+            };
+        },
+        [&](const cql::DropColumn& drop) {
+            step.chunk_column = drop.chunk_column;
+            if (drop.if_exists)
+                step.columns_if_needed = [&drop](const TableSchema& schema) { return HasColumn(schema, drop.column); };
+            step.alter = [&drop](StoreManifest& m) {
+                if (drop.chunk_column) *m.chunk_schema = DropChunkColumn(*m.chunk_schema, drop.column);
+                else m.schema = DropColumn(m.schema, drop.column);
+            };
+        },
+        [&](const cql::RenameColumn& rename) {
+            step.chunk_column = rename.chunk_column;
+            step.alter = [&rename](StoreManifest& m) {
+                if (rename.chunk_column) *m.chunk_schema = RenameChunkColumn(*m.chunk_schema, rename.column, rename.new_name);
+                else m.schema = RenameColumn(m.schema, rename.column, rename.new_name);
+            };
+        },
+        [&](const cql::AlterColumnType& change) {
+            if (change.conversion) {
+                step.alter = [&change](StoreManifest& m) { m.schema = ChangeColumnType(m.schema, change.column, change.type, *change.conversion); };
+            } else step.narrowing = std::make_pair(change.column, change.type);
+        },
+        [&](const cql::SetOption& set) {
+            step.alter = [&set](StoreManifest& m) {
+                ReplaceTableOptions(&m, OptionsFrom({set.option}).ApplyTo(DecodeTableOptions(m.options), &m.schema));
+            };
+        },
+        [&](const cql::AlterColumnAttribute& attribute) {
+            if (attribute.change == cql::AlterColumnAttribute::Change::kDropNull) {
+                step.drop_null = attribute.column;
+                return;
+            }
+            step.alter = [&attribute](StoreManifest& m) {
+                m.schema = ChangeColumnAttributes(m.schema, attribute.column, AttributesFrom(m.schema, attribute));
+            };
+        },
+        [&](const cql::RenameTable&) {
+            // The parser refuses it inside MIGRATE, and a sharded table keeps its name.
+            throw std::invalid_argument("this statement cannot rename a table");
+        },
+        [&](const cql::AddCheck& add) {
+            step.add_check = [&add](const TableSchema& schema) { return CheckFrom(add.check, schema); };
+        },
+        [&](const cql::DropCheck& drop) {
+            if (drop.if_exists)
+                step.columns_if_needed = [&drop](const TableSchema& schema) { return HasCheck(schema, drop.name); };
+            step.alter = [&drop](StoreManifest& m) { m.schema = chunkdb::DropCheck(m.schema, drop.name); };
+        }
+    }, alter.change);
+}
+
+TableArgumentError ShardedEpochError(const std::string& table) {
+    return {"sharded_table", "each range of table '" + table + "' has an epoch of its own, so IF EPOCH does not fit it; nothing was changed"};
+}
+
+// One step of a unit that creates a slot.
+void FillSlotStep(const cql::CreateSlot& slot, bool require_auth, const std::string& user, MigrationRequest& step) {
+    step.kind = MigrationRequest::Kind::kCreateSlot;
+    step.table = slot.table;
+    step.slot = slot.name;
+    step.if_not_exists = slot.if_not_exists;
+    step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks, .channels = slot.channels};
+    step.slot_columns = slot.columns;
+    step.slot_owner = SlotOwner(slot, require_auth, user);
+    step.slot_owner_given = slot.owner.has_value();
+}
+
+}  // namespace
+
 std::string CommandEngine::ExecuteStatement(
     SessionState& session,
     std::string_view line,
@@ -3238,6 +3328,18 @@ std::string CommandEngine::ExecuteStatement(
                                           const std::function<void()>& change) {
             change_catalog(table, require, [&] { catalog_->ChangeDirectory(kind, session.replication_term, change); });
         };
+        // A statement on a sharded table: one step for all of its parts.
+        const auto change_sharded = [&](CatalogChange kind, const std::string& table,
+                                        const std::function<void(MigrationRequest&)>& fill) {
+            MigrationRequest change;
+            change.recorded = false;
+            change.cancelled = StatementStopToken();
+            change.table = table;
+            fill(change);
+            change_directory(kind, table, [&] { RequireRight(session, table, Right::kAdmin); },
+                [&] { catalog_->ChangeSharded(change); });
+            return Protocol::SimpleString("OK");
+        };
         // For a change of users. In a group it can wait for others, and one of
         // them can take the right away, so `require` runs again once no other
         // change can come before this one.
@@ -3285,72 +3387,11 @@ std::string CommandEngine::ExecuteStatement(
                             [&](const cql::CreateTable& create) {
                                 step.kind = MigrationRequest::Kind::kCreate;
                                 step.table = create.table;
+                                step.map = create.map;
                                 step.if_not_exists = create.if_not_exists;
                                 step.definition = [&] { return DefinitionFrom(create, catalog_->default_options()); };
                             },
-                            [&](const cql::AlterTable& alter) {
-                                step.kind = MigrationRequest::Kind::kAlter;
-                                step.table = alter.table;
-                                std::visit(Overloaded{
-                                    [&](const cql::AddColumn& add) {
-                                        step.chunk_column = add.chunk_column;
-                                        if (add.if_not_exists)
-                                            step.columns_if_needed = [&add](const TableSchema& schema) { return !HasColumn(schema, add.column.name); };
-                                        step.alter = [&add](StoreManifest& m) {
-                                            if (add.chunk_column) *m.chunk_schema = AddChunkColumn(*m.chunk_schema,
-                                                ColumnFrom(add.column, m.chunk_schema->next_column_id), true);
-                                            else m.schema = AddColumn(m.schema, ColumnFrom(add.column, m.schema.next_column_id), true);
-                                        };
-                                    },
-                                    [&](const cql::DropColumn& drop) {
-                                        step.chunk_column = drop.chunk_column;
-                                        if (drop.if_exists)
-                                            step.columns_if_needed = [&drop](const TableSchema& schema) { return HasColumn(schema, drop.column); };
-                                        step.alter = [&drop](StoreManifest& m) {
-                                            if (drop.chunk_column) *m.chunk_schema = DropChunkColumn(*m.chunk_schema, drop.column);
-                                            else m.schema = DropColumn(m.schema, drop.column);
-                                        };
-                                    },
-                                    [&](const cql::RenameColumn& rename) {
-                                        step.chunk_column = rename.chunk_column;
-                                        step.alter = [&rename](StoreManifest& m) {
-                                            if (rename.chunk_column) *m.chunk_schema = RenameChunkColumn(*m.chunk_schema, rename.column, rename.new_name);
-                                            else m.schema = RenameColumn(m.schema, rename.column, rename.new_name);
-                                        };
-                                    },
-                                    [&](const cql::AlterColumnType& change) {
-                                        if (change.conversion) {
-                                            step.alter = [&change](StoreManifest& m) { m.schema = ChangeColumnType(m.schema, change.column, change.type, *change.conversion); };
-                                        } else step.narrowing = std::make_pair(change.column, change.type);
-                                    },
-                                    [&](const cql::SetOption& set) {
-                                        step.alter = [&set](StoreManifest& m) {
-                                            ReplaceTableOptions(&m, OptionsFrom({set.option}).ApplyTo(DecodeTableOptions(m.options), &m.schema));
-                                        };
-                                    },
-                                    [&](const cql::AlterColumnAttribute& attribute) {
-                                        if (attribute.change == cql::AlterColumnAttribute::Change::kDropNull) {
-                                            step.drop_null = attribute.column;
-                                            return;
-                                        }
-                                        step.alter = [&attribute](StoreManifest& m) {
-                                            m.schema = ChangeColumnAttributes(m.schema, attribute.column, AttributesFrom(m.schema, attribute));
-                                        };
-                                    },
-                                    [&](const cql::RenameTable&) {
-                                        // The parser refuses it inside MIGRATE.
-                                        throw std::invalid_argument("MIGRATE cannot rename a table");
-                                    },
-                                    [&](const cql::AddCheck& add) {
-                                        step.add_check = [&add](const TableSchema& schema) { return CheckFrom(add.check, schema); };
-                                    },
-                                    [&](const cql::DropCheck& drop) {
-                                        if (drop.if_exists)
-                                            step.columns_if_needed = [&drop](const TableSchema& schema) { return HasCheck(schema, drop.name); };
-                                        step.alter = [&drop](StoreManifest& m) { m.schema = chunkdb::DropCheck(m.schema, drop.name); };
-                                    }
-                                }, alter.change);
-                            },
+                            [&](const cql::AlterTable& alter) { FillAlterStep(alter, step); },
                             [&](const cql::DropTable& drop) {
                                 step.kind = MigrationRequest::Kind::kDrop; step.table = drop.table; step.if_exists = drop.if_exists;
                             },
@@ -3362,12 +3403,7 @@ std::string CommandEngine::ExecuteStatement(
                             [&](const cql::CreateSlot& slot) {
                                 // Migration slot requests have no partition count.
                                 if (slot.partitions) throw std::invalid_argument("MIGRATE does not take PARTITIONS; create a partitioned slot outside a migration");
-                                step.kind = MigrationRequest::Kind::kCreateSlot; step.table = slot.table; step.slot = slot.name; step.if_not_exists = slot.if_not_exists;
-                                step.slot_filters = {.areas = slot.areas, .no_before = slot.no_before, .chunks = slot.chunks,
-                                                     .channels = slot.channels};
-                                step.slot_columns = slot.columns;
-                                step.slot_owner = SlotOwner(slot, config_.require_auth, session.user);
-                                step.slot_owner_given = slot.owner.has_value();
+                                FillSlotStep(slot, config_.require_auth, session.user, step);
                             },
                             [&](const cql::DropSlot& slot) {
                                 step.kind = MigrationRequest::Kind::kDropSlot; step.table = slot.table; step.slot = slot.name; step.if_exists = slot.if_exists;
@@ -3551,7 +3587,7 @@ std::string CommandEngine::ExecuteStatement(
                             // not become the owner for good.
                             const std::function<void()> require = [&] {
                                 if (CurrentUser(session) == nullptr) throw UserDroppedError();
-                                RequireRight(session, table->name(), Right::kRead);
+                                RequireRight(session, table->table_name(), Right::kRead);
                             };
                             const StageCheck at_stage(require);
                             const ScopedDecisionHook owner_mark([&] {
@@ -3577,6 +3613,13 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::CreateSlot& create) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, create.table, Right::kAdmin);
+                    if (session.route.sharded) {
+                        if (create.if_epoch) throw ShardedEpochError(create.table);
+                        return change_sharded(CatalogChange::kSlot, create.table, [&](MigrationRequest& change) {
+                            FillSlotStep(create, config_.require_auth, session.user, change);
+                            change.slot_partitions = create.partitions.value_or(1U);
+                        });
+                    }
                     const auto table = RequireNamedTable(session, create.table, Right::kAdmin);
                     if (create.if_epoch && table->store_id() != *create.if_epoch)
                         return Protocol::Error("INVALID_ARGUMENT", "slot table epoch does not match IF EPOCH");
@@ -3592,6 +3635,14 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::DropSlot& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     RequireRight(session, drop.table, Right::kAdmin);
+                    if (session.route.sharded) {
+                        if (drop.if_epoch) throw ShardedEpochError(drop.table);
+                        return change_sharded(CatalogChange::kSlot, drop.table, [&](MigrationRequest& change) {
+                            change.kind = MigrationRequest::Kind::kDropSlot;
+                            change.slot = drop.name;
+                            change.if_exists = drop.if_exists;
+                        });
+                    }
                     const auto table = RequireNamedTable(session, drop.table, Right::kAdmin);
                     // The resolved Table has an immutable epoch. Drop through
                     // that object even if the catalog name is retargeted.
@@ -4586,6 +4637,14 @@ std::string CommandEngine::ExecuteStatement(
                         const auto follower = TakeFollowerOption(plain);
                         if (follower) RequireReplication(session);
                         catalog_->RequireDiskRoom();
+                        if (create.map) {
+                            (void)catalog_->CreateSharded(create.table, *create.map, [&] {
+                                auto definition = DefinitionFrom(plain, catalog_->default_options());
+                                definition.follower_epoch = follower;
+                                return definition;
+                            }, create.if_not_exists);
+                            return;
+                        }
                         (void)catalog_->Create(create.table, [&] {
                             auto definition = DefinitionFrom(plain, catalog_->default_options());
                             definition.follower_epoch = follower;
@@ -4596,6 +4655,9 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::AlterTable& alter) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (session.route.sharded)
+                        return change_sharded(CatalogChange::kTable, alter.table,
+                            [&](MigrationRequest& change) { FillAlterStep(alter, change); });
                     const auto require = [&] {
                         RequireRight(session, alter.table, Right::kAdmin);
                         // Grants move with the table: the new name must be one the user
@@ -4712,6 +4774,12 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::DropIndex& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
+                    if (session.route.sharded)
+                        return change_sharded(CatalogChange::kIndex, drop.table, [&](MigrationRequest& change) {
+                            change.kind = MigrationRequest::Kind::kDropIndex;
+                            change.index = drop.name;
+                            change.if_exists = drop.if_exists;
+                        });
                     change_directory(CatalogChange::kIndex, drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); }, [&] {
                         catalog_->DropIndex(drop.table, drop.name, drop.if_exists,
                             [&](bool uncertain) { catalog_refresh.Publish(uncertain); });
@@ -4721,7 +4789,10 @@ std::string CommandEngine::ExecuteStatement(
                 [&](const cql::DropTable& drop) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
                     change_directory(CatalogChange::kTable, drop.table, [&] { RequireRight(session, drop.table, Right::kAdmin); },
-                        [&] { catalog_->Drop(drop.table, config_.users.get(), drop.if_exists); });
+                        [&] {
+                            if (session.route.sharded) (void)catalog_->DropSharded(drop.table, drop.if_exists);
+                            else catalog_->Drop(drop.table, config_.users.get(), drop.if_exists);
+                        });
                     return Protocol::SimpleString("OK");
                 },
                 [&](const cql::RecoverTable& recover) {
@@ -4736,9 +4807,16 @@ std::string CommandEngine::ExecuteStatement(
                 },
                 [&](const cql::CompactTombstones& compact) {
                     command_class = MetricsRegistry::CommandClass::kAdmin;
+                    auto name = compact.table;
+                    if (session.route.range || compact.range) {
+                        RequireRight(session, compact.table, Right::kAdmin);
+                        const auto table = RequireNamedTable(session, compact.table, Right::kAdmin);
+                        RequireRangeOf(table->part(), compact.range, compact.table);
+                        name = table->name();
+                    }
                     std::uint64_t floor = 0U;
                     change_catalog(compact.table, [&] { RequireRight(session, compact.table, Right::kAdmin); },
-                        [&] { floor = catalog_->CompactTombstones(compact.table, compact.before, session.replication_term); });
+                        [&] { floor = catalog_->CompactTombstones(name, compact.before, session.replication_term); });
                     std::string reply;
                     Protocol::AppendInteger(reply, floor);
                     return reply;

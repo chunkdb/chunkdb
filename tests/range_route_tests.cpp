@@ -82,11 +82,14 @@ void EveryStatementIsDecided() {
     check("DESCRIBE world", Kind::kTable);
     check("DESCRIBE world RANGE 7", Kind::kTable, false, 7U);
     check("SHOW SLOTS ON world", Kind::kTable);
-    for (const std::string refused : {"ALTER TABLE world DROP COLUMN n", "ALTER TABLE world RENAME TO other", "DROP TABLE IF EXISTS world",
-             "CREATE INDEX i ON world (n)", "DROP INDEX i ON world", "CREATE SLOT 's' ON world", "DROP SLOT 's' ON world",
-             "WATCH world SLOT 's'", "WATCH world REPLICATION", "COMPACT TOMBSTONES world BEFORE 5", "RECOVER TABLE world",
-             "PROMOTE TABLE world", "SWAP TABLES world, other", "RESTORE TABLE world FROM 'b'",
-             "MIGRATE 'm' ALTER TABLE world DROP COLUMN n"})
+    check("COMPACT TOMBSTONES world BEFORE 5", Kind::kRange, true);
+    check("COMPACT TOMBSTONES world RANGE 7 BEFORE 5", Kind::kRange, true, 7U);
+    check("WATCH world RANGE 7 SLOT 's'", Kind::kRange, false, 7U);
+    for (const std::string parts : {"ALTER TABLE world DROP COLUMN n", "DROP TABLE IF EXISTS world", "DROP INDEX i ON world",
+             "CREATE SLOT 's' ON world", "DROP SLOT 's' ON world", "MIGRATE 'm' ALTER TABLE world DROP COLUMN n"})
+        check(parts, Kind::kParts);
+    for (const std::string refused : {"ALTER TABLE world RENAME TO other", "CREATE INDEX i ON world (n)", "WATCH world REPLICATION",
+             "RECOVER TABLE world", "PROMOTE TABLE world", "SWAP TABLES world, other", "RESTORE TABLE world FROM 'b'"})
         check(refused, Kind::kRefused);
     for (const std::string none : {"SHOW TABLES", "PING", "BEGIN", "COMMIT", "CREATE TABLE world (n u16)", "WATCH CATALOG",
              "WATCH AREA 0 0 TO 1 1", "GRANT READ ON world TO reader", "FLUSH WAL"})
@@ -97,7 +100,7 @@ void EveryStatementIsDecided() {
     assert(*UseOf(copy.statement).other == "plan" && UseOf(copy.statement).right == Right::kWrite);
     const auto steps = cql::Parse("MIGRATE 'm' CREATE TABLE a (n u16); DROP TABLE world; ALTER TABLE b DROP COLUMN n");
     const auto use = UseOf(steps.statement);
-    assert(use.kind == Kind::kRefused && *use.table == "world" && use.more.size() == 1U && *use.more[0] == "b");
+    assert(use.kind == Kind::kParts && *use.table == "world" && use.more.size() == 1U && *use.more[0] == "b");
 }
 
 void ChunksOfStatements() {
@@ -618,11 +621,9 @@ void StatementsFollowTheirRange() {
 void WhatNeedsAnotherStatement() {
     Fixture f;
     f.Refused({"SCAN CHUNKS FROM world", "SCAN CHUNKS FROM world AFTER 0 0", "GET BLOCKS FROM world WHERE n = 1 ALLOW SCAN",
-        "SHOW TABLE STATS world", "CHECK TABLE world", "WATCH world"}, "INVALID_ARGUMENT", "range_required");
-    f.Refused({"ALTER TABLE world SET checkpoint_updates = 9", "ALTER TABLE world RENAME TO earth", "DROP TABLE world",
-        "DROP TABLE IF EXISTS world", "DROP INDEX i ON world", "CREATE INDEX i ON world (n)", "CREATE SLOT 's' ON world",
-        "DROP SLOT 's' ON world", "COMPACT TOMBSTONES world BEFORE 9", "SWAP TABLES t, world",
-        "MIGRATE 'm' ALTER TABLE t ADD COLUMN x u8 DEFAULT 0; DROP TABLE world", "WATCH world REPLICATION", "WATCH world SLOT 's'"},
+        "SHOW TABLE STATS world", "CHECK TABLE world", "WATCH world", "WATCH world SLOT 's'", "COMPACT TOMBSTONES world BEFORE 9"},
+        "INVALID_ARGUMENT", "range_required");
+    f.Refused({"ALTER TABLE world RENAME TO earth", "CREATE INDEX i ON world (n)", "SWAP TABLES t, world", "WATCH world REPLICATION"},
         "INVALID_ARGUMENT", "sharded_table");
     f.Refused({"SCAN CHUNKS FROM t RANGE 1", "DESCRIBE t RANGE 1", "SHOW TABLE STATS t RANGE 1", "WATCH t RANGE 1",
         "CHECK TABLE t RANGE 1", "GET BLOCKS FROM t RANGE 1 WHERE n = 1 ALLOW SCAN"}, "INVALID_ARGUMENT", "not_sharded");

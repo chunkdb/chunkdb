@@ -134,6 +134,11 @@ std::vector<MigrationRecord> TableCatalog::Migrations(const std::function<bool()
 
 bool TableCatalog::Migrate(const MigrationRequest& request, UserRegistry* users) {
     RequireWritable("MIGRATE");
+    if (request.then.empty() && request.map) return CreateSharded(request.table, *request.map, request.definition, request.if_not_exists, &request);
+    if (request.map || std::ranges::any_of(request.then, [](const MigrationRequest& step) { return step.map.has_value(); }))
+        throw std::invalid_argument("CREATE TABLE ... IN MAP is a migration of its own; put the other steps into a later one");
+    if (request.then.empty() && request.kind == MigrationRequest::Kind::kDrop && Ranges()->tables.contains(request.table))
+        return DropSharded(request.table, request.if_exists, &request);
     auto topology = LockTopologyShared(request.cancelled);
     if (managed_writes_ && request.then.empty() && request.kind == MigrationRequest::Kind::kDrop)
         return MigrateReplicatedDrop(request);
@@ -667,11 +672,25 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
     // SWAP TABLES also admits DDL and drains leases in name order. Step
     // execution follows statement order and shares each member's images.
     std::map<std::string, Member> members;
+    // Of a sharded table each part is a member, and a step changes all of them.
+    std::map<std::string, std::vector<std::string>> names;
+    const auto sharded = Ranges();
+    if (request.recorded && std::ranges::any_of(steps, [&](const auto* step) { return sharded->tables.contains(step->table); })) {
+        // A repeat is skipped also while its ranges change.
+        const std::lock_guard operations(operations_mutex_);
+        if (HasAppliedMigration(request, config_.data_dir)) return false;
+    }
     std::string first_table;
     for (const auto* step : steps) {
         if (step->kind == Kind::kGrant) continue;
-        if (members.empty()) first_table = step->table;
-        members[step->table].requires_local_ddl |= step->kind == Kind::kAlter || step->kind == Kind::kCreateSlot;
+        if (names.empty()) first_table = step->table;
+        const auto [found, added] = names.try_emplace(step->table);
+        if (added) {
+            if (step->kind != Kind::kCreate && sharded->tables.contains(step->table)) found->second = PartsToChange(step->table);
+            else found->second.push_back(step->table);
+        }
+        for (const auto& name : found->second)
+            members[name].requires_local_ddl |= step->kind == Kind::kAlter || step->kind == Kind::kCreateSlot;
     }
     const bool creates = request.kind == Kind::kCreate;
     if (!feature_metadata_gate_.lock_shared(request.cancelled)) throw std::runtime_error("migration cancelled");
@@ -684,10 +703,10 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
     migration_health_->Check();
     const auto initial_root = ReadDataDirManifest(config_.data_dir);
     if (!initial_root) throw std::runtime_error("data directory manifest disappeared");
-    RequireFeature(initial_root->features, *FindFeature("migrations"));
+    if (request.recorded) RequireFeature(initial_root->features, *FindFeature("migrations"));
     const auto already_applied = [&] {
         migration_health_->Check();
-        if (HasAppliedMigration(request, config_.data_dir)) return true;
+        if (request.recorded && HasAppliedMigration(request, config_.data_dir)) return true;
         // A fenced table is neither present nor absent until it is recovered.
         for (const auto& entry : members) ThrowIfFenced(entry.first);
         return false;
@@ -910,7 +929,10 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
             }
             if (managed_writes_) {
                 std::optional<TableSchema> checked;
-                if (request.kind == Kind::kAlter) checked = WithStoredValueCheck(request, members.at(request.table).table->Info().schema);
+                // All parts of a sharded table have the same columns.
+                const std::span<const std::string> first = names.empty() ? std::span<const std::string>() : names.at(first_table);
+                if (request.kind == Kind::kAlter && !first.empty())
+                    checked = WithStoredValueCheck(request, members.at(first.front()).table->Info().schema);
                 std::function<void(ChunkStore&)> check;
                 if (checked)
                     check = [&](ChunkStore& store) {
@@ -919,7 +941,7 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                         if (const auto misfit = FindUnfitValue(store, *checked))
                             RefuseStoredValue(request, checked->pending.value(), *misfit);
                     };
-                if (!CloseReplicatedUnit(members, request.cancelled, request.table, check))
+                if (!CloseReplicatedUnit(members, request.cancelled, first, check))
                     throw std::runtime_error("migration cancelled");
                 if (checked) {
                     narrowing_recorded = true;
@@ -1017,10 +1039,12 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 unit.creation_admission = commit_owner_context_->ForStagedTable(staged_name, staged_epoch);
         }
         auto& images = unit.images;
-        images.ledger = ReadMigrationRecords(config_.data_dir);
         auto root = ReadDataDirManifest(config_.data_dir);
         if (!root) throw std::runtime_error("data directory manifest disappeared");
-        RequireFeature(root->features, *FindFeature("migrations"));
+        if (request.recorded) {
+            images.ledger = ReadMigrationRecords(config_.data_dir);
+            RequireFeature(root->features, *FindFeature("migrations"));
+        }
         auto record = request.record;
         record.applied_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
@@ -1047,10 +1071,12 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
         }
         if (managed_writes_ && narrowing_recorded) {
             // As if the files had the check. The first step ends it.
-            auto& manifest = members.at(request.table).manifest;
-            if (manifest.schema != WithoutPendingNarrowing(scanned_schema))
-                throw std::runtime_error("table '" + request.table + "' changed during the check of its values");
-            manifest.schema = scanned_schema;
+            for (const auto& name : names.at(request.table)) {
+                auto& manifest = members.at(name).manifest;
+                if (manifest.schema != WithoutPendingNarrowing(scanned_schema))
+                    throw std::runtime_error("table '" + request.table + "' changed during the check of its values");
+                manifest.schema = scanned_schema;
+            }
         }
         bool grants_changed = false;
         std::optional<Users> next_users;
@@ -1124,14 +1150,25 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                 case Kind::kCreate:
                     // Prepared above, or a CREATE TABLE IF NOT EXISTS of the table that exists.
                     break;
-                case Kind::kAlter: {
-                    auto& member = members.at(step.table);
-                    if (member.admitted && apply_alter(step, i, member)) member.manifest_changed = true;
+                case Kind::kAlter:
+                    for (const auto& name : names.at(step.table)) {
+                        auto& member = members.at(name);
+                        if (member.admitted && apply_alter(step, i, member)) member.manifest_changed = true;
+                    }
                     break;
-                }
-                case Kind::kCreateSlot: {
+                case Kind::kDropIndex:
+                    for (const auto& name : names.at(step.table)) {
+                        auto& member = members.at(name);
+                        if (std::erase_if(member.manifest.indexes, [&](const auto& index) { return index.name == step.index; }) == 0U) {
+                            if (step.if_exists) continue;
+                            throw TableArgumentError("index_not_found", "index '" + step.index + "' does not exist on table '" + step.table + "'");
+                        }
+                        member.manifest_changed = member.indexes_changed = true;
+                    }
+                    break;
+                case Kind::kCreateSlot: for (const auto& table_name : names.at(step.table)) {
                     RequireValidFeedSlotName(step.slot);
-                    auto& member = members.at(step.table);
+                    auto& member = members.at(table_name);
                     auto& slots = load_slots(member);
                     RequireFeature(member.store->features(), *FindFeature("feed_slots"));
                     const auto dims = member.store->geometry().dims();
@@ -1141,14 +1178,21 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     if (at != slots.slots.end()) {
                         if (!step.if_not_exists) throw std::invalid_argument("feed slot already exists: " + step.slot);
                         if (at->filters != filters) throw FeedSlotFiltersError("feed slot filters differ from existing slot");
-                        if (!at->partitions.empty()) throw FeedSlotFiltersError("feed slot partitions differ from existing slot");
+                        if (at->partitions.size() != (step.slot_partitions > 1U ? step.slot_partitions : 0U))
+                            throw FeedSlotFiltersError("feed slot partitions differ from existing slot");
                         if (step.slot_owner_given && at->owner != step.slot_owner)
                             throw FeedSlotFiltersError("feed slot owner differs from existing slot");
-                        break;
+                        continue;
                     }
                     RequireUserFeedSlotName(step.slot);
                     if (step.slot_owner) RequireValidFeedSlotOwner(*step.slot_owner);
+                    if (step.slot_partitions == 0U || step.slot_partitions > kMaxFeedSlotPartitions)
+                        throw std::invalid_argument("PARTITIONS must be between 1 and 256");
                     FeedSlotRecord created_slot{step.slot, 0U, false, filters, false, step.slot_owner};
+                    if (step.slot_partitions > 1U) {
+                        RequireFeature(member.store->features(), *FindFeature("slot_partitions"));
+                        created_slot.partitions.assign(step.slot_partitions, FeedSlotPartition{0U, false});
+                    }
                     (void)SerializeFeedSlotRecords(FeedSlotRecords{.epoch = member.manifest.store_id, .durable_watermark = 0U,
                         .slots = {created_slot}, .dims = dims});
                     RequireFeedSlotRoom(slots, created_slot);
@@ -1157,25 +1201,26 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
                     created_slot.written = member.completed;
                     slots.slots.push_back(std::move(created_slot));
                     slots.filter_format = slots.filter_format || !filters.empty();
+                    slots.partition_format = slots.partition_format || step.slot_partitions > 1U;
                     member.created_slots.insert(step.slot);
                     member.slots_changed = true;
-                    break;
                 }
-                case Kind::kDropSlot: {
+                break;
+                case Kind::kDropSlot: for (const auto& table_name : names.at(step.table)) {
                     RequireValidFeedSlotName(step.slot);
-                    auto& member = members.at(step.table);
+                    auto& member = members.at(table_name);
                     auto& slots = load_slots(member);
                     const auto at = std::find_if(slots.slots.begin(), slots.slots.end(), [&](const auto& slot) { return slot.name == step.slot; });
                     if (at == slots.slots.end()) {
-                        if (step.if_exists) break;
+                        if (step.if_exists) continue;
                         throw FeedSlotNotFoundError("unknown feed slot: " + step.slot);
                     }
                     slots.slots.erase(at);
                     member.dropped_slots.push_back(step.slot);
                     member.created_slots.erase(step.slot);
                     member.slots_changed = true;
-                    break;
                 }
+                break;
                 case Kind::kGrant: {
                     load_users();
                     const auto at = next_users->users.find(step.user);
@@ -1191,11 +1236,18 @@ bool TableCatalog::MigrateUnit(const MigrationRequest& request, UserRegistry* us
         }
         if (managed_writes_) {
             ChangeEntry decision;
-            decision.migration = MakeChangeMigration(images.ledger.size(), record);
-            images.ledger.push_back(std::move(record));
-            // The ledger has its own limits, and no member can refuse later.
-            (void)EncodeMigrationRecords(root->data_dir_id, images.ledger);
+            if (request.recorded) {
+                decision.migration = MakeChangeMigration(images.ledger.size(), record);
+                images.ledger.push_back(std::move(record));
+                // The ledger has its own limits, and no member can refuse later.
+                (void)EncodeMigrationRecords(root->data_dir_id, images.ledger);
+            }
             AddMemberChanges(unit, &decision);
+            if (decision.tables.size() > kMaxChangeTables || decision.slots.size() > kMaxChangeSlots)
+                throw TableArgumentError("range_limit", "one change has at most " + std::to_string(kMaxChangeTables) +
+                    " tables and " + std::to_string(kMaxChangeSlots) + " slots, and each part of a sharded table counts; use several migrations");
+            // The condition of the statement holds for every part already.
+            if (!request.recorded && decision.tables.empty() && decision.slots.empty()) return false;
             if (grants_changed)
                 if (auto patch = decided_users->Plan([&](Users& planned) { planned = *next_users; }))
                     decision.users = MakeChangeUsers(std::move(*patch));
@@ -1276,7 +1328,7 @@ void TableCatalog::ReleaseUnit(std::map<std::string, MigrationMember>& members) 
 
 void TableCatalog::PublishUnit(PreparedUnit& unit, const std::function<void(const std::function<void()>&)>& decide) {
     auto& members = unit.members;
-    const auto& migration = unit.images.ledger.back().name;
+    const auto migration = unit.images.ledger.empty() ? std::string() : unit.images.ledger.back().name;
     for (auto& entry : members) {
         auto& member = entry.second;
         if (!member.admitted) continue;

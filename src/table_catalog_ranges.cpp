@@ -3,6 +3,7 @@
 // range records and the parts that come and go with them. It is the journal.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -17,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -30,6 +32,9 @@
 #include "feature_flags.hpp"
 #include "file_permissions.hpp"
 #include "migration_unit.hpp"
+#include "migrations.hpp"
+#include "migrations_records.hpp"
+#include "range_change.hpp"
 #include "range_route.hpp"
 #include "range_store.hpp"
 #include "replication_group.hpp"
@@ -58,6 +63,39 @@ struct StagedPart {
 // Crash tests stop before each step and after the last one.
 void CrashBeforeStep(int step) {
     CrashAtFailpoint(("CHUNKDB_FAILPOINT_CRASH_REPLICATION_PARTS_BEFORE_STEP_" + std::to_string(step) + "_ONCE").c_str());
+}
+
+// What all parts of a sharded table have in common.
+struct PartsDefinition {
+    std::array<std::uint32_t, 4> shape{};
+    TableSchema schema{};
+    TableSchema chunk_schema{};
+    std::vector<std::uint8_t> options{};
+    // Without the ID, which only names the files of one part.
+    std::vector<std::tuple<std::string, std::uint32_t, std::uint32_t>> indexes{};
+    friend bool operator==(const PartsDefinition&, const PartsDefinition&) = default;
+};
+
+template <class Source>
+PartsDefinition PartsDefinitionOf(const Source& source, TableSchema chunk_schema, const TableOptions& options) {
+    const auto& geometry = source.geometry;
+    PartsDefinition definition;
+    definition.shape = {geometry.dims, geometry.chunk_width_blocks, geometry.chunk_height_blocks, geometry.chunk_depth_blocks};
+    definition.schema = source.schema;
+    definition.chunk_schema = std::move(chunk_schema);
+    definition.options = EncodeTableOptions(options);
+    for (const auto& index : source.indexes) definition.indexes.emplace_back(index.name, index.column_id, index.prefix);
+    return definition;
+}
+
+PartsDefinition DefinitionOf(const Table& table) {
+    auto info = table.Info();
+    auto chunk_schema = std::move(info.chunk_schema);
+    return PartsDefinitionOf(info, std::move(chunk_schema), info.options);
+}
+
+PartsDefinition DefinitionOf(const StoreManifest& manifest) {
+    return PartsDefinitionOf(manifest, manifest.chunk_schema.value(), DecodeTableOptions(manifest.options));
 }
 
 std::string OperationName(const std::string& part) { return part + "." + StoreIdHex(NewStoreId()).substr(0U, 16U); }
@@ -113,13 +151,112 @@ void TableCatalog::RequireUnshardedName(std::string_view name) const {
         throw TableExistsError("the cluster has the sharded table '" + std::string(name) + "'; use another name");
 }
 
-bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& define) {
+void TableCatalog::RequireOwnRanges(const RangeRecords& records) const {
+    if (!records.cluster || records.cluster->group != replication_group_->membership.group)
+        throw RangeRefusedError("range_not_here", "this group is a copy that owns no ranges yet; nothing was changed");
+}
+
+std::vector<std::string> TableCatalog::PartsToChange(const std::string& table) const {
+    const auto records = Ranges();
+    const auto& map = records->tables.at(table).map;
+    RequireOwnRanges(*records);
+    RequireQuietMap(*records, map);
+    std::vector<std::string> names;
+    std::optional<PartsDefinition> first;
+    for (const auto& [id, range] : records->ranges) {
+        if (range.map != map || range.state == RangeState::kRetired) continue;
+        names.push_back(PartName(table, id));
+        ThrowIfFenced(names.back());
+        auto definition = DefinitionOf(*Require(names.back()));
+        if (!first) first = std::move(definition);
+        else if (*first != definition)
+            throw std::runtime_error("the parts of the sharded table '" + table + "' have different definitions");
+    }
+    return names;
+}
+
+bool TableCatalog::CreateSharded(const std::string& name, const std::string& map,
+    const std::function<TableDefinition()>& definition, bool if_not_exists, const MigrationRequest* migration) {
+    RequireWritable("CREATE TABLE");
+    if (!managed_writes_)
+        throw std::invalid_argument("CREATE TABLE ... IN MAP needs a replication group with the feature 'range_parts'");
+    RequireNewTableName(name);
+    if (name.size() > kMaxShardedTableName)
+        throw std::invalid_argument("the name of a sharded table has at most " + std::to_string(kMaxShardedTableName) + " bytes");
+    // Checked also for a group that has no range of the map.
+    const auto given = definition();
+    if (given.follower_epoch) throw std::invalid_argument("a sharded table cannot be a follower");
+    RequireValidTableOptions(given.options);
+    const auto schema = given.schema.value_or(SingleBitsColumnSchema(given.geometry.block_bits));
+    if (const auto reason = UnsupportedSchemaReason(schema); !reason.empty()) throw std::invalid_argument(reason);
+    const auto geometry = given.chunk_schema ? Geometry(given.geometry, schema, *given.chunk_schema) : Geometry(given.geometry, schema);
+    const auto step = [&](const RangeRecords& records) -> std::optional<RangeRecords> {
+        RequireOwnRanges(records);
+        if (const auto found = records.tables.find(name); found != records.tables.end()) {
+            if (!if_not_exists) throw TableExistsError("table '" + name + "' already exists; use another name or CREATE TABLE IF NOT EXISTS");
+            if (found->second.map != map)
+                throw TableArgumentError("other_map", "table '" + name + "' exists in map '" + found->second.map + "', not in '" + map + "'");
+            return std::nullopt;
+        }
+        std::optional<std::uint8_t> dims;
+        if (const auto found = records.maps.find(map); found != records.maps.end()) dims = found->second.map.dims();
+        for (const auto& [_, range] : records.ranges)
+            if (range.map == map) dims = range.dims;
+        const bool known = dims || std::ranges::any_of(records.tables, [&](const auto& table) { return table.second.map == map; });
+        if (!known) throw TableArgumentError("unknown_map", "this group does not know the map '" + map + "'");
+        if (dims && given.geometry.dims < *dims)
+            throw std::invalid_argument("map '" + map + "' divides three axes and the table has two; use a map with two dimensions");
+        RequireQuietMap(records, map);
+        return AddShardedTable(records, name, map);
+    };
+    return ChangeParts(step, [&](const std::string&, RangeId) {
+        return StoreManifest{.features = {}, .geometry = given.geometry, .store_id = StoreId{},
+            .options = EncodeTableOptions(given.options), .schema = schema, .chunk_schema = geometry.chunk_schema()};
+    }, migration);
+}
+
+bool TableCatalog::DropSharded(const std::string& name, bool if_exists, const MigrationRequest* migration) {
+    RequireWritable("DROP TABLE");
+    return ChangeParts([&](const RangeRecords& records) -> std::optional<RangeRecords> {
+        const auto found = records.tables.find(name);
+        if (found == records.tables.end()) {
+            if (!if_exists) throw TableNotFoundError("table '" + name + "' does not exist");
+            return std::nullopt;
+        }
+        RequireOwnRanges(records);
+        RequireQuietMap(records, found->second.map);
+        return RemoveShardedTable(records, name);
+    }, {}, migration);
+}
+
+void TableCatalog::ChangeSharded(const MigrationRequest& change) {
+    if (change.recorded || !change.then.empty()) throw std::logic_error("a change of a sharded table is one step without a record");
+    RequireWritable("ALTER TABLE");
+    if (!Ranges()->tables.contains(change.table)) throw TableNotFoundError("table '" + change.table + "' does not exist");
+    const auto topology = LockTopologyShared(change.cancelled);
+    (void)MigrateUnit(change, nullptr);
+}
+
+bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& define, const MigrationRequest* migration) {
     if (!managed_writes_ || !ReplicationWrites::DecidingChange())
         throw std::logic_error("only a statement on the leader of a replication group changes parts");
     RequireRangeParts();
+    ChangeEntry entry;
+    if (migration != nullptr) {
+        entry.migration = PlanReplicatedRecord(*migration);
+        if (!entry.migration) return false;
+    }
     const auto [digest, before] = replication_group_->writes->StagedRanges();
     auto made = step(*before);
-    if (!made) return false;
+    if (!made) {
+        if (!entry.migration) return false;
+        // Only the name is recorded.
+        const std::lock_guard operations(operations_mutex_);
+        const auto record = *entry.migration;
+        (void)ReplicationWrites::DecideDefinition({}, std::move(entry));
+        RecordReplicatedMigration(config_.data_dir, record.ledger_count, RecordOf(record));
+        return true;
+    }
     const auto next = std::make_shared<const RangeRecords>(std::move(*made));
     const auto old_parts = PartsOf(*before);
     const auto new_parts = PartsOf(*next);
@@ -132,8 +269,16 @@ bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& defi
         if (Find(name)) throw TableExistsError("table '" + name + "' already exists and is not sharded; use another name");
     }
 
-    ChangeEntry entry;
     entry.ranges = MakeRangeEntry(*before, *next, &digest);
+    // The parts of one table that stay or come are equal, so that a later change fits
+    // all of them. A range that ended never serves again.
+    std::map<std::string, PartsDefinition> definitions;
+    for (const auto& [name, held] : old_parts) {
+        const auto range = next->ranges.find(held.range);
+        if (range == next->ranges.end() || range->second.state == RangeState::kRetired || !new_parts.contains(name)) continue;
+        const auto table = ParsePartName(name).value().first;
+        if (!definitions.contains(table)) definitions.emplace(table, DefinitionOf(*Require(name)));
+    }
     const auto root = ReadDataDirManifest(config_.data_dir);
     if (!root) throw std::runtime_error("data directory manifest disappeared");
     for (const auto& [name, wanted] : new_parts) {
@@ -148,6 +293,11 @@ bool TableCatalog::ChangeParts(const RangeStep& step, const PartDefinition& defi
         const auto options = DecodeTableOptions(manifest.options);
         RequireValidTableOptions(options);
         if (!manifest.chunk_schema) manifest.chunk_schema = Geometry(manifest.geometry, manifest.schema).chunk_schema();
+        auto definition = DefinitionOf(manifest);
+        if (const auto [other, first] = definitions.try_emplace(table, definition); !first && other->second != definition)
+            throw RangeStepRefusedError("range_differs", "the new part of table '" + table + "' in range " +
+                std::to_string(wanted.range) + " has other columns, options or indexes than its parts here; run the same "
+                "statements on both groups");
         manifest.features = NewTableFeatures(root->features, options);
         manifest.features.incompat |= kFeatureRangeParts;
         if (!manifest.indexes.empty()) {
@@ -240,6 +390,9 @@ void TableCatalog::MakePartsChange(ChangeEntry entry, std::shared_ptr<const Rang
     try {
         migration_health_->Check();
         if (applying && !recorded) plan();
+        // Another ledger stops this member before its first effect.
+        if (const auto& migration = entry.migration)
+            (void)HasReplicatedMigration(ReadMigrationRecords(config_.data_dir), migration->ledger_count, RecordOf(*migration));
         std::uint64_t floor = 0U;
         for (auto& [_, member] : dropped) {
             auto& store = *member.store;
@@ -320,6 +473,8 @@ void TableCatalog::MakePartsChange(ChangeEntry entry, std::shared_ptr<const Rang
         CrashBeforeStep(4);
         if (users) users->Publish();
         CrashBeforeStep(5);
+        if (const auto& migration = entry.migration)
+            RecordReplicatedMigration(config_.data_dir, migration->ledger_count, RecordOf(*migration));
 
         std::vector<std::shared_ptr<Table>> opened;
         for (auto& part : created) {
