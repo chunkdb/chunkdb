@@ -197,7 +197,7 @@ Send writes, including area writes, `COPY`, `MOVE` and `SET CHUNKS`, to the lead
 
 A [rename or a swap](../tables/table-names.md) takes effect on another member when that member applies it. Until then the member serves the tables under their old names. A watch of such a table ends there at the same change.
 
-Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. Use an odd number of voters: a group of three keeps taking writes with one member away.
+Reads on the leader see every write acknowledged before them. Reads and watches on other members see a committed prefix that can be older. To read your own writes there, log in with `positions=true` and put `AFTER POSITION` before the read. A leader that was cut off can serve older reads until it steps down. `AFTER LATEST` before a read excludes that. Positions show how fast the group writes to every user who asks for them. [Read positions](../../protocol/read-positions.md) Use an odd number of voters: a group of three keeps taking writes with one member away.
 
 A member that missed more entries than [`--replication-log-retain-bytes`](../../SERVER_FLAGS.md) keeps shows `needs_snapshot` in the leader's `progress`. It then takes a copy of the leader's directory by itself. Leave space for a second copy of the tables on both servers. The member serves its old cut during the transfer, closes its tables to switch, and follows the log again. A retention bound above the volume of writes during one such transfer avoids a second round.
 

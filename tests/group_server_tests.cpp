@@ -26,6 +26,7 @@
 #include "server_slots_test_utils.hpp"
 
 #include "replication_cluster.hpp"
+#include "replication_reads.hpp"
 
 namespace {
 using namespace chunkdb;
@@ -187,6 +188,60 @@ void AWaitingInstallHoldsNoConnectionUp() {
     assert(pong.type == '+' && pong.value == "PONG");
 }
 
+// AFTER while an installation holds the gate. The wait for a position needs no
+// gate, only the statement behind it does, and every limit holds in each part.
+void AStatementBehindAfterKeepsItsLimits() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    const Server server(group);
+    const auto after = [](DirectoryLogPosition entry, const std::string& rest) {
+        return "AFTER POSITION '" + FormatReadPosition({replication_test::kTestGroupId, entry}) + "' " + rest;
+    };
+    // A position that the group does not reach here.
+    const DirectoryLogPosition beyond{1U, 1000000U};
+    Client waiting(server.port(), true);
+    Client limited(server.port(), true);
+    Client planned(server.port(), true);
+    Client control(server.port(), true);
+    const auto id = LogIn(waiting);
+    LogInWithTimeout(limited, 200ms);
+    const auto planned_id = LogIn(planned);
+    (void)LogIn(control);
+    const auto cancel = [&](std::uint64_t target) {
+        return slot_socket_test::Boolean(slot_socket_test::Field(
+            control.Command("CANCEL " + std::to_string(target)), "cancelled"));
+    };
+    waiting.Line(after(beyond, "WITHIN 60000 PING"));
+    AwaitState(control, id, "queued");
+
+    WaitingInstall install(group);
+    // The only worker is free, although a statement waits since before.
+    assert(Error(limited.Command(after(beyond, "WITHIN 0 PING"))).starts_with("ERR TIMEOUT reason=position_timeout "));
+    assert(Error(limited.Command(after(beyond, "WITHIN 60000 PING"))).starts_with("ERR TIMEOUT applied=false "));
+    assert(!waiting.Ready(0ms) && cancel(id));
+    assert(Error(waiting.Read()).starts_with("ERR CANCELLED applied=false "));
+
+    // The position is there, so this one goes on to the gate.
+    waiting.Line(after({}, "PING"));
+    AwaitRunning(control, id);
+    assert(cancel(id));
+    assert(Error(waiting.Read()).starts_with("ERR CANCELLED applied=false "));
+
+    // With parameters the plan is held back first. Tried again, it is still the
+    // plan of the whole line.
+    planned.Send(test::LineWithFrame(after(beyond, "WITHIN 100 SHOW COMMIT $1"), "unknown"));
+    AwaitState(control, planned_id, "queued");
+    assert(!planned.Ready(300ms));
+    assert(Error(limited.Command(after(beyond, "WITHIN 60000 SHOW COMMIT $1"))).starts_with("ERR TIMEOUT applied=false "));
+    slot_socket_test::Closed(limited);
+    install.End();
+    assert(Error(planned.Read()).starts_with("ERR TIMEOUT reason=position_timeout "));
+    planned.Send(test::LineWithFrame(after({}, "SHOW COMMIT $1"), "unknown"));
+    assert(planned.Read().type == '_');
+    const auto pong = waiting.Command(after({}, "PING"));
+    assert(pong.type == '+' && pong.value == "PONG");
+}
+
 void AStatementTimeoutEndsTheWait() {
     Cluster group;
     group.Elect(0U, 1U);
@@ -312,6 +367,7 @@ int main() {
 #endif
     try {
         AWaitingInstallHoldsNoConnectionUp();
+        AStatementBehindAfterKeepsItsLimits();
         AStatementTimeoutEndsTheWait();
         ACancelEndsTheWaitForAPlan();
         AHeldRequestIsRefusedInTheEnd();

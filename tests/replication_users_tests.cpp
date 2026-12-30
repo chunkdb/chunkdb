@@ -37,6 +37,7 @@
 #include "replication_cluster.hpp"
 #include "replication_election.hpp"
 #include "replication_members.hpp"
+#include "replication_reads.hpp"
 #include "replication_transfer.hpp"
 #include "replication_write_entry.hpp"
 #include "replication_writes.hpp"
@@ -636,6 +637,39 @@ void NothingToDoNeedsAQuorum() {
     Expect(reply.get(), "+OK\r\n");
 }
 
+// A change of users has the position of its entry, and a statement that finds
+// nothing to do has one that covers what it found.
+void ChangesOfUsersHavePositions() {
+    Cluster group;
+    group.Elect(0U, 1U);
+    group.CatchUp(0U, 2U);
+    const Server a(group.catalogs[0]);
+    const Server c(group.catalogs[2]);
+    const auto admin = a.Open("admin");
+    admin->hello_options.positions = true;
+    const auto run = [&](const std::string& line) {
+        const auto reply = group.Pump(0U, 1U, [&] { return a.Run(*admin, line); });
+        assert(reply.starts_with("|2\r\n$8\r\nposition\r\n$") && reply.ends_with("\r\n+OK\r\n"));
+        const auto start = reply.find("\r\n", reply.find("position\r\n") + 10U) + 2U;
+        return reply.substr(start, reply.find("\r\n", start) - start);
+    };
+    const auto reader = c.Open("reader");
+    ExpectPart(c.Run(*reader, "GET BLOCK 0 0 FROM t"), "NO_TABLE");
+    const auto granted = run("GRANT READ ON t TO reader");
+    const auto last = group[0].Status().last;
+    assert(granted == FormatReadPosition({kTestGroupId, last}));
+    // No entry, and the same state.
+    for (const auto* line : {"GRANT READ ON t TO reader", "DROP USER IF EXISTS nobody", "DROP TABLE IF EXISTS nothing"})
+        assert(run(line) == granted);
+    assert(group[0].Status().last == last);
+    const auto line = [&](const std::string& within) {
+        return "AFTER POSITION '" + granted + "' WITHIN " + within + " GET BLOCK 0 0 FROM t";
+    };
+    ExpectPart(c.Run(*reader, line("0")), "reason=position_timeout");
+    group.CatchUp(0U, 2U);
+    Expect(c.Run(*reader, line("0")), Row(1U));
+}
+
 // A write waits for the chunk of another one, and the right to it goes
 // meanwhile. The change of the user comes first in the log and is acknowledged
 // before the chunk is free, so the write must not follow it.
@@ -993,6 +1027,7 @@ int main(int argc, char** argv) {
     OtherStatementsAreRefused();
     AnOldLeaderFindsNothingToDo();
     NothingToDoNeedsAQuorum();
+    ChangesOfUsersHavePositions();
     AWaitingWriteLosesItsRight();
     ACompactionLosesItsRight();
     ACopyHasTheUsersOfItsCut();
