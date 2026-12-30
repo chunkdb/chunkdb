@@ -3436,7 +3436,7 @@ int main(int argc, char** argv) {
     // phases or with the users of a copy. OpenSSL writes without a flag against
     // SIGPIPE, whose default action would end the test without a word. A server
     // starts with the default action.
-    if (argc == 3 && std::string_view(argv[1]).starts_with("--replication-")) signal(SIGPIPE, SIG_IGN);
+    if (argc >= 3 && std::string_view(argv[1]).starts_with("--replication-")) signal(SIGPIPE, SIG_IGN);
     if (argc == 3 && std::string_view(argv[1]) == "--replication-elections") {
         TestLiveElections(argv[2]);
         TestElectionDirectoryTransfer(argv[2]);
