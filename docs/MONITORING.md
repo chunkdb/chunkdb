@@ -52,7 +52,7 @@ The limits are examples. Set them to what your application needs.
 | `ChunkdbGroupWritesStuck` | Check the connections and the disks of the other voters. |
 | `ChunkdbGroupToleratesNoFailure` | Bring the missing voter back before you restart another one. |
 | `ChunkdbGroupMemberDisconnected` | Check the member, its certificate, the peer secret and the network. |
-| `ChunkdbGroupMemberBehind` | Check the disk of the member. Its reads are old. |
+| `ChunkdbGroupMemberBehind` | Check the disk of the member. Its reads are old. A long change of a table, such as an index, has the same effect until it ends. |
 | `ChunkdbGroupCopiesFail` | Make room for a second copy of the tables on the member and on the leader. |
 | `ChunkdbGroupLeaderChanges` | Look for an overloaded member or a slow network. |
 

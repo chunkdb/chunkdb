@@ -110,19 +110,19 @@ The wish for a vote and the voter to replace are in the log, so the next leader 
 Nothing takes a vote away without a statement. A short failure therefore changes no configuration, and a wrongly mounted empty volume cannot take over a vote.
 
 A replacement keeps the lost voter in the set until the new one has the data. A group of three needs two of its three voters all the time. To remove the lost one first would leave two voters that are both needed during the copy, and to add the new one first would need three of four.
-If the lost member returns before the exchange, it is a voter again and still leaves when the replacement has caught up, unless an administrator ends the replacement. If it leads at that moment, it hands over first, because it would step down with writes on their way. The next leader makes the change. After 10 seconds without a successor, or if no other voter follows closely, the change goes on, and the leader steps down when it commits. A leader that is elected in the middle of its own removal does the same before it writes the final configuration.
+If the lost member returns before the exchange, it is a voter again and still leaves when the replacement has caught up, unless an administrator ends the replacement. If it leads at that moment, it hands over first, because it would step down with writes on their way. The next leader makes the change. After 10 seconds without a successor, or if no other voter that stays follows closely, the change goes on, and the leader steps down when it commits. A leader that is elected in the middle of its own removal does the same before it writes the final configuration.
 
 ### Handover
 
 A leader lets another voter lead on a [statement](../reference/server/replication-group.md#move-the-leadership), before a planned stop, and before it loses its vote.
 
-1. It chooses a voter that is connected and at most 1,024 entries behind, in its log and in its tables. Of several it takes the one with the most.
+1. It chooses a voter that is connected and at most 1,024 entries behind, in its log and in its tables. Members that have finished every change of a table come first, and then the one with the most of the log. Each member that it tries gets only a part of the time, so one with a long change does not use it up. A voter that is to be replaced itself comes last. A leader that loses its vote never chooses one, because the two would pass the leadership to each other.
 2. It waits for its turn among the changes of tables. Then it waits until the tables of the successor have the last such change. Writes go on until here. A member that still changes a table could take no write as the leader.
 3. New writes wait now. Those on their way end with their result. The acknowledged positions of slots go into the log.
 4. When the successor has the end of the log, the leader asks it to campaign. The successor begins the next term at once and needs a majority of votes, as always. The old leader has no newer entry, so it gives its vote too.
 5. The old leader steps down with the first message of the new term. It refuses the writes that waited and names the successor. It reports the new leader once the start of the new term is committed in its own log.
 
-The question only begins an election, and terms and majorities decide it. So a term never has two leaders, whatever message is lost. The writes wait for 2 seconds at most. If the successor refuses, or its connection ends, they go on at once. A statement has 5 seconds in all, and a planned stop has `--replication-handover-ms`.
+The question only begins an election, and terms and majorities decide it. So a term never has two leaders, whatever message is lost. The writes wait for 2 seconds at most until the question, and then until the answer. If the successor refuses, or its connection ends, they go on at once. The connection ends 2 seconds after a question without an answer. A statement has 5 seconds in all, and a planned stop has `--replication-handover-ms`.
 
 A healthy handover takes no timer. From the pause of the writes to the first write on the new leader it needs one round for the writes on their way, one message, one sync of the vote on the successor and on another voter, and the commit of the first entry of the term. Without a handover the others notice the loss of a leader after 1 to 2 seconds.
 

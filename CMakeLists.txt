@@ -1209,7 +1209,7 @@ if(CHUNKDB_BUILD_TESTS)
             set_tests_properties(replication_votes_process PROPERTIES TIMEOUT 420)
             add_test(NAME replication_handover_process COMMAND chunkdb_server_process_test --replication-handover
                 $<TARGET_FILE:chunkdb_server>)
-            set_tests_properties(replication_handover_process PROPERTIES TIMEOUT 300)
+            set_tests_properties(replication_handover_process PROPERTIES TIMEOUT 420)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)

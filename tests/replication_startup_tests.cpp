@@ -730,7 +730,7 @@ void ADirectoryKeepsItsSlots() {
     check(root, false);
     ExpectVerified(root);
 
-    const auto backup = temp.path() / "backup";
+    const auto backup = std::filesystem::canonical(temp.path()) / "backup";
     {
         const auto catalog = std::make_shared<TableCatalog>(MemberConfig(root));
         (void)catalog->BackupTo(backup, {});

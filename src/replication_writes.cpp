@@ -804,17 +804,22 @@ HandoverResult ReplicationWrites::HandOver(const HandoverRequest& request, std::
     const auto settled = election_->Status().last.index;
     std::string_view detail;
     for (;;) {
-        const auto next = election_->BeginHandover(request.term, request.target, tried, request.leaves);
+        const auto next = election_->BeginHandover(request.term, request.target, tried, request.leaves, settled);
         if (next.refusal == kFailedReason && !tried.empty()) return fail(kFailedReason, detail);
         if (!next.refusal.empty()) return refuse(next.refusal);
-        if (auto result = TrySuccessor(request.term, settled, deadline, ended, stop, detail)) return std::move(*result);
+        // One that changes a table for long leaves time for the others.
+        const auto now = Clock::now();
+        const auto part = now + (deadline - now) / static_cast<Clock::rep>(next.others + 1U);
+        if (auto result = TrySuccessor(request, settled, part, deadline, ended, stop, detail)) return std::move(*result);
         tried.push_back(next.identity);
     }
 }
 
-std::optional<HandoverResult> ReplicationWrites::TrySuccessor(std::uint64_t term, std::uint64_t settled,
-    Clock::time_point deadline, const std::stop_token& ended, const std::stop_token& stop, std::string_view& detail) {
+std::optional<HandoverResult> ReplicationWrites::TrySuccessor(const HandoverRequest& request, std::uint64_t settled,
+    Clock::time_point part, Clock::time_point deadline, const std::stop_token& ended, const std::stop_token& stop,
+    std::string_view& detail) {
     using State = ElectionHandover::State;
+    const auto term = request.term;
     // A statement that was cancelled and a term that is over have their own answer.
     const auto gave_up = [&](std::string_view reason) {
         CheckStatementCancellation();
@@ -824,7 +829,7 @@ std::optional<HandoverResult> ReplicationWrites::TrySuccessor(std::uint64_t term
     };
     // Writes go on during this wait. A change of a table that still runs there would
     // keep the next leader from taking any.
-    if (!election_->AwaitSuccessor(settled, deadline, ended))
+    if (!election_->AwaitSuccessor(settled, part, ended))
         return gave_up("the other member did not catch up in time; this member still leads");
 
     WritePause pause(*this, term);
@@ -850,14 +855,20 @@ std::optional<HandoverResult> ReplicationWrites::TrySuccessor(std::uint64_t term
     EnterStatementDecision();
     election_->AskSuccessor();
     auto seen = election_->AwaitHandover(State::kWaiting, limit, stop);
-    if (seen.state == State::kWaiting || seen.state == State::kRefused || seen.state == State::kSilent) pause.End();
-    else pause.LeaveToTerm();
-    stage.Release();
-    if (seen.state == State::kWaiting && election_->CancelHandover()) {
+    if ((seen.state == State::kWaiting || seen.state == State::kSilent) && !seen.asked && election_->CancelHandover()) {
         detail = "the other member did not get the end of the log in time; this member still leads";
         return std::nullopt;
     }
-    // The question is out. The answer, or a new term, can still come.
+    if (seen.state == State::kWaiting || !seen.asked) {
+        // The question is out. A write that began before the answer could end with an
+        // unknown outcome, so the pause lasts until then or until the connection ends.
+        const auto answer = Clock::now() + kReplicationAnswerTime + kReplicationHeartbeat;
+        seen = election_->AwaitHandover(State::kWaiting, request.stops ? deadline : std::max(deadline, answer), stop);
+    }
+    if (seen.state == State::kWaiting || seen.state == State::kRefused || seen.state == State::kSilent) pause.End();
+    else pause.LeaveToTerm();
+    stage.Release();
+    // The answer, or a new term, can still come.
     while (seen.state == State::kWaiting || seen.state == State::kSilent || seen.state == State::kOpen) {
         auto next = election_->AwaitHandover(seen.state, deadline, stop);
         if (next.state == seen.state) break;
@@ -873,6 +884,8 @@ std::optional<HandoverResult> ReplicationWrites::TrySuccessor(std::uint64_t term
             result.detail = "the other member lost the election; this member leads again";
             return result;
         case State::kMoved:
+            // The group took this member out before it heard who leads.
+            if (seen.leader.empty()) break;
             result.state = HandoverResult::State::kMoved;
             result.leader = std::move(seen.leader);
             result.endpoint = std::move(seen.leader_endpoint);
@@ -889,6 +902,13 @@ std::optional<HandoverResult> ReplicationWrites::TrySuccessor(std::uint64_t term
     return result;
 }
 
+bool ReplicationWrites::LeadershipMoved(std::uint64_t term) const {
+    const auto status = election_->Status();
+    if (status.role == "removed") return true;
+    return status.role != "leader" && status.role != "candidate" && status.state.term > term &&
+        status.committed.term == status.state.term;
+}
+
 void ReplicationWrites::LeaveLeadership(std::chrono::milliseconds limit, std::stop_token stop) noexcept {
     const auto began = Clock::now();
     const auto deadline = began + limit;
@@ -900,6 +920,17 @@ void ReplicationWrites::LeaveLeadership(std::chrono::milliseconds limit, std::st
             "the leader stops without a handover; the others elect a leader after its last heartbeat",
             {{"reason", std::string(why)}, {"duration_ms", spent()}});
     };
+    const auto moved = [&](const std::string& leader, std::uint64_t term) {
+        LogMessage(LogLevel::kInfo, LogComponent::kServer, "another member leads, so this one can stop",
+            {{"leader_id", leader}, {"term", std::to_string(term)}, {"duration_ms", spent()}});
+    };
+    // A transfer by a statement can have been first, or the answer came at the end.
+    const auto stays_unless_moved = [&](std::uint64_t term, std::string_view why) {
+        if (!LeadershipMoved(term)) return stays(why);
+        const auto status = election_->Status();
+        moved(status.leader, status.state.term);
+    };
+    std::uint64_t term = 0U;
     try {
         election_->StopCampaigning();
         const auto over = [&] { return stop.stop_requested() || Clock::now() >= deadline; };
@@ -909,9 +940,11 @@ void ReplicationWrites::LeaveLeadership(std::chrono::milliseconds limit, std::st
         while (!Failed() && progress.enabled && progress.leading && !Serves(progress.term) && !over())
             progress = election_->WaitForProgress(progress, std::min(deadline, Clock::now() + std::chrono::milliseconds(10)), stop);
         if (Failed() || !progress.enabled || !progress.leading) return;
+        LogMessage(LogLevel::kInfo, LogComponent::kServer, "this leader hands over before it stops",
+            {{"term", std::to_string(progress.term)}, {"limit_ms", std::to_string(limit.count())}});
         HandoverRequest request;
-        request.term = progress.term;
-        request.leaves = true;
+        request.term = term = progress.term;
+        request.leaves = request.stops = true;
         HandoverResult result;
         for (;;) {
             request.time = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
@@ -920,12 +953,12 @@ void ReplicationWrites::LeaveLeadership(std::chrono::milliseconds limit, std::st
             if (result.reason != "membership_pending" || over()) break;
             progress = election_->WaitForProgress(progress, deadline, stop);
         }
-        if (result.state == HandoverResult::State::kFailed) return stays(result.detail);
-        if (result.state == HandoverResult::State::kUnknown) return stays("no other member was elected in time");
-        LogMessage(LogLevel::kInfo, LogComponent::kServer, "another member leads, so this one can stop",
-            {{"leader_id", result.leader}, {"term", std::to_string(result.term)}, {"duration_ms", spent()}});
+        if (result.state == HandoverResult::State::kFailed) return stays_unless_moved(term, result.detail);
+        if (result.state == HandoverResult::State::kUnknown)
+            return stays_unless_moved(term, "no other member was elected in time");
+        moved(result.leader, result.term);
     } catch (const std::exception& error) {
-        stays(error.what());
+        stays_unless_moved(term, error.what());
     }
 }
 
@@ -936,7 +969,8 @@ bool ReplicationWrites::YieldLeadership(std::stop_token stop) {
     request.term = term;
     request.leaves = true;
     const auto result = HandOver(request, std::move(stop));
-    if (result.state != HandoverResult::State::kMoved) {
+    // The group can have taken this member out before it heard who leads.
+    if (result.state != HandoverResult::State::kMoved && !LeadershipMoved(term)) {
         LogMessage(LogLevel::kWarn, LogComponent::kServer,
             "this leader loses its vote and did not hand over yet", {{"reason",
                 result.state == HandoverResult::State::kUnknown ? "no other member was elected in time" : std::string(result.detail)}});

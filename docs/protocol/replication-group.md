@@ -108,16 +108,16 @@ ALTER REPLICATION GROUP TRANSFER LEADERSHIP [TO 'id']
 
 With `TO` the named voter leads next. Without it the leader chooses the voter that has the most of the log. The reply is a map with the bulk strings `leader_id` and `leader_endpoint` and the unsigned `term` of the new leader. The old leader sends it once the start of that term is committed in its own log. `TO` with the ID of the present leader changes nothing and gets the same map, so the statement can be repeated after a lost reply.
 
-New writes wait while the leader hands over, for 2 seconds at most for each member that it tries. They run there if the handover fails, and get `not_leader` with the new leader if it succeeds. Sessions of the old leader get `stale_term` or `not_leader` from then on.
+New writes wait while the leader hands over. The leader gives up a member that it cannot ask within 2 seconds. After the question it waits for the answer or the end of the connection, which takes 2 seconds more at most. The waiting writes run there if the handover fails, and get `not_leader` with the new leader if it succeeds. Sessions of the old leader get `stale_term` or `not_leader` from then on.
 
 | Error | Meaning |
 |---|---|
-| `INVALID_ARGUMENT reason=transfer_failed` | Nothing changed, and this member leads. The other member is away or more than 1,024 entries behind, stops itself, did not get ready in time, or lost the election. A change of a table that takes longer than 5 seconds has this result too. The text says which. |
+| `INVALID_ARGUMENT reason=transfer_failed` | This member leads. The other member is away or more than 1,024 entries behind, stops itself, or did not get ready in time, or a change of a table took longer than 5 seconds. The term is the same then. If the other member lost the election, this one was elected again in a later term. Sessions from before must log in again in that case. The text says which. |
 | `INVALID_ARGUMENT reason=not_leader` | This member does not lead, or another voter than the named one was elected. Send the statement to the leader in the reply if it is still needed. |
 | `INVALID_ARGUMENT reason=unknown_member`, `invalid_membership` | No member has this ID, or it has no vote. |
 | `INVALID_ARGUMENT reason=membership_pending` | A change of the members is not complete. |
 | `INVALID_ARGUMENT reason=stale_term`, `no_quorum`, `replication_fenced` | As for a [write](#synchronous-writes). |
-| `OUTCOME_UNKNOWN stage=replication_transfer` | A member was asked to lead, and 5 seconds later no leader is known. Look at `SHOW REPLICATION GROUP` on the members. No write is lost in this case. |
+| `OUTCOME_UNKNOWN stage=replication_transfer` | A member was asked to lead, and no new leader is known 5 seconds after the statement began, or 2 seconds after the question if that is later. Look at `SHOW REPLICATION GROUP` on the members. No write is lost in this case. |
 
 ## Synchronous writes
 
