@@ -62,7 +62,7 @@ chunkdb_server --data-dir ./member-b --replication-member b \
 - If the start is interrupted, run the same command again. The server goes on with the same identity, and the group never lists it twice.
 - Leave space for the tables on the new server, and for a second copy of them on the leader.
 
-A new member is a learner at first. The leader lists it in `learners` and shows in `progress` how far it is. It [gets a vote](#how-a-member-gets-its-vote) by itself once it has caught up. With `--replication-join-as learner` it stays without one until you give it one.
+A new member is a learner at first. The leader lists it in `learners` and shows in `progress` how far it is. It [gets a vote](#how-a-member-gets-its-vote) by itself once it has caught up. With `--replication-join-as learner` it stays without one until you give it one. Its entry in `learners` says which of the two it is: `wants_vote` is true while it waits for its vote.
 
 A server that lost its disk starts again with the same flags and an empty directory. If it was a learner, the new identity takes its place after 2 seconds without contact. If it had a vote, the server waits with the reason `name_in_use`, because only you can know that the old member is lost. [Replace the lost member](#replace-a-lost-member) then.
 

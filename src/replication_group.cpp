@@ -997,9 +997,9 @@ bool ByMemberId(const MemberRecord& first, const MemberRecord& second) {
     return std::tie(first.name, first.identity) < std::tie(second.name, second.identity);
 }
 
-// The members of one kind.
+// The members of one kind. Only a learner can wait for a vote.
 template <class Selects>
-std::vector<ReplyMap> MemberMaps(const GroupMembers& group, const Selects& selects) {
+std::vector<ReplyMap> MemberMaps(const GroupMembers& group, const Selects& selects, bool learners = false) {
     std::vector<const MemberRecord*> selected;
     for (const auto& member : group.members)
         if (selects(member)) selected.push_back(&member);
@@ -1011,6 +1011,7 @@ std::vector<ReplyMap> MemberMaps(const GroupMembers& group, const Selects& selec
         map.Text("identity", StoreIdHex(member->identity));
         map.Text("endpoint", member->endpoint);
         if (member->replaces != MemberIdentity{}) map.Text("replaces", StoreIdHex(member->replaces));
+        if (learners) map.Flag("wants_vote", member->wants_vote);
     }
     return maps;
 }
@@ -1107,7 +1108,7 @@ std::uint64_t AppendReplicationGroup(std::string& reply, const ReplicationGroup*
         const auto learns = [](const MemberRecord& member) { return !member.voter && !member.incoming; };
         map.Array("voters", MemberMaps(members, [](const MemberRecord& member) { return member.voter; }));
         map.Array("incoming_voters", MemberMaps(members, [](const MemberRecord& member) { return member.incoming; }));
-        map.Array("learners", MemberMaps(members, learns));
+        map.Array("learners", MemberMaps(members, learns, /*learners=*/true));
     }
     map.AppendTo(reply);
     return term;

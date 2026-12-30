@@ -8,7 +8,7 @@
 | `waiting`, `joining` | `state`, `writes_fenced`, which is true, `member_id`, `endpoint`, `reason` and `detail`. See [A server without a group](#a-server-without-a-group) |
 | `bootstrapped` | A member of a group. `state`, the boolean `writes_fenced`, `group_id`, `member_id`, `identity`, `genesis`, unsigned `configuration_index`, the arrays `voters`, `incoming_voters` and `learners`, unsigned `commit_term` and `commit_index`, and the [election fields](#election-fields) |
 
-`state` and the identity fields are bulk strings. `group_id` and `identity` are 32 lowercase hexadecimal digits, and `genesis` is 64. Each entry in the three arrays of members is a map with bulk strings `member_id`, `identity` and `endpoint`, in ascending member-ID order. A member that takes the vote of another one also has `replaces` with the identity of that voter. The [identity](../storage-format/replication-membership.md) belongs to one data directory for good. A member with a new disk has a new identity, also under the old member ID.
+`state` and the identity fields are bulk strings. `group_id` and `identity` are 32 lowercase hexadecimal digits, and `genesis` is 64. Each entry in the three arrays of members is a map with bulk strings `member_id`, `identity` and `endpoint`, in ascending member-ID order. A member that takes the vote of another one also has `replaces` with the identity of that voter. An entry in `learners` also has the boolean `wants_vote`: true for a learner that gets a vote by itself once it has caught up, also as a replacement, and false for one that stays a learner until a statement gives it a vote. Every member reports it. The [identity](../storage-format/replication-membership.md) belongs to one data directory for good. A member with a new disk has a new identity, also under the old member ID.
 
 `configuration_index` is the index of the last committed log entry that changed the members, or 1 for the member that created the group. A client that keeps a list of the members replaces it when this number rises and ignores a lower one.
 
@@ -48,7 +48,7 @@ A member appends `quorum_failover` to its final HELLO `features` array and adds 
 
 - Changes come in the order of the log, those that wait last, and changes of one entry in ascending member-ID order. One entry can give several votes.
 - `REPLACE MEMBER 'c'` appears twice, first as `proposed` and `waiting` and later with the vote as `proposed` and `joint`. Each time `from_configuration` is the one before that part.
-- A learner that wants a vote is in `learners` and not here until the leader has decided to give it one.
+- A learner that wants a vote is in `learners` with `wants_vote` true and not here until the leader has decided to give it one.
 - A new leader finds the changes in its log, also one that the leader before it began. After its election a change can be here that is committed already, until the new leader has committed an entry of its own.
 - An unfinished change is given up only by a new leader that does not have its entry. A former leader that is cut off names the change until it hears of the new one, so read SHOW on the leader with `writes_fenced` false.
 - Other members do not have this field, because they cannot tell whether a change goes on. A joint change that is committed is in their `incoming_voters`.

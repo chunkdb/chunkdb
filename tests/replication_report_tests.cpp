@@ -220,6 +220,48 @@ void TheLeaderNamesItsOwnVotes() {
     assert(group.Voters() == "abc");
 }
 
+// Every member tells a learner that waits for its vote from one that stays a learner.
+void LearnersSayWhetherTheyWantAVote() {
+    JoinedGroup group;
+    const auto expect = [&](const std::string& want) {
+        // What is committed reaches the others.
+        group.Pass(2 * kBeat);
+        for (const auto& label : group.Running()) {
+            const Show show(group[label].Run(kShow));
+            std::string text;
+            for (const auto& learner : Get(show.map(), "learners").items) {
+                const auto& wants = Get(learner, "wants_vote");
+                assert(wants.type == '#');
+                if (!text.empty()) text += ' ';
+                text.append(Get(learner, "member_id").text).append(wants.text == "t" ? "+" : "-");
+                if (Find(learner, "replaces") != nullptr) text += '!';
+            }
+            Expect(text, want);
+            for (const auto& voter : Get(show.map(), "voters").items) assert(Find(voter, "wants_vote") == nullptr);
+        }
+    };
+    group.Bring("b");
+    group.Bring("c");
+    group.Bring("d", "d", true);
+    expect("b+ c+ d-");
+    group.Pass(kSoon);
+    assert(group.Voters() == "abc");
+    expect("d-");
+
+    // A replacement waits for the vote of the lost member.
+    group.Lose("c");
+    group.Pass(kSilence + kBeat);
+    assert(group.Ask("x", "c").reason == "name_in_use");
+    Expect(group.Alter("REPLACE MEMBER 'c'"), kOk);
+    expect("c+! d-");
+    group.Bring("x", "c");
+    group.Pass(kSoon);
+    assert(group.Voters() == "abx");
+    expect("d-");
+    Expect(group.Alter("ADD MEMBER 'd'"), kOk);
+    expect("");
+}
+
 // The statement was answered long ago, and the vote still moves later.
 void AReplacementIsNamedWhileItWaits() {
     JoinedGroup group;
@@ -662,6 +704,7 @@ void AFounderWithoutItsDiskCreatesNoSecondGroup() {
 int main() {
     AStatementIsNamedUntilItIsCommitted();
     TheLeaderNamesItsOwnVotes();
+    LearnersSayWhetherTheyWantAVote();
     AReplacementIsNamedWhileItWaits();
     AShortLogDoesNotKnowTheConfiguration();
     AnInheritedChangeIsNamed();
