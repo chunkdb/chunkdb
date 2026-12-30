@@ -6,12 +6,15 @@
 #include <condition_variable>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <stop_token>
+#include <utility>
 
 #include "chunk_store_internal.hpp"
+#include "chunkdb/byte_budget.hpp"
 #include "chunkdb/statement_mutex.hpp"
 #include "secondary_index.hpp"
 #include "statement_control.hpp"
@@ -19,8 +22,12 @@
 namespace chunkdb {
 
 inline constexpr std::size_t kTableIndexStageBytes = 64U * 1024U * 1024U;
+// What the builds of all parts of a sharded table capture together, and how often one
+// part is built because it reached a limit.
+inline constexpr std::size_t kPartsCaptureBytes = 4U * kTableIndexStageBytes;
+inline constexpr std::size_t kMaxPartBuilds = 4U;
 // For the statement whose build did not live until its publication.
-inline constexpr const char* kIndexBuildStopped = "the index build was stopped by another statement, by more than 64 MiB of "
+inline constexpr const char* kIndexBuildStopped = "the index build was stopped by another statement, by too many "
     "changes to the table since it began, or by a failed write to its files; repeat it when the table has fewer writes";
 [[nodiscard]] std::size_t ReadOnlyIndexHandleLimit() noexcept;
 
@@ -52,6 +59,36 @@ class IndexLookupBusyError : public std::runtime_error {
 
 [[nodiscard]] bool IndexFileResourceExhausted(const std::error_code& code);
 
+// Bytes of a capture, also taken from the budget of the statement if it has one.
+class CaptureCharge {
+  public:
+    explicit CaptureCharge(std::shared_ptr<ServerByteBudget> shared = {}) noexcept : shared_(std::move(shared)) {}
+    CaptureCharge(CaptureCharge&& other) noexcept : shared_(std::move(other.shared_)), bytes_(std::exchange(other.bytes_, 0U)) {}
+    CaptureCharge& operator=(CaptureCharge&& other) noexcept {
+        std::swap(shared_, other.shared_);
+        std::swap(bytes_, other.bytes_);
+        return *this;
+    }
+    ~CaptureCharge() {
+        if (shared_) shared_->Release(bytes_);
+    }
+    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+    // Another part of this one, without bytes yet.
+    [[nodiscard]] CaptureCharge Part() const noexcept { return CaptureCharge(shared_); }
+    [[nodiscard]] bool TryAdd(std::size_t bytes) noexcept {
+        if (shared_ && !shared_->TryReserve(bytes)) return false;
+        bytes_ += bytes;
+        return true;
+    }
+    void Join(CaptureCharge& part) noexcept { bytes_ += std::exchange(part.bytes_, 0U); }
+
+  private:
+    std::shared_ptr<ServerByteBudget> shared_;
+    std::size_t bytes_ = 0U;
+};
+// Which limit ended a capture.
+enum class CaptureLimit : std::uint8_t { kNone, kTable, kStatement };
+
 class TableSecondaryIndexes {
   public:
     explicit TableSecondaryIndexes(std::atomic<bool>& recovery) : recovery_required(recovery) {}
@@ -62,7 +99,9 @@ class TableSecondaryIndexes {
         std::unique_ptr<SecondaryIndex> layers{};
         std::optional<std::stop_source> build_stop{};
         // Charged under mutation admission across both listed and resident capture.
-        std::size_t captured_bytes = 0U;
+        CaptureCharge captured{};
+        // Of the build, set before its stop.
+        std::shared_ptr<std::atomic<CaptureLimit>> reached{};
     };
     // Declared before the layers so their buffers and handles close before
     // the reservation returns to the process-wide cache.
@@ -118,6 +157,11 @@ struct TableIndexBuild {
     std::atomic<bool> taken{false};
     // A change from a replication log stopped this build, which is no failure.
     std::atomic<bool> interrupted{false};
+    // A statement ended the index and not only this build, so no other one follows.
+    std::atomic<bool> dropped{false};
+    // One for the builds of all parts of a sharded table.
+    std::shared_ptr<ServerByteBudget> capture_budget{};
+    const std::shared_ptr<std::atomic<CaptureLimit>> reached = std::make_shared<std::atomic<CaptureLimit>>(CaptureLimit::kNone);
     mutable std::mutex mutex;
     std::condition_variable_any completed;
     // The scan is over, and its pin about to go.
@@ -131,6 +175,9 @@ struct TableIndexBuild {
     // kFailed also if the capture stopped or the table closed after the scan.
     enum class State { kScanning, kReady, kFailed };
     [[nodiscard]] State state() const;
+    // Whether the build ended only because it had to wait for others too long, or because
+    // the others took the common budget. A new one can then do better.
+    [[nodiscard]] bool Outgrown() const;
     void EndScan(SecondaryIndex::BuildBase scanned_base, std::exception_ptr scan_failure);
     // False if `stopped` ended the wait first.
     [[nodiscard]] bool AwaitScan(std::stop_token stopped);
@@ -164,7 +211,7 @@ decltype(auto) ChunkStore::WithSecondaryIndexMutation(Mutation&& mutation, bool 
 struct PreparedTableIndexes {
     TableSecondaryIndexes* owner = nullptr;
     TableSecondaryIndexes::Index* capture = nullptr;
-    std::size_t capture_bytes = 0U;
+    CaptureCharge charge{};
     std::vector<SecondaryIndex::PreparedChunk> captured;
     std::vector<SecondaryIndex::PreparedChunk> prepared;
     std::vector<SecondaryIndex::PreparedRun> runs;
@@ -175,7 +222,7 @@ struct PreparedTableIndexes {
         for (auto& update : prepared) update.Publish();
         if (!captured.empty() && !capture->build_stop->stop_requested()) {
             for (auto& update : captured) update.Publish();
-            capture->captured_bytes += capture_bytes;
+            capture->captured.Join(charge);
         }
         ++owner->published;
     }
@@ -208,9 +255,9 @@ void ChunkStore::PrepareSecondaryIndexes(std::uint64_t revision, Visit&& visit, 
     auto* const capture = ready.back().build_stop ? &ready.back() : nullptr;
     if (capture) ready = ready.first(ready.size() - 1U);
     const auto remaining_capture = capture && !capture->build_stop->stop_requested()
-        ? owner->capture_budget - std::min(capture->captured_bytes, owner->capture_budget) : 0U;
+        ? owner->capture_budget - std::min(capture->captured.bytes(), owner->capture_budget) : 0U;
     result.capture = capture;
-    auto& capture_bytes = result.capture_bytes;
+    std::size_t capture_bytes = 0U;
     visit([&](const ChunkCoord&, const std::vector<std::uint8_t>& presence,
               const std::vector<std::uint8_t>&, const ChunkVars& vars) {
         ++chunks;
@@ -230,7 +277,11 @@ void ChunkStore::PrepareSecondaryIndexes(std::uint64_t revision, Visit&& visit, 
     RequireSecondaryIndexWrite(*owner, bytes);
     auto& captured = result.captured;
     if (capture && chunks != 0U && !capture->build_stop->stop_requested()) {
-        if (capture_bytes == remaining_capture) {
+        result.charge = capture->captured.Part();
+        const auto limit = capture_bytes == remaining_capture ? CaptureLimit::kTable
+            : result.charge.TryAdd(capture_bytes) ? CaptureLimit::kNone : CaptureLimit::kStatement;
+        if (limit != CaptureLimit::kNone) {
+            capture->reached->store(limit);
             capture->build_stop->request_stop();
         } else {
             captured.reserve(chunks);

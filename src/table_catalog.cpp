@@ -3573,7 +3573,7 @@ PreparedIndex TableCatalog::PrepareIndex(std::string_view table_name, std::strin
 }
 
 PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, const TableIndexDefinition& definition,
-    const IndexCaptured& captured) {
+    const IndexCaptured& captured, std::shared_ptr<ServerByteBudget> capture_budget) {
     RequireWritable("CREATE INDEX");
     auto metadata = LockFeatureMetadataShared();
     std::unique_lock ddl(table->ddl_mutex_);
@@ -3589,14 +3589,15 @@ PreparedIndex TableCatalog::PrepareIndex(const std::shared_ptr<Table>& table, co
     RequireDiskRoom(table.get());
     if (!TableIndexSlotAvailable(table->dir_, table->store_id_, definition.id))
         throw std::invalid_argument("the index directory is occupied");
-    return BuildIndex(table, definition, metadata, ddl, {}, captured);
+    return BuildIndex(table, definition, metadata, ddl, {}, captured, std::move(capture_budget));
 }
 
 PreparedIndex TableCatalog::BuildIndex(const std::shared_ptr<Table>& table, TableIndexDefinition definition,
     std::shared_lock<BackupMaintenanceGate>& metadata, std::unique_lock<StatementMutex>& ddl, std::stop_token stop,
-    const IndexCaptured& captured) {
+    const IndexCaptured& captured, std::shared_ptr<ServerByteBudget> capture_budget) {
     const auto id = definition.id;
     const auto build = std::make_shared<TableIndexBuild>();
+    build->capture_budget = std::move(capture_budget);
     build->definition = std::move(definition);
     const std::stop_callback stop_statement(StatementStopToken(), [&] { build->stop.request_stop(); });
     const std::stop_callback stop_change(std::move(stop), [&] { build->stop.request_stop(); });

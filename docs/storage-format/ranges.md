@@ -47,6 +47,7 @@ Numbers in a key have the highest byte first, so that keys sort as numbers do. K
 | 5 change | change ID | Name of the map (text), dimensions (`u8`), the range as a part, target count (`u8`), targets as parts |
 | 6 range | range ID | See [below](#a-range-of-the-group) |
 | 7 dropped tables | empty | IDs of tables that were dropped (16 bytes each), the oldest first, 1 to 1,024. There is no record without one. A new ID takes the place of the oldest one when the list is full |
+| 8 unknown tables | empty | The same, 1 to 128, for IDs that a DROP TABLE named and this group never had |
 
 - A node is an axis (`u8`, 0 to 2) and a value (`i64`), or the byte 3, a range ID and a group ID.
 - A box is the lowest and the highest coordinate, both included, each with one `i64` for each axis of the map. A part is a range ID, a group ID and a box.
@@ -74,7 +75,7 @@ Every group of the cluster has the record of a sharded table, also without a ran
 | 6 | Length (`u32`) and bytes of a [table manifest](table-manifest.md) with the geometry, the columns with their history, the options and the indexes. Its epoch is the table ID. It has only the feature bits `chunk_model` and, with an index, `secondary_indexes`, and nothing that belongs to one directory |
 | 7 | Length (`u32`) and bytes of a [slot file](feed-slots.md) with the slots in ascending name order, or length 0 without a slot. Its epoch is the table ID, and every position is 0 |
 
-A definition has one encoding, and a reader refuses any other. The key of a definition is the first 16 bytes of a SHA-256 over its number (`u64`) and the SHA-256 of its fields 6 and 7. A change of a migration with several steps is one definition. The ID of a table is never in the list of dropped tables too.
+A definition has one encoding, and a reader refuses any other. The key of a definition is the first 16 bytes of a SHA-256 over its number (`u64`) and the SHA-256 of its fields 6 and 7. A change of a migration with several steps is one definition. The ID of a table is in neither list, and no ID is in both.
 
 A part adds fields of its own, so a definition leaves room for them: the manifest has at most 1 MiB less 1,024 bytes, and the slots 1 MiB less 96 bytes for each slot. Every part in a range that is importing, serving or frozen has the geometry, columns, options and indexes of the definition, and a member does not start otherwise. The part of a range that ended keeps the definition that it had then. The owner that a slot without one gets by its first watch belongs to one part and not to the definition.
 

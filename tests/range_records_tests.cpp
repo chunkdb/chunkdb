@@ -340,6 +340,7 @@ void AllFields() {
     records.ranges.at(256U).dropped = true;
     records.ranges.at(256U).ends.clear();
     records.dropped_tables = {Id(9U), Id(8U)};
+    records.unknown_tables = {Id(7U)};
     records.unknown.emplace(std::pair(std::uint16_t{0U}, Bytes{}), Bytes{1U});
     records.unknown.emplace(std::pair(std::uint16_t{40U}, Bytes{3U, 2U}), Bytes{});
     const auto file = File(records);
@@ -406,6 +407,7 @@ void RecordRules() {
     refused("dropped table", [](auto& records) { records.dropped_tables.push_back(records.tables.at("world").id); });
     refused("dropped table", [](auto& records) { records.dropped_tables = {Id(5U), Id(5U)}; });
     refused("dropped table", [](auto& records) { records.dropped_tables.push_back({}); });
+    refused("dropped table", [](auto& records) { records.unknown_tables = records.dropped_tables = {Id(5U)}; });
     refused("the definition 0", [](auto& records) { records.tables.at("world").version = 0U; });
     refused("without its definition", [](auto& records) { records.tables.at("world").definition = {}; });
     refused("without its definition", [](auto& records) { records.tables.at("world").id = Id(9U); });
@@ -609,11 +611,24 @@ void Definitions() {
         NoteDroppedTable(dropping, id);
         NoteDroppedTable(dropping, id);
     }
+    // IDs that were never here have a list of their own.
+    const auto unknown = [](std::size_t number) {
+        auto id = Id(2U);
+        id[1] = static_cast<std::uint8_t>(number);
+        id[2] = 1U;
+        return id;
+    };
+    for (std::size_t i = 0U; i <= kMaxUnknownTables; ++i) {
+        NoteUnknownTable(dropping, unknown(i));
+        NoteUnknownTable(dropping, dropping.dropped_tables.back());
+    }
+    assert(dropping.unknown_tables.size() == kMaxUnknownTables && dropping.unknown_tables.front() == unknown(1U));
+    assert(WasDropped(dropping, unknown(1U)) && !WasDropped(dropping, unknown(0U)));
     CheckRangeRecords(dropping);
     assert(dropping.dropped_tables.size() == kMaxDroppedTables && dropping.dropped_tables.front()[2] == 1U);
     const auto without = MapGroup();
     const auto drops = DecodeRangeEntry(EncodeRangeEntry(MakeRangeEntry(without, dropping)));
-    assert(drops.records.size() == 1U && ApplyRangeEntry(without, drops) == dropping);
+    assert(drops.records.size() == 2U && ApplyRangeEntry(without, drops) == dropping);
     assert(ApplyRangeEntry(dropping, MakeRangeEntry(dropping, without)) == without);
 
     // An entry has the new definition once.

@@ -32,7 +32,7 @@ constexpr std::size_t kMaxTextBytes = 255U;
 constexpr std::size_t kMaxEndpoints = 64U;
 constexpr std::size_t kMaxLength16 = 65535U;
 
-enum class Record : std::uint16_t { kCluster = 1U, kGroup = 2U, kMap = 3U, kTable = 4U, kChange = 5U, kRange = 6U, kDropped = 7U };
+enum class Record : std::uint16_t { kCluster = 1U, kGroup = 2U, kMap = 3U, kTable = 4U, kChange = 5U, kRange = 6U, kDropped = 7U, kUnknown = 8U };
 enum class EntrySection : std::uint16_t { kDigests = 1U, kRecords = 2U };
 enum class ImportSection : std::uint16_t { kHeader = 1U, kChunks = 2U, kEnd = 3U };
 
@@ -520,7 +520,13 @@ TableRecord TakeTable(Reader& input) {
 }
 
 bool IsKnown(std::uint16_t type) noexcept {
-    return type >= static_cast<std::uint16_t>(Record::kCluster) && type <= static_cast<std::uint16_t>(Record::kDropped);
+    return type >= static_cast<std::uint16_t>(Record::kCluster) && type <= static_cast<std::uint16_t>(Record::kUnknown);
+}
+
+// The oldest ID makes room.
+void Push(std::vector<StoreId>& ids, const StoreId& id, std::size_t limit) {
+    if (ids.size() >= limit) ids.erase(ids.begin());
+    ids.push_back(id);
 }
 
 bool Precedes(const RangeRecordImage& first, const RangeRecordImage& second) {
@@ -539,11 +545,14 @@ std::vector<RangeRecordImage> Images(const RangeRecords& records, bool complete)
     for (const auto& [name, table] : records.tables) add(Record::kTable, TextKey(name), TableBody(table, complete));
     for (const auto& [id, plan] : records.changes) add(Record::kChange, NumberKey(id), PlanBody(plan));
     for (const auto& [id, range] : records.ranges) add(Record::kRange, NumberKey(id), RangeBody(range));
-    if (!records.dropped_tables.empty()) {
+    const auto add_ids = [&](Record type, const std::vector<StoreId>& ids) {
+        if (ids.empty()) return;
         Bytes body;
-        for (const auto& id : records.dropped_tables) Put(body, id);
-        add(Record::kDropped, {}, std::move(body));
-    }
+        for (const auto& id : ids) Put(body, id);
+        add(type, {}, std::move(body));
+    };
+    add_ids(Record::kDropped, records.dropped_tables);
+    add_ids(Record::kUnknown, records.unknown_tables);
     for (const auto& [key, body] : records.unknown) images.push_back({key.first, false, key.second, body});
     std::ranges::sort(images, Precedes);
     return images;
@@ -573,6 +582,7 @@ void CheckImage(const RangeRecordImage& image) {
     switch (static_cast<Record>(image.type)) {
         case Record::kCluster:
         case Record::kDropped:
+        case Record::kUnknown:
             if (!image.key.empty()) Damaged("invalid key");
             return;
         case Record::kGroup:
@@ -636,11 +646,14 @@ void Store(RangeRecords& records, const RangeRecordImage& image) {
             return;
         }
         case Record::kDropped:
-            records.dropped_tables.clear();
+        case Record::kUnknown: {
+            auto& ids = static_cast<Record>(image.type) == Record::kDropped ? records.dropped_tables : records.unknown_tables;
+            ids.clear();
             if (!body) return;
-            while (body->left() != 0U) records.dropped_tables.push_back(body->Id());
-            if (records.dropped_tables.empty()) Damaged("an empty list of dropped tables");
+            while (body->left() != 0U) ids.push_back(body->Id());
+            if (ids.empty()) Damaged("an empty list of dropped tables");
             return;
+        }
     }
 }
 
@@ -741,11 +754,17 @@ StoreId DefinitionKey(const TableRecord& table) {
     return key;
 }
 
+bool WasDropped(const RangeRecords& records, const StoreId& table) {
+    const auto has = [&](const std::vector<StoreId>& ids) { return std::ranges::find(ids, table) != ids.end(); };
+    return has(records.dropped_tables) || has(records.unknown_tables);
+}
+
 void NoteDroppedTable(RangeRecords& records, const StoreId& table) {
-    auto& dropped = records.dropped_tables;
-    if (std::ranges::find(dropped, table) != dropped.end()) return;
-    if (dropped.size() >= kMaxDroppedTables) dropped.erase(dropped.begin());
-    dropped.push_back(table);
+    if (!WasDropped(records, table)) Push(records.dropped_tables, table, kMaxDroppedTables);
+}
+
+void NoteUnknownTable(RangeRecords& records, const StoreId& table) {
+    if (!WasDropped(records, table)) Push(records.unknown_tables, table, kMaxUnknownTables);
 }
 
 void CheckRangeRecords(const RangeRecords& records) {
@@ -787,9 +806,11 @@ void CheckRangeRecords(const RangeRecords& records) {
     }
 
     if (records.dropped_tables.size() > kMaxDroppedTables) Refuse("more than 1024 dropped tables");
+    if (records.unknown_tables.size() > kMaxUnknownTables) Refuse("more than 128 unknown tables");
     // A dropped ID never names a table again, so this set takes no ID twice.
-    for (const auto& id : records.dropped_tables)
-        if (id == StoreId{} || !ids.insert(id).second) Refuse("invalid or repeated ID of a dropped table");
+    for (const auto* const list : {&records.dropped_tables, &records.unknown_tables})
+        for (const auto& id : *list)
+            if (id == StoreId{} || !ids.insert(id).second) Refuse("invalid or repeated ID of a dropped table");
 
     if (records.ranges.size() > kMaxLocalRanges) Refuse("a group has more than 16384 ranges");
     std::vector<const LocalRange*> owned;
