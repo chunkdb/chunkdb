@@ -610,12 +610,8 @@ void TableCatalog::SwapAdmitted(std::string_view first, std::string_view second,
         for (std::size_t i = 0; i < stores.size(); ++i)
             if (stores[i]) tables[i]->EndExclusive(std::move(stores[i]), options[i]);
     });
-    for (std::size_t i = 0; i < stores.size(); ++i) {
-        stores[i] = tables[i]->BeginExclusive(/*closing=*/false, cancelled);
-        if (stores[i]) continue;
-        if (cancelled.stop_requested()) throw std::runtime_error("SWAP TABLES cancelled");
-        throw TableNotFoundError("table '" + names[i] + "' does not exist");
-    }
+    stores = Table::BeginExclusivePair(*tables[0], *tables[1], cancelled);
+    if (!stores[0]) throw std::runtime_error("SWAP TABLES cancelled");
     std::lock_guard operations(operations_mutex_);
     migration_health_->Check();
     for (std::size_t i = 0; i < stores.size(); ++i) {

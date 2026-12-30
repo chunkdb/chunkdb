@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -495,6 +496,16 @@ class Table : public std::enable_shared_from_this<Table> {
         std::chrono::milliseconds feed_linger = std::chrono::milliseconds(30000));
     // Blocks new leases, waits for running ones and hands out the store.
     [[nodiscard]] std::shared_ptr<ChunkStore> BeginExclusive(bool closing = false, std::stop_token cancelled = {}, bool* admitted = nullptr);
+    // The same for two tables of one change. Neither closes while it waits for
+    // the other: both serve until no backup has a pin, and then both still take
+    // entries of a replication log until their last leases end. Otherwise an
+    // entry for the closed table would hold up the whole log, and with it the
+    // writers that have the other one. Null stores after `cancelled`. Throws
+    // TableNotFoundError if a table is gone.
+    [[nodiscard]] static std::array<std::shared_ptr<ChunkStore>, 2U> BeginExclusivePair(Table& first, Table& second,
+        std::stop_token cancelled);
+    // The last step of both, under mutex_ with the table busy and no lease.
+    [[nodiscard]] std::shared_ptr<ChunkStore> TakeStoreLocked(bool admitted);
     // Ends BeginExclusive: serving again with `store`, or gone when null.
     void EndExclusive(std::shared_ptr<ChunkStore> store, const TableOptions& options,
                       bool check_feed_error = false);

@@ -59,7 +59,8 @@ The reply names the table, epoch, parent epoch, fork revision, files and bytes.
 ## Swap
 
 SWAP takes the feature and backup metadata gates shared, as RECOVER TABLE does, so no backup pins a table while a swap waits for it.
-It then takes the tables' DDL locks and exclusive access in name order, so two swaps of overlapping tables cannot deadlock, then the catalog's table operations.
+It then takes the tables' DDL locks in name order, so two swaps of overlapping tables cannot deadlock, then exclusive access to both tables together, then the catalog's table operations.
+Neither table closes while the swap waits for the other one. Both serve until no backup pins either of them, and both take entries of a replication log until their last statements end.
 It waits for running statements on both tables, makes their acknowledged writes durable with a WAL barrier and closes both stores; files a closing store leaves unsynced are carried to the reopened store under the new path.
 CANCEL, KILL CONNECTION or a statement timeout can stop the swap before it closes the stores and records name floors for ordinary tables, leaving both tables serving under their names.
 On Linux and macOS an atomic directory exchange swaps `tables/t` and `tables/t_restored` (`renameat2(RENAME_EXCHANGE)` or `renamex_np(RENAME_SWAP)`).

@@ -159,10 +159,10 @@ The users of a copy and of a backup are those of its cut. A member that installs
 
 `ALTER TABLE ... RENAME TO` is one entry with the epoch, the old name and the new name, a version floor and the records of the users whose grants move. `SWAP TABLES` is one entry with both tables and a version floor. Grants stay with the names there, so it changes no user.
 
-1. The leader closes the tables, makes their writes and their last revision durable, checks the new name and stages the entry. A refusal up to this point is definite, also one for a directory that already has the new name.
+1. The leader closes the tables, makes their writes and their last revision durable, checks the new name and stages the entry. A refusal up to this point is definite, also one for a directory that already has the new name. A swap closes neither table while it waits for a backup or a statement on the other one, so entries for both are applied meanwhile.
 2. In its turn it writes the marker, records the version floor in the manifest of each table, moves the directories and syncs `tables/`. For a rename it then replaces the users file. It serves the tables under their new names, and the other members do the same.
 
-The ceilings of two version clocks differ, so every member records the floor of the entry and not its own. All members then report the same chunk versions, and any of them can lead with a new table of the old name. A swap marks the slots of both tables for a resync on every member, and a rename keeps them.
+The ceilings of two version clocks differ, so every member records the floor of the entry and not its own. All members then report the same chunk versions, and any of them can lead with a new table of the old name. Opening a table with a name floor puts its ceiling above that floor. The next move or `DROP TABLE` then takes a higher floor, so one name never shows the same version for two tables. A swap marks the slots of both tables for a resync on every member, and a rename keeps them.
 
 A rename takes no revision of its own. Feeds keep their positions, and a watch of the table ends on every member. A consumer goes on in the same epoch under the new name.
 

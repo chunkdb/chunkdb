@@ -1387,6 +1387,85 @@ std::shared_ptr<ChunkStore> Table::BeginExclusive(bool closing, std::stop_token 
         return nullptr;
     }
     if (admitted) *admitted = true;
+    return TakeStoreLocked(admitted != nullptr);
+}
+
+std::array<std::shared_ptr<ChunkStore>, 2U> Table::BeginExclusivePair(Table& first, Table& second, std::stop_token cancelled) {
+    const bool statement_wait = !cancelled.stop_possible();
+    if (statement_wait) {
+        cancelled = StatementStopToken();
+        CheckStatementCancellation();
+    }
+    const std::array<Table*, 2U> tables{&first, &second};
+    for (auto* const table : tables) {
+        table->migration_health_->Check();
+        if (auto* hook = table->migration_health_->hook.load(std::memory_order_acquire))
+            hook->Run(MigrationTestHook::Point::kBeforeTableExclusive, table->name_);
+    }
+    const auto unpinned = [](const Table& table) {
+        return table.state_.load(std::memory_order_seq_cst) != State::kBusy && table.backup_pins_ == 0U;
+    };
+    // One wait at a time, so the other table can change meanwhile. Both are
+    // looked at together before the next step.
+    for (;;) {
+        for (auto* const table : tables) {
+            std::unique_lock lock(table->mutex_);
+            if (!table->cv_.wait(lock, cancelled, [&] {
+                    return unpinned(*table) || table->feed_cleanup_failed_.load(std::memory_order_acquire);
+                }) || cancelled.stop_requested()) {
+                if (statement_wait) CheckStatementCancellation();
+                return {};
+            }
+        }
+        const std::scoped_lock both(first.mutex_, second.mutex_);
+        for (const auto* const table : tables) {
+            table->migration_health_->Check();
+            if (table->feed_cleanup_failed_.load(std::memory_order_acquire)) throw FeedRecoveryRequiredError();
+            if (table->state_.load(std::memory_order_seq_cst) == State::kGone)
+                throw TableNotFoundError("table '" + table->name_ + "' does not exist");
+        }
+        if (!unpinned(first) || !unpinned(second)) continue;
+        for (auto* const table : tables) table->state_.store(State::kBusy, std::memory_order_seq_cst);
+        break;
+    }
+    for (auto* const table : tables) table->cv_.notify_all();
+    ScopeExit reopen([&] {
+        for (auto* const table : tables) {
+            {
+                const std::lock_guard lock(table->mutex_);
+                table->state_.store(table->feed_cleanup_failed_.load(std::memory_order_acquire) ? State::kFailed : State::kOpen,
+                    std::memory_order_seq_cst);
+            }
+            table->cv_.notify_all();
+        }
+    });
+    for (;;) {
+        for (auto* const table : tables) {
+            std::unique_lock lock(table->mutex_);
+#ifdef CHUNKDB_FAILPOINTS
+            if (table->active_leases_.load(std::memory_order_seq_cst) != 0U) WaitTestHook::Notify(WaitTestHook::Point::kLeases);
+#endif
+            if (!table->cv_.wait(lock, cancelled, [&] { return table->active_leases_.load(std::memory_order_seq_cst) == 0U; })) {
+                lock.unlock();
+                if (statement_wait) CheckStatementCancellation();
+                return {};
+            }
+        }
+        // The thread that applies a log can have taken a lease again. It gets
+        // one until the stores go, so it never waits behind this wait.
+        const std::scoped_lock both(first.mutex_, second.mutex_);
+        if (first.active_leases_.load(std::memory_order_seq_cst) != 0U ||
+                second.active_leases_.load(std::memory_order_seq_cst) != 0U)
+            continue;
+        reopen.Dismiss();
+        std::array<std::shared_ptr<ChunkStore>, 2U> stores{};
+        stores[0] = first.TakeStoreLocked(/*admitted=*/false);
+        stores[1] = second.TakeStoreLocked(/*admitted=*/false);
+        return stores;
+    }
+}
+
+std::shared_ptr<ChunkStore> Table::TakeStoreLocked(bool admitted) {
     store_->feed_slots_->Stop();
     if (feed_) {
         if (admitted) feed_->RunHook(FeedTestHook::Point::kBeforeLingerPause, 0U);
