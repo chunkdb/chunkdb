@@ -240,6 +240,9 @@ void MaskUnusedPayloadBits(const Geometry& geometry, std::vector<std::uint8_t>* 
 [[nodiscard]] std::vector<std::uint8_t> FullPresenceBitmap(const Geometry& geometry);
 [[nodiscard]] bool BlockPresent(std::span<const std::uint8_t> presence_bitmap, std::size_t block_index);
 void SetBlockPresent(std::vector<std::uint8_t>* presence_bitmap, std::size_t block_index, bool present);
+// Whether no write gave the time of the block in the DEFAULT COMMIT_TIME column
+// at `place` in layout.commit_time_columns() (ChunkState::unset_times).
+void SetTimeUnset(const ChunkLayout& layout, ChunkState* state, std::size_t place, std::size_t block_index, bool unset);
 [[nodiscard]] bool ChunkPresent(const std::vector<std::uint8_t>& presence_bitmap) noexcept;
 [[nodiscard]] std::size_t PresentBlockCount(std::span<const std::uint8_t> presence_bitmap) noexcept;
 [[nodiscard]] bool ChunkPopulated(const Geometry& geometry, const std::vector<std::uint8_t>& presence_bitmap,

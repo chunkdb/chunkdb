@@ -6,7 +6,9 @@ A write that gives the column a value different from the stored one keeps that v
 A write that changes another value and gives this column its stored value, or omits it, stamps it with the commit time.
 A write that leaves a block unchanged leaves its stored time as it is, even when the write commits to [publish a message](../blocks/publish.md#publish).
 Deleting a block removes it with its time.
+If a transaction deletes a block and creates it again, COMMIT compares it with the stored block. It stamps the column if another value differs, unless a write gave the column a value, and otherwise the block keeps its stored time.
 SET BLOCK, SET CHUNK, area writes, SET CHUNKS, transactions and conditional writes all follow these rules.
+[COPY and MOVE](../chunks/copy-area.md#columns) omit the column, so a copied or moved block takes the time of that commit.
 APPLY preserves the column's stored value from the primary.
 Inside a transaction, statements read the stored value, or zero for a new block, until COMMIT stamps the column.
 RETURNING NEW of the column returns the stamped time, and is refused inside a transaction.

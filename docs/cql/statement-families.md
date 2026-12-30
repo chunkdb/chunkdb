@@ -8,6 +8,7 @@ Run the examples in order as the first administrator in the [chunk-cli shell](..
 | [Expressions](../reference/expressions/expressions.md) | Compute a value, guard a write with IF, or filter reads and writes with WHERE. |
 | [Chunks and areas](../reference/chunks/chunk-statements.md) | List populated chunks with SCAN CHUNKS. Use GET CHUNK or SET CHUNK for one chunk and GET AREA or GET BLOCKS with TO for a region. SET CHUNK BLOCKS edits a list of blocks in one chunk. See also COMPACT TOMBSTONES and SHOW TABLE STATS. |
 | [Area and batch writes](../reference/chunks/area-writes.md) | SET or DELETE across AREA, AREA AROUND or BLOCKS. Replace several chunks together with SET CHUNKS. |
+| [Copy and move](../reference/chunks/copy-area.md) | Place blocks of one area at another position or in another table with COPY AREA. MOVE AREA moves them inside one table. |
 | [Aggregates](../reference/aggregate/aggregate.md) | Count and sum present blocks with AGGREGATE. |
 | [Tables](../reference/TABLES.md#statements) | Define a grid with CREATE TABLE. |
 | [Migrations](../reference/migrations/migrate.md) | Record a schema change with MIGRATE. Repeating the same name and statement skips it. SHOW MIGRATIONS lists recorded changes. |
