@@ -324,7 +324,8 @@ std::string StatementSuggestion(std::string_view word) {
     constexpr auto keywords = std::to_array<std::string_view>({
         "get", "set", "delete", "create", "alter", "drop", "show", "describe", "grant", "revoke",
         "begin", "commit", "rollback", "ping", "flush", "watch", "unwatch", "ack", "backup", "migrate",
-        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check", "promote"});
+        "scan", "reload", "recover", "compact", "restore", "swap", "aggregate", "check", "promote",
+        "copy", "move"});
     std::string_view closest;
     std::size_t best = word.size() < 4U ? 2U : 3U;
     bool tied = false;
@@ -970,7 +971,7 @@ class Parser {
     }
 
     // After AREA, or BLOCKS with `blocks`: a TO b, or for AREA also AROUND c
-    // RADIUS r, into `out` (GetArea, WriteArea or Aggregate).
+    // RADIUS r, into `out` (GetArea, WriteArea, CopyArea or Aggregate).
     template <typename Out>
     void SelectionBody(Out& out, bool blocks) {
         out.blocks = blocks;
@@ -1004,6 +1005,32 @@ class Parser {
         write.tag = TagClause();
         RefuseId();
         return write;
+    }
+
+    // After COPY or MOVE.
+    [[nodiscard]] CopyArea CopyStatement(bool move) {
+        CopyArea copy;
+        copy.move = move;
+        const bool blocks = !Accept("area");
+        if (blocks && !Accept("blocks")) Fail(Peek().column, "expected AREA or BLOCKS, got " + Quote(Peek()));
+        SelectionBody(copy, blocks);
+        Expect(move ? "in" : "from");
+        copy.source = Name("a table name");
+        if (!move) Expect("into");
+        copy.target = move ? copy.source : Name("a table name");
+        Expect("at");
+        const auto column = Peek().column;
+        if (Point(copy.at.x, copy.at.y, copy.at.z) != copy.dims)
+            Fail(column, "AT and the selection have different dimensions");
+        if (Accept("clear")) {
+            Expect("absent");
+            copy.clear_absent = true;
+        }
+        if (Accept("where")) copy.where = Where();
+        copy.returning = ReturningClause(false, true);
+        copy.tag = TagClause();
+        RefuseId();
+        return copy;
     }
 
     template <typename Chunk>
@@ -2140,6 +2167,8 @@ class Parser {
                 Fail(1, "BLOCKS with SINCE requires WITH DATA");
             return scan;
         }
+        if (Accept("copy")) return CopyStatement(false);
+        if (Accept("move")) return CopyStatement(true);
         throw UnknownCommandError("column " + std::to_string(first.column) + ": unknown statement " +
                                   Quote(first) + StatementSuggestion(first.text));
     }

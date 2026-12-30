@@ -6,7 +6,7 @@ A write tag is up to 256 bytes that a client attaches to a commit, for example t
 SET BLOCK 4 2 IN orders status = 2 TAG $1
 ```
 
-`TAG $n` follows any IF, RETURNING and PUBLISH clause of SET BLOCK, DELETE BLOCK and every SET CHUNK form. Only [ID](request-ids.md) comes after it. It is the final clause of [area writes and SET CHUNKS](area-writes.md). One tag applies to the whole commit.
+`TAG $n` follows any IF, RETURNING and PUBLISH clause of SET BLOCK, DELETE BLOCK and every SET CHUNK form. Only [ID](request-ids.md) comes after it. It is the final clause of [area writes, COPY, MOVE and SET CHUNKS](area-writes.md). One tag applies to the whole commit.
 
 The parameter is a bulk frame of 0 to 256 bytes. A NULL tag returns INVALID_ARGUMENT. A longer frame receives `PROTOCOL reason=parameter_frame_limit` and closes the connection.
 

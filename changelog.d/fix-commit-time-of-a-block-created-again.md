@@ -1,0 +1,1 @@
+- A block that a transaction deletes and creates again now gets the commit time in its DEFAULT COMMIT_TIME columns instead of zero, unless a write gives them a value. (#492)

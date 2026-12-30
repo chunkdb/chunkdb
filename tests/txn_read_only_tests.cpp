@@ -230,7 +230,7 @@ void TestRefusedStatements() {
     ExpectReply(f.Run(f.b, "GET BLOCK 0 0 FROM t"), Value(1));
 
     ExpectReply(f.Run(f.a, "BEGIN"), "+OK\r\n");
-    ExpectError(f.Run(f.a, "SCAN CHUNKS FROM t"), "inside a transaction only GET, SET and DELETE");
+    ExpectError(f.Run(f.a, "SCAN CHUNKS FROM t"), "inside a transaction only GET, SET, DELETE, COPY and MOVE");
     ExpectError(f.Run(f.a, "FLUSH WAL"), "PING, SHOW CONNECTIONS, CANCEL, KILL CONNECTION, COMMIT and ROLLBACK run");
     ExpectReply(f.Run(f.a, "ROLLBACK"), "+OK\r\n");
 }

@@ -154,12 +154,12 @@ An archive command gets up to 30 seconds per invocation, and a clean shutdown gi
 | Flag | Default | Meaning |
 |---|---|---|
 | `--txn-max-duration-ms` | `5000` | 1–31536000000 ms (365 days). Lifetime from BEGIN or BEGIN READ ONLY. Expiry releases private state and retained history. COMMIT after expiry returns `CONFLICT reason=duration` even before the first snapshot. |
-| `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, rectangular GET BLOCKS, AGGREGATE or area write, including empty cells and cells visited by a page. |
+| `--max-area-chunks` | `4096` | Requested chunk cells per GET AREA, rectangular GET BLOCKS, AGGREGATE, area write, COPY or MOVE, including empty cells and cells visited by a page. |
 | `--max-area-response-bytes` | `67108864` | Byte limit for GET AREA, every GET BLOCKS form, AGGREGATE, area writes, SET CHUNKS and RETURNING rows, including framing. GET BLOCK and SCAN CHUNKS have separate fixed limits. |
-| `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction or targeted by one [area write or SET CHUNKS](reference/chunks/area-writes.md). |
-| `--txn-max-read-chunks` | `8192` | Distinct table and chunk-coordinate pairs read by one transaction. BEGIN READ ONLY keeps no read set and has no such limit. |
-| `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state (including retained value buffers and offsets), block observations and edits, and block commit staging for one transaction. Also limits private chunk copies for one area write or SET CHUNKS. |
-| `--txn-total-bytes` | `268435456` | The same memory across transactions, area writes and SET CHUNKS. Snapshot capture and statements that need private state can reclaim budget from idle transactions past `--txn-max-duration-ms`. |
+| `--txn-max-written-chunks` | `1024` | Distinct chunks written by one transaction or targeted by one [area write or SET CHUNKS](reference/chunks/area-writes.md), [COPY or MOVE](reference/chunks/copy-area.md). |
+| `--txn-max-read-chunks` | `8192` | Distinct table and chunk-coordinate pairs read by one transaction, COPY or MOVE. BEGIN READ ONLY keeps no read set and has no such limit. |
+| `--txn-max-bytes` | `16777216` | Snapshot bookkeeping, private whole-chunk state (including retained value buffers and offsets), block observations and edits, and block commit staging for one transaction. Also limits private chunk copies for one area write, COPY, MOVE or SET CHUNKS. |
+| `--txn-total-bytes` | `268435456` | The same memory across transactions, area writes, COPY, MOVE and SET CHUNKS. Snapshot capture and statements that need private state can reclaim budget from idle transactions past `--txn-max-duration-ms`. |
 | `--txn-history-bytes` | `67108864` | Earlier chunk states retained per table for open snapshots, also of BEGIN READ ONLY; overflow cancels oldest transactions. `chunkdb_txn_history_bytes` reports the retained bytes. |
 | `--txn-history-total-bytes` | `0` | Earlier chunk states retained across all tables; `0` sets no limit beyond `--txn-history-bytes`. |
 | `--request-id-window-ms` | `600000` | 1–86400000 ms. How long the result of a commit with an ID stays known, so that a repeat is answered instead of applied. See [Request IDs](protocol/request-ids.md). |

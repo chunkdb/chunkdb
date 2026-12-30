@@ -530,7 +530,7 @@ void RestartRejectsOlderWal() {
 void StreamedGenesisInventory() {
     Fixture fixture(false);
     for (unsigned i = 0U; i < 512U; ++i) {
-        std::ofstream file(fixture.root / ("artifact-" + std::to_string(i) + std::string(96U, 'x')), std::ios::binary);
+        std::ofstream file(fixture.root / ("chunkdb.artifact-" + std::to_string(i) + std::string(96U, 'x')), std::ios::binary);
         assert(file);
     }
     const ProcessLock lock(fixture.root);
