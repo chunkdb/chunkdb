@@ -230,6 +230,7 @@ std::optional<BlockIndexPlan> PlanConjunct(const Program& program, std::uint32_t
     } else {
         plan.ranges.emplace_back();
     }
+    if (prefix == 0U) plan.decided = node;
     return plan;
 }
 
@@ -255,11 +256,19 @@ void BlockFilter::Bind(std::vector<ColumnValue> parameters, std::uint64_t now_ms
 }
 
 std::optional<BlockIndexPlan> BlockFilter::IndexPlan(std::span<const TableIndexDefinition> definitions,
-    const std::function<void(std::size_t)>& reserve_ranges) const {
-    if (definitions.empty() || !CanSkipRows(plan_.program())) return std::nullopt;
+    const std::function<void(std::size_t)>& reserve_ranges, std::string_view* no_plan) const {
+    const auto none = [no_plan](std::string_view why) -> std::optional<BlockIndexPlan> {
+        if (no_plan != nullptr) *no_plan = why;
+        return std::nullopt;
+    };
+    if (definitions.empty()) return none("the table has no ready index");
+    if (!CanSkipRows(plan_.program()))
+        return none("integer arithmetic in WHERE can fail, so the read evaluates every block");
     bool reserved_prefix = false;
-    return PlanConjunct(plan_.program(), plan_.program().root, geometry_.layout(), definitions, parameters_,
+    auto plan = PlanConjunct(plan_.program(), plan_.program().root, geometry_.layout(), definitions, parameters_,
         reserve_ranges, reserved_prefix);
+    if (!plan) return none("no comparison joined by AND in WHERE can use an index of the table");
+    return plan;
 }
 
 std::optional<ChunkCoord> LookupBlockPoint(const Geometry& geometry, const ChunkCoord& coord, std::size_t block) {

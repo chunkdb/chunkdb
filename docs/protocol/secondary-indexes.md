@@ -32,3 +32,13 @@ ALLOW SCAN grants permission to scan when a usable plan is unavailable. An index
 Without the HELLO opt-in or an explicit ALLOW SCAN, existing connections retain coordinate scans for rectangular GET BLOCKS WHERE. Rectangles covering at most 16 chunks use coordinate reads. The rectangular reply shape is unchanged in all modes.
 
 `BUSY reason=index_changed` means a current-state writer's index changed during candidate recheck, or a read-only lookup could not keep a stable writer generation and validated layers. An uncertain manifest replacement requires writer recovery before a stable read-only cut is available. `BUSY reason=index_resource` means the index could not be admitted because the shared read-only index cache or file resources were exhausted. `BUSY reason=reply_budget` can also occur before any rows are collected when lookup working memory cannot be admitted. Prefix lookups admit their key range storage before constructing the ranges.
+
+## EXPLAIN
+
+The `explain` feature permits EXPLAIN in front of GET AREA, GET BLOCKS with TO or WHERE, SCAN CHUNKS and AGGREGATE. The parameter frames are those of the read. Before any other statement EXPLAIN returns SYNTAX.
+
+The reply is a map with `statement`, `table`, `access`, `index`, `residual`, `reason`, `detail`, `allow_scan` and `refused`, in that order. A later version can add keys at the end. `refused` is a Boolean, `index` is a map or null, and the others are bulk strings or null. `access` is `index` or `scan`. `allow_scan` is `needed`, `not_needed` or `on_index_limit`.
+
+`index` holds bulk strings `name` and `column`, `prefix` as an integer or null, and `ranges`, an array of maps. Each range has `low`, `include_low`, `high` and `include_high`. A bound is a typed value as in GET BLOCK, or null when it is open. The other two are Booleans. A bound of a text prefix index is a bulk string that can end inside a UTF-8 character.
+
+A refusal of the read is part of the report, with `refused` true and the refusal's `reason`. Any other error of the statement is returned as for the read. On a read-only server EXPLAIN opens the index to check its coverage and can return the same `BUSY` errors. See [Explain a read](../reference/blocks/explain.md) for the fields and reasons.
