@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -24,13 +25,16 @@ namespace chunkdb {
 // request may come late, twice or not at all. It throws RangeStepRefusedError if
 // the request does not fit these records.
 //
-// Two conditions are the caller's:
+// The caller's conditions:
 // - The records are those after the last entry of the leader's log, committed
 //   or not. The leader has every entry of the terms before it.
 // - A plan, an answer or a report comes from records that another group has
 //   committed. Any member can give one, also a member that is behind. Only the
-//   answer for BeginImport has to come from the leader in office. After the new
-//   range and its record are gone, an old answer could begin it again.
+//   answer for BeginImport and the reports for DropRange and Confirm have to come from
+//   the leader in office. After the new range and its record are gone, an old answer
+//   could begin it again.
+// - A group whose members all restarted could have been put back to an older state. Its
+//   leader changes no range, answers no BeginImport and serves nothing before Confirm.
 inline constexpr std::size_t kMaxGroupChanges = 2U;
 inline constexpr std::size_t kMaxGroupMapRanges = 64U;
 inline constexpr std::size_t kMaxDroppedRanges = 4096U;
@@ -42,7 +46,7 @@ class RangeStepRefusedError : public std::runtime_error {
   public:
     RangeStepRefusedError(const char* reason, const std::string& message) : std::runtime_error(message), reason_(reason) {}
     // For the client: range_busy, group_busy, unknown_range, unknown_group,
-    // range_limit or range_differs.
+    // range_limit, range_differs or range_detached.
     [[nodiscard]] const char* reason() const noexcept { return reason_; }
 
   private:
@@ -93,6 +97,8 @@ struct RangeAnswer {
         kCancelled = 5U,
     };
     Kind kind = Kind::kUnknown;
+    // Of the group that answers. An answer of an earlier life counts for nothing.
+    std::uint64_t life = 0U;
     // Of a frozen or moved range.
     std::uint64_t freeze = 0U;
     // Of a frozen range, for each table.
@@ -133,9 +139,13 @@ struct RangeReport {
     RangeId range = 0U;
     // The range serves here, or did.
     bool active = false;
+    // There is no copy, and the change makes none any more. See EndImport.
+    bool ended = false;
     // Everything through these ends is on a quorum. For a copy only.
     std::uint64_t freeze = 0U;
     std::vector<RangeEnd> ends{};
+    // For Confirm: how far the copy has followed each table of the source.
+    std::vector<RangeEnd> through{};
     friend bool operator==(const RangeReport&, const RangeReport&) = default;
 };
 // Nothing if this member does not know the range yet.
@@ -171,5 +181,59 @@ struct RangeReport {
 // map group: the change is closed there, and the map has neither the source nor
 // this range. So the source ended with another change.
 [[nodiscard]] std::optional<RangeRecords> AbandonImport(const RangeRecords& records, RangeId range, const RangeRecords& map);
+
+// The steps after a restart of all members of a group. Its files can be older than what the
+// other groups know, for example after a restore of its disks, and then it could serve a
+// range that another group has. So its leader serves nothing until these steps are done:
+// 1. It asks the leader of the map group, which writes StartLife and answers with ViewFor
+//    once that entry is committed.
+// 2. For each of its ranges with an open change it asks the leaders of all targets. If
+//    Confirm has set `ending` by then, they write EndImport before they answer.
+// 3. It proves that it still leads and writes Confirm.
+// A range whose change is not settled stays detached, and the leader begins again.
+// What the map group gives to one group.
+struct ClusterView {
+    std::uint64_t life = 0U;
+    std::uint64_t map_life = 0U;
+    RangeId last_range = 0U;
+    RangeChangeId last_change = 0U;
+    // Its ranges in the maps, and those that open changes make in it.
+    std::vector<RangeId> ranges{};
+    std::vector<RangeId> copies{};
+    // The open changes of its ranges.
+    std::map<RangeChangeId, RangePlan> changes{};
+    friend bool operator==(const ClusterView&, const ClusterView&) = default;
+};
+// On the map group. `held` is the life that the group has. A life has the number of the
+// map life in its upper half, so it is above every one of before a restart of the map
+// group. Refuses with unknown_group.
+[[nodiscard]] RangeRecords StartLife(const RangeRecords& records, const StoreId& group, std::uint64_t held);
+[[nodiscard]] ClusterView ViewFor(const RangeRecords& records, const StoreId& group);
+// The map group could have been put back too. After a restart of all of its members it
+// gives out no ID and no view before these steps are done:
+// 1. Its leader writes StartMapLife, which renews the open plans.
+// 2. The leader of every group writes TakeMapLife and answers with its records once that
+//    entry is committed. From then on the group takes no plan of an earlier life. If a group
+//    has this life or a higher one, the leader begins again above it.
+// 3. No group knows more than the map group. Otherwise the map has to be built again.
+[[nodiscard]] RangeRecords StartMapLife(const RangeRecords& records, std::uint64_t held);
+// Refuses with range_differs if the group has this life or a higher one.
+[[nodiscard]] RangeRecords TakeMapLife(const RangeRecords& records, std::uint64_t life);
+// Whether the group took part in something that these records of the map group do not know.
+[[nodiscard]] bool KnowsMore(const RangeRecords& group, const RangeRecords& map);
+// On a target: gives up the copy for good, unless it serves already. `life` is that of the
+// source which asks. A request from before the import began does nothing.
+[[nodiscard]] std::optional<RangeRecords> EndImport(const RangeRecords& records, RangeId range, RangeChangeId change,
+    std::uint64_t life);
+// On the restarted group. `own` has the last revision of each table in each of its ranges
+// now, a copy as far as it has followed. The view of an older map is refused with
+// range_differs. A detached range with an open change waits:
+// - for the answer of every target, or
+// - for an operator, if a target has a revision that is missing here. Then this group was
+//   put back and would lose acknowledged writes.
+[[nodiscard]] RangeRecords Confirm(const RangeRecords& records, const ClusterView& view, std::span<const RangeReport> reports,
+    const std::map<RangeId, std::vector<RangeEnd>>& own);
+// Whether a target has a revision that is not in `own`.
+[[nodiscard]] bool TargetIsAhead(std::span<const RangeReport> reports, const RangePlan& plan, const std::vector<RangeEnd>& own);
 
 }  // namespace chunkdb

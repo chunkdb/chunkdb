@@ -8,6 +8,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -33,6 +34,9 @@
 // - a revision is above all earlier ones of the ranges that had the chunk.
 // Maps are lost and built again, also with change IDs that were used before, and
 // old records make room.
+// All members of a group can restart, or restart with files of an earlier state. Then a
+// chunk never has two owners, and no range drops data that its successor lacks. A small
+// model of the members of one group shows when a new leader needs no confirmation.
 // Each mutation breaks one rule, and the check that is made for it must find it.
 // A second model visits every order of the steps of one small change.
 namespace {
@@ -61,6 +65,39 @@ enum class Mutation {
     kLowClock,
     // An answer counts for every plan with the same change ID.
     kAnyPlan,
+    // The rest is about groups that restarted with an older state.
+    // A restarted group serves at once.
+    kNoConfirmation,
+    // It takes the view of any member of the map group, or the report of any member of a
+    // target.
+    kOldView,
+    kOldReport,
+    // A restarted map group gives out IDs, or views, before it has asked every group.
+    kOldMapPlans,
+    kOldMapAnswers,
+    // A group takes plans from before the restart of the map group.
+    kOldPlans,
+    // The source asks no target of its open change.
+    kNoTargets,
+    // A target says that it does not serve, and keeps its copy.
+    kNoEnd,
+    // The source asks for the end of a copy without an entry in its own log.
+    kNoIntent,
+    // Such a request counts for a copy that began later.
+    kAnyEnd,
+    // The source serves without writes that a target has.
+    kBehindTarget,
+    // A range that was divided already goes on with its import.
+    kEndedImport,
+    // A change that the group forgot can begin again, on a range or on a copy that
+    // activates later.
+    kKeepChange,
+    // Answers of a source from before its restart count for the map group.
+    kAnyLife,
+    // A copy begins to serve in a group that is not confirmed.
+    kEarlyFinish,
+    // Any member of a target lets the source drop its data.
+    kOldDrop,
 };
 constexpr const char* kOneOwner = "a chunk does not have exactly one owner";
 constexpr const char* kTwoWriters = "two leaders take writes for a chunk";
@@ -69,6 +106,10 @@ constexpr const char* kTwice = "the owner has a write twice";
 constexpr const char* kFalling = "a revision is not above the earlier ones";
 constexpr const char* kStaysOpen = "a change stays open in a group";
 constexpr const char* kOtherMap = "the map differs from the owners";
+constexpr const char* kTwoServe = "two groups serve a chunk";
+constexpr const char* kNoCopy = "a range drops data that its successor does not have";
+constexpr const char* kBehind = "a source goes on without writes that a target has";
+constexpr const char* kEndless = "the steps do not end";
 struct Broken {
     Mutation mutation = Mutation::kNone;
     const char* name = "";
@@ -77,21 +118,38 @@ struct Broken {
     std::array<std::string_view, 2> found{};
     // Whether a rebuilt map uses change IDs again.
     bool reuse = false;
+    // Whether groups restart in this history.
+    bool restarts = false;
     // Where the search begins, only to save time. After a change of the model
     // it goes on to a later seed.
     std::uint64_t first_seed = 1U;
 };
-constexpr std::array<Broken, 10> kBroken{{
-    {Mutation::kAnyFreeze, "any freeze", {kLost, kLost}, false, 3U},
-    {Mutation::kNoProof, "no proof", {kOneOwner, kOneOwner}, false, 4U},
-    {Mutation::kEarlyEnds, "early ends", {kLost, kLost}, false, 39U},
-    {Mutation::kUncommittedAnswer, "uncommitted answer", {kOneOwner, kOneOwner}, false, 1U},
-    {Mutation::kLateCancel, "late cancel", {kOneOwner, kTwoWriters}, false, 15U},
-    {Mutation::kForgottenCancel, "forgotten cancel", {kStaysOpen, kOtherMap}, false, 42U},
-    {Mutation::kLastCut, "last cut", {kLost, kLost}, false, 25U},
-    {Mutation::kBlindWrites, "blind writes", {kTwice, kTwice}, false, 1U},
-    {Mutation::kLowClock, "low clock", {kFalling, kFalling}, false, 1U},
-    {Mutation::kAnyPlan, "any plan", {kOneOwner, kTwoWriters}, true, 15U},
+constexpr std::array<Broken, 25> kBroken{{
+    {Mutation::kAnyFreeze, "any freeze", {kLost, kLost}, false, false, 3U},
+    {Mutation::kNoProof, "no proof", {kOneOwner, kOneOwner}, false, false, 4U},
+    {Mutation::kEarlyEnds, "early ends", {kLost, kLost}, false, false, 39U},
+    {Mutation::kUncommittedAnswer, "uncommitted answer", {kOneOwner, kOneOwner}, false, false, 1U},
+    {Mutation::kLateCancel, "late cancel", {kOneOwner, kTwoWriters}, false, false, 15U},
+    {Mutation::kForgottenCancel, "forgotten cancel", {kStaysOpen, kOtherMap}, false, false, 42U},
+    {Mutation::kLastCut, "last cut", {kLost, kLost}, false, false, 25U},
+    {Mutation::kBlindWrites, "blind writes", {kTwice, kTwice}, false, false, 1U},
+    {Mutation::kLowClock, "low clock", {kFalling, kFalling}, false, false, 1U},
+    {Mutation::kAnyPlan, "any plan", {kOneOwner, kTwoWriters}, true, false, 15U},
+    {Mutation::kNoConfirmation, "no confirmation", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kOldView, "old view", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kOldReport, "old report", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kOldMapPlans, "old map plans", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kOldMapAnswers, "old map answers", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kNoTargets, "no targets", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kNoEnd, "no end", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kNoIntent, "no intent", {kOneOwner, kOneOwner}, false, true, 1U},
+    {Mutation::kAnyEnd, "any end", {kOneOwner, kEndless}, false, true, 1U},
+    {Mutation::kBehindTarget, "behind target", {kBehind, kBehind}, false, true, 1U},
+    {Mutation::kEndedImport, "ended import", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kKeepChange, "keep change", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kAnyLife, "any life", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kEarlyFinish, "early finish", {kTwoServe, kTwoWriters}, false, true, 1U},
+    {Mutation::kOldDrop, "old drop", {kNoCopy, kNoCopy}, false, true, 1U},
 }};
 
 class Violation : public std::runtime_error {
@@ -296,6 +354,23 @@ struct Group {
     // Without a quorum nothing commits. A group that is down does nothing.
     bool quorum = true;
     bool up = true;
+    // The state before the log.
+    State first{};
+    // Since the last restart of all members: whether the leader may serve, and in the map
+    // group whether every group has shown that its map is not an old one.
+    bool confirmed = true;
+    bool proven = true;
+    // In the map group: the life that this leader began, and the groups that took it.
+    std::optional<std::uint64_t> life{};
+    std::uint64_t higher = 0U;
+    std::vector<std::size_t> took{};
+    // A group knew more, so the map is an old one.
+    bool old = false;
+    // What the leader has for its confirmation so far.
+    std::optional<ClusterView> view{};
+    std::vector<RangeReport> reports{};
+    // Every request to end a copy that a leader sent: the change and the life.
+    std::vector<std::pair<RangeChangeId, std::uint64_t>> ends{};
 };
 
 // A cluster whose only range is on group `home`.
@@ -332,13 +407,21 @@ struct Client {
 
 class World {
   public:
-    World(Mutation mutation, std::uint64_t seed, std::size_t home, bool fair) : mutation_(mutation), random_(seed), fair_(fair) {
+    // `restarts` allows restarts of whole groups, and `rollbacks` with older files too.
+    World(Mutation mutation, std::uint64_t seed, std::size_t home, bool fair, bool restarts = false, bool rollbacks = false)
+        : mutation_(mutation), random_(seed), fair_(fair), restarts_(restarts), rollbacks_(rollbacks) {
         for (std::size_t i = 0U; i < kGroups; ++i) {
             const auto records = FirstRecords(i, home);
             if (i == home) groups_[i].applied.data[1U];
             groups_[i].applied.records = std::make_shared<const RangeRecords>(records);
             groups_[i].tail = groups_[i].applied;
             groups_[i].history.push_back(groups_[i].applied.records);
+            groups_[i].first = groups_[i].applied;
+        }
+        if (restarts_) {
+            constexpr std::array<std::size_t, 4> kRates{60U, 120U, 250U, 500U};
+            rate_ = kRates[Below(kRates.size())];
+            if (Below(3U) != 0U) victims_.erase(victims_.begin() + static_cast<std::ptrdiff_t>(Below(kGroups)));
         }
         const auto& first = PublishedMap(*groups_[kMap].applied.records);
         for (std::size_t i = 0U; i < 3U; ++i) clients_.push_back({first});
@@ -356,8 +439,9 @@ class World {
             else if (roll < 43U) Fail();
             else if (roll < 47U) (void)PlanSomething();
             else if (roll < 48U) (void)CancelSomething();
-            else if (roll < 49U) (void)(reuse || Below(2U) == 0U ? Rebuild(reuse) : AnyStep());
+            else if (roll < 49U) (void)(!restarts_ && (reuse || Below(2U) == 0U) ? Rebuild(reuse) : AnyStep());
             else (void)AnyStep();
+            if (restarts_ && Below(rate_) == 0U) Restart(victims_[Below(victims_.size())], rollbacks_ && Below(2U) == 0U);
             for (auto& group : groups_)
                 if ((!group.up || !group.quorum) && Below(10U) == 0U) group.up = group.quorum = true;
             Check();
@@ -375,12 +459,13 @@ class World {
     // Every group works again, and every change must end.
     void Finish() {
         End();
-        CheckEnd();
+        // What a group forgot can leave a change that waits for an operator.
+        if (!rolled_) CheckEnd();
     }
     void End() {
         fair_ = true;
         for (auto& group : groups_) group.up = group.quorum = true;
-        for (std::size_t i = 0U; FairStep(); ++i) Require(i < 5000U, "the steps do not end");
+        for (std::size_t i = 0U; FairStep(); ++i) Require(i < 5000U, kEndless);
     }
 
     bool ClientWrite() {
@@ -433,6 +518,78 @@ class World {
         for (auto i = group.committed; i < kept; ++i) group.tail.Apply(group.log[i], mutation_);
         group.read.clear();
         group.cuts.clear();
+        group.view.reset();
+        group.reports.clear();
+        group.life.reset();
+        group.old = false;
+    }
+
+    // All members of a group restart, with `older` from an earlier state of their files.
+    void Restart(std::size_t g, bool older) {
+        ChangeLeader(g, true);
+        if (older) {
+            constexpr std::array<std::size_t, 4> kDepths{2U, 6U, 20U, 60U};
+            const auto committed = groups_[g].committed;
+            PutBack(g, committed - std::min(committed, Below(kDepths[Below(kDepths.size())]) + 1U));
+        }
+        if (mutation_ != Mutation::kNoConfirmation) groups_[g].confirmed = false;
+        if (g == kMap) groups_[g].proven = false;
+    }
+
+    // Only the first `kept` entries are left.
+    void PutBack(std::size_t g, std::size_t kept) {
+        auto& group = groups_[g];
+        group.committed = kept;
+        group.log.erase(group.log.begin() + static_cast<std::ptrdiff_t>(kept), group.log.end());
+        group.applied = group.first;
+        for (const auto& entry : group.log) group.applied.Apply(entry, mutation_);
+        group.tail = group.applied;
+        // A member that nobody can reach now can still tell the later states.
+        group.history.push_back(group.applied.records);
+        group.last_change.reset();
+        rolled_ = changed_ = true;
+    }
+
+    // The map group is put back and gives the ID of a plan to another one, while the first
+    // plan is still on its way. Random histories meet this too rarely.
+    void OldPlan() {
+        constexpr std::size_t kSource = 1U;
+        constexpr std::size_t kTarget = 2U;
+        const auto settle = [&](const auto& step) {
+            for (std::size_t i = 0U; i < 100U; ++i) {
+                bool worked = step();
+                for (std::size_t g = 0U; g < kGroups; ++g)
+                    while (Commit(g)) worked = true;
+                Check();
+                if (!worked) return;
+            }
+            Require(false, kEndless);
+        };
+        const auto once = [&](bool done) {
+            Require(done, "the plan is refused");
+            settle([] { return false; });
+        };
+        once(Plan(1U, std::nullopt, kTarget));
+        const auto old = groups_[kMap].applied.records->changes.at(1U);
+        ChangeLeader(kMap, false);
+        PutBack(kMap, 0U);
+        groups_[kMap].confirmed = groups_[kMap].proven = false;
+        settle([&] { return Prove() || ConfirmNext(kMap); });
+        once(Plan(1U, std::nullopt, kMap));
+        const auto before = groups_[kSource].committed;
+        if (!Accept(1U, old)) return;
+        settle([] { return false; });
+        once(Import(1U, old, old.targets.front()));
+        const auto id = old.targets.front().range;
+        settle([&] {
+            return Settle(kTarget, id) || CopyPiece(kTarget, id, 0U) || CopyPiece(kTarget, id, 1U) || Complete(kTarget, id) ||
+                Freeze(kSource, 1U) || Decide(kSource, 1U);
+        });
+        ChangeLeader(kSource, false);
+        PutBack(kSource, before);
+        groups_[kSource].confirmed = false;
+        settle([&] { return ConfirmNext(kSource); });
+        Require(false, "an old plan begins");
     }
 
     // One of the failures of the systematic cases, and its end.
@@ -533,6 +690,7 @@ class World {
 
     // The write is acknowledged now.
     void Record(const RangeBox& box, const Write& write) {
+        if (rolled_) return;
         std::array<std::uint64_t, kTables> revisions{};
         for (const auto& change : write.changes) {
             auto& cell = truth_[change.table][change.coord];
@@ -555,7 +713,7 @@ class World {
         const auto& tail = groups_[g].tail;
         for (const auto& [id, range] : tail.records->ranges) {
             const auto& box = range.box;
-            if (!range.writable() || !std::ranges::all_of(cells, [&](const auto& cell) { return box.Contains(cell.second); })) continue;
+            if (!groups_[g].confirmed || !range.writable() || !std::ranges::all_of(cells, [&](const auto& cell) { return box.Contains(cell.second); })) continue;
             Write write;
             write.range = id;
             const auto number = ++last_write_;
@@ -596,6 +754,7 @@ class World {
     }
 
     bool PlanSomething() {
+        if (!groups_[kMap].proven && mutation_ != Mutation::kOldMapPlans) return false;
         const auto parts = PublishedMap(*groups_[kMap].tail.records).Parts();
         const auto part = parts[Below(parts.size())];
         const auto to = GroupId(Below(kGroups));
@@ -616,6 +775,7 @@ class World {
         const auto found = plans_.find(change);
         if (found == plans_.end()) return false;
         const auto range = found->second.source.range;
+        if (!groups_[GroupOf(found->second.source.group)].confirmed) return false;
         return Try(GroupOf(found->second.source.group), [&](const RangeRecords& records) {
             const auto local = records.ranges.find(range);
             if (mutation_ == Mutation::kLateCancel && local != records.ranges.end() && !local->second.dropped &&
@@ -632,7 +792,13 @@ class World {
         });
     }
 
+    [[nodiscard]] RangePlan Current(RangePlan plan, const RangeRecords& records) const {
+        if (mutation_ == Mutation::kOldPlans) plan.life = std::max(plan.life, records.cluster->map_life);
+        return plan;
+    }
+
     bool Accept(RangeChangeId change, const RangePlan& plan) {
+        if (!groups_[GroupOf(plan.source.group)].confirmed) return false;
         return Try(GroupOf(plan.source.group), [&](const RangeRecords& records) {
             const auto local = records.ranges.find(plan.source.range);
             if (mutation_ == Mutation::kForgottenCancel && local != records.ranges.end() && local->second.change == change &&
@@ -641,18 +807,18 @@ class World {
                 forgotten.ranges.at(plan.source.range).change = change - 1U;
                 return AcceptPlan(forgotten, change, plan);
             }
-            return AcceptPlan(records, change, plan);
+            return AcceptPlan(records, change, Current(plan, records));
         });
     }
 
     bool Import(RangeChangeId change, const RangePlan& plan, const RangePart& target) {
         // Only this answer has to be fresh, so it is not from Seen.
         const auto& source = groups_[GroupOf(plan.source.group)];
-        if (!source.up) return false;
-        auto answer = AnswerAbout(*source.history.back(), plan.source.range, change);
+        if (!source.up || !source.confirmed) return false;
+        auto answer = AnswerAbout(*source.applied.records, plan.source.range, change);
         if (mutation_ == Mutation::kAnyPlan) answer.successors = plan.targets;
         return Try(GroupOf(target.group),
-            [&](const RangeRecords& records) { return BeginImport(records, target.range, change, plan, answer); });
+            [&](const RangeRecords& records) { return BeginImport(records, target.range, change, Current(plan, records), answer); });
     }
 
     // The map is lost, and a new one comes from what the groups have committed.
@@ -805,7 +971,7 @@ class World {
 
     bool Freeze(std::size_t g, RangeId id) {
         const auto& range = groups_[g].tail.records->ranges.at(id);
-        if (!range.writable() || !range.changing()) return false;
+        if (!groups_[g].confirmed || !range.writable() || !range.changing()) return false;
         if (!TargetsFollow(range) && (fair_ || Below(50U) != 0U)) return false;
         const auto& state = mutation_ == Mutation::kEarlyEnds ? groups_[g].applied : groups_[g].tail;
         const auto data = state.data.find(id);
@@ -819,7 +985,7 @@ class World {
     bool Thaw(std::size_t g, RangeId id) {
         const auto& ranges = groups_[g].tail.records->ranges;
         const auto range = ranges.find(id);
-        if (range == ranges.end()) return false;
+        if (range == ranges.end() || !groups_[g].confirmed) return false;
         const auto freeze = range->second.freeze;
         return Try(g, [&](const RangeRecords& records) { return ThawRange(records, id, freeze); });
     }
@@ -861,7 +1027,7 @@ class World {
 
     bool Decide(std::size_t g, RangeId id) {
         const auto& range = groups_[g].tail.records->ranges.at(id);
-        if (range.state != RangeState::kFrozen) return false;
+        if (range.state != RangeState::kFrozen || range.detached || !groups_[g].confirmed) return false;
         const auto reports = Reports(range);
         return Try(g, [&](const RangeRecords& records) { return HandOver(records, id, reports); });
     }
@@ -869,7 +1035,7 @@ class World {
     // Not a request but the end of the import, so a refusal is an error.
     bool Settle(std::size_t g, RangeId id) {
         const auto* range = Importing(g, id);
-        if (range == nullptr) return false;
+        if (range == nullptr || (!groups_[g].confirmed && mutation_ != Mutation::kEarlyFinish)) return false;
         auto answer = Ask(g, id, *range);
         if (!answer) return false;
         if (answer->kind == Kind::kUnknown) {
@@ -881,23 +1047,193 @@ class World {
             answer->kind = Kind::kMoved;
             answer->freeze = range->freeze;
         }
+        // After a rollback the end of a source can be one that the copy does not have.
+        if (rolled_) return Try(g, [&](const RangeRecords& records) { return FinishImport(records, id, *answer); });
         return StageRecords(g, FinishImport(*groups_[g].tail.records, id, *answer));
     }
 
     bool Close(RangeChangeId change, const RangePlan& plan) {
         const auto* source = Seen(GroupOf(plan.source.group));
         if (source == nullptr) return false;
-        const auto answer = AnswerAbout(*source, plan.source.range, change);
+        auto answer = AnswerAbout(*source, plan.source.range, change);
+        if (mutation_ == Mutation::kAnyLife) answer.life = std::numeric_limits<std::uint64_t>::max();
         return Try(kMap, [&](const RangeRecords& records) { return CloseChange(records, change, answer); });
     }
 
     bool CleanUp(std::size_t g, RangeId id) {
         const auto& range = groups_[g].tail.records->ranges.at(id);
-        if (range.state != RangeState::kRetired) return false;
+        if (range.state != RangeState::kRetired || !groups_[g].confirmed) return false;
         const auto* map = Seen(kMap);
         if (map != nullptr && Try(g, [&](const RangeRecords& records) { return MarkPublished(records, id, *map); })) return true;
-        const auto reports = Reports(groups_[g].tail.records->ranges.at(id));
-        return Try(g, [&](const RangeRecords& records) { return DropRange(records, id, reports, kKeptRecords); });
+        const auto retired = groups_[g].tail.records->ranges.at(id);
+        // The leaders of the targets answer, because a target can have been put back since.
+        const auto reports = mutation_ == Mutation::kOldDrop || !restarts_ ? Reports(retired) : LeaderReports(retired.successors);
+        if (!Try(g, [&](const RangeRecords& records) { return DropRange(records, id, reports, kKeptRecords); })) return false;
+        for (const auto& target : retired.successors) {
+            const auto report = ReportOf(*groups_[GroupOf(target.group)].applied.records, target.range);
+            // Its record can have made room after it ended too.
+            Require(!restarts_ || (report ? report->active : !rolled_), kNoCopy);
+        }
+        return true;
+    }
+
+    // What the leaders in office say. Nothing from a group that is down.
+    [[nodiscard]] std::vector<RangeReport> LeaderReports(const std::vector<RangePart>& targets) {
+        std::vector<RangeReport> reports;
+        for (const auto& target : targets) {
+            const auto& group = groups_[GroupOf(target.group)];
+            if (!group.up) continue;
+            if (auto report = ReportOf(*group.applied.records, target.range)) reports.push_back(std::move(*report));
+        }
+        return reports;
+    }
+
+    // The leader of the map group asks every group after a restart. One step.
+    bool Prove() {
+        auto& map = groups_[kMap];
+        if (map.proven || map.old || !map.up || !map.quorum) return false;
+        if (!map.life) {
+            if (!StageRecords(kMap, StartMapLife(*map.tail.records, map.higher))) return false;
+            while (Commit(kMap)) {}
+            map.life = map.applied.records->cluster->map_life;
+            map.took.clear();
+            return true;
+        }
+        for (std::size_t g = 0U; g < kGroups; ++g) {
+            auto& group = groups_[g];
+            if (g == kMap || std::ranges::find(map.took, g) != map.took.end()) continue;
+            if (!group.up || !group.quorum) return false;
+            if (!Try(g, [&](const RangeRecords& records) { return std::optional(TakeMapLife(records, *map.life)); })) {
+                map.higher = group.tail.records->cluster->map_life;
+                map.life.reset();
+                return true;
+            }
+            while (Commit(g)) {}
+            // Then only a new map can go on.
+            if (KnowsMore(*group.applied.records, *map.applied.records)) {
+                Require(rolled_, "the map group is behind without a rollback");
+                map.old = true;
+                return true;
+            }
+            map.took.push_back(g);
+            return true;
+        }
+        map.proven = true;
+        return true;
+    }
+
+    [[nodiscard]] static bool Waits(const Group& group) {
+        return !group.confirmed ||
+            std::ranges::any_of(group.tail.records->ranges, [](const auto& range) { return range.second.detached; });
+    }
+
+    // The next step to a confirmation: the view, the report of one target, the decision.
+    bool ConfirmNext(std::size_t g) {
+        auto& group = groups_[g];
+        if (!group.up || !group.quorum || !Waits(group)) return false;
+        if (!group.view) {
+            auto& map = groups_[kMap];
+            if (!map.up || !map.quorum || (!map.proven && mutation_ != Mutation::kOldMapAnswers)) return false;
+            if (!StageRecords(kMap, StartLife(*map.tail.records, GroupId(g), group.applied.records->cluster->life))) return false;
+            while (Commit(kMap)) {}
+            const auto* records = map.applied.records.get();
+            if (mutation_ == Mutation::kOldView) records = Seen(kMap);
+            group.view = ViewFor(*records, GroupId(g));
+            group.view->life = map.applied.records->groups.at(GroupId(g)).life;
+            group.reports.clear();
+            // A leader that lost its office sends its requests without an entry.
+            if (mutation_ == Mutation::kNoIntent)
+                for (const auto& [change, _] : group.view->changes) group.ends.emplace_back(change, group.applied.records->cluster->life);
+            return true;
+        }
+        for (const auto& [change, plan] : group.view->changes)
+            for (const auto& target : plan.targets) {
+                if (std::ranges::find(group.reports, target.range, &RangeReport::range) != group.reports.end()) continue;
+                if (AskTarget(g, change, plan, target)) return true;
+            }
+        return Decided(g);
+    }
+
+    bool AskTarget(std::size_t g, RangeChangeId change, const RangePlan& plan, const RangePart& part) {
+        auto& group = groups_[g];
+        const auto t = GroupOf(part.group);
+        auto& target = groups_[t];
+        if (!target.up || !target.quorum) return false;
+        // The leader answers from committed records.
+        while (Commit(t)) {}
+        const auto source = group.applied.records->ranges.find(plan.source.range);
+        const bool readable = source != group.applied.records->ranges.end() && source->second.state != RangeState::kRetired;
+        const bool intent = readable && source->second.ending == change;
+        const auto* records = target.applied.records.get();
+        if (mutation_ == Mutation::kOldReport) records = Seen(t);
+        auto report = ReportOf(*records, part.range).value_or(RangeReport{});
+        report.range = part.range;
+        report.through = Through(t, part.range, plan.source.range);
+        if (intent && !report.active) {
+            const auto life = group.applied.records->cluster->life;
+            group.ends.emplace_back(change, life);
+            if (mutation_ != Mutation::kNoEnd &&
+                Try(t, [&](const RangeRecords& held) { return EndImport(held, part.range, change, life); }))
+                while (Commit(t)) {}
+            report.freeze = 0U;
+            report.ends.clear();
+            report.ended = mutation_ == Mutation::kNoEnd || !target.applied.records->ranges.contains(part.range);
+        }
+        group.reports.push_back(std::move(report));
+        return true;
+    }
+
+    // How far the copy of a target has followed the source.
+    [[nodiscard]] std::vector<RangeEnd> Through(std::size_t t, RangeId id, RangeId source) const {
+        const auto range = groups_[t].applied.records->ranges.find(id);
+        if (range == groups_[t].applied.records->ranges.end() || range->second.state != RangeState::kImporting) return {};
+        const auto& parts = groups_[t].applied.data.at(id).parts;
+        return Ends(source, {parts[0].position.value_or(0U), parts[1].position.value_or(0U)});
+    }
+
+    bool Decided(std::size_t g) {
+        auto& group = groups_[g];
+        const auto view = *std::exchange(group.view, std::nullopt);
+        const auto answers = std::exchange(group.reports, {});
+        auto reports = answers;
+        std::map<RangeId, std::vector<RangeEnd>> own;
+        for (const auto& [id, range] : group.tail.data)
+            own.emplace(id, Ends(id, {std::max(range.parts[0].clock, range.parts[0].position.value_or(0U)),
+                std::max(range.parts[1].clock, range.parts[1].position.value_or(0U))}));
+        if (mutation_ == Mutation::kBehindTarget)
+            for (auto& report : reports) report.through.clear();
+        auto seen = view;
+        if (mutation_ == Mutation::kNoTargets) seen.changes.clear();
+        if (mutation_ == Mutation::kKeepChange) seen.last_change = group.tail.records->cluster->last_change;
+        if (mutation_ == Mutation::kEndedImport)
+            std::erase_if(seen.changes, [&](const auto& change) {
+                const auto range = group.tail.records->ranges.find(change.second.source.range);
+                return range != group.tail.records->ranges.end() && range->second.state == RangeState::kImporting;
+            });
+        if (!Try(g, [&](const RangeRecords& records) { return std::optional(Confirm(records, seen, reports, own)); })) return false;
+        while (Commit(g)) {}
+        group.confirmed = true;
+        for (const auto& [change, plan] : view.changes) {
+            const auto range = group.applied.records->ranges.find(plan.source.range);
+            if (range == group.applied.records->ranges.end() || !range->second.readable()) continue;
+            Require(!TargetIsAhead(answers, plan, own.at(plan.source.range)), kBehind);
+        }
+        return true;
+    }
+
+    // A request of a leader that is no longer in office comes late.
+    bool LateEnd() {
+        const auto picked = Pick(RangeState::kImporting);
+        if (!picked || !groups_[picked->first].up) return false;
+        const auto& range = groups_[picked->first].tail.records->ranges.at(picked->second);
+        const auto& ends = groups_[GroupOf(range.parent_group)].ends;
+        std::vector<std::uint64_t> lives;
+        for (const auto& [change, life] : ends)
+            if (change == range.change) lives.push_back(life);
+        if (lives.empty()) return false;
+        const auto life = mutation_ == Mutation::kAnyEnd ? std::numeric_limits<std::uint64_t>::max() : lives[Below(lives.size())];
+        const auto change = range.change;
+        return Try(picked->first, [&](const RangeRecords& records) { return EndImport(records, picked->second, change, life); });
     }
 
     // A random range of a random group in one of its states.
@@ -913,10 +1249,10 @@ class World {
 
     // Tries the kinds of steps from a random one on until one has an effect.
     bool AnyStep() {
-        constexpr std::size_t kKinds = 12U;
-        const auto first = Below(kKinds);
-        for (std::size_t i = 0U; i < kKinds; ++i)
-            if (TryStep((first + i) % kKinds)) return true;
+        const std::size_t kinds = restarts_ ? 15U : 12U;
+        const auto first = Below(kinds);
+        for (std::size_t i = 0U; i < kinds; ++i)
+            if (TryStep((first + i) % kinds)) return true;
         return false;
     }
 
@@ -929,6 +1265,9 @@ class World {
             if (kind == 1U) return Import(change, plan, plan.targets[Below(plan.targets.size())]);
             return Close(change, plan);
         }
+        if (kind == 12U) return Prove();
+        if (kind == 13U) return ConfirmNext(Below(kGroups));
+        if (kind == 14U) return Below(4U) == 0U && LateEnd();
         const auto state = kind < 8U ? RangeState::kImporting
             : kind == 8U             ? RangeState::kServing
             : kind == 11U            ? RangeState::kRetired
@@ -953,6 +1292,15 @@ class World {
     bool NextStep() {
         for (std::size_t g = 0U; g < kGroups; ++g)
             if (Commit(g)) return true;
+        if (restarts_) {
+            if (Prove()) return true;
+            // A range that waits for an operator would be asked about without end.
+            for (std::size_t g = 0U; g < kGroups; ++g)
+                if ((!rolled_ || fair_asks_[g] < 20U) && ConfirmNext(g)) {
+                    ++fair_asks_[g];
+                    return true;
+                }
+        }
         const auto changes = groups_[kMap].applied.records->changes;
         for (const auto& [change, plan] : changes) {
             if (Close(change, plan) || Accept(change, plan)) return true;
@@ -985,7 +1333,7 @@ class World {
     }
 
     [[nodiscard]] bool Owns(std::size_t g, RangeId id, const LocalRange& range) const {
-        if (range.state != RangeState::kImporting) return range.readable();
+        if (range.state != RangeState::kImporting) return range.state == RangeState::kServing || range.state == RangeState::kFrozen;
         const auto& source = *groups_[GroupOf(range.parent_group)].applied.records;
         const auto answer = AnswerAbout(source, range.parent, range.change);
         const RangePart part{id, GroupId(g), range.box};
@@ -1008,18 +1356,24 @@ class World {
         if (!std::exchange(changed_, false)) return;
         std::vector<std::pair<const RangeBox*, const RangeData*>> owners;
         std::vector<const RangeBox*> writers;
+        std::vector<const RangeBox*> readers;
         for (std::size_t g = 0U; g < kGroups; ++g) {
             const auto& group = groups_[g];
-            for (const auto& [id, range] : group.applied.records->ranges)
+            for (const auto& [id, range] : group.applied.records->ranges) {
                 if (Owns(g, id, range)) owners.emplace_back(&range.box, &group.applied.data.at(id));
+                if (group.confirmed && range.readable()) readers.push_back(&range.box);
+            }
             for (const auto& [id, range] : group.tail.records->ranges)
-                if (range.writable()) writers.push_back(&range.box);
+                if (group.confirmed && range.writable()) writers.push_back(&range.box);
         }
         for (const auto& coord : Space()) {
             const auto has = [&](const RangeBox* box) { return box->Contains(coord); };
             const auto owns = [&](const auto& owner) { return has(owner.first); };
-            Require(std::ranges::count_if(owners, owns) == 1, kOneOwner);
+            Require(std::ranges::count_if(readers, has) <= 1, kTwoServe);
             Require(std::ranges::count_if(writers, has) <= 1, kTwoWriters);
+            // A group that forgot acknowledged writes can leave a chunk without an owner.
+            if (rolled_) continue;
+            Require(std::ranges::count_if(owners, owns) == 1, kOneOwner);
             const auto& parts = std::ranges::find_if(owners, owns)->second->parts;
             for (std::size_t i = 0U; i < kTables; ++i) {
                 const auto cell = parts[i].cells.find(coord);
@@ -1064,6 +1418,14 @@ class World {
     Mutation mutation_;
     std::mt19937_64 random_;
     bool fair_;
+    bool restarts_;
+    bool rollbacks_;
+    // Whether a group has forgotten a part of its log.
+    bool rolled_ = false;
+    // How often groups restart, and which ones.
+    std::size_t rate_ = 100U;
+    std::vector<std::size_t> victims_{0U, 1U, 2U};
+    std::array<std::size_t, kGroups> fair_asks_{};
     // Whether something changed since the last check.
     bool changed_ = true;
     std::size_t staged_ = 0U;
@@ -1376,8 +1738,377 @@ class EveryOrder {
     bool cancelled_ = false;
 };
 
-void RandomHistory(Mutation mutation, std::uint64_t seed, bool reuse) {
-    World world(mutation, seed, static_cast<std::size_t>(seed % kGroups), false);
+// The members of one group, in every order of a few steps. A leader is confirmed if every
+// vote for it came from a confirmed member. A member takes that from its leader, once it
+// has the leader's log, and loses it with a restart. So a confirmed leader has every change
+// of the ranges that was committed since the last confirmation.
+class EveryMember {
+  public:
+    enum class Rule {
+        kAll,
+        // One vote of a confirmed member is enough, or only that of the leader itself.
+        kOneVote,
+        kOwnVote,
+        // A member takes it without the entries of the leader.
+        kNoLog,
+        // It survives a restart.
+        kRestart,
+        // A member keeps it when it follows a leader without it.
+        kKept,
+    };
+    static constexpr std::array<Rule, 5> kRules{Rule::kOneVote, Rule::kOwnVote, Rule::kNoLog, Rule::kRestart, Rule::kKept};
+    static constexpr const char* kForgot = "a confirmed leader lacks a committed change of the ranges";
+
+    explicit EveryMember(Rule rule) : rule_(rule) { Visit(Node{}); }
+
+    // Returns the number of states.
+    std::size_t Run() {
+        while (!open_.empty()) {
+            const auto node = open_.back();
+            open_.pop_back();
+            Expand(node);
+        }
+        return seen_.size();
+    }
+
+  private:
+    static constexpr std::size_t kMembers = 3U;
+    static constexpr std::size_t kLongest = 5U;
+    static constexpr std::uint8_t kNobody = 3U;
+    // An entry is its term, and whether it changes the ranges. Its place in the log tells
+    // the changes of one term apart.
+    struct Member {
+        std::array<std::uint8_t, kLongest> log{1U, 0U, 0U, 0U, 0U};
+        std::uint8_t size = 1U;
+        bool confirmed = true;
+        friend bool operator==(const Member&, const Member&) = default;
+    };
+    struct Node {
+        std::array<Member, kMembers> members{};
+        std::uint8_t leader = kNobody;
+        std::uint8_t term = 0U;
+        std::uint8_t rollbacks = 0U;
+        bool asked = false;
+        // The committed changes that a confirmed leader has to have, by place.
+        std::array<std::uint8_t, kLongest> needed{};
+        friend bool operator==(const Node&, const Node&) = default;
+    };
+    struct Hash {
+        std::size_t operator()(const Node& node) const noexcept {
+            std::uint64_t hash = 0U;
+            const auto add = [&](std::uint64_t value) { hash = (hash ^ value) * UINT64_C(0x9e3779b97f4a7c15); hash ^= hash >> 29U; };
+            for (const auto& member : node.members) {
+                std::uint64_t bytes = member.size;
+                for (const auto entry : member.log) bytes = bytes << 8U | entry;
+                add(bytes << 1U | (member.confirmed ? 1U : 0U));
+            }
+            std::uint64_t rest = node.leader;
+            for (const auto value : {node.term, node.rollbacks, static_cast<std::uint8_t>(node.asked ? 1U : 0U)}) rest = rest << 8U | value;
+            add(rest);
+            std::uint64_t needed = 0U;
+            for (const auto entry : node.needed) needed = needed << 8U | entry;
+            add(needed);
+            return static_cast<std::size_t>(hash);
+        }
+    };
+    static constexpr std::uint8_t kChange = 0x80U;
+    static std::uint8_t TermOf(std::uint8_t entry) { return entry & 0x7fU; }
+    static bool Same(const Member& one, const Member& other) { return one.size == other.size && one.log == other.log; }
+    static std::size_t Common(const Member& one, const Member& other) {
+        std::size_t same = 0U;
+        while (same < std::min(one.size, other.size) && one.log[same] == other.log[same]) ++same;
+        return same;
+    }
+    static void Append(Member& member, std::uint8_t entry) { member.log[member.size++] = entry; }
+    static void Cut(Member& member, std::size_t size) {
+        std::fill(member.log.begin() + static_cast<std::ptrdiff_t>(size), member.log.end(), std::uint8_t{0U});
+        member.size = static_cast<std::uint8_t>(size);
+    }
+
+    void Visit(const Node& node) {
+        if (node.leader != kNobody && node.members[node.leader].confirmed) {
+            const auto& log = node.members[node.leader].log;
+            for (std::size_t i = 0U; i < kLongest; ++i) Require(node.needed[i] == 0U || node.needed[i] == log[i], kForgot);
+        }
+        if (seen_.insert(node).second) open_.push_back(node);
+    }
+
+    void Expand(const Node& node) {
+        for (std::size_t m = 0U; m < kMembers; ++m) {
+            // The other votes come from one member or from both.
+            for (std::size_t voters = 1U; voters < 4U; ++voters) Elect(node, m, (m + 1U) % kMembers, (m + 2U) % kMembers, voters);
+            if (node.rollbacks == 2U) continue;
+            for (std::size_t size = 1U; size < node.members[m].size; ++size) {
+                auto next = node;
+                Cut(next.members[m], size);
+                if (rule_ != Rule::kRestart) next.members[m].confirmed = false;
+                if (next.leader == m) next.leader = kNobody;
+                ++next.rollbacks;
+                Visit(next);
+            }
+        }
+        if (node.leader != kNobody) Lead(node);
+    }
+
+    void Elect(const Node& node, std::size_t m, std::size_t first, std::size_t second, std::size_t voters) {
+        if (node.term == 3U || node.members[m].size == kLongest) return;
+        const auto newer = [&](std::size_t voter) {
+            const auto& own = node.members[m];
+            const auto& other = node.members[voter];
+            return std::pair(TermOf(other.log[other.size - 1U]), other.size) > std::pair(TermOf(own.log[own.size - 1U]), own.size);
+        };
+        const bool one = (voters & 1U) != 0U;
+        const bool two = (voters & 2U) != 0U;
+        if ((one && newer(first)) || (two && newer(second))) return;
+        const bool own = node.members[m].confirmed;
+        const bool all = own && (!one || node.members[first].confirmed) && (!two || node.members[second].confirmed);
+        const bool any = own || (one && node.members[first].confirmed) || (two && node.members[second].confirmed);
+        auto next = node;
+        next.leader = static_cast<std::uint8_t>(m);
+        ++next.term;
+        next.members[m].confirmed = rule_ == Rule::kOneVote ? any : rule_ == Rule::kOwnVote ? own : all;
+        Append(next.members[m], static_cast<std::uint8_t>(next.term + 1U));
+        Visit(next);
+    }
+
+    void Lead(const Node& node) {
+        const auto& leader = node.members[node.leader];
+        const auto entry = static_cast<std::uint8_t>(node.term + 1U);
+        if (leader.confirmed && leader.size < kLongest - 1U) {
+            auto next = node;
+            Append(next.members[node.leader], static_cast<std::uint8_t>(entry | kChange));
+            Visit(next);
+        }
+        for (std::size_t m = 0U; m < kMembers; ++m) {
+            if (m == node.leader) continue;
+            // One contact: at most one more entry, and the state of the leader.
+            auto next = node;
+            auto& member = next.members[m];
+            if (const auto same = Common(member, leader); !Same(member, leader)) {
+                Cut(member, same);
+                Append(member, leader.log[same]);
+            }
+            const bool takes = leader.confirmed && (Same(member, leader) || rule_ == Rule::kNoLog);
+            member.confirmed = takes || (rule_ == Rule::kKept && member.confirmed);
+            Visit(next);
+        }
+        std::size_t committed = 0U;
+        for (std::size_t size = 1U; size <= leader.size; ++size)
+            if (std::ranges::count_if(node.members, [&](const Member& member) { return Common(member, leader) >= size; }) >= 2) committed = size;
+        if (committed == 0U || TermOf(leader.log[committed - 1U]) != entry) return;
+        auto next = node;
+        if (leader.confirmed) {
+            for (std::size_t i = 0U; i < committed; ++i)
+                if ((leader.log[i] & kChange) != 0U) next.needed[i] = leader.log[i];
+        } else if (!node.asked) {
+            // The map group confirms what this leader has. The rest is forgotten.
+            next.asked = true;
+            next.members[node.leader].confirmed = true;
+            next.needed = {};
+            for (std::size_t i = 0U; i < leader.size; ++i)
+                if ((leader.log[i] & kChange) != 0U) next.needed[i] = leader.log[i];
+        } else {
+            return;
+        }
+        Visit(next);
+    }
+
+    Rule rule_;
+    std::unordered_set<Node, Hash> seen_{};
+    std::vector<Node> open_{};
+};
+
+// Every order of a join. The map group writes which group joins and a number, sends its
+// definitions with this number, asks what the group has, and writes that it is a member.
+// Any step can be the last one of a leader, and a package can arrive at any later time.
+class EveryJoin {
+  public:
+    enum class Rule {
+        kAll,
+        // The last entry does not compare the definitions, or compares those of the moment
+        // when the map group asked.
+        kNoDigest,
+        kOldDigest,
+        // A group takes a package with a number that it has already, or a lower one.
+        kAnyNumber,
+        // Any group can take a package and answer.
+        kNoPin,
+        // A member takes a package, so a removed group can join again with its ranges.
+        kMemberTakes,
+    };
+    static constexpr std::array<std::pair<Rule, const char*>, 5> kRules{{
+        {Rule::kNoDigest, "a member has older definitions"},
+        {Rule::kOldDigest, "a member has older definitions"},
+        {Rule::kAnyNumber, "a member has older definitions"},
+        // It can also have older definitions.
+        {Rule::kNoPin, nullptr},
+        {Rule::kMemberTakes, "a removed group returns with its ranges"},
+    }};
+
+    explicit EveryJoin(Rule rule) : rule_(rule) { Visit(Node{}); }
+
+    // Returns the number of states.
+    std::size_t Run() {
+        while (!open_.empty()) {
+            const auto node = open_.back();
+            open_.pop_back();
+            Expand(node);
+        }
+        return seen_.size();
+    }
+
+  private:
+    static constexpr std::uint8_t kNumbers = 3U;
+    static constexpr std::uint8_t kDefinitions = 2U;
+    enum Phase : std::uint8_t { kNone, kJoining, kMember, kRemoved };
+    enum State : std::uint8_t { kEmpty, kTaken, kInside };
+    struct Joiner {
+        std::uint8_t state = kEmpty;
+        std::uint8_t number = 0U;
+        std::uint8_t definitions = 0U;
+        // It can have ranges from before it was removed.
+        bool removed = false;
+    };
+    struct Answer {
+        Joiner group{};
+        // The definitions of the map group then.
+        std::uint8_t definitions = 0U;
+    };
+    struct Node {
+        std::uint8_t phase = kNone;
+        std::uint8_t number = 0U;
+        std::uint8_t pinned = 0U;
+        std::uint8_t definitions = 0U;
+        // When the group became a member.
+        std::uint8_t joined = 0U;
+        std::array<Joiner, 2> groups{};
+        // One bit for each package that was ever sent.
+        std::uint32_t packages = 0U;
+        // Only in the memory of the leader.
+        std::optional<Answer> answer{};
+    };
+    static std::uint64_t Key(const Node& node) {
+        std::uint64_t key = node.packages;
+        const auto add = [&](std::uint64_t value, unsigned int bits) { key = key << bits | value; };
+        const auto add_group = [&](const Joiner& group) {
+            for (const auto value : {group.state, group.number, group.definitions}) add(value, 2U);
+            add(group.removed ? 1U : 0U, 1U);
+        };
+        for (const auto value : {node.phase, node.number, node.pinned, node.definitions, node.joined}) add(value, 2U);
+        for (const auto& group : node.groups) add_group(group);
+        add(node.answer ? 1U : 0U, 1U);
+        const auto answer = node.answer.value_or(Answer{});
+        add_group(answer.group);
+        add(answer.definitions, 2U);
+        return key;
+    }
+    static std::uint32_t Bit(std::size_t group, std::size_t number, std::size_t definitions) {
+        return std::uint32_t{1U} << ((group * (kNumbers + 1U) + number) * (kDefinitions + 1U) + definitions);
+    }
+
+    void Visit(const Node& node) {
+        if (node.phase == kMember) {
+            const auto& group = node.groups[node.pinned];
+            Require(group.state != kEmpty, "a member has nothing");
+            Require(!group.removed, "a removed group returns with its ranges");
+            Require(group.definitions >= node.joined, "a member has older definitions");
+        }
+        if (seen_.insert(Key(node)).second) open_.push_back(node);
+    }
+
+    void Expand(const Node& node) {
+        if (node.definitions < kDefinitions) {
+            auto next = node;
+            ++next.definitions;
+            Visit(next);
+        }
+        if (node.phase == kNone || node.phase == kRemoved) {
+            for (std::uint8_t g = 0U; node.number < kNumbers && g < 2U; ++g) {
+                auto next = node;
+                next.phase = kJoining;
+                next.pinned = g;
+                ++next.number;
+                Visit(next);
+            }
+        } else {
+            auto next = node;
+            next.phase = kRemoved;
+            next.answer.reset();
+            auto& group = next.groups[node.pinned];
+            group.removed = group.removed || group.state == kInside;
+            Visit(next);
+        }
+        if (node.phase == kJoining) Join(node);
+        if (node.phase == kMember) {
+            // The group learns it, and only then takes definitions of its own.
+            auto next = node;
+            auto& group = next.groups[node.pinned];
+            if (group.state == kTaken) group.state = kInside;
+            else if (group.definitions < node.definitions) ++group.definitions;
+            Visit(next);
+        }
+        for (std::uint8_t to = 0U; to < 2U; ++to)
+            for (std::uint8_t number = 1U; number <= kNumbers; ++number)
+                for (std::uint8_t definitions = 0U; definitions <= kDefinitions; ++definitions)
+                    if ((node.packages & Bit(to, number, definitions)) != 0U) Take(node, to, number, definitions);
+    }
+
+    void Join(const Node& node) {
+        auto sent = node;
+        sent.packages |= Bit(node.pinned, node.number, node.definitions);
+        Visit(sent);
+        if (!node.answer) {
+            for (std::size_t g = 0U; g < 2U; ++g) {
+                if (g != node.pinned && rule_ != Rule::kNoPin) continue;
+                auto next = node;
+                next.answer = Answer{node.groups[g], node.definitions};
+                Visit(next);
+            }
+            // The group is put back to before its package.
+            if (node.groups[node.pinned].state == kTaken) {
+                auto next = node;
+                const bool removed = node.groups[node.pinned].removed;
+                next.groups[node.pinned] = {};
+                next.groups[node.pinned].removed = removed;
+                Visit(next);
+            }
+            return;
+        }
+        auto lost = node;
+        lost.answer.reset();
+        Visit(lost);
+        const auto& [group, asked] = *node.answer;
+        const bool same = rule_ == Rule::kNoDigest || group.definitions == (rule_ == Rule::kOldDigest ? asked : node.definitions);
+        auto next = lost;
+        if (group.state == kTaken && group.number == node.number && same) {
+            next.phase = kMember;
+            next.joined = node.definitions;
+        } else if (node.number < kNumbers) {
+            ++next.number;
+        }
+        Visit(next);
+    }
+
+    void Take(const Node& node, std::uint8_t to, std::uint8_t number, std::uint8_t definitions) {
+        for (std::uint8_t g = 0U; g < 2U; ++g) {
+            const auto& group = node.groups[g];
+            if (g != to && rule_ != Rule::kNoPin) continue;
+            if (group.state == kInside && rule_ != Rule::kMemberTakes) continue;
+            if (number <= group.number && rule_ != Rule::kAnyNumber) continue;
+            auto next = node;
+            next.groups[g] = {kTaken, number, definitions, group.removed};
+            Visit(next);
+        }
+    }
+
+    Rule rule_;
+    std::unordered_set<std::uint64_t> seen_{};
+    std::vector<Node> open_{};
+};
+
+void RandomHistory(Mutation mutation, std::uint64_t seed, bool reuse, bool restarts = false) {
+    // Without rollbacks every write has to stay, and every change has to end.
+    World world(mutation, seed, static_cast<std::size_t>(seed % kGroups), false, restarts, restarts && seed % 3U != 0U);
     world.Run(1200U, reuse);
     // A change with a used ID may have to stay open. No state on the way may be
     // wrong.
@@ -1436,11 +2167,31 @@ int main(int argc, char** argv) {
     const bool complete = histories >= 1000U;
     for (std::uint64_t seed = first_seed; seed < first_seed + histories; ++seed) {
         if (Fails("seed " + std::to_string(seed), [&] { RandomHistory(Mutation::kNone, seed, false); })) return 1;
+        if (Fails("restarts, seed " + std::to_string(seed), [&] { RandomHistory(Mutation::kNone, seed, false, true); })) return 1;
         if (seed % 2U == 0U && Fails("used change IDs, seed " + std::to_string(seed), [&] { RandomHistory(Mutation::kNone, seed, true); }))
             return 1;
     }
 
     std::size_t states = 0U;
+    if (Fails("the members of a group", [&] { states += EveryMember(EveryMember::Rule::kAll).Run(); })) return 1;
+    for (const auto rule : EveryMember::kRules)
+        if (Violated([&] { (void)EveryMember(rule).Run(); }) != EveryMember::kForgot) {
+            std::cerr << "no order of the members finds the broken rule " << static_cast<int>(rule) << "\n";
+            return 1;
+        }
+    if (Fails("every order of a join", [&] { states += EveryJoin(EveryJoin::Rule::kAll).Run(); })) return 1;
+    for (const auto& [rule, found] : EveryJoin::kRules)
+        if (const auto message = Violated([&] { (void)EveryJoin(rule).Run(); });
+            found == nullptr ? !message || message->starts_with("no check") : message != found) {
+            std::cerr << "no order of a join finds the broken rule " << static_cast<int>(rule) << "\n";
+            return 1;
+        }
+    const auto old_plan = [](Mutation mutation) { World(mutation, 1U, 1U, true, true, true).OldPlan(); };
+    if (Fails("an old plan", [&] { old_plan(Mutation::kNone); })) return 1;
+    if (const auto found = Violated([&] { old_plan(Mutation::kOldPlans); }); found != kTwoServe) {
+        std::cerr << "the broken rule 'old plans' leads to: " << found.value_or("nothing") << "\n";
+        return 1;
+    }
     if (Fails("every order of a move", [&] { states += EveryOrder(false, 2, 2U, false).Run(); })) return 1;
     if (Fails("every order of a split", [&] { states += EveryOrder(true, 1, complete ? 2U : 1U, false).Run(); })) return 1;
     if (Violated([] { (void)EveryOrder(false, 2, 2U, true).Run(); }) != kLost) {
@@ -1467,7 +2218,7 @@ int main(int argc, char** argv) {
         const auto last = broken.first_seed + 2000U;
         auto seed = broken.first_seed;
         const auto finds = [&] {
-            const auto message = Violated([&] { RandomHistory(broken.mutation, seed, broken.reuse); });
+            const auto message = Violated([&] { RandomHistory(broken.mutation, seed, broken.reuse, broken.restarts); });
             return message && std::ranges::find(broken.found, *message) != broken.found.end();
         };
         while (seed < last && !finds()) ++seed;

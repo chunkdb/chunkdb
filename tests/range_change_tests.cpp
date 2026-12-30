@@ -5,6 +5,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -490,10 +491,151 @@ void OldRecordsMakeRoom() {
     assert(next.ranges.size() == kMaxDroppedRanges && !next.ranges.contains(2U) && next.ranges.at(1U).dropped);
     CheckRangeRecords(next);
 }
+// What a group does after all of its members restarted, when the split is open.
+void AfterARestart() {
+    using Own = std::map<RangeId, std::vector<RangeEnd>>;
+    const auto now = [](std::uint64_t revision) { return Own{{1U, Ends(revision)}, {2U, Ends(revision)}}; };
+    const auto view = [](RangeRecords& map, const RangeRecords& group) {
+        map = StartLife(map, group.cluster->group, group.cluster->life);
+        return ViewFor(map, group.cluster->group);
+    };
+    const auto idle = [](RangeId range) {
+        RangeReport report;
+        report.range = range;
+        return report;
+    };
+
+    // Without a change the range goes on, and no plan of before can begin any more.
+    Cluster cluster;
+    auto first = view(cluster.map, cluster.source);
+    assert(first.life == 1U && first.ranges == std::vector<RangeId>{1U} && first.changes.empty() && first.copies.empty());
+    auto served = Confirm(cluster.source, first, {}, now(5U));
+    assert(served.cluster->life == 1U && served.ranges.at(1U).writable());
+    // The same view does not count twice.
+    Refused("range_differs", [&] { (void)Confirm(served, first, {}, now(5U)); });
+    auto stranger = first;
+    stranger.life = 2U;
+    stranger.ranges.clear();
+    const auto gone = Confirm(served, stranger, {}, now(5U));
+    assert(gone.ranges.at(1U).detached && !gone.ranges.at(1U).readable() && AnswerAbout(gone, 1U, 1U).kind == Kind::kUnknown);
+    stranger.life = 3U;
+    stranger.ranges = {1U};
+    assert(Confirm(gone, stranger, {}, now(5U)).ranges.at(1U).writable());
+    Refused("unknown_group", [&] { (void)StartLife(cluster.map, Id(9U), 0U); });
+
+    // The source waits for both targets, writes that it ends the change, and serves once
+    // both have given up.
+    cluster.Begin();
+    cluster.Freeze(50U);
+    auto open = view(cluster.map, cluster.source);
+    assert(open.changes.size() == 1U && open.copies == std::vector<RangeId>{2U});
+    std::vector<RangeReport> reports{idle(2U)};
+    auto waits = Confirm(cluster.source, open, reports, now(50U));
+    assert(waits.ranges.at(1U).detached && waits.ranges.at(1U).ending == 0U && waits.ranges.at(2U).state == RangeState::kImporting);
+    Refused("range_detached", [&] { (void)AcceptPlan(waits, 2U, cluster.plan); });
+    assert(!HandOver(waits, 1U, reports) && !ThawRange(waits, 1U, 1U));
+    reports.push_back(idle(3U));
+    ++open.life;
+    waits = Confirm(waits, open, reports, now(50U));
+    assert(waits.ranges.at(1U).detached && waits.ranges.at(1U).ending == 1U);
+    // A copy that began later than the request stays.
+    assert(EndImport(cluster.target, 3U, 1U, 0U) && !EndImport(cluster.target, 3U, 2U, 0U));
+    auto later = cluster.target;
+    later.ranges.at(3U).source_life = 7U;
+    assert(!EndImport(later, 3U, 1U, 6U) && EndImport(later, 3U, 1U, 7U));
+    for (auto& report : reports) report.ended = true;
+    ++open.life;
+    const auto over = Confirm(waits, open, reports, now(50U));
+    assert(over.ranges.at(1U).writable() && !over.ranges.at(1U).changing() && over.ranges.at(1U).ends.empty());
+    const auto cancelled = AnswerAbout(over, 1U, 1U);
+    assert(cancelled.kind == Kind::kCancelled && cancelled.life == open.life);
+    // The map group takes only answers of the last life.
+    for (std::uint64_t held = 1U; held < open.life; held = cluster.map.groups.at(Id(2U)).life) cluster.map = StartLife(cluster.map, Id(2U), held);
+    auto earlier = cancelled;
+    earlier.life = open.life - 1U;
+    assert(!CloseChange(cluster.map, 1U, earlier) && CloseChange(cluster.map, 1U, cancelled));
+
+    // A target has writes that the source lacks, so an operator has to decide.
+    reports = {idle(2U), idle(3U)};
+    reports[1].through = Ends(49U);
+    assert(!TargetIsAhead(reports, cluster.plan, Ends(49U)) && TargetIsAhead(reports, cluster.plan, Ends(48U)));
+    const auto behind = Confirm(cluster.source, open, reports, now(48U));
+    assert(behind.ranges.at(1U).detached && behind.ranges.at(1U).ending == 0U);
+
+    // Both targets have all of a freeze after which this group knows nothing. It hands over.
+    cluster.Complete(50U);
+    reports = {ReportOf(cluster.source, 2U).value(), ReportOf(cluster.target, 3U).value()};
+    auto forgot = cluster.source;
+    forgot.ranges.at(1U).state = RangeState::kServing;
+    forgot.ranges.at(1U).freeze = 0U;
+    forgot.ranges.at(1U).ends.clear();
+    for (const auto* const records : {&cluster.source, &forgot}) {
+        const auto moved = Confirm(*records, open, reports, now(40U));
+        const auto answer = AnswerAbout(moved, 1U, 1U);
+        assert(answer.kind == Kind::kMoved && answer.freeze == 1U && answer.successors == cluster.plan.targets);
+        assert(moved.ranges.at(1U).ends == Ends(50U));
+        assert(FinishImport(cluster.target, 3U, answer).value().ranges.at(3U).writable());
+    }
+    // After a later freeze it knows that it did not.
+    auto thawed = cluster.source;
+    thawed.ranges.at(1U).state = RangeState::kServing;
+    thawed.ranges.at(1U).ends.clear();
+    assert(Confirm(thawed, open, reports, now(60U)).ranges.at(1U).ending == 1U);
+    // One target that serves decides.
+    reports = {idle(2U), idle(3U)};
+    reports[1].active = true;
+    const auto ended = Confirm(waits, open, reports, now(40U));
+    assert(ended.ranges.at(1U).state == RangeState::kRetired && !ended.ranges.at(1U).detached);
+
+    // A copy that served before the group was put back gets no change of before.
+    auto again = cluster.target;
+    auto known = ViewFor(cluster.map, Id(3U));
+    known.life = 1U;
+    known.last_range = 9U;
+    known.last_change = 9U;
+    again = Confirm(again, known, {}, {});
+    assert(again.ranges.at(3U).change == 1U);
+    again = FinishImport(again, 3U, AnswerAbout(HandOver(cluster.source, 1U, cluster.Reports()).value(), 1U, 1U)).value();
+    auto earlier_plan = cluster.plan;
+    earlier_plan.source = {3U, Id(3U), again.ranges.at(3U).box};
+    earlier_plan.targets = {{8U, Id(2U), again.ranges.at(3U).box}};
+    assert(again.ranges.at(3U).writable() && !AcceptPlan(again, 9U, earlier_plan) && AcceptPlan(again, 10U, earlier_plan));
+    assert(AnswerAbout(again, 3U, 9U).kind == Kind::kCancelled);
+
+    // A target drops a copy that neither a map nor an open change has.
+    auto nothing = ViewFor(StartLife(Group(1U), Id(3U), 0U), Id(3U));
+    nothing.last_range = 3U;
+    nothing.last_change = 1U;
+    assert(Confirm(cluster.target, nothing, {}, {}).ranges.empty());
+    // This map does not know the change that the group took part in.
+    Refused("range_differs", [&] { (void)Confirm(cluster.target, ViewFor(StartLife(Group(1U), Id(3U), 0U), Id(3U)), {}, {}); });
+}
+
+// A map group that was put back asks every group before it goes on.
+void TheMapGroupRestarts() {
+    Cluster cluster;
+    cluster.Begin();
+    assert(!KnowsMore(cluster.source, cluster.map) && !KnowsMore(cluster.target, cluster.map));
+    assert(KnowsMore(cluster.source, Group(1U)) && KnowsMore(cluster.target, Group(1U)) && !KnowsMore(Group(3U), Group(1U)));
+    const auto map = StartMapLife(cluster.map, 4U);
+    assert(map.cluster->map_life == 5U && map.changes.at(1U).life == 5U);
+    // A life of now is above every one of before.
+    assert(StartLife(map, Id(2U), 9U).groups.at(Id(2U)).life == (std::uint64_t{5} << 32U) + 1U);
+    const auto took = TakeMapLife(Group(2U), 5U);
+    Refused("range_differs", [&] { (void)TakeMapLife(took, 5U); });
+    // A plan of before is still on its way.
+    assert(!AcceptPlan(took, 1U, cluster.plan) && AcceptPlan(took, 1U, map.changes.at(1U)));
+    const auto open = AnswerAbout(cluster.source, 1U, 1U);
+    const auto target = TakeMapLife(Group(3U), 5U);
+    assert(!BeginImport(target, 3U, 1U, cluster.plan, open) && BeginImport(target, 3U, 1U, map.changes.at(1U), open));
+}
+
 }  // namespace
 
 int main() {
     Plans();
+    AfterARestart();
+    TheMapGroupRestarts();
     WholeSplit();
     Cancels();
     NewMaps();

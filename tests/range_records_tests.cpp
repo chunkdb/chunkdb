@@ -180,6 +180,9 @@ Bytes SplittingBytes(bool complete = true) {
     Put(cluster, 1U, 8U);
     Put(cluster, 3U, 8U);
     Put(cluster, 1U, 8U);
+    Put(cluster, 0U, 8U);
+    Put(cluster, 0U, 8U);
+    Put(cluster, 0U, 8U);
     Record(out, 1U, {}, cluster);
     for (std::uint8_t i = 1U; i <= 2U; ++i) {
         Bytes group;
@@ -187,6 +190,7 @@ Bytes SplittingBytes(bool complete = true) {
         PutName(group, name);
         group.push_back(1U);
         PutName(group, "chunks://" + name + "-0.example:4242");
+        Put(group, 0U, 8U);
         Record(out, 2U, IdKey(Id(i)), group);
     }
     Bytes map;
@@ -222,6 +226,7 @@ Bytes SplittingBytes(bool complete = true) {
     Put(plan, Id(1U));
     PutBox(plan, kLowest, kHighest);
     parts(plan);
+    Put(plan, 0U, 8U);
     Record(out, 5U, NumberKey(1U), plan);
     Bytes frozen;
     PutName(frozen, "terrain");
@@ -231,6 +236,8 @@ Bytes SplittingBytes(bool complete = true) {
     frozen.push_back(0U);
     Put(frozen, 1U, 8U);
     Put(frozen, 1U, 8U);
+    Put(frozen, 0U, 8U);
+    Put(frozen, 0U, 8U);
     Put(frozen, 0U, 8U);
     Put(frozen, StoreId{});
     frozen.push_back(0U);
@@ -245,6 +252,8 @@ Bytes SplittingBytes(bool complete = true) {
     copy.push_back(0U);
     Put(copy, 1U, 8U);
     Put(copy, 1U, 8U);
+    Put(copy, 0U, 8U);
+    Put(copy, 0U, 8U);
     Put(copy, 1U, 8U);
     Put(copy, Id(1U));
     ends(copy);

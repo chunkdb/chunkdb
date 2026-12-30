@@ -40,18 +40,18 @@ Numbers in a key have the highest byte first, so that keys sort as numbers do. K
 
 | Type | Key | Body |
 |---|---|---|
-| 1 cluster | empty | Cluster ID, map group, own group, map version (`u64`), last range ID and last change ID that were given out (`u64` each) |
-| 2 group | group ID | Name (text), endpoint count (`u8`, 1 to 64), endpoints (texts) |
+| 1 cluster | empty | Cluster ID, map group, own group, map version (`u64`), last range ID and last change ID (`u64` each), life of the group, last change ID of the map group when it gave this life, life of the map group (`u64` each) |
+| 2 group | group ID | Name (text), endpoint count (`u8`, 1 to 64), endpoints (texts), life (`u64`) that the map group gave to this group |
 | 3 map | name | Dimensions (`u8`), node count (`u16`), nodes in preorder |
 | 4 table | name | Name of its map (text), then its [definition](#definition) |
-| 5 change | change ID | Name of the map (text), dimensions (`u8`), the range as a part, target count (`u8`), targets as parts |
+| 5 change | change ID | Name of the map (text), dimensions (`u8`), the range as a part, target count (`u8`), targets as parts, life of the map group (`u64`) |
 | 6 range | range ID | See [below](#a-range-of-the-group) |
 | 7 dropped tables | empty | IDs of tables that were dropped (16 bytes each), the oldest first, 1 to 1,024. There is no record without one. A new ID takes the place of the oldest one when the list is full |
 | 8 unknown tables | empty | The same, 1 to 128, for IDs that a DROP TABLE named and this group never had |
 
 - A node is an axis (`u8`, 0 to 2) and a value (`i64`), or the byte 3, a range ID and a group ID.
 - A box is the lowest and the highest coordinate, both included, each with one `i64` for each axis of the map. A part is a range ID, a group ID and a box.
-- The map version, the last IDs, maps and changes exist only on the group that holds the maps. On other groups the three numbers are 0. The version starts at 1. An entry that changes a group, map or table record raises it by one, so it also rises when a split or a move is published.
+- The map version, maps and changes exist only on the group that holds the maps. On other groups the version and the lives in group records are 0. The last IDs are those that the map group gave out. Another group has the highest ones that it took part in. The version starts at 1. An entry that changes a group, map or table record raises it by one, so it also rises when a split or a move is published.
 - The own group says who owns the ranges. A directory that was restored under another group ID owns none of them.
 - A group that is not the map group keeps only the group records that it needs to name the endpoints of new ranges.
 - The names of maps, groups and tables follow the [rule for table names](directory-layout.md). A table name has at most 47 bytes, because the name of a part adds the range ID. Two groups never have the same name.
@@ -85,9 +85,9 @@ A part adds fields of its own, so a definition leaves room for them: the manifes
 |---|---|
 | 1 | Name of the map (text), dimensions (`u8`), box |
 | 2 | State (`u8`): 1 importing, 2 serving, 3 frozen, 4 retired |
-| 3 | Flags (`u8`): bit 0 when the map names the successors, bit 1 when the data is gone. Other bits are refused |
+| 3 | Flags (`u8`): bit 0 when the map names the successors, bit 1 when the data is gone, bit 2 when the range is [detached](#after-a-restart-of-a-whole-group). Other bits are refused |
 | 4 | Last change that the range took part in (`u64`), or 0 |
-| 5 | Number of the last freeze (`u64`), or 0 |
+| 5 | Number of the last freeze (`u64`), or 0. The change that a detached range ends (`u64`), or 0. For an imported range the life of its source when the import began (`u64`), or 0 |
 | 6 | Range and group that it came from (`u64`, 16 bytes), or zeros |
 | 7 | Where that range ended: count (`u8`), then table name (text), epoch and last revision (`u64`) for each table in ascending name order, at most 64. None once the data is gone |
 | 8 | Where this range ends, in the same form. Only while it is frozen or retired |
@@ -148,3 +148,22 @@ The header is required. An entry has at least one chunk or the end. A coordinate
 9. The source removes the data after the map is published and every new range serves. The record stays for clients with an older map, until 4,096 later ones exist.
 
 Before step 6 the source can end a freeze or cancel the change, and the range goes on. A later freeze has another number, so a record of step 5 cannot count for it. After a cancel the targets remove their copies. Every answer about an open or finished change names its successors, and a target that is not among them never serves. A group answers another one only from committed records. A member that does not know a range or a change yet says so, and nothing follows from that answer.
+
+## After a restart of a whole group
+
+A group can come back with older files, for example after a restore of its disks, and then its records can claim a range that another group has by now. So a group whose members all restarted serves no range until the map group has confirmed it. A cluster with one group needs no confirmation.
+
+1. The leader of the map group raises the life of the group in its record. The upper 32 bits of a life are at least the life of the map group. It answers with this life, the last IDs, the ranges that its maps give to the group, and the open changes of these ranges.
+2. The leader of the group asks the leaders of all targets of these changes.
+3. It proves that it still leads and writes one entry with the new life and the state of each range:
+   - A range without an open change serves.
+   - A range that the maps do not give to the group is detached. A detached range answers nothing and keeps its data.
+   - A range with an open change has ended if a target serves already. It has ended too if all targets have the same completed freeze, and the source is still frozen in it or does not know it.
+   - Otherwise the range is detached with the change that it ends. Each target then drops its copy with an entry of its own. After the answers of all targets the range serves again.
+   - If a target has a revision that is missing in the source, the range stays detached until an operator decides.
+
+A copy that was put back serves with the last change ID that the map group had at the confirmation, so no earlier plan can change it any more.
+
+The map group ignores an answer of an earlier life. A target ignores one from before its import began.
+
+If all members of the map group restarted, it gives out no ID and no range until every group has recorded a new life of the map group. From then on a group takes no plan of an earlier life. If a group has a higher last ID than the map group, the maps are old and have to be built again.

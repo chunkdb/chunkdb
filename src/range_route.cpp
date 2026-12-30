@@ -330,6 +330,7 @@ RangeRefusedError RangeRoutes::Refusal(const RangeRecords& records, const StoreI
     const auto found = records.ranges.find(range);
     if (found == records.ranges.end()) return NotHere(name + " is not in this group");
     if (found->second.state == RangeState::kRetired) return Moved(records, range, found->second);
+    if (found->second.detached) return NotHere(name + " waits here until the map group confirms it");
     if (found->second.state == RangeState::kFrozen && writes)
         return {"range_frozen", name + " is being handed over and takes no writes now; nothing was written, so try again",
             {{"range", std::to_string(range)}}, /*busy=*/true};
