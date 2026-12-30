@@ -95,6 +95,8 @@ For follower setup, lag checks, promotion and rebuild, see [Operate a follower t
 
 ## Recover a fenced table
 
+A member of a [replication group](REPLICATION_GROUP.md) refuses RECOVER TABLE. Address the reported cause and restart the member instead. The rest of this section is about standalone servers.
+
 Run SHOW STATUS and `DESCRIBE world` to find the affected table and reason. Monitor `chunkdb_table_fenced` and `chunkdb_slot_frontier_frozen`. A frozen frontier means a durability fence has stopped slot advancement. Some fences leave coherent reads available. Check the server log and address the reported cause before running `RECOVER TABLE world` with table ADMIN on the writer. A failed recovery leaves the table fenced. Reconnect affected watches from their saved positions.
 
 For an uncertain SWAP or a RENAME without grant changes, inspect and recover any fenced names or restart the writer. If a failed RENAME or DROP leaves grant recovery pending, restart the writer before retrying or reusing either name. Recovery follows the directory move and applies the matching grants. After a failed RENAME, check both names with DESCRIBE once recovery completes. Pending migration and feature-activation decisions also need a writer restart.

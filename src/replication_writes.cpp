@@ -1947,6 +1947,8 @@ std::uint64_t ReplicationWrites::CompactTombstones(const std::shared_ptr<Table>&
         floor = catalog_.CompactTableTombstones(table, before, std::nullopt, decide).value();
     } catch (const std::exception&) {
         turn.Finish(std::current_exception());
+        // As in ChangeDefinition.
+        if (turn.taken()) ThrowUnknown(false, "storage");
         throw;
     }
     turn.Finish(nullptr);

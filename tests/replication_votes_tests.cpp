@@ -575,6 +575,31 @@ void AReplacementSurvivesEveryStep() {
     }
 }
 
+// All servers die at once while D takes the vote of C, and then start again. B leads,
+// which has less than A at some steps, so A gives up what only it had.
+void AReplacementSurvivesTheEndOfAllServers() {
+    const test::ScopedTempDir saved{"chunkdb-votes"};
+    const auto written = SaveWithLearner(saved.path());
+    const JoinedGroup::Labels all{"a", "b", "c", "d"};
+    for (const auto step : kSteps) {
+        JoinedGroup group(saved.path(), all, written);
+        group.Write();
+        const auto change = Propose(group, Change::kReplace, "c", "d");
+        assert(change.refusal.empty());
+        Reach(group, "a", step, {"b", "d"});
+        for (const auto& label : all) group.Kill(label);
+        for (const auto& label : all) group.Start(label);
+        group.Elect("b");
+        group.Pass(2 * kBeat);
+        ExpectNoChange(group);
+        const bool kept = step != Step::kStaged && step != Step::kSynced;
+        assert(group.Voters() == (kept ? "abd" : "abc"));
+        if (!kept) Expect(group.Alter("REPLACE MEMBER 'c' WITH 'd'"), kOk);
+        ExpectSettled(group, {"a", "b", "d"});
+        assert(group["c"].Status().role == "removed");
+    }
+}
+
 // The change starts over after a leader that never had it, and then ends.
 void ExpectLostAndRepeated(JoinedGroup& group, const JoinedGroup::Labels& holders) {
     ExpectNoChange(group);
@@ -749,6 +774,7 @@ void TheAdmissionOfAReplacementSurvives() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--crash") {
         AReplacementSurvivesEveryStep();
+        AReplacementSurvivesTheEndOfAllServers();
         AMinorityLosesTheJointEntry();
         AnOldLeaderGivesUpItsChange();
         ALeavingLeaderDies();

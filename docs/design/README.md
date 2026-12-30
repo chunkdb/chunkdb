@@ -62,6 +62,7 @@ Cross-table commits and request IDs use a synced directory slot. The journal tha
 | [Replication apply](REPLICATION_APPLY.md) | Follower tables, APPLY, APPLY GROUP, APPLY CATALOG | In use |
 | [Failover](FAILOVER.md) | Promotion, creation of groups, elections, members | In use |
 | [Synchronous writes](SYNCHRONOUS_WRITES.md) | Writes with a quorum, log, restart, directory copies | In use |
+| [Replicated definitions](REPLICATED_DEFINITIONS.md) | Entries of users, names, indexes, slots and migrations, and their order | In use |
 | [Backup](BACKUP_DESIGN.md) | Cuts, pins, streams, offline restore | In use |
 | [Restore, swap and rename](RESTORE_TABLE.md) | RESTORE TABLE, SWAP TABLES, RENAME TO | In use |
 | [Swap guard](SWAP_GUARD.md) | SWAP TABLES by renames | In use on Windows, and in replication groups without a directory exchange |

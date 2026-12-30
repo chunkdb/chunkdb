@@ -1,0 +1,2 @@
+- `COMPACT TOMBSTONES` in a replication group answers `OUTCOME_UNKNOWN stage=replication_quorum` when the leader cannot make a compaction that the group has decided. It answered `INTERNAL` or `DISK_FULL`, although the other members compact the table. (#483)
+- Add docs/REPLICATION_GROUP.md, a guide from the first three servers to an upgrade, the loss of a server and the loss of the majority. (#485)

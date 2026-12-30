@@ -126,7 +126,7 @@ Use `live` for the startup and liveness probes, and `read` for the readiness pro
 ```yaml
 spec:
   securityContext:
-    fsGroup: 4242
+    fsGroup: 999
   containers:
     - name: chunkdb
       image: ghcr.io/chunkdb/chunkdb:2
