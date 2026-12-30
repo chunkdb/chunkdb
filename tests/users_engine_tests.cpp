@@ -441,7 +441,8 @@ void TestRightsFollowTheTableUsed() {
              "DELETE BLOCK 0 0 FROM t", "SET CHUNK 0 0 IN t BLOCKS (SET 0 0 n = 9)",
              "SET AREA 0 0 TO 0 0 IN t n = 9", "SET AREA AROUND 0 0 RADIUS 1 IN t n = 9 RETURNING OLD n",
              "SET BLOCKS 0 0 TO 1 0 IN t n = 9 WHERE NOT EXISTS OR n = 7",
-             "DELETE AREA 0 0 TO 0 0 FROM t", "DELETE BLOCKS 0 0 TO 1 0 FROM t WHERE n = 7 RETURNING n"}) {
+             "DELETE AREA 0 0 TO 0 0 FROM t", "DELETE BLOCKS 0 0 TO 1 0 FROM t WHERE n = 7 RETURNING n",
+             "COPY AREA 0 0 TO 0 0 FROM t INTO t AT 1 0", "MOVE BLOCKS 0 0 TO 1 0 IN t AT 1 0"}) {
         refused(statement, /*cached=*/false);
         refused(statement, /*cached=*/true);
     }
