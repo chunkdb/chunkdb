@@ -478,6 +478,16 @@ void AWaitingServerAnswersOnlyAboutTheGroup() {
         ExpectPart(plan.reject_response, "reason=replication_fenced");
         assert(!std::filesystem::exists(temp.path() / "empty"));
 
+        // It can say nothing about the users of a group, and not which names it has.
+        for (const auto* user : {"admin", "nobody"}) {
+            SessionState stranger;
+            Expect(Login(engine, stranger, user, "a-wrong-password"), "-ERR AUTH_FAILED reason=no_group_users this "
+                "server has no users of the group yet; use another member\r\n");
+        }
+        SessionState wrong;
+        ExpectPart(Login(engine, wrong, std::string(cql::kPeerLogin), "a-secret-of-another-group"),
+            "AUTH_FAILED reason=auth_failed this server does not accept the peer secret");
+
         SessionState peer;
         assert(Login(engine, peer, std::string(cql::kPeerLogin), kSecret).starts_with('%') && peer.peer_login);
         const auto answer = ReadProbeReply(Endpoint("a"), Fields(DecodeReplicationValue(run(peer, "REPLICATION PROBE"))));

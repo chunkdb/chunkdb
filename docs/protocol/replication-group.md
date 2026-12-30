@@ -82,7 +82,23 @@ A server that looks for its group has the state `waiting`. It has the state `joi
 
 A member with the role `joining` answers its users in the same way until its first copy is complete, and its `replication.role` is `unknown`. Its logins end then, unless the group has a user with the same verifier.
 
-`reason` is one of the words below. `detail` is a text for people and can change. Only SHOW has it, because it can name the other servers.
+### Logins before the first copy
+
+A server with the state `waiting` or `joining`, or with the role `joining`, does not know the users of the group. It takes only the users that its directory has, or the first administrator of its flags. Every other failed login of a user receives this reply, whether the server has the name or not:
+
+```text
+-ERR AUTH_FAILED reason=no_group_users this server has no users of the group yet; use another member
+```
+
+- The code is that of every failed login, so a client that does not know the reason treats it as one. The password can be right, so go on with the next member and do not ask for another password.
+- A name that the server does not have can fail as often as it likes, and no source address is banned. After `--auth-ban-failures` failures under one name that it has, the server takes no login under that name from that address for `--auth-ban-ms`, also not with the right password. The reply stays the same, because another one would tell which names exist. The audit log has the reason `banned`.
+- The limit of failures for one connection holds for all names. A login that began before the first copy was complete ends in the same way. These failures count for nothing once the server has the users of the group.
+
+The login of a member is no login of a user and keeps its own replies and its ban.
+
+### Reasons to wait
+
+`reason` in SHOW is one of the words below. `detail` is a text for people and can change. Only SHOW has it, because it can name the other servers.
 
 | `reason` | Meaning |
 |---|---|

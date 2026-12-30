@@ -25,7 +25,7 @@ Numeric flags take decimal digits. Values must be positive unless a row permits 
 | `--admin-user` | unset | First administrator's name, used only when no users exist. |
 | `--admin-password-file` | unset | First administrator's password from the nonempty first line of this file. |
 | `--auth-max-failures-per-connection` | `5` | 1–1000 failed login attempts per connection. The last one closes it with `reason=auth_failure_limit`. Invalid HELLO options do not count. |
-| `--auth-ban-failures` | `5` | 0–1000000 failed logins from one source address that ban it; `0` disables bans. |
+| `--auth-ban-failures` | `5` | 0–1000000 failed logins from one source address that ban it; `0` disables bans. On a server [without the users of its group](protocol/replication-group.md#logins-before-the-first-copy) only the failures under one name of its own count, for that name. |
 | `--auth-ban-ms` | `1000` | 1–86400000 ms a source address stays banned; when the ban ends, its failures are reset. |
 | `--auth-channel-binding` | `allow` | `allow` or `require`; `require` refuses logins not bound to their TLS connection and needs `--auth scram` and a `chunks://` listener; see [Users and rights](USERS.md#channel-binding). |
 | `--proxy-protocol` | `off` | `off` or `v2`; with `v2` every connection starts with a PROXY protocol v2 header. |
