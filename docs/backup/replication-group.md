@@ -1,6 +1,6 @@
-| Tables, schemas, revisions and commit times | As in the backup. New writes go on from there, so revisions of lost writes come again. |# Back up and restore a replication group
+# Back up and restore a replication group
 
-A [replication group](../reference/server/replication-group.md) of three goes on when it loses one member, and that member [comes back with an empty directory](../reference/server/replication-group.md#join-a-group). You need a backup when the group loses its majority or all members, or when somebody deletes data. A restore always makes a new group. It never brings a member back into the old one.
+A [replication group](../reference/server/replication-group.md) of three goes on when it loses one member. That needs no backup: [replace the lost member](../reference/server/replication-group.md#replace-a-lost-member), and the new one copies the data from the group. You need a backup when the group loses its majority or all members, or when somebody deletes data. A restore always makes a new group. It never brings a member back into the old one.
 
 ## Make backups
 
@@ -20,7 +20,7 @@ chunk-cli --tls-ca ./group-ca.pem --timeout 1h --uri chunks://admin@b.example:42
 
 `--tls-ca` names the CA of the servers. Leave it out if the system trusts their certificates. `--timeout` is 5 seconds by default, which is too short for most backups. After a timeout:
 
-- `BACKUP TO` goes on in the server. Wait until `SHOW CONNECTIONS` does not list it any more, then check the directory with `chunkdb_verify`. A new `BACKUP TO` gets `BUSY` until then, and it needs another name or a removed directory.
+- `BACKUP TO` goes on in the server. Wait until `SHOW CONNECTIONS` does not list it any more, then [check the directory](#check-a-backup). A new `BACKUP TO` gets `BUSY` until then, and it needs another name or a removed directory.
 - `backup --stream` has saved nothing. Run it again with a longer limit.
 
 The reply of `BACKUP TO` ends with `replication`, which has the group ID, the member and the term and index of the last log entry in the backup. All tables have the state after this entry. A transaction over several tables is in the backup completely or not at all.
@@ -30,11 +30,11 @@ The reply of `BACKUP TO` ends with `replication`, which has the group ID, the me
 ## Check a backup
 
 ```sh
-chunkdb_verify --data-dir /backups/monday
-chunkdb_restore /backups/monday ./check
+chunkdb_restore --check /backups/monday
+chunkdb_restore --check monday.ckst
 ```
 
-`chunkdb_verify` reads every file and ends with `errors=0`. It also prints `replication_origin` with the group, term and index. For a stream file run `chunkdb_restore --check monday.ckst`, which writes no destination. A restore checks both forms completely too, refuses a damaged or incomplete one before it writes to the destination, and prints one line on success:
+`--check` runs all checks of a restore on a directory or a stream file and restores nothing. It exits with 0 for a sound backup and with 1 for a damaged or incomplete one. A stream is unpacked into the temporary directory for that, so set `TMPDIR` to one with enough space. The first line of the output says where the data is from, and a restore prints the same line:
 
 ```text
 replication origin: copied from group=3a78d434c7124ad8a8baa1b094e8b041 term=4 index=18211
@@ -42,17 +42,23 @@ replication origin: copied from group=3a78d434c7124ad8a8baa1b094e8b041 term=4 in
 
 This line orders only backups that were taken from members of one group. It says nothing about the order of two groups. A standalone server that was restored from a member keeps the line of that copy, so its later backups show the same position although they have newer data.
 
-Start a [standalone server](../BACKUP.md#2-verify-and-restore) on the restored directory from time to time and read your data there.
+From time to time restore a backup, start a [standalone server](../BACKUP.md#2-verify-and-restore) on the directory and read your data there.
 
 ## All members are lost
 
 0. Look for the old data directories first, also on servers that do not start and on detached disks. One of them can have newer data than every backup. Start each member that still has its directory with its old flags. If a majority comes back, the group goes on and you need no restore. If fewer come back, follow [The majority is lost for good](#the-majority-is-lost-for-good).
 1. Make sure that no old member runs or can start by itself. Move every old directory aside, for example with `mv ./member-a ./member-a.old`. Delete nothing until the new group has a second complete copy and a backup of its own.
-2. Take the newest backup of the group: the one with the highest `term`, then the highest `index`.
+2. Take the newest backup of the group: the one with the highest `term`, then the highest `index`. [Check](#check-a-backup) it.
 3. Restore it on one server, into an absent or empty directory. Use one server only, because two servers with tables create no group.
 
    ```sh
    chunkdb_restore /backups/monday ./member-a
+   ```
+
+   The users and passwords are those of the backup. If nobody knows the password of an administrator any more, set one now. Later the directory belongs to a group, and the tool refuses it. [Set an administrator](../PASSWORD_RESET.md#set-an-administrator)
+
+   ```sh
+   chunkdb_admin --data-dir ./member-a set-administrator operator --password-file ./new.password
    ```
 
 4. Start this server with `--replication-create` and the list of all servers. Make a new peer secret for the new group and give it to all of them. Keep clients away from all servers until step 8, for example with a firewall that lets only the members and you connect.
@@ -87,12 +93,7 @@ Start a [standalone server](../BACKUP.md#2-verify-and-restore) on the restored d
    ```
 
    - The `reason` `group_known` means that a server has seen the old group. Restart the servers that wait. If it stays, one of them had already asked the old group for a place and remembers that in its directory. Give that server an empty directory.
-   - Once `applied_index` of `b` and `c` in `progress` is near `commit_index`, give them a vote. Wait for `OK` before the next one, and then until `failures_tolerated` is 1.
-
-   ```sh
-   chunk-cli --tls-ca ./group-ca.pem --uri chunks://admin@a.example:4242/ "ALTER REPLICATION GROUP ADD MEMBER 'b'"
-   chunk-cli --tls-ca ./group-ca.pem --uri chunks://admin@a.example:4242/ "ALTER REPLICATION GROUP ADD MEMBER 'c'"
-   ```
+   - `b` and `c` get their votes by themselves once they have caught up. Wait until `failures_tolerated` is 1. Only the leader reports it. Another server can lead by then, and `leader_endpoint` names it.
 
 7. Read your data and check that it is the state that you expect. Take a backup of the new group.
 8. Let the clients in. Restart all of them first, because a client keeps the group ID and the genesis that it found at its first contact, and refuses the new group. Where a group ID is in a configuration, change it. Clients must also drop cached chunks and versions: new writes go on from the revisions of the backup, so a revision from the lost time can come again with other data, and a write with `IF VERSION` could then pass by mistake.
@@ -101,11 +102,11 @@ You can also start the restored directory without the replication flags. It is t
 
 ## The majority is lost for good
 
-If a lost member can come back with its disk, bring it back instead. With a majority the group goes on and loses nothing. Otherwise the members that are left take no writes, but they still make backups.
+If a lost member can come back with its disk, bring it back instead. With a majority the group goes on and loses nothing. While a majority is left, [replace the lost members](../reference/server/replication-group.md#replace-a-lost-member) instead, one after another. Without a majority the members that are left take no writes, but they still make backups.
 
 1. Make sure that the lost servers are off and cannot start by themselves. Two old members of three are a majority, which would take writes beside the new group.
 2. Back up every member that is left, with `BACKUP TO` or `backup --stream`.
-3. Find the newest backup: the highest `term`, then the highest `index`. `BACKUP TO` has them in `replication` of its reply. A stream has no such reply, so compare the `replication origin:` lines that `chunkdb_restore --check` prints for each file. [Check](#check-a-backup) the backup that you take.
+3. Find the newest backup: the highest `term`, then the highest `index`. `BACKUP TO` has them in `replication` of its reply. A stream has no such reply, so compare the `replication origin:` lines that `chunkdb_restore --check` prints for each file.
 4. Stop all members of the old group and keep them stopped. A restored server that finds an old member in its list creates no group.
 5. Follow [All members are lost](#all-members-are-lost) from its step 1 on with this backup.
 
@@ -131,7 +132,7 @@ chunkdb_restore --table world /backups/monday ./one-table
 
 | State | After the restore |
 |---|---|
-| Tables, schemas, revisions and commit times | As in the backup |
+| Tables, schemas, revisions and commit times | As in the backup. New writes go on from there, so revisions of lost writes come again. |
 | Users, passwords and rights | As in the backup. The administrator flags change nothing. |
 | Indexes | Built again at the first start |
 | Results of [request IDs](../protocol/request-ids.md) | Known up to the backup and within [`--request-id-window-ms`](../SERVER_FLAGS.md#transactions-and-change-feed), which all members need above the age of the backup. |

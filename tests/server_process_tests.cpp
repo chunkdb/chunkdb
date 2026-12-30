@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1815,9 +1816,9 @@ void TestCreateAmongPeers(const std::string& binary) {
 
     servers.Start(0U, servers.Options(0U, true, all));
     const auto created = servers.Await(0U, "writes_fenced", "f");
-    // The others join the new group by themselves.
+    // The others join the new group by themselves, and get their votes too.
     for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
-        const auto status = servers.Await(i, "role", "learner");
+        const auto status = servers.Await(i, "role", "follower");
         assert(Field(status, "group_id") == Field(created, "group_id"));
         assert(Field(status, "identity") != Field(created, "identity"));
     }
@@ -1867,9 +1868,10 @@ void TestJoinOverTheNetwork(const std::string& binary) {
         throw std::runtime_error("server " + std::to_string(i) + " does not follow: " + seen);
     };
     write(5U);
-    const auto voter = servers.Options(1U, true, all);
+    // Neither asks for a vote, so that only the statement below gives one.
+    auto voter = servers.Options(1U, true, all);
     auto learner = servers.Options(2U, false, all);
-    learner.insert(learner.end(), {"--replication-join-as", "learner"});
+    for (auto* options : {&voter, &learner}) options->insert(options->end(), {"--replication-join-as", "learner"});
     servers.Start(1U, voter);
     servers.Start(2U, learner);
     std::array<std::string, 3U> identities{};
@@ -1969,7 +1971,9 @@ void TestIndexesOverTheNetwork(const std::string& binary) {
     servers.Start(0U, servers.Options(0U, true, {}));
     (void)servers.Await(0U, "writes_fenced", "f");
     for (const std::size_t i : {std::size_t{1U}, std::size_t{2U}}) {
-        servers.Start(i, servers.Options(i, false, all));
+        auto options = servers.Options(i, false, all);
+        options.insert(options.end(), {"--replication-join-as", "learner"});
+        servers.Start(i, options);
         (void)servers.Await(i, "role", "learner");
     }
     // Waits until all members answer alike, and as the caller expects.
@@ -2024,6 +2028,7 @@ void TestALostPlaceIsNoticed(const std::string& binary) {
     assert(lost.unfinished && lost.membership->joined && lost.membership->admitted_by == servers.Endpoint(0U));
 
     auto successor = servers.Options(3U, false, {0U});
+    successor.insert(successor.end(), {"--replication-join-as", "learner"});
     std::ranges::replace(successor, std::string("d"), std::string("c"));
     servers.Start(3U, successor);
     const auto taken = servers.Await(3U, "role", "learner");
@@ -2034,6 +2039,289 @@ void TestALostPlaceIsNoticed(const std::string& binary) {
     assert(Field(removed, "identity").value == StoreIdHex(lost.membership->identity));
     const auto learners = Field(servers.Await(0U, "role", "leader"), "learners");
     assert(learners.items.size() == 1U && Field(learners.items.front(), "identity") == Field(taken, "identity"));
+}
+
+// Writers that go on while servers come and go. Each has blocks of its own, writes
+// rising numbers to them, and remembers what the group acknowledged.
+class ConstantWrites {
+  public:
+    static constexpr std::size_t kWriters = 3U;
+    static constexpr std::size_t kBlocks = 32U;
+
+    ConstantWrites(CreatedServers& servers, std::vector<std::size_t> members)
+        : servers_(servers), members_(std::move(members)) {
+        for (std::size_t writer = 0U; writer < kWriters; ++writer) threads_.emplace_back([this, writer] { Run(writer); });
+    }
+    ~ConstantWrites() { Stop(); }
+    ConstantWrites(const ConstantWrites&) = delete;
+    ConstantWrites& operator=(const ConstantWrites&) = delete;
+
+    // Starts or stops servers while no writer is inside a call, because a process
+    // that forks copies the locks of its other threads. The writers then use `members`.
+    template <class Call>
+    void Change(std::vector<std::size_t> members, const Call& call) {
+        {
+            std::unique_lock lock(mutex_);
+            resting_ = true;
+            changed_.wait(lock, [this] { return busy_ == 0U; });
+        }
+        call();
+        const std::lock_guard lock(mutex_);
+        members_ = std::move(members);
+        resting_ = false;
+        changed_.notify_all();
+    }
+    // Until the group has acknowledged so many more writes.
+    void Await(std::uint64_t more) {
+        std::unique_lock lock(mutex_);
+        const auto target = acknowledged_ + more;
+        const bool reached = changed_.wait_for(lock, std::chrono::seconds(120), [&] { return acknowledged_ >= target; });
+        assert(reached && "the group takes no writes");
+    }
+    void Stop() {
+        {
+            const std::lock_guard lock(mutex_);
+            stopped_ = true;
+            changed_.notify_all();
+        }
+        for (auto& thread : threads_) thread.join();
+        threads_.clear();
+    }
+    // Every block has what was acknowledged last, or a later write whose outcome its
+    // writer does not know. Call it after Stop.
+    void Check(chunkdb::slot_socket_test::Client& client) const {
+        using namespace chunkdb::slot_socket_test;
+        for (std::size_t writer = 0U; writer < kWriters; ++writer) {
+            for (std::size_t block = 0U; block < kBlocks; ++block) {
+                const auto& numbers = numbers_[writer][block];
+                if (numbers.acknowledged == 0U) continue;
+                const auto row = client.Command("GET BLOCK " + Position(writer, block) + " FROM t");
+                assert(row.type == '*' && row.items.size() == 1U);
+                const auto value = Number(row.items.front());
+                assert(value >= numbers.acknowledged && value <= numbers.sent);
+            }
+        }
+    }
+
+  private:
+    struct Numbers {
+        std::uint64_t sent = 0U;
+        std::uint64_t acknowledged = 0U;
+    };
+
+    static std::string Position(std::size_t writer, std::size_t block) {
+        return std::to_string(4U * (writer * kBlocks + block)) + " 0";
+    }
+    void Run(std::size_t writer) {
+        using namespace chunkdb::slot_socket_test;
+        std::unique_ptr<Client> client;
+        std::size_t next = writer;
+        for (std::uint64_t n = 1U;; ++n) {
+            std::size_t server = 0U;
+            {
+                std::unique_lock lock(mutex_);
+                changed_.wait(lock, [this] { return stopped_ || !resting_; });
+                if (stopped_) return;
+                ++busy_;
+                server = members_[next % members_.size()];
+            }
+            // Only this thread uses its numbers until Stop.
+            auto& numbers = numbers_[writer][n % kBlocks];
+            bool done = false;
+            try {
+                if (!client) {
+                    client = std::make_unique<Client>(servers_.Server(server).port(), true);
+                    client->Login();
+                }
+                numbers.sent = n;
+                const auto line = "SET BLOCK " + Position(writer, n % kBlocks) + " IN t n = " + std::to_string(n);
+                done = client->Command(line).type == ':';
+            } catch (const std::runtime_error&) {
+                // The server is gone. The outcome of the write is unknown.
+                done = false;
+            }
+            if (done) {
+                numbers.acknowledged = n;
+            } else {
+                // Not the leader, or not in this term.
+                client.reset();
+                ++next;
+            }
+            {
+                const std::lock_guard lock(mutex_);
+                --busy_;
+                if (done) ++acknowledged_;
+                changed_.notify_all();
+            }
+            if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+
+    CreatedServers& servers_;
+    std::mutex mutex_{};
+    std::condition_variable changed_{};
+    std::vector<std::size_t> members_;
+    bool resting_ = false;
+    bool stopped_ = false;
+    std::size_t busy_ = 0U;
+    std::uint64_t acknowledged_ = 0U;
+    std::array<std::array<Numbers, kBlocks>, kWriters> numbers_{};
+    std::vector<std::thread> threads_{};
+};
+
+// Three servers with one list become voters by themselves. Under a constant load a
+// follower loses its disk and is replaced under its member ID. Then the leader is
+// lost, and a server with another member ID takes its vote. Nothing acknowledged is
+// missing, and the old leader learns that it is out.
+void TestVotesOverTheNetwork(const std::string& binary) {
+    using namespace chunkdb;
+    using namespace slot_socket_test;
+    using Members = std::vector<std::size_t>;
+    CreatedServers servers(binary);
+    {
+        const auto tables = std::make_shared<TableCatalog>(MemberConfig(servers.Path(0U)));
+        CommandEngine engine(EngineConfig{.require_auth = false}, tables);
+        SessionState session;
+        assert(engine.Execute(session, "HELLO 3\r\n").starts_with('%'));
+        assert(engine.Execute(session, "CREATE TABLE t (n u32) CHUNK 4 x 4\r\n") == "+OK\r\n");
+        (void)test::MakeUsers(servers.Path(0U), "admin", "secret");
+    }
+    const Members all{0U, 1U, 2U};
+    const auto options = [&](std::size_t i, bool create) {
+        auto flags = servers.Options(i, create, all);
+        // Writes that wait for a quorum must not keep the statements of this test out.
+        flags.insert(flags.end(), {"--workers", "6"});
+        return flags;
+    };
+    const auto name = [&](std::size_t i) { return servers.Path(i).filename().string(); };
+    const auto login = [&](std::size_t i) {
+        auto client = std::make_unique<Client>(servers.Server(i).port(), true);
+        try {
+            client->Login();
+        } catch (const std::logic_error&) {
+            // The users come with the first copy. Before it the server has only the
+            // administrator of its flags, for whom no key was prepared.
+            throw std::runtime_error("server " + std::to_string(i) + " has no copy yet");
+        }
+        return client;
+    };
+    // Repeats `look` on the leader among `members` until it is content, and returns the
+    // server.
+    const auto until = [&](const Members& members, const std::string& what, const auto& look) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        std::string seen;
+        while (std::chrono::steady_clock::now() < deadline) {
+            for (const auto i : members) {
+                try {
+                    const auto client = login(i);
+                    const auto status = client->Command("SHOW REPLICATION GROUP");
+                    seen = DescribeReply(status);
+                    if (Field(status, "role").value != "leader" || Boolean(Field(status, "writes_fenced"))) continue;
+                    if (look(*client, status)) return i;
+                } catch (const std::runtime_error& error) {
+                    seen = error.what();
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        throw std::runtime_error(what + ": " + seen);
+    };
+    const auto identity = [&](const Reply& status, const std::string& member) {
+        for (const auto* const list : {"voters", "learners"})
+            for (const auto& entry : Field(status, list).items)
+                if (Field(entry, "member_id").value == member) return Field(entry, "identity").value;
+        return std::string{};
+    };
+    // Three voters, and one of them can fail.
+    const auto complete = [&](const Members& voters) {
+        return [&, voters](Client&, const Reply& status) {
+            const auto& items = Field(status, "voters").items;
+            return items.size() == voters.size() && Field(status, "incoming_voters").items.empty() &&
+                Number(Field(status, "failures_tolerated")) == 1U && std::ranges::all_of(voters, [&](std::size_t i) {
+                    return std::ranges::any_of(items,
+                        [&](const Reply& entry) { return Field(entry, "member_id").value == name(i); });
+                });
+        };
+    };
+
+    for (const auto i : all) servers.Start(i, options(i, i == 0U));
+    // On a busy machine any of them can lead, here and at each later step.
+    (void)until(all, "no three voters", complete(all));
+    ConstantWrites load(servers, all);
+    load.Await(50U);
+
+    std::size_t lost = 0U;
+    std::string lost_identity;
+    (void)until(all, "no follower", [&](Client&, const Reply& status) {
+        lost = Field(status, "member_id").value == name(1U) ? 2U : 1U;
+        lost_identity = identity(status, name(lost));
+        return !lost_identity.empty();
+    });
+    Members rest;
+    for (const auto i : all)
+        if (i != lost) rest.push_back(i);
+    load.Change(rest, [&] {
+        servers.Server(lost).Kill();
+        std::filesystem::remove_all(servers.Path(lost));
+    });
+    load.Await(50U);
+    load.Change(rest, [&] { servers.Start(lost, options(lost, false)); });
+    assert(Field(servers.Await(lost, "reason", "name_in_use"), "state").value == "joining");
+    // A repeat after an unknown outcome is refused, so look at the members first.
+    (void)until(rest, "the lost member was not replaced", [&](Client& client, const Reply& status) {
+        const auto taken = [&](std::string_view list) {
+            return std::ranges::any_of(Field(status, list).items, [&](const Reply& entry) {
+                return Field(entry, "member_id").value == name(lost) && Field(entry, "identity").value != lost_identity;
+            });
+        };
+        if (taken("learners") || taken("voters")) return true;
+        (void)client.Command("ALTER REPLICATION GROUP REPLACE MEMBER '" + name(lost) + "'");
+        return false;
+    });
+    (void)until(all, "the replacement has no vote", [&](Client& client, const Reply& status) {
+        return complete(all)(client, status) && identity(status, name(lost)) != lost_identity;
+    });
+    load.Await(50U);
+
+    // A spare server copies the data before the leader is lost.
+    auto spare = options(3U, false);
+    spare.insert(spare.end(), {"--replication-join-as", "learner"});
+    load.Change(all, [&] { servers.Start(3U, spare); });
+    (void)servers.Await(3U, "role", "learner");
+    const auto old = until(all, "no leader", [](Client&, const Reply&) { return true; });
+    rest.clear();
+    for (const auto i : all)
+        if (i != old) rest.push_back(i);
+    load.Change(rest, [&] { servers.Server(old).Kill(); });
+    // Of the two others one lost its disk before, so its vote and its copy count now.
+    load.Await(50U);
+    auto next = rest;
+    next.push_back(3U);
+    (void)until(next, "the lost leader was not replaced", [&](Client& client, const Reply& status) {
+        if (complete(next)(client, status)) return true;
+        (void)client.Command("ALTER REPLICATION GROUP REPLACE MEMBER '" + name(old) + "' WITH 'd' AT CONFIGURATION " +
+            std::to_string(Number(Field(status, "configuration_index"))));
+        return false;
+    });
+    load.Change(next, [] {});
+    load.Await(50U);
+    load.Stop();
+
+    std::uint64_t end = 0U;
+    (void)until(next, "no leader", [&](Client&, const Reply& status) {
+        end = Number(Field(status, "commit_index"));
+        return true;
+    });
+    for (const auto i : next) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (Number(Field(login(i)->Command("SHOW REPLICATION GROUP"), "applied_index")) < end) {
+            assert(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        load.Check(*login(i));
+    }
+    servers.Start(old, servers.Tls());
+    (void)servers.Await(old, "role", "removed");
 }
 
 void TestTwoPopulatedServersRefuse(const std::string& binary) {
@@ -3024,7 +3312,13 @@ class RestorableGroup {
     [[nodiscard]] std::unique_ptr<Client> Login(std::size_t i, std::string_view user = "admin",
         std::string_view password = "secret") {
         auto client = std::make_unique<Client>(servers.Server(i).port(), true);
-        client->Login(user, password);
+        try {
+            client->Login(user, password);
+        } catch (const std::logic_error&) {
+            // The users come with the first copy. Before it the server has only the
+            // administrator of its flags, for whom no key was prepared.
+            throw std::runtime_error("server " + std::to_string(i) + " has no copy yet");
+        }
         return client;
     }
     [[nodiscard]] Reply Show(std::size_t i) { return Login(i)->Command("SHOW REPLICATION GROUP"); }
@@ -3045,27 +3339,20 @@ class RestorableGroup {
         });
         return leader;
     }
-    // The first server makes a group of its directory. The others are empty, join
-    // it and get a vote. All start at once, as after the loss of a group.
+    // The first server makes a group of its directory. The others are empty, join it
+    // and get their votes by themselves. All start at once, as after the loss of a
+    // group. Any of them can lead at the end, and one of them can fail.
     void Form(const Members& members) {
-        const auto founder = members.front();
-        for (const auto i : members) servers.Start(i, Options(i, i == founder, members));
-        (void)servers.Await(founder, "writes_fenced", "f");
-        // From its first copy on a server has the users of the group.
-        for (const auto i : members)
-            if (i != founder) (void)servers.Await(i, "role", "learner");
-        for (const auto i : members) {
-            if (i == founder) continue;
-            const auto name = servers.Path(i).filename().string();
-            Eventually("no vote for " + name, [&] {
-                const auto leader = Login(Leader(members));
-                const auto status = leader->Command("SHOW REPLICATION GROUP");
-                if (std::ranges::any_of(Field(status, "voters").items,
-                        [&](const Reply& voter) { return Field(voter, "member_id").value == name; })) return true;
-                (void)leader->Command("ALTER REPLICATION GROUP ADD MEMBER '" + name + "'");
-                return false;
-            });
-        }
+        assert(members.size() == 3U);
+        for (const auto i : members) servers.Start(i, Options(i, i == members.front(), members));
+        Eventually("no three voters", [&] {
+            const auto leader = FindLeader(members);
+            if (!leader) return false;
+            const auto status = Show(*leader);
+            // Only a leader reports the failures.
+            return Field(status, "voters").items.size() == members.size() &&
+                Field(status, "incoming_voters").items.empty() && Number(Field(status, "failures_tolerated")) == 1U;
+        });
     }
     // Every acknowledged write is at or below this entry.
     [[nodiscard]] std::uint64_t Committed(const Members& members) {
@@ -3403,13 +3690,14 @@ void TestAllMembersAreLost(const std::string& binary, const std::string& restore
 void TestTheMajorityIsLost(const std::string& binary, const std::string& restore) {
     using namespace chunkdb;
     const RestorableGroup::Members all{0U, 1U, 2U};
-    const RestorableGroup::Members renewed{0U, 1U};
+    const RestorableGroup::Members lost{0U, 1U};
+    const RestorableGroup::Members renewed{0U, 1U, 3U};
     RestorableGroup group(binary, restore);
     group.Form(all);
     (void)group.Commit(all, "first", 1U);
     const auto index = group.Committed(all);
     group.AwaitApplied(2U, index);
-    for (const auto i : renewed) {
+    for (const auto i : lost) {
         group.servers.Kill(i);
         std::filesystem::remove_all(group.servers.Path(i));
     }
@@ -3440,7 +3728,7 @@ void TestTheMajorityIsLost(const std::string& binary, const std::string& restore
     ExpectSameReply(group.Login(2U)->Command("GET BLOCK 1000 0 FROM t"), {'*', "1", {{':', "1", {}}}});
     const auto leader = group.Leader(renewed);
     const auto members = group.Show(leader);
-    assert(Field(members, "group_id").value == new_group && Field(members, "voters").items.size() == 2U);
+    assert(Field(members, "group_id").value == new_group && Field(members, "voters").items.size() == 3U);
     assert(Field(members, "learners").items.empty() && Field(members, "joining").items.empty());
     (void)group.Commit(renewed, "third", 3U);
     {
@@ -3463,23 +3751,22 @@ void TestTheMajorityIsLost(const std::string& binary, const std::string& restore
         Error(peer.Read(), "AUTH_FAILED reason=peer_mismatch");
     }
 
-    // A server that wants the old group takes no place in the new one.
-    auto stranger = group.Options(3U, false, {0U});
-    stranger.insert(stranger.end(), {"--replication-group", old_group});
-    group.servers.Start(3U, stranger);
-    (void)group.servers.Await(3U, "reason", "group_mismatch");
-    group.servers.Stop(3U);
-
-    // With an empty directory the old server is a new member.
+    // With an empty directory the old server takes no place in the new group while it
+    // wants the old one. Without that flag it is a new member.
     group.servers.Kill(2U);
     std::filesystem::remove_all(group.servers.Path(2U));
+    auto stranger = group.Options(2U, false, all);
+    stranger.insert(stranger.end(), {"--replication-group", old_group});
+    group.servers.Start(2U, stranger);
+    (void)group.servers.Await(2U, "reason", "group_mismatch");
+    group.servers.Stop(2U);
     group.servers.Start(2U, group.Options(2U, false, all));
-    const auto joined = group.servers.Await(2U, "role", "learner");
-    assert(Field(joined, "group_id").value == new_group && Field(joined, "identity").value != StoreIdHex(old.identity));
     const Reply row{'*', "1", {{':', "3", {}}}};
     Eventually("the new member does not follow", [&] {
         return group.Login(2U)->Command("GET BLOCK 1000 0 FROM t") == row;
     });
+    const auto joined = group.Show(2U);
+    assert(Field(joined, "group_id").value == new_group && Field(joined, "identity").value != StoreIdHex(old.identity));
 }
 #endif
 
@@ -3517,6 +3804,11 @@ int main(int argc, char** argv) {
         TestAllMembersAreLost(argv[2], argv[3]);
         TestTheMajorityIsLost(argv[2], argv[3]);
         std::puts("replication group restore tests passed");
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--replication-votes") {
+        TestVotesOverTheNetwork(argv[2]);
+        std::puts("replication group votes test passed");
         return 0;
     }
     if (argc == 3 && std::string_view(argv[1]) == "--replication-sync-writes") {

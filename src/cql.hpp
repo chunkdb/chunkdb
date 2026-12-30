@@ -466,8 +466,13 @@ struct ShowMetrics {};
 struct ShowStatus {};
 struct ShowReplicationGroup {};
 struct AlterReplicationGroup {
-    bool add = false;
+    enum class Change { kAdd, kRemove, kReplace };
+    Change change = Change::kAdd;
     std::string member{};
+    // REPLACE ... WITH: the learner that takes the vote.
+    std::optional<std::string> successor{};
+    // AT CONFIGURATION: the configuration index that the sender has seen.
+    std::optional<std::uint64_t> configuration{};
 };
 struct ReplicationRpc {
     bool vote = false;

@@ -992,6 +992,16 @@ if(CHUNKDB_BUILD_TESTS)
     chunkdb_add_crash_test(replication_join_crash chunkdb_replication_join_test --crash)
     set_tests_properties(replication_join_crash PROPERTIES TIMEOUT 600)
 
+    add_executable(chunkdb_replication_votes_test tests/replication_votes_tests.cpp)
+    target_link_libraries(chunkdb_replication_votes_test PRIVATE chunkdb_core)
+    target_include_directories(chunkdb_replication_votes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME replication_votes COMMAND chunkdb_replication_votes_test)
+    set_tests_properties(replication_votes PROPERTIES TIMEOUT 300)
+    # Two changes with seven steps each, for a new leader and for a restart, and a
+    # few partitions. Every case opens a group of four or five.
+    chunkdb_add_crash_test(replication_votes_crash chunkdb_replication_votes_test --crash)
+    set_tests_properties(replication_votes_crash PROPERTIES TIMEOUT 600)
+
     add_executable(chunkdb_replication_writes_test tests/replication_writes_tests.cpp)
     target_link_libraries(chunkdb_replication_writes_test PRIVATE chunkdb_core)
     target_include_directories(chunkdb_replication_writes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1173,6 +1183,9 @@ if(CHUNKDB_BUILD_TESTS)
             add_test(NAME replication_restore_process COMMAND chunkdb_server_process_test --replication-restore
                 $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
             set_tests_properties(replication_restore_process PROPERTIES TIMEOUT 480)
+            add_test(NAME replication_votes_process COMMAND chunkdb_server_process_test --replication-votes
+                $<TARGET_FILE:chunkdb_server>)
+            set_tests_properties(replication_votes_process PROPERTIES TIMEOUT 420)
         endif()
         chunkdb_add_crash_test(replication_failures chunkdb_server_process_test --replication-failures
             $<TARGET_FILE:chunkdb_server> $<TARGET_FILE:chunkdb_restore>)
@@ -1861,6 +1874,7 @@ if(CHUNKDB_BUILD_TESTS)
         chunkdb_replication_peers_test
         chunkdb_replication_startup_test
         chunkdb_replication_join_test
+        chunkdb_replication_votes_test
         chunkdb_replication_writes_test
         chunkdb_replication_changes_test
         chunkdb_replication_backup_test
@@ -2039,6 +2053,7 @@ if(CHUNKDB_BUILD_TESTS)
         replication_peers
         replication_startup
         replication_join
+        replication_votes
         replication_writes
         replication_changes
         replication_backup
